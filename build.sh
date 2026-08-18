@@ -1,44 +1,58 @@
-#!/usr/bin/env bash
+#!/bin/sh
 
-set -euo pipefail
+set -eu
 
-cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+repo_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+cd -- "$repo_dir"
 
-case "${1-}" in
-    "")
-        ;;
-    install|test|run)
-        ;;
-    *)
-        echo "Usage: $0 [install|test|run]" >&2
-        exit 2
-        ;;
-esac
+build_jobs=1
+if command -v nproc >/dev/null 2>&1; then
+    build_jobs="$(nproc)"
+fi
 
-if (( $# > 1 )); then
-    echo "Usage: $0 [install|test|run]" >&2
+build() {
+    cmake --preset "$1"
+    cmake --build --preset "$1" --parallel "$build_jobs"
+}
+
+usage() {
+    printf 'usage: %s [test|run|install|update]\n' "${0##*/}" >&2
+}
+
+if [ "$#" -gt 1 ]; then
+    usage
     exit 2
 fi
 
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --parallel
-
 case "${1-}" in
-    install)
-        install -Dm755 build/jord "$HOME/.local/bin/jord"
-        install -d "$HOME/.local/share/applications"
-        printf '%s\n' \
-            '[Desktop Entry]' \
-            'Type=Application' \
-            'Name=Jord' \
-            'Comment=Vulkan voxel game' \
-            "Exec=$HOME/.local/bin/jord" \
-            'Terminal=false' \
-            'Categories=Game;' \
-            > "$HOME/.local/share/applications/jord.desktop"
-        chmod 0644 "$HOME/.local/share/applications/jord.desktop"
+    '')
+        build release
         ;;
-    test|run)
-        ./build/jord
+    test)
+        build debug
+        exec "$repo_dir/build/debug/jord"
+        ;;
+    run)
+        build release
+        exec "$repo_dir/build/release/jord"
+        ;;
+    install)
+        if [ "$(id -u)" -eq 0 ]; then
+            printf 'error: install is per-user; run sh build.sh install without sudo\n' >&2
+            exit 1
+        fi
+        build release
+        cmake --install "$repo_dir/build/release" --prefix "$HOME/.local"
+        ;;
+    update)
+        if ! git diff --quiet || ! git diff --cached --quiet; then
+            printf 'error: commit or stash tracked local changes before updating\n' >&2
+            exit 1
+        fi
+        git pull --ff-only
+        ;;
+    *)
+        usage
+        exit 2
         ;;
 esac
