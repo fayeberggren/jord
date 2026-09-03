@@ -287,6 +287,8 @@ std::vector<PageTableEntry> ResidencyCache::page_table() const
             .key = key,
             .revision = page.description.revision,
             .physical_slot = page.physical_slot,
+            .parent_slot = {},
+            .child_slots = {},
         };
         if (page.description.parent.parent.has_value()) {
             entry.parent_slot = physical_slot(*page.description.parent.parent);

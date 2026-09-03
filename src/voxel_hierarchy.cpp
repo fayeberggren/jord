@@ -25,12 +25,14 @@ std::int64_t floor_divide(std::int64_t numerator, std::int64_t positive_denomina
 
 std::int64_t checked_multiply(std::int64_t left, std::int64_t right)
 {
-    const __int128 result = static_cast<__int128>(left) * right;
-    if (result < std::numeric_limits<std::int64_t>::min()
-        || result > std::numeric_limits<std::int64_t>::max()) {
+    if (right <= 0) {
+        throw std::logic_error("Page dimensions must be positive");
+    }
+    if (left > std::numeric_limits<std::int64_t>::max() / right
+        || left < std::numeric_limits<std::int64_t>::min() / right) {
         throw std::overflow_error("Page coordinates exceed the 64-bit logical world");
     }
-    return static_cast<std::int64_t>(result);
+    return left * right;
 }
 
 bool contains(VoxelBounds bounds, VoxelCoordinate point)
@@ -306,9 +308,10 @@ FilteredCell reduce_filtered_children(const std::array<FilteredCell, 8>& childre
         flags |= flag_bits(FilteredCellFlag::exact_uniform);
     }
     if (variation) {
-        flags |= flag_bits(FilteredCellFlag::appearance_variation)
+        flags |= static_cast<std::uint8_t>(
+            flag_bits(FilteredCellFlag::appearance_variation)
             | flag_bits(FilteredCellFlag::high_contrast)
-            | flag_bits(FilteredCellFlag::unbounded_visual_error);
+            | flag_bits(FilteredCellFlag::unbounded_visual_error));
     } else if (inherited_unbounded) {
         flags |= flag_bits(FilteredCellFlag::unbounded_visual_error);
     }
@@ -494,7 +497,7 @@ FilteredCell WorldGenerator::filter_cell(VoxelBounds bounds, std::uint32_t lod) 
         }
         return reduce_filtered_children(
             children,
-            static_cast<float>(cell_edge_voxels(lod - 1)
+            static_cast<float>(static_cast<double>(cell_edge_voxels(lod - 1))
                                * WorldCoordinateSystem::default_voxel_edge_length));
     }
     throw std::logic_error("Unhandled filtered-cell classification");
@@ -506,6 +509,8 @@ FilteredPage WorldGenerator::filtered_page(PageKey key) const
     FilteredPage page{
         .key = key,
         .revision = revision_for(bounds),
+        .child_revisions = {},
+        .cells = {},
     };
     if (key.lod > 0) {
         const auto children = child_page_keys(key);
@@ -562,6 +567,7 @@ EditInvalidation LodBuilder::edit(VoxelCoordinate position, Voxel voxel)
 {
     EditInvalidation invalidation{
         .world_revision = world_.revision(),
+        .pages = {},
     };
     if (!world_.set_voxel(position, voxel)) {
         return invalidation;
