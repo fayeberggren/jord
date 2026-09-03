@@ -51,22 +51,6 @@ const vec3 cube_face_normals[6] = vec3[](
     vec3( 0.0,  1.0,  0.0)
 );
 
-vec3 rotate_cube(vec3 vector)
-{
-    const float yaw = radians(35.0);
-    const float pitch = radians(-25.0);
-    vec3 yawed = vec3(
-        cos(yaw) * vector.x + sin(yaw) * vector.z,
-        vector.y,
-        -sin(yaw) * vector.x + cos(yaw) * vector.z
-    );
-    return vec3(
-        yawed.x,
-        cos(pitch) * yawed.y - sin(pitch) * yawed.z,
-        sin(pitch) * yawed.y + cos(pitch) * yawed.z
-    );
-}
-
 void main()
 {
     if (gl_VertexIndex < 6) {
@@ -78,7 +62,6 @@ void main()
 
     int cube_vertex_index = gl_VertexIndex - 6;
     vec3 position = cube_corners[cube_corner_indices[cube_vertex_index]];
-    vec3 rotated = rotate_cube(position);
 
     float yaw_sine = sin(render_parameters.camera_yaw_radians);
     float yaw_cosine = cos(render_parameters.camera_yaw_radians);
@@ -92,7 +75,7 @@ void main()
     );
     vec3 camera_down = cross(camera_forward, camera_right);
 
-    vec3 camera_relative_position = rotated - render_parameters.camera_position.xyz;
+    vec3 camera_relative_position = position - render_parameters.camera_position.xyz;
     vec3 view_position = vec3(
         dot(camera_relative_position, camera_right),
         dot(camera_relative_position, camera_down),
@@ -106,5 +89,5 @@ void main()
         view_position.z
     );
     object_kind = 1;
-    surface_normal = rotate_cube(cube_face_normals[cube_vertex_index / 6]);
+    surface_normal = cube_face_normals[cube_vertex_index / 6];
 }
