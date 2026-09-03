@@ -1,0 +1,275 @@
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+struct FilteredCell {
+    uint premultiplied_rgba;
+    float geometric_error;
+    uint packed_face_coverage;
+    uint metadata;
+};
+
+layout(set = 0, binding = 0, std430) buffer PagePool {
+    FilteredCell cells[];
+} page_pool;
+
+layout(set = 0, binding = 3, std430) readonly buffer GenerationInput {
+    uint words[];
+} generation_input;
+
+layout(push_constant) uniform BuildParameters {
+    uvec4 job;
+    uvec4 child_slots_0_to_3;
+    uvec4 child_slots_4_to_7;
+    uvec4 fill;
+    vec4 metrics;
+} parameters;
+
+const uint brick_edge = 16;
+const uint brick_cell_count = 16 * 16 * 16;
+const uint bordered_edge = 18;
+const uint mode_fill = 0;
+const uint mode_exact = 1;
+const uint mode_reduce = 2;
+const uint mode_copy = 3;
+const uint flag_exact_empty = 1u << 0u;
+const uint flag_exact_uniform = 1u << 1u;
+const uint flag_appearance_variation = 1u << 2u;
+const uint flag_high_contrast = 1u << 3u;
+const uint flag_unbounded_visual_error = 1u << 4u;
+
+uint cell_index(uvec3 position)
+{
+    return position.x + position.y * brick_edge
+        + position.z * brick_edge * brick_edge;
+}
+
+uint bordered_index(uvec3 position)
+{
+    return position.x + position.y * bordered_edge
+        + position.z * bordered_edge * bordered_edge;
+}
+
+uint metadata(uint occupancy, uint emissive, uint flags)
+{
+    return occupancy | (emissive << 8u) | (flags << 16u);
+}
+
+uint occupancy(FilteredCell cell)
+{
+    return cell.metadata & 0xffu;
+}
+
+uint emissive_importance(FilteredCell cell)
+{
+    return (cell.metadata >> 8u) & 0xffu;
+}
+
+uint flags(FilteredCell cell)
+{
+    return (cell.metadata >> 16u) & 0xffu;
+}
+
+uint face_coverage(FilteredCell cell, uint face)
+{
+    return (cell.packed_face_coverage >> (face * 4u)) & 0xfu;
+}
+
+bool child_is_on_face(uint child, uint face)
+{
+    if (face == 0u) return (child & 1u) == 0u;
+    if (face == 1u) return (child & 1u) != 0u;
+    if (face == 2u) return (child & 2u) == 0u;
+    if (face == 3u) return (child & 2u) != 0u;
+    if (face == 4u) return (child & 4u) == 0u;
+    return (child & 4u) != 0u;
+}
+
+uint child_slot(uint ordinal)
+{
+    return ordinal < 4u ? parameters.child_slots_0_to_3[ordinal]
+                        : parameters.child_slots_4_to_7[ordinal - 4u];
+}
+
+FilteredCell load_child_cell(uvec3 virtual_position)
+{
+    uvec3 page_offset = virtual_position / brick_edge;
+    uint ordinal = page_offset.x | (page_offset.y << 1u) | (page_offset.z << 2u);
+    uvec3 local = virtual_position % brick_edge;
+    return page_pool.cells[child_slot(ordinal) * brick_cell_count + cell_index(local)];
+}
+
+FilteredCell reduce_children(uvec3 parent_position)
+{
+    FilteredCell children[8];
+    uint occupancy_sum = 0u;
+    uint minimum_occupancy = 255u;
+    uint maximum_occupancy = 0u;
+    uint maximum_emissive = 0u;
+    float maximum_error = 0.0;
+    bool inherited_variation = false;
+    bool inherited_unbounded = false;
+    bool all_uniform = true;
+    uvec4 colour_sum = uvec4(0u);
+    uint colour_weight = 0u;
+
+    for (uint child = 0u; child < 8u; ++child) {
+        uvec3 offset = uvec3(child & 1u, (child >> 1u) & 1u, (child >> 2u) & 1u);
+        children[child] = load_child_cell(parent_position * 2u + offset);
+        uint child_occupancy = occupancy(children[child]);
+        occupancy_sum += child_occupancy;
+        minimum_occupancy = min(minimum_occupancy, child_occupancy);
+        maximum_occupancy = max(maximum_occupancy, child_occupancy);
+        maximum_emissive = max(maximum_emissive, emissive_importance(children[child]));
+        maximum_error = max(maximum_error, children[child].geometric_error);
+        inherited_variation = inherited_variation
+            || (flags(children[child]) & flag_appearance_variation) != 0u;
+        inherited_unbounded = inherited_unbounded
+            || (flags(children[child]) & flag_unbounded_visual_error) != 0u;
+        all_uniform = all_uniform
+            && (flags(children[child]) & flag_exact_uniform) != 0u;
+
+        uint weight = 0u;
+        for (uint face = 0u; face < 6u; ++face) {
+            weight += face_coverage(children[child], face);
+        }
+        colour_weight += weight;
+        for (uint channel = 0u; channel < 4u; ++channel) {
+            colour_sum[channel] += ((children[child].premultiplied_rgba >> (channel * 8u))
+                                    & 0xffu) * weight;
+        }
+    }
+
+    uint packed_faces = 0u;
+    for (uint face = 0u; face < 6u; ++face) {
+        uint sum = 0u;
+        for (uint child = 0u; child < 8u; ++child) {
+            if (child_is_on_face(child, face)) {
+                sum += face_coverage(children[child], face);
+            }
+        }
+        packed_faces |= ((sum + 2u) / 4u) << (face * 4u);
+    }
+
+    uint colour = 0u;
+    if (colour_weight != 0u) {
+        for (uint channel = 0u; channel < 4u; ++channel) {
+            colour |= (colour_sum[channel] / colour_weight) << (channel * 8u);
+        }
+    }
+
+    bool all_empty = maximum_occupancy == 0u;
+    bool exact_uniform = all_uniform && minimum_occupancy == 255u;
+    bool variation = inherited_variation || minimum_occupancy != maximum_occupancy;
+    uint output_flags = 0u;
+    if (all_empty) output_flags |= flag_exact_empty;
+    if (exact_uniform) output_flags |= flag_exact_uniform;
+    if (variation) {
+        output_flags |= flag_appearance_variation | flag_high_contrast
+            | flag_unbounded_visual_error;
+    } else if (inherited_unbounded) {
+        output_flags |= flag_unbounded_visual_error;
+    }
+
+    FilteredCell result;
+    result.premultiplied_rgba = colour;
+    result.geometric_error = maximum_error
+        + (variation ? parameters.metrics.x * sqrt(3.0) : 0.0);
+    result.packed_face_coverage = packed_faces;
+    result.metadata = metadata((occupancy_sum + 4u) / 8u,
+                               maximum_emissive,
+                               output_flags);
+    return result;
+}
+
+FilteredCell fill_cell(uvec3 position)
+{
+    if (parameters.job.w == 0u) {
+        FilteredCell empty_cell;
+        empty_cell.premultiplied_rgba = 0u;
+        empty_cell.geometric_error = 0.0;
+        empty_cell.packed_face_coverage = 0u;
+        empty_cell.metadata = metadata(0u, 0u, flag_exact_empty);
+        return empty_cell;
+    }
+
+    uint exposed = parameters.fill.x;
+    uint packed_faces = 0u;
+    if ((exposed & (1u << 0u)) != 0u && position.x == 0u) packed_faces |= 0xfu << 0u;
+    if ((exposed & (1u << 1u)) != 0u && position.x == 15u) packed_faces |= 0xfu << 4u;
+    if ((exposed & (1u << 2u)) != 0u && position.y == 0u) packed_faces |= 0xfu << 8u;
+    if ((exposed & (1u << 3u)) != 0u && position.y == 15u) packed_faces |= 0xfu << 12u;
+    if ((exposed & (1u << 4u)) != 0u && position.z == 0u) packed_faces |= 0xfu << 16u;
+    if ((exposed & (1u << 5u)) != 0u && position.z == 15u) packed_faces |= 0xfu << 20u;
+
+    FilteredCell solid_cell;
+    solid_cell.premultiplied_rgba = packed_faces == 0u ? 0u : 0xffffffffu;
+    solid_cell.geometric_error = 0.0;
+    solid_cell.packed_face_coverage = packed_faces;
+    solid_cell.metadata = metadata(255u, 0u, flag_exact_uniform);
+    return solid_cell;
+}
+
+FilteredCell exact_cell(uvec3 position)
+{
+    uint input_offset = parameters.job.z;
+    uvec3 bordered_position = position + uvec3(1u);
+    if (generation_input.words[input_offset + bordered_index(bordered_position)] == 0u) {
+        FilteredCell empty_cell;
+        empty_cell.premultiplied_rgba = 0u;
+        empty_cell.geometric_error = 0.0;
+        empty_cell.packed_face_coverage = 0u;
+        empty_cell.metadata = metadata(0u, 0u, flag_exact_empty);
+        return empty_cell;
+    }
+
+    const ivec3 offsets[6] = ivec3[](
+        ivec3(-1, 0, 0), ivec3(1, 0, 0),
+        ivec3(0, -1, 0), ivec3(0, 1, 0),
+        ivec3(0, 0, -1), ivec3(0, 0, 1)
+    );
+    uint packed_faces = 0u;
+    for (uint face = 0u; face < 6u; ++face) {
+        uvec3 neighbour = uvec3(ivec3(bordered_position) + offsets[face]);
+        if (generation_input.words[input_offset + bordered_index(neighbour)] == 0u) {
+            packed_faces |= 0xfu << (face * 4u);
+        }
+    }
+    FilteredCell solid_cell;
+    solid_cell.premultiplied_rgba = packed_faces == 0u ? 0u : 0xffffffffu;
+    solid_cell.geometric_error = 0.0;
+    solid_cell.packed_face_coverage = packed_faces;
+    solid_cell.metadata = metadata(255u, 0u, flag_exact_uniform);
+    return solid_cell;
+}
+
+FilteredCell copied_cell(uint index)
+{
+    uint input_offset = parameters.job.z + index * 4u;
+    FilteredCell result;
+    result.premultiplied_rgba = generation_input.words[input_offset];
+    result.geometric_error = uintBitsToFloat(generation_input.words[input_offset + 1u]);
+    result.packed_face_coverage = generation_input.words[input_offset + 2u];
+    result.metadata = generation_input.words[input_offset + 3u];
+    return result;
+}
+
+void main()
+{
+    uvec3 position = gl_GlobalInvocationID.xyz;
+    if (any(greaterThanEqual(position, uvec3(brick_edge)))) {
+        return;
+    }
+    uint index = cell_index(position);
+    FilteredCell result;
+    if (parameters.job.y == mode_fill) {
+        result = fill_cell(position);
+    } else if (parameters.job.y == mode_exact) {
+        result = exact_cell(position);
+    } else if (parameters.job.y == mode_reduce) {
+        result = reduce_children(position);
+    } else {
+        result = copied_cell(index);
+    }
+    page_pool.cells[parameters.job.x * brick_cell_count + index] = result;
+}

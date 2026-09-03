@@ -1,0 +1,54 @@
+#pragma once
+
+#include <cstdint>
+
+namespace jord {
+
+struct LodSelectionInput {
+    std::uint32_t node_lod;
+    double ray_distance;
+    double vertical_fov_degrees;
+    std::uint32_t framebuffer_height;
+    double geometric_error;
+    double curvature_error;
+    bool appearance_variation;
+    double emissive_importance;
+    bool child_resident;
+    bool refinement_was_requested;
+};
+
+struct LodDecision {
+    double continuous_level;
+    std::uint32_t finer_level;
+    std::uint32_t coarser_level;
+    double blend;
+    double projected_error_pixels;
+    double refinement_threshold_pixels;
+    bool force_finer_for_error;
+    bool force_finer_for_appearance;
+    bool refine;
+    bool render_resident_parent;
+};
+
+[[nodiscard]] double pixel_footprint(double ray_distance,
+                                     double vertical_fov_degrees,
+                                     std::uint32_t framebuffer_height);
+[[nodiscard]] double continuous_lod(double pixel_footprint,
+                                    double voxel_edge_length);
+[[nodiscard]] double level_blend(double continuous_level);
+
+class LodPolicy {
+public:
+    [[nodiscard]] constexpr double maximum_projected_error_pixels() const
+    {
+        return maximum_error_pixels;
+    }
+
+    [[nodiscard]] LodDecision choose(LodSelectionInput input) const;
+
+private:
+    static constexpr double maximum_error_pixels = 0.25;
+    static constexpr double retained_request_error_pixels = 0.20;
+};
+
+}

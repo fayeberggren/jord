@@ -2,18 +2,24 @@
 #define GLFW_INCLUDE_VULKAN
 #include <GLFW/glfw3.h>
 
+#include "residency.hpp"
 #include "renderer.hpp"
+#include "voxel_hierarchy.hpp"
 #include "world.hpp"
+#include "world_coordinates.hpp"
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <numbers>
 #include <optional>
 #include <set>
@@ -32,17 +38,105 @@ constexpr std::uint32_t fragment_shader_code[] =
 #include "scene.frag.inc"
 ;
 
+constexpr std::uint32_t page_build_shader_code[] =
+#include "page_build.comp.inc"
+;
+
 struct RenderParameters {
     std::array<float, 4> camera_position;
     float camera_yaw_radians;
     float camera_pitch_radians;
     float aspect_ratio;
     float vertical_fov_degrees;
-    std::array<std::int32_t, 4> volume_origin_and_edge;
+    float framebuffer_height;
+    float maximum_projected_error_pixels;
+    std::uint32_t render_mode;
+    std::uint32_t feedback_capacity;
+    std::uint32_t page_count;
+    std::uint32_t root_count;
+    std::uint32_t frame_index;
+    std::uint32_t padding;
 };
 
-static_assert(offsetof(RenderParameters, volume_origin_and_edge) == 32);
-static_assert(sizeof(RenderParameters) == 48);
+static_assert(offsetof(RenderParameters, framebuffer_height) == 32);
+static_assert(sizeof(RenderParameters) == 64);
+
+struct GpuPageEntry {
+    std::array<float, 4> centre_and_curvature_error;
+    std::array<float, 4> x_axis_and_half_extent;
+    std::array<float, 4> y_axis_and_half_extent;
+    std::array<float, 4> z_axis_and_half_extent;
+    std::array<float, 4> metrics;
+    std::array<std::uint32_t, 4> data;
+    std::array<std::uint32_t, 4> child_indices_0_to_3;
+    std::array<std::uint32_t, 4> child_indices_4_to_7;
+};
+
+struct GpuFeedbackHeader {
+    std::uint32_t count;
+    std::uint32_t overflowed;
+    std::uint32_t reserved_0;
+    std::uint32_t reserved_1;
+};
+
+struct GpuFeedbackRecord {
+    std::array<std::uint32_t, 4> data;
+    std::array<float, 4> priority;
+};
+
+struct GpuBuildParameters {
+    std::array<std::uint32_t, 4> job;
+    std::array<std::uint32_t, 4> child_slots_0_to_3;
+    std::array<std::uint32_t, 4> child_slots_4_to_7;
+    std::array<std::uint32_t, 4> fill;
+    std::array<float, 4> metrics;
+};
+
+struct PendingPageBuild {
+    jord::PageKey key;
+    GpuBuildParameters parameters;
+};
+
+static_assert(sizeof(GpuPageEntry) == 128);
+static_assert(sizeof(GpuFeedbackHeader) == 16);
+static_assert(sizeof(GpuFeedbackRecord) == 32);
+static_assert(sizeof(GpuBuildParameters) == 80);
+static_assert(sizeof(jord::FilteredCell) == 16);
+
+constexpr std::uint32_t invalid_gpu_page = std::numeric_limits<std::uint32_t>::max();
+constexpr std::uint32_t gpu_page_flag_root = 1U << 0U;
+constexpr std::uint32_t gpu_page_flag_empty = 1U << 1U;
+constexpr std::uint32_t gpu_page_flag_uniform = 1U << 2U;
+constexpr std::uint32_t gpu_page_flag_unbounded_error = 1U << 3U;
+constexpr std::uint32_t build_mode_fill = 0;
+constexpr std::uint32_t build_mode_exact = 1;
+constexpr std::uint32_t build_mode_reduce = 2;
+constexpr std::uint32_t build_mode_copy = 3;
+constexpr std::size_t generation_input_bytes_per_job =
+    sizeof(jord::FilteredCell) * jord::render_brick_cell_count;
+
+std::uint32_t selected_render_mode()
+{
+    const char* value = std::getenv("JORD_RENDER_DEBUG");
+    if (value == nullptr) {
+        return 0;
+    }
+    const std::string_view mode(value);
+    if (mode == "exact") {
+        return 1;
+    }
+    if (mode == "normal") {
+        return 2;
+    }
+    if (mode == "depth") {
+        return 3;
+    }
+    if (mode == "compare") {
+        return 4;
+    }
+    throw std::runtime_error(
+        "JORD_RENDER_DEBUG must be exact, normal, depth, or compare");
+}
 
 struct CameraMovement {
     float rightward;
@@ -60,13 +154,13 @@ public:
             + movement.upward * movement.upward
             + movement.forward * movement.forward);
         if (movement_length > 0.0F) {
-            const float speed = movement.sprinting ? sprint_speed : movement_speed;
-            const float distance_scale = speed * elapsed_seconds / movement_length;
-            const float yaw_sine = std::sin(yaw_radians_);
-            const float yaw_cosine = std::cos(yaw_radians_);
+            const double speed = movement.sprinting ? sprint_speed : movement_speed;
+            const double distance_scale = speed * elapsed_seconds / movement_length;
+            const double yaw_sine = std::sin(yaw_radians_);
+            const double yaw_cosine = std::cos(yaw_radians_);
             position_[0] += (movement.rightward * yaw_cosine
                              + movement.forward * yaw_sine) * distance_scale;
-            position_[1] -= movement.upward * distance_scale;
+            position_[1] += movement.upward * distance_scale;
             position_[2] += (movement.forward * yaw_cosine
                              - movement.rightward * yaw_sine) * distance_scale;
         }
@@ -90,7 +184,7 @@ public:
             pitch_limit);
     }
 
-    [[nodiscard]] const std::array<float, 3>& position() const
+    [[nodiscard]] const std::array<double, 3>& position() const
     {
         return position_;
     }
@@ -124,7 +218,7 @@ private:
     static constexpr float mouse_sensitivity_degrees =
         mouse_sensitivity_base * mouse_sensitivity_base * mouse_sensitivity_base * 8.0F * 0.15F;
 
-    std::array<float, 3> position_{2.0F, 2.0F, -4.0F};
+    std::array<double, 3> position_{0.0, 2.0, -4.0};
     float vertical_fov_degrees_{default_fov_degrees};
     float yaw_radians_{};
     float pitch_radians_{};
@@ -173,6 +267,7 @@ struct VulkanFunctions {
     PFN_vkDestroyInstance destroy_instance{};
     PFN_vkDestroySurfaceKHR destroy_surface{};
     PFN_vkEnumeratePhysicalDevices enumerate_physical_devices{};
+    PFN_vkGetPhysicalDeviceFeatures get_physical_device_features{};
     PFN_vkGetPhysicalDeviceProperties get_physical_device_properties{};
     PFN_vkGetPhysicalDeviceMemoryProperties get_physical_device_memory_properties{};
     PFN_vkGetPhysicalDeviceQueueFamilyProperties get_queue_family_properties{};
@@ -213,6 +308,7 @@ struct VulkanFunctions {
     PFN_vkCreatePipelineLayout create_pipeline_layout{};
     PFN_vkDestroyPipelineLayout destroy_pipeline_layout{};
     PFN_vkCreateGraphicsPipelines create_graphics_pipelines{};
+    PFN_vkCreateComputePipelines create_compute_pipelines{};
     PFN_vkDestroyPipeline destroy_pipeline{};
     PFN_vkCreateFramebuffer create_framebuffer{};
     PFN_vkDestroyFramebuffer destroy_framebuffer{};
@@ -230,6 +326,8 @@ struct VulkanFunctions {
     PFN_vkCmdSetScissor cmd_set_scissor{};
     PFN_vkCmdPushConstants cmd_push_constants{};
     PFN_vkCmdDraw cmd_draw{};
+    PFN_vkCmdDispatch cmd_dispatch{};
+    PFN_vkCmdPipelineBarrier cmd_pipeline_barrier{};
     PFN_vkCreateSemaphore create_semaphore{};
     PFN_vkDestroySemaphore destroy_semaphore{};
     PFN_vkCreateFence create_fence{};
@@ -282,7 +380,6 @@ public:
 private:
     static constexpr int initial_width = 1280;
     static constexpr int initial_height = 720;
-    static constexpr jord::ChunkPosition rendered_chunk_position{0, -1, 0};
 
     GLFWwindow* window_{};
     bool glfw_initialised_{};
@@ -293,11 +390,22 @@ private:
     Camera camera_;
     std::chrono::steady_clock::time_point previous_frame_time_{};
     jord::World world_;
+    jord::LodBuilder lod_builder_{world_};
+    jord::WorldCoordinateSystem coordinates_;
+    std::optional<jord::ResidencyCache> residency_;
+    std::vector<jord::PageKey> visible_roots_;
+    std::vector<jord::PageKey> gpu_page_keys_;
+    std::uint64_t frame_index_{};
+    std::uint32_t render_mode_{selected_render_mode()};
+    std::size_t maximum_page_jobs_per_frame_{};
+    std::size_t feedback_capacity_{};
 
     VulkanFunctions vk_;
     VkInstance instance_{};
     VkSurfaceKHR surface_{};
     VkPhysicalDevice physical_device_{};
+    VkPhysicalDeviceProperties physical_device_properties_{};
+    VkPhysicalDeviceMemoryProperties physical_device_memory_properties_{};
     VkDevice device_{};
     std::uint32_t graphics_family_{};
     std::uint32_t present_family_{};
@@ -305,6 +413,7 @@ private:
     VkQueue present_queue_{};
 
     VkSwapchainKHR swapchain_{};
+    VkPresentModeKHR present_mode_{VK_PRESENT_MODE_FIFO_KHR};
     VkFormat swapchain_format_{};
     VkExtent2D swapchain_extent_{};
     std::vector<VkImage> swapchain_images_;
@@ -314,11 +423,22 @@ private:
     VkPipeline graphics_pipeline_{};
     std::vector<VkFramebuffer> framebuffers_;
 
-    VkBuffer voxel_buffer_{};
-    VkDeviceMemory voxel_buffer_memory_{};
-    VkDescriptorSetLayout voxel_descriptor_set_layout_{};
-    VkDescriptorPool voxel_descriptor_pool_{};
-    VkDescriptorSet voxel_descriptor_set_{};
+    VkBuffer page_pool_buffer_{};
+    VkDeviceMemory page_pool_memory_{};
+    VkBuffer page_table_buffer_{};
+    VkDeviceMemory page_table_memory_{};
+    void* mapped_page_table_{};
+    VkBuffer feedback_buffer_{};
+    VkDeviceMemory feedback_memory_{};
+    void* mapped_feedback_{};
+    VkBuffer generation_input_buffer_{};
+    VkDeviceMemory generation_input_memory_{};
+    void* mapped_generation_input_{};
+    VkDescriptorSetLayout page_descriptor_set_layout_{};
+    VkDescriptorPool page_descriptor_pool_{};
+    VkDescriptorSet page_descriptor_set_{};
+    VkPipelineLayout compute_pipeline_layout_{};
+    VkPipeline compute_pipeline_{};
 
     VkCommandPool command_pool_{};
     VkCommandBuffer command_buffer_{};
@@ -439,7 +559,7 @@ private:
         select_physical_device();
         create_logical_device();
         create_command_resources();
-        create_voxel_resources();
+        create_page_resources();
         create_swapchain_resources();
         create_synchronisation_objects();
     }
@@ -477,6 +597,7 @@ private:
         vk_.destroy_instance = load_instance_function<PFN_vkDestroyInstance>(instance_, "vkDestroyInstance");
         vk_.destroy_surface = load_instance_function<PFN_vkDestroySurfaceKHR>(instance_, "vkDestroySurfaceKHR");
         vk_.enumerate_physical_devices = load_instance_function<PFN_vkEnumeratePhysicalDevices>(instance_, "vkEnumeratePhysicalDevices");
+        vk_.get_physical_device_features = load_instance_function<PFN_vkGetPhysicalDeviceFeatures>(instance_, "vkGetPhysicalDeviceFeatures");
         vk_.get_physical_device_properties = load_instance_function<PFN_vkGetPhysicalDeviceProperties>(instance_, "vkGetPhysicalDeviceProperties");
         vk_.get_physical_device_memory_properties = load_instance_function<PFN_vkGetPhysicalDeviceMemoryProperties>(instance_, "vkGetPhysicalDeviceMemoryProperties");
         vk_.get_queue_family_properties = load_instance_function<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(instance_, "vkGetPhysicalDeviceQueueFamilyProperties");
@@ -504,7 +625,10 @@ private:
 
         QueueFamilies families;
         for (std::uint32_t index = 0; index < family_count; ++index) {
-            if ((properties[index].queueFlags & VK_QUEUE_GRAPHICS_BIT) != 0) {
+            constexpr VkQueueFlags required_queue_flags =
+                VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+            if ((properties[index].queueFlags & required_queue_flags)
+                == required_queue_flags) {
                 families.graphics = index;
             }
 
@@ -595,6 +719,12 @@ private:
                 continue;
             }
 
+            VkPhysicalDeviceFeatures features{};
+            vk_.get_physical_device_features(candidate, &features);
+            if (features.fragmentStoresAndAtomics != VK_TRUE) {
+                continue;
+            }
+
             SwapchainSupport swapchain_support = query_swapchain_support(candidate);
             if (swapchain_support.formats.empty() || swapchain_support.present_modes.empty()) {
                 continue;
@@ -602,6 +732,17 @@ private:
 
             VkPhysicalDeviceProperties properties{};
             vk_.get_physical_device_properties(candidate, &properties);
+            const VkPhysicalDeviceLimits& limits = properties.limits;
+            constexpr VkDeviceSize page_bytes =
+                sizeof(jord::FilteredCell) * jord::render_brick_cell_count;
+            if (limits.maxComputeWorkGroupInvocations < 64
+                || limits.maxComputeWorkGroupSize[0] < 8
+                || limits.maxComputeWorkGroupSize[1] < 8
+                || limits.maxComputeWorkGroupCount[2] < 16
+                || limits.maxPushConstantsSize < sizeof(GpuBuildParameters)
+                || limits.maxStorageBufferRange < page_bytes) {
+                continue;
+            }
             std::uint32_t score = properties.limits.maxImageDimension2D;
             if (properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
                 score += 100'000;
@@ -616,11 +757,14 @@ private:
 
         if (physical_device_ == VK_NULL_HANDLE) {
             throw std::runtime_error(
-                "No Vulkan device supports drawing and presentation");
+                "No Vulkan device supports drawing, page generation, feedback atomics, and presentation");
         }
 
         graphics_family_ = *best_families.graphics;
         present_family_ = *best_families.present;
+        vk_.get_physical_device_properties(physical_device_, &physical_device_properties_);
+        vk_.get_physical_device_memory_properties(
+            physical_device_, &physical_device_memory_properties_);
     }
 
     void create_logical_device()
@@ -640,6 +784,7 @@ private:
 
         constexpr std::array device_extensions{VK_KHR_SWAPCHAIN_EXTENSION_NAME};
         VkPhysicalDeviceFeatures features{};
+        features.fragmentStoresAndAtomics = VK_TRUE;
         auto create_info = make_vulkan_structure<VkDeviceCreateInfo>(
             VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO);
         create_info.queueCreateInfoCount = static_cast<std::uint32_t>(queue_create_infos.size());
@@ -688,6 +833,7 @@ private:
         LOAD_DEVICE(create_pipeline_layout, PFN_vkCreatePipelineLayout, "vkCreatePipelineLayout");
         LOAD_DEVICE(destroy_pipeline_layout, PFN_vkDestroyPipelineLayout, "vkDestroyPipelineLayout");
         LOAD_DEVICE(create_graphics_pipelines, PFN_vkCreateGraphicsPipelines, "vkCreateGraphicsPipelines");
+        LOAD_DEVICE(create_compute_pipelines, PFN_vkCreateComputePipelines, "vkCreateComputePipelines");
         LOAD_DEVICE(destroy_pipeline, PFN_vkDestroyPipeline, "vkDestroyPipeline");
         LOAD_DEVICE(create_framebuffer, PFN_vkCreateFramebuffer, "vkCreateFramebuffer");
         LOAD_DEVICE(destroy_framebuffer, PFN_vkDestroyFramebuffer, "vkDestroyFramebuffer");
@@ -705,6 +851,8 @@ private:
         LOAD_DEVICE(cmd_set_scissor, PFN_vkCmdSetScissor, "vkCmdSetScissor");
         LOAD_DEVICE(cmd_push_constants, PFN_vkCmdPushConstants, "vkCmdPushConstants");
         LOAD_DEVICE(cmd_draw, PFN_vkCmdDraw, "vkCmdDraw");
+        LOAD_DEVICE(cmd_dispatch, PFN_vkCmdDispatch, "vkCmdDispatch");
+        LOAD_DEVICE(cmd_pipeline_barrier, PFN_vkCmdPipelineBarrier, "vkCmdPipelineBarrier");
         LOAD_DEVICE(create_semaphore, PFN_vkCreateSemaphore, "vkCreateSemaphore");
         LOAD_DEVICE(destroy_semaphore, PFN_vkDestroySemaphore, "vkDestroySemaphore");
         LOAD_DEVICE(create_fence, PFN_vkCreateFence, "vkCreateFence");
@@ -821,11 +969,17 @@ private:
 
         create_info.preTransform = support.capabilities.currentTransform;
         create_info.compositeAlpha = choose_composite_alpha(support.capabilities.supportedCompositeAlpha);
-        create_info.presentMode = choose_present_mode(support.present_modes);
+        present_mode_ = choose_present_mode(support.present_modes);
+        create_info.presentMode = present_mode_;
         create_info.clipped = VK_TRUE;
 
         require_success(vk_.create_swapchain(device_, &create_info, nullptr, &swapchain_),
                         "Creating the swapchain");
+
+        const char* present_mode_name = present_mode_ == VK_PRESENT_MODE_MAILBOX_KHR
+            ? "mailbox"
+            : present_mode_ == VK_PRESENT_MODE_FIFO_RELAXED_KHR ? "adaptive-fifo" : "fifo";
+        std::cerr << "Jord: presentation mode " << present_mode_name << '\n';
 
         require_success(vk_.get_swapchain_images(device_, swapchain_, &image_count, nullptr),
                         "Counting swapchain images");
@@ -871,93 +1025,208 @@ private:
         throw std::runtime_error("No suitable Vulkan memory type is available");
     }
 
-    void create_voxel_resources()
+    void create_storage_buffer(VkDeviceSize size,
+                               VkMemoryPropertyFlags memory_properties,
+                               VkBuffer& buffer,
+                               VkDeviceMemory& memory,
+                               void** mapped,
+                               std::string_view description)
     {
-        VkDescriptorSetLayoutBinding binding{};
-        binding.binding = 0;
-        binding.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        binding.descriptorCount = 1;
-        binding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        auto buffer_info = make_vulkan_structure<VkBufferCreateInfo>(
+            VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
+        buffer_info.size = size;
+        buffer_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        require_success(vk_.create_buffer(device_, &buffer_info, nullptr, &buffer),
+                        "Creating " + std::string(description));
+
+        VkMemoryRequirements requirements{};
+        vk_.get_buffer_memory_requirements(device_, buffer, &requirements);
+        auto allocation_info = make_vulkan_structure<VkMemoryAllocateInfo>(
+            VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
+        allocation_info.allocationSize = requirements.size;
+        allocation_info.memoryTypeIndex = find_memory_type(
+            requirements.memoryTypeBits, memory_properties);
+        require_success(vk_.allocate_memory(device_, &allocation_info, nullptr, &memory),
+                        "Allocating " + std::string(description));
+        require_success(vk_.bind_buffer_memory(device_, buffer, memory, 0),
+                        "Binding " + std::string(description));
+        if (mapped != nullptr) {
+            require_success(vk_.map_memory(device_, memory, 0, size, 0, mapped),
+                            "Mapping " + std::string(description));
+        }
+    }
+
+    [[nodiscard]] std::size_t choose_physical_page_capacity() const
+    {
+        VkDeviceSize largest_device_heap = 0;
+        for (std::uint32_t index = 0;
+             index < physical_device_memory_properties_.memoryHeapCount;
+             ++index) {
+            const VkMemoryHeap& heap = physical_device_memory_properties_.memoryHeaps[index];
+            if ((heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) {
+                largest_device_heap = std::max(largest_device_heap, heap.size);
+            }
+        }
+        constexpr VkDeviceSize maximum_budget = 64U * 1024U * 1024U;
+        constexpr VkDeviceSize page_bytes =
+            sizeof(jord::FilteredCell) * jord::render_brick_cell_count;
+        const VkDeviceSize target_budget = std::clamp(
+            largest_device_heap / 64U, page_bytes, maximum_budget);
+        const VkDeviceSize range_limited_pages =
+            physical_device_properties_.limits.maxStorageBufferRange / page_bytes;
+        const VkDeviceSize page_capacity = std::min(
+            target_budget / page_bytes, range_limited_pages);
+        if (page_capacity == 0) {
+            throw std::runtime_error(
+                "The Vulkan storage-buffer range cannot contain one voxel page");
+        }
+        return static_cast<std::size_t>(page_capacity);
+    }
+
+    void create_compute_pipeline()
+    {
+        VkShaderModule shader = create_shader_module(page_build_shader_code,
+                                                     sizeof(page_build_shader_code));
+        auto stage = make_vulkan_structure<VkPipelineShaderStageCreateInfo>(
+            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO);
+        stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        stage.module = shader;
+        stage.pName = "main";
+
+        VkPushConstantRange push_constant_range{};
+        push_constant_range.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        push_constant_range.size = sizeof(GpuBuildParameters);
+        auto layout_info = make_vulkan_structure<VkPipelineLayoutCreateInfo>(
+            VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
+        layout_info.setLayoutCount = 1;
+        layout_info.pSetLayouts = &page_descriptor_set_layout_;
+        layout_info.pushConstantRangeCount = 1;
+        layout_info.pPushConstantRanges = &push_constant_range;
+        require_success(vk_.create_pipeline_layout(
+                            device_, &layout_info, nullptr, &compute_pipeline_layout_),
+                        "Creating the page-build pipeline layout");
+
+        auto pipeline_info = make_vulkan_structure<VkComputePipelineCreateInfo>(
+            VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO);
+        pipeline_info.stage = stage;
+        pipeline_info.layout = compute_pipeline_layout_;
+        const VkResult result = vk_.create_compute_pipelines(
+            device_, VK_NULL_HANDLE, 1, &pipeline_info, nullptr, &compute_pipeline_);
+        vk_.destroy_shader_module(device_, shader, nullptr);
+        require_success(result, "Creating the page-build compute pipeline");
+    }
+
+    void create_page_resources()
+    {
+        const std::size_t page_capacity = choose_physical_page_capacity();
+        maximum_page_jobs_per_frame_ = std::clamp<std::size_t>(page_capacity / 128U, 1U, 8U);
+        feedback_capacity_ = std::min<std::size_t>(page_capacity * 32U, 8'192U);
+        residency_.emplace(jord::ResidencyConfig{
+            .physical_page_capacity = page_capacity,
+            .feedback_capacity = feedback_capacity_,
+            .bytes_per_page = sizeof(jord::FilteredCell) * jord::render_brick_cell_count,
+        });
+
+        const VkDeviceSize page_pool_size = residency_->pool_byte_budget();
+        const VkDeviceSize page_table_size = page_capacity * sizeof(GpuPageEntry);
+        const VkDeviceSize feedback_size = sizeof(GpuFeedbackHeader)
+            + feedback_capacity_ * sizeof(GpuFeedbackRecord);
+        const VkDeviceSize generation_input_size =
+            maximum_page_jobs_per_frame_ * generation_input_bytes_per_job;
+        create_storage_buffer(page_pool_size,
+                              VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                              page_pool_buffer_,
+                              page_pool_memory_,
+                              nullptr,
+                              "the physical voxel page pool");
+        create_storage_buffer(page_table_size,
+                              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+                                  | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                              page_table_buffer_,
+                              page_table_memory_,
+                              &mapped_page_table_,
+                              "the voxel page table");
+        create_storage_buffer(feedback_size,
+                              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+                                  | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                              feedback_buffer_,
+                              feedback_memory_,
+                              &mapped_feedback_,
+                              "the refinement feedback queue");
+        create_storage_buffer(generation_input_size,
+                              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+                                  | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                              generation_input_buffer_,
+                              generation_input_memory_,
+                              &mapped_generation_input_,
+                              "the bounded page-generation input queue");
+
+        std::array<VkDescriptorSetLayoutBinding, 4> bindings{};
+        for (std::uint32_t index = 0; index < bindings.size(); ++index) {
+            bindings[index].binding = index;
+            bindings[index].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            bindings[index].descriptorCount = 1;
+        }
+        bindings[0].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
+        bindings[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        bindings[2].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        bindings[3].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
 
         auto layout_info = make_vulkan_structure<VkDescriptorSetLayoutCreateInfo>(
             VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO);
-        layout_info.bindingCount = 1;
-        layout_info.pBindings = &binding;
+        layout_info.bindingCount = static_cast<std::uint32_t>(bindings.size());
+        layout_info.pBindings = bindings.data();
         require_success(vk_.create_descriptor_set_layout(
-                            device_, &layout_info, nullptr, &voxel_descriptor_set_layout_),
-                        "Creating the voxel descriptor-set layout");
-
-        constexpr VkDeviceSize buffer_size =
-            jord::chunk_voxel_count * sizeof(std::uint32_t);
-        auto buffer_info = make_vulkan_structure<VkBufferCreateInfo>(
-            VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
-        buffer_info.size = buffer_size;
-        buffer_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-        buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-        require_success(vk_.create_buffer(device_, &buffer_info, nullptr, &voxel_buffer_),
-                        "Creating the voxel buffer");
-
-        VkMemoryRequirements memory_requirements{};
-        vk_.get_buffer_memory_requirements(device_, voxel_buffer_, &memory_requirements);
-        auto allocation_info = make_vulkan_structure<VkMemoryAllocateInfo>(
-            VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
-        allocation_info.allocationSize = memory_requirements.size;
-        allocation_info.memoryTypeIndex = find_memory_type(
-            memory_requirements.memoryTypeBits,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-        require_success(vk_.allocate_memory(
-                            device_, &allocation_info, nullptr, &voxel_buffer_memory_),
-                        "Allocating voxel-buffer memory");
-        require_success(vk_.bind_buffer_memory(device_, voxel_buffer_, voxel_buffer_memory_, 0),
-                        "Binding voxel-buffer memory");
-
-        const jord::Chunk* chunk = world_.chunk_at(rendered_chunk_position);
-        if (chunk == nullptr) {
-            throw std::runtime_error("The rendered voxel chunk is missing");
-        }
-
-        void* mapped_memory = nullptr;
-        require_success(vk_.map_memory(
-                            device_, voxel_buffer_memory_, 0, buffer_size, 0, &mapped_memory),
-                        "Mapping voxel-buffer memory");
-        auto* destination = static_cast<std::uint32_t*>(mapped_memory);
-        std::ranges::transform(chunk->voxels(), destination, [](jord::Voxel voxel) {
-            return static_cast<std::uint32_t>(voxel);
-        });
-        vk_.unmap_memory(device_, voxel_buffer_memory_);
+                            device_, &layout_info, nullptr, &page_descriptor_set_layout_),
+                        "Creating the voxel-page descriptor-set layout");
 
         VkDescriptorPoolSize pool_size{};
         pool_size.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        pool_size.descriptorCount = 1;
+        pool_size.descriptorCount = static_cast<std::uint32_t>(bindings.size());
         auto pool_info = make_vulkan_structure<VkDescriptorPoolCreateInfo>(
             VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
         pool_info.maxSets = 1;
         pool_info.poolSizeCount = 1;
         pool_info.pPoolSizes = &pool_size;
         require_success(vk_.create_descriptor_pool(
-                            device_, &pool_info, nullptr, &voxel_descriptor_pool_),
-                        "Creating the voxel descriptor pool");
+                            device_, &pool_info, nullptr, &page_descriptor_pool_),
+                        "Creating the voxel-page descriptor pool");
 
         auto descriptor_info = make_vulkan_structure<VkDescriptorSetAllocateInfo>(
             VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO);
-        descriptor_info.descriptorPool = voxel_descriptor_pool_;
+        descriptor_info.descriptorPool = page_descriptor_pool_;
         descriptor_info.descriptorSetCount = 1;
-        descriptor_info.pSetLayouts = &voxel_descriptor_set_layout_;
+        descriptor_info.pSetLayouts = &page_descriptor_set_layout_;
         require_success(vk_.allocate_descriptor_sets(
-                            device_, &descriptor_info, &voxel_descriptor_set_),
-                        "Allocating the voxel descriptor set");
+                            device_, &descriptor_info, &page_descriptor_set_),
+                        "Allocating the voxel-page descriptor set");
 
-        VkDescriptorBufferInfo voxel_buffer_info{};
-        voxel_buffer_info.buffer = voxel_buffer_;
-        voxel_buffer_info.range = buffer_size;
-        auto write = make_vulkan_structure<VkWriteDescriptorSet>(
-            VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
-        write.dstSet = voxel_descriptor_set_;
-        write.dstBinding = 0;
-        write.descriptorCount = 1;
-        write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        write.pBufferInfo = &voxel_buffer_info;
-        vk_.update_descriptor_sets(device_, 1, &write, 0, nullptr);
+        const std::array buffers{
+            VkDescriptorBufferInfo{page_pool_buffer_, 0, page_pool_size},
+            VkDescriptorBufferInfo{page_table_buffer_, 0, page_table_size},
+            VkDescriptorBufferInfo{feedback_buffer_, 0, feedback_size},
+            VkDescriptorBufferInfo{generation_input_buffer_, 0, generation_input_size},
+        };
+        std::array<VkWriteDescriptorSet, 4> writes;
+        for (std::uint32_t index = 0; index < writes.size(); ++index) {
+            writes[index] = make_vulkan_structure<VkWriteDescriptorSet>(
+                VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+            writes[index].dstSet = page_descriptor_set_;
+            writes[index].dstBinding = index;
+            writes[index].descriptorCount = 1;
+            writes[index].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            writes[index].pBufferInfo = &buffers[index];
+        }
+        vk_.update_descriptor_sets(
+            device_, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
+        create_compute_pipeline();
+
+        auto* feedback_header = static_cast<GpuFeedbackHeader*>(mapped_feedback_);
+        *feedback_header = {};
+        std::clog << "Jord: " << physical_device_properties_.deviceName << ", "
+                  << page_capacity << " voxel pages, "
+                  << residency_->pool_byte_budget() / (1024U * 1024U) << " MiB page pool\n";
     }
 
     void create_render_pass()
@@ -1081,7 +1350,7 @@ private:
         auto layout_create_info = make_vulkan_structure<VkPipelineLayoutCreateInfo>(
             VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
         layout_create_info.setLayoutCount = 1;
-        layout_create_info.pSetLayouts = &voxel_descriptor_set_layout_;
+        layout_create_info.pSetLayouts = &page_descriptor_set_layout_;
         layout_create_info.pushConstantRangeCount = 1;
         layout_create_info.pPushConstantRanges = &push_constant_range;
         require_success(vk_.create_pipeline_layout(
@@ -1178,7 +1447,490 @@ private:
         }
     }
 
-    void record_command_buffer(std::uint32_t image_index)
+    [[nodiscard]] jord::LogicalBounds logical_bounds_in_metres(jord::PageKey key) const
+    {
+        const jord::VoxelBounds bounds = jord::page_bounds(key);
+        const double scale = coordinates_.voxel_edge_length();
+        return {
+            .minimum = {static_cast<double>(bounds.minimum.x) * scale,
+                        static_cast<double>(bounds.minimum.y) * scale,
+                        static_cast<double>(bounds.minimum.z) * scale},
+            .maximum = {static_cast<double>(bounds.maximum.x) * scale,
+                        static_cast<double>(bounds.maximum.y) * scale,
+                        static_cast<double>(bounds.maximum.z) * scale},
+        };
+    }
+
+    [[nodiscard]] double maximum_solid_height() const
+    {
+        double maximum_height = 0.0;
+        for (const auto& [position, voxel] : world_.edits()) {
+            if (voxel == jord::Voxel::solid) {
+                maximum_height = std::max(
+                    maximum_height,
+                    static_cast<double>(position.y + 1) * coordinates_.voxel_edge_length());
+            }
+        }
+        return maximum_height;
+    }
+
+    [[nodiscard]] std::vector<jord::PageKey> select_visible_roots() const
+    {
+        const auto& camera_position = camera_.position();
+        const jord::HorizontalAnchor anchor{
+            .x = camera_position[0],
+            .z = camera_position[2],
+        };
+        const double camera_height = camera_position[1];
+        const double maximum_height = maximum_solid_height();
+        const double visible_angle = camera_height >= 0.0
+            ? coordinates_.horizon_angle(camera_height)
+                + coordinates_.horizon_angle(maximum_height)
+            : 0.0;
+        const double visible_radius = coordinates_.planet_radius() * visible_angle;
+        const std::size_t page_capacity = residency_->pool_byte_budget()
+            / (sizeof(jord::FilteredCell) * jord::render_brick_cell_count);
+        const std::size_t root_budget = std::max<std::size_t>(
+            1, std::min<std::size_t>(64, page_capacity / 4));
+
+        std::uint32_t root_lod = 0;
+        while (root_lod < jord::maximum_lod) {
+            const double page_width = std::exp2(static_cast<double>(root_lod));
+            const double pages_across = std::ceil(2.0 * visible_radius / page_width) + 3.0;
+            if (pages_across * pages_across <= static_cast<double>(root_budget)) {
+                break;
+            }
+            ++root_lod;
+        }
+        const double page_width = std::exp2(static_cast<double>(root_lod));
+        const double selection_radius = std::max(visible_radius, page_width * 0.5);
+        const auto page_axis = [page_width](double position) {
+            return static_cast<std::int64_t>(std::floor(position / page_width));
+        };
+        const std::int64_t minimum_x = page_axis(anchor.x - selection_radius - page_width);
+        const std::int64_t maximum_x = page_axis(anchor.x + selection_radius + page_width);
+        const std::int64_t minimum_z = page_axis(anchor.z - selection_radius - page_width);
+        const std::int64_t maximum_z = page_axis(anchor.z + selection_radius + page_width);
+
+        std::vector<jord::PageKey> roots;
+        for (std::int64_t z = minimum_z; z <= maximum_z; ++z) {
+            for (std::int64_t x = minimum_x; x <= maximum_x; ++x) {
+                const jord::PageKey key{.lod = root_lod, .x = x, .y = -1, .z = z};
+                jord::LogicalBounds bounds = logical_bounds_in_metres(key);
+                bounds.maximum.y = maximum_height;
+                const double angular_margin = std::sqrt(2.0) * page_width
+                    / coordinates_.planet_radius();
+                if (coordinates_.might_be_visible(
+                        anchor, camera_height, bounds, angular_margin)) {
+                    roots.push_back(key);
+                }
+            }
+        }
+        if (roots.empty()) {
+            roots.push_back({
+                .lod = root_lod,
+                .x = page_axis(anchor.x),
+                .y = -1,
+                .z = page_axis(anchor.z),
+            });
+        }
+        std::ranges::sort(roots);
+        return roots;
+    }
+
+    [[nodiscard]] static jord::ParentLink parent_link_for(jord::PageKey child)
+    {
+        const auto floor_divide_by_two = [](std::int64_t value) {
+            return value / 2 - static_cast<std::int64_t>(value % 2 < 0);
+        };
+        const jord::PageKey parent{
+            .lod = child.lod + 1,
+            .x = floor_divide_by_two(child.x),
+            .y = floor_divide_by_two(child.y),
+            .z = floor_divide_by_two(child.z),
+        };
+        const std::uint8_t ordinal = static_cast<std::uint8_t>(
+            (child.x - parent.x * 2)
+            | ((child.y - parent.y * 2) << 1)
+            | ((child.z - parent.z * 2) << 2));
+        return {.parent = parent, .child_ordinal = ordinal};
+    }
+
+    [[nodiscard]] jord::ResidentPageDescription page_description(
+        jord::PageKey key,
+        jord::ParentLink parent = {})
+    {
+        const jord::FilteredPage& page = lod_builder_.filtered_page(key);
+        return {
+            .key = key,
+            .revision = page.revision,
+            .child_revisions = page.child_revisions,
+            .parent = parent,
+        };
+    }
+
+    void read_refinement_feedback()
+    {
+        auto* header = static_cast<GpuFeedbackHeader*>(mapped_feedback_);
+        const std::uint32_t count = std::min<std::uint32_t>(
+            header->count, static_cast<std::uint32_t>(feedback_capacity_));
+        const auto* records = reinterpret_cast<const GpuFeedbackRecord*>(header + 1);
+        for (std::uint32_t index = 0; index < count; ++index) {
+            const GpuFeedbackRecord& record = records[index];
+            const std::uint32_t parent_index = record.data[0];
+            const std::uint32_t ordinal = record.data[1];
+            if (parent_index >= gpu_page_keys_.size() || ordinal >= 8) {
+                continue;
+            }
+            const jord::PageKey parent = gpu_page_keys_[parent_index];
+            if (parent.lod == 0) {
+                continue;
+            }
+            const jord::PageKey child = jord::child_page_keys(parent)[ordinal];
+            residency_->submit_feedback({
+                .key = child,
+                .projected_error_pixels = std::bit_cast<float>(record.data[3]),
+                .visible_pixel_estimate = record.priority[1],
+                .motion_alignment = record.priority[2],
+            });
+        }
+        *header = {};
+    }
+
+    [[nodiscard]] PendingPageBuild make_page_build(jord::PageKey key,
+                                                   std::size_t& input_job_count)
+    {
+        PendingPageBuild build{.key = key, .parameters = {}};
+        build.parameters.child_slots_0_to_3.fill(invalid_gpu_page);
+        build.parameters.child_slots_4_to_7.fill(invalid_gpu_page);
+        const auto output_slot = residency_->physical_slot(key);
+        if (!output_slot.has_value()) {
+            throw std::logic_error("A GPU page build has no physical allocation");
+        }
+        build.parameters.job[0] = static_cast<std::uint32_t>(*output_slot);
+
+        const jord::WorldGenerator generator(world_);
+        const jord::HierarchyNode node = generator.exact_node(key);
+        if (std::holds_alternative<jord::EmptyNode>(node.payload)) {
+            build.parameters.job[1] = build_mode_fill;
+            build.parameters.job[3] = 0;
+            return build;
+        }
+        if (std::holds_alternative<jord::UniformNode>(node.payload)
+            && world_.edits().empty()) {
+            build.parameters.job[1] = build_mode_fill;
+            build.parameters.job[3] = 1;
+            const jord::VoxelBounds bounds = jord::page_bounds(key);
+            if (bounds.maximum.y == 0) {
+                build.parameters.fill[0] = 1U << static_cast<std::uint32_t>(
+                    jord::VoxelFace::positive_y);
+            }
+            return build;
+        }
+
+        if (key.lod > 0 && std::holds_alternative<jord::MixedNode>(node.payload)) {
+            const auto children = jord::child_page_keys(key);
+            bool all_children_resident = true;
+            for (std::size_t ordinal = 0; ordinal < children.size(); ++ordinal) {
+                const auto slot = residency_->physical_slot(children[ordinal]);
+                if (!slot.has_value()) {
+                    all_children_resident = false;
+                    break;
+                }
+                const std::uint32_t gpu_slot = static_cast<std::uint32_t>(*slot);
+                if (ordinal < 4) {
+                    build.parameters.child_slots_0_to_3[ordinal] = gpu_slot;
+                } else {
+                    build.parameters.child_slots_4_to_7[ordinal - 4] = gpu_slot;
+                }
+            }
+            if (all_children_resident) {
+                build.parameters.job[1] = build_mode_reduce;
+                build.parameters.metrics[0] = static_cast<float>(
+                    static_cast<double>(jord::cell_edge_voxels(key.lod - 1))
+                    * coordinates_.voxel_edge_length());
+                return build;
+            }
+        }
+
+        if (input_job_count >= maximum_page_jobs_per_frame_) {
+            throw std::runtime_error("The bounded page-generation input queue is full");
+        }
+        const std::size_t input_byte_offset =
+            input_job_count * generation_input_bytes_per_job;
+        build.parameters.job[2] = static_cast<std::uint32_t>(input_byte_offset / sizeof(std::uint32_t));
+        auto* input_bytes = static_cast<std::byte*>(mapped_generation_input_) + input_byte_offset;
+        ++input_job_count;
+
+        if (key.lod == 0) {
+            build.parameters.job[1] = build_mode_exact;
+            auto* voxels = reinterpret_cast<std::uint32_t*>(input_bytes);
+            const jord::VoxelBounds bounds = jord::page_bounds(key);
+            std::size_t destination = 0;
+            for (std::int64_t z = -1; z <= jord::render_brick_edge; ++z) {
+                for (std::int64_t y = -1; y <= jord::render_brick_edge; ++y) {
+                    for (std::int64_t x = -1; x <= jord::render_brick_edge; ++x) {
+                        voxels[destination++] = static_cast<std::uint32_t>(world_.voxel_at({
+                            bounds.minimum.x + x,
+                            bounds.minimum.y + y,
+                            bounds.minimum.z + z,
+                        }));
+                    }
+                }
+            }
+            return build;
+        }
+
+        build.parameters.job[1] = build_mode_copy;
+        const jord::FilteredPage& filtered = lod_builder_.filtered_page(key);
+        std::memcpy(input_bytes, filtered.cells.data(), generation_input_bytes_per_job);
+        return build;
+    }
+
+    [[nodiscard]] std::vector<PendingPageBuild> prepare_page_builds()
+    {
+        residency_->begin_frame(++frame_index_);
+        read_refinement_feedback();
+
+        const std::vector<jord::PageKey> selected_roots = select_visible_roots();
+        std::vector<jord::PageKey> missing_roots;
+        std::vector<jord::ResidentPageDescription> root_descriptions;
+        root_descriptions.reserve(selected_roots.size());
+        for (jord::PageKey key : selected_roots) {
+            root_descriptions.push_back(page_description(key));
+            if (!residency_->contains(key)) {
+                missing_roots.push_back(key);
+            }
+        }
+        if (!residency_->publish(root_descriptions)) {
+            throw std::runtime_error("The bounded page pool cannot retain the visible root pages");
+        }
+        visible_roots_ = selected_roots;
+
+        const auto feedback_jobs = residency_->take_generation_jobs(
+            maximum_page_jobs_per_frame_);
+        std::vector<jord::ResidentPageDescription> requested_descriptions;
+        std::vector<jord::PageKey> requested_keys;
+        for (const jord::RefinementFeedback& feedback : feedback_jobs) {
+            if (residency_->contains(feedback.key)) {
+                residency_->mark_used(feedback.key);
+                continue;
+            }
+            const jord::ParentLink parent = parent_link_for(feedback.key);
+            if (!parent.parent.has_value() || !residency_->contains(*parent.parent)) {
+                continue;
+            }
+            requested_descriptions.push_back(page_description(feedback.key, parent));
+            requested_keys.push_back(feedback.key);
+        }
+        if (!requested_descriptions.empty()
+            && !residency_->publish(requested_descriptions)) {
+            for (const jord::RefinementFeedback& feedback : feedback_jobs) {
+                residency_->submit_feedback(feedback);
+            }
+            requested_keys.clear();
+        }
+
+        std::vector<PendingPageBuild> builds;
+        builds.reserve(missing_roots.size() + requested_keys.size());
+        std::size_t input_job_count = 0;
+        for (jord::PageKey key : missing_roots) {
+            builds.push_back(make_page_build(key, input_job_count));
+        }
+        for (jord::PageKey key : requested_keys) {
+            builds.push_back(make_page_build(key, input_job_count));
+        }
+
+        std::set<jord::PageKey> rebuilt_parents;
+        for (jord::PageKey child : requested_keys) {
+            const jord::ParentLink parent = parent_link_for(child);
+            if (!parent.parent.has_value() || !residency_->contains(*parent.parent)
+                || rebuilt_parents.contains(*parent.parent)) {
+                continue;
+            }
+            bool all_children_resident = true;
+            for (jord::PageKey sibling : jord::child_page_keys(*parent.parent)) {
+                all_children_resident &= residency_->contains(sibling);
+            }
+            if (all_children_resident) {
+                PendingPageBuild parent_build = make_page_build(*parent.parent, input_job_count);
+                if (parent_build.parameters.job[1] == build_mode_reduce) {
+                    builds.push_back(parent_build);
+                    rebuilt_parents.insert(*parent.parent);
+                }
+            }
+        }
+        return builds;
+    }
+
+    void update_gpu_page_table()
+    {
+        const std::vector<jord::PageTableEntry> table = residency_->page_table();
+        std::map<jord::PageKey, std::uint32_t> indices;
+        gpu_page_keys_.clear();
+        gpu_page_keys_.reserve(table.size());
+        for (std::uint32_t index = 0; index < table.size(); ++index) {
+            indices.emplace(table[index].key, index);
+            gpu_page_keys_.push_back(table[index].key);
+        }
+
+        auto* destination = static_cast<GpuPageEntry*>(mapped_page_table_);
+        const auto& camera_position = camera_.position();
+        const jord::HorizontalAnchor anchor{
+            .x = camera_position[0],
+            .z = camera_position[2],
+        };
+        for (std::size_t index = 0; index < table.size(); ++index) {
+            const jord::PageTableEntry& source = table[index];
+            GpuPageEntry entry{};
+            entry.child_indices_0_to_3.fill(invalid_gpu_page);
+            entry.child_indices_4_to_7.fill(invalid_gpu_page);
+            const jord::OrientedBrick brick = coordinates_.orient_brick(
+                anchor, logical_bounds_in_metres(source.key));
+            entry.centre_and_curvature_error = {
+                static_cast<float>(brick.frame.centre.x),
+                static_cast<float>(brick.frame.centre.y),
+                static_cast<float>(brick.frame.centre.z),
+                static_cast<float>(brick.curvature_error),
+            };
+            entry.x_axis_and_half_extent = {
+                static_cast<float>(brick.frame.x_axis.x),
+                static_cast<float>(brick.frame.x_axis.y),
+                static_cast<float>(brick.frame.x_axis.z),
+                static_cast<float>(brick.half_extent.x),
+            };
+            entry.y_axis_and_half_extent = {
+                static_cast<float>(brick.frame.y_axis.x),
+                static_cast<float>(brick.frame.y_axis.y),
+                static_cast<float>(brick.frame.y_axis.z),
+                static_cast<float>(brick.half_extent.y),
+            };
+            entry.z_axis_and_half_extent = {
+                static_cast<float>(brick.frame.z_axis.x),
+                static_cast<float>(brick.frame.z_axis.y),
+                static_cast<float>(brick.frame.z_axis.z),
+                static_cast<float>(brick.half_extent.z),
+            };
+
+            const jord::FilteredPage& filtered = lod_builder_.filtered_page(source.key);
+            float maximum_error = 0.0F;
+            bool every_empty = true;
+            bool every_uniform = true;
+            bool has_unbounded_error = false;
+            std::uint8_t maximum_emissive = 0;
+            for (const jord::FilteredCell& cell : filtered.cells) {
+                maximum_error = std::max(maximum_error, cell.geometric_error);
+                every_empty &= jord::cell_has_flag(cell, jord::FilteredCellFlag::exact_empty);
+                every_uniform &= jord::cell_has_flag(cell, jord::FilteredCellFlag::exact_uniform);
+                has_unbounded_error |= jord::cell_has_flag(
+                    cell, jord::FilteredCellFlag::unbounded_visual_error);
+                maximum_emissive = std::max(
+                    maximum_emissive, jord::cell_emissive_importance(cell));
+            }
+            entry.metrics = {maximum_error,
+                             static_cast<float>(maximum_emissive) / 255.0F,
+                             0.0F,
+                             0.0F};
+            std::uint32_t flags = 0;
+            if (std::ranges::find(visible_roots_, source.key) != visible_roots_.end()) {
+                flags |= gpu_page_flag_root;
+            }
+            if (every_empty) {
+                flags |= gpu_page_flag_empty;
+            }
+            if (every_uniform) {
+                flags |= gpu_page_flag_uniform;
+            }
+            if (has_unbounded_error || maximum_emissive != 0) {
+                flags |= gpu_page_flag_unbounded_error;
+            }
+            entry.data = {
+                static_cast<std::uint32_t>(source.physical_slot),
+                source.key.lod,
+                flags,
+                static_cast<std::uint32_t>(source.revision),
+            };
+            if (source.key.lod > 0) {
+                const auto children = jord::child_page_keys(source.key);
+                for (std::size_t ordinal = 0; ordinal < children.size(); ++ordinal) {
+                    if (!source.child_slots[ordinal].has_value()) {
+                        continue;
+                    }
+                    const auto child_index = indices.find(children[ordinal]);
+                    if (child_index == indices.end()) {
+                        continue;
+                    }
+                    if (ordinal < 4) {
+                        entry.child_indices_0_to_3[ordinal] = child_index->second;
+                    } else {
+                        entry.child_indices_4_to_7[ordinal - 4] = child_index->second;
+                    }
+                }
+            }
+            destination[index] = entry;
+        }
+    }
+
+    void record_page_builds(std::span<const PendingPageBuild> builds)
+    {
+        VkMemoryBarrier host_barrier{};
+        host_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        host_barrier.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
+        host_barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vk_.cmd_pipeline_barrier(command_buffer_,
+                                 VK_PIPELINE_STAGE_HOST_BIT,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                                     | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                 0,
+                                 1,
+                                 &host_barrier,
+                                 0,
+                                 nullptr,
+                                 0,
+                                 nullptr);
+        if (builds.empty()) {
+            return;
+        }
+
+        vk_.cmd_bind_pipeline(command_buffer_, VK_PIPELINE_BIND_POINT_COMPUTE, compute_pipeline_);
+        vk_.cmd_bind_descriptor_sets(command_buffer_,
+                                     VK_PIPELINE_BIND_POINT_COMPUTE,
+                                     compute_pipeline_layout_,
+                                     0,
+                                     1,
+                                     &page_descriptor_set_,
+                                     0,
+                                     nullptr);
+        for (const PendingPageBuild& build : builds) {
+            vk_.cmd_push_constants(command_buffer_,
+                                   compute_pipeline_layout_,
+                                   VK_SHADER_STAGE_COMPUTE_BIT,
+                                   0,
+                                   sizeof(build.parameters),
+                                   &build.parameters);
+            vk_.cmd_dispatch(command_buffer_, 2, 2, 16);
+
+            VkMemoryBarrier page_barrier{};
+            page_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+            page_barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            page_barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT
+                | VK_ACCESS_SHADER_WRITE_BIT;
+            vk_.cmd_pipeline_barrier(command_buffer_,
+                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                                         | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                     0,
+                                     1,
+                                     &page_barrier,
+                                     0,
+                                     nullptr,
+                                     0,
+                                     nullptr);
+        }
+    }
+
+    void record_command_buffer(std::uint32_t image_index,
+                               std::span<const PendingPageBuild> page_builds)
     {
         require_success(vk_.reset_command_buffer(command_buffer_, 0),
                         "Resetting the command buffer");
@@ -1187,6 +1939,8 @@ private:
             VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
         require_success(vk_.begin_command_buffer(command_buffer_, &begin_info),
                         "Beginning the command buffer");
+
+        record_page_builds(page_builds);
 
         VkClearValue clear_value{};
         clear_value.color.float32[3] = 1.0F;
@@ -1205,7 +1959,7 @@ private:
                                      pipeline_layout_,
                                      0,
                                      1,
-                                     &voxel_descriptor_set_,
+                                     &page_descriptor_set_,
                                      0,
                                      nullptr);
 
@@ -1219,20 +1973,27 @@ private:
         vk_.cmd_set_scissor(command_buffer_, 0, 1, &scissor);
 
         const auto& camera_position = camera_.position();
+        const std::uint32_t root_count = static_cast<std::uint32_t>(std::ranges::count_if(
+            residency_->page_table(),
+            [&](const jord::PageTableEntry& entry) {
+                return std::ranges::find(visible_roots_, entry.key) != visible_roots_.end();
+            }));
         const RenderParameters render_parameters{
             .camera_position = {
-                camera_position[0], camera_position[1], camera_position[2], 0.0F},
+                0.0F, static_cast<float>(camera_position[1]), 0.0F, 0.0F},
             .camera_yaw_radians = camera_.yaw_radians(),
             .camera_pitch_radians = camera_.pitch_radians(),
             .aspect_ratio = static_cast<float>(swapchain_extent_.width)
                 / static_cast<float>(swapchain_extent_.height),
             .vertical_fov_degrees = camera_.vertical_fov_degrees(),
-            .volume_origin_and_edge = {
-                rendered_chunk_position.x * jord::chunk_edge_voxels,
-                rendered_chunk_position.y * jord::chunk_edge_voxels,
-                rendered_chunk_position.z * jord::chunk_edge_voxels,
-                jord::chunk_edge_voxels,
-            },
+            .framebuffer_height = static_cast<float>(swapchain_extent_.height),
+            .maximum_projected_error_pixels = 0.25F,
+            .render_mode = render_mode_,
+            .feedback_capacity = static_cast<std::uint32_t>(feedback_capacity_),
+            .page_count = static_cast<std::uint32_t>(gpu_page_keys_.size()),
+            .root_count = root_count,
+            .frame_index = static_cast<std::uint32_t>(frame_index_),
+            .padding = 0,
         };
         vk_.cmd_push_constants(command_buffer_,
                                pipeline_layout_,
@@ -1263,9 +2024,11 @@ private:
             require_success(acquire_result, "Acquiring a swapchain image");
         }
 
+        const std::vector<PendingPageBuild> page_builds = prepare_page_builds();
+        update_gpu_page_table();
         require_success(vk_.reset_fences(device_, 1, &frame_finished_),
                         "Resetting the frame fence");
-        record_command_buffer(image_index);
+        record_command_buffer(image_index, page_builds);
 
         constexpr VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
         auto submit_info = make_vulkan_structure<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
@@ -1377,21 +2140,52 @@ private:
             && command_pool_ != VK_NULL_HANDLE) {
             vk_.destroy_command_pool(device_, command_pool_, nullptr);
         }
+        if (device_ != VK_NULL_HANDLE && vk_.destroy_pipeline != nullptr
+            && compute_pipeline_ != VK_NULL_HANDLE) {
+            vk_.destroy_pipeline(device_, compute_pipeline_, nullptr);
+        }
+        if (device_ != VK_NULL_HANDLE && vk_.destroy_pipeline_layout != nullptr
+            && compute_pipeline_layout_ != VK_NULL_HANDLE) {
+            vk_.destroy_pipeline_layout(device_, compute_pipeline_layout_, nullptr);
+        }
         if (device_ != VK_NULL_HANDLE && vk_.destroy_descriptor_pool != nullptr
-            && voxel_descriptor_pool_ != VK_NULL_HANDLE) {
-            vk_.destroy_descriptor_pool(device_, voxel_descriptor_pool_, nullptr);
+            && page_descriptor_pool_ != VK_NULL_HANDLE) {
+            vk_.destroy_descriptor_pool(device_, page_descriptor_pool_, nullptr);
         }
         if (device_ != VK_NULL_HANDLE && vk_.destroy_descriptor_set_layout != nullptr
-            && voxel_descriptor_set_layout_ != VK_NULL_HANDLE) {
-            vk_.destroy_descriptor_set_layout(device_, voxel_descriptor_set_layout_, nullptr);
+            && page_descriptor_set_layout_ != VK_NULL_HANDLE) {
+            vk_.destroy_descriptor_set_layout(device_, page_descriptor_set_layout_, nullptr);
         }
-        if (device_ != VK_NULL_HANDLE && vk_.destroy_buffer != nullptr
-            && voxel_buffer_ != VK_NULL_HANDLE) {
-            vk_.destroy_buffer(device_, voxel_buffer_, nullptr);
+        if (device_ != VK_NULL_HANDLE && vk_.unmap_memory != nullptr) {
+            if (mapped_page_table_ != nullptr) {
+                vk_.unmap_memory(device_, page_table_memory_);
+            }
+            if (mapped_feedback_ != nullptr) {
+                vk_.unmap_memory(device_, feedback_memory_);
+            }
+            if (mapped_generation_input_ != nullptr) {
+                vk_.unmap_memory(device_, generation_input_memory_);
+            }
         }
-        if (device_ != VK_NULL_HANDLE && vk_.free_memory != nullptr
-            && voxel_buffer_memory_ != VK_NULL_HANDLE) {
-            vk_.free_memory(device_, voxel_buffer_memory_, nullptr);
+        if (device_ != VK_NULL_HANDLE && vk_.destroy_buffer != nullptr) {
+            for (VkBuffer buffer : {page_pool_buffer_,
+                                    page_table_buffer_,
+                                    feedback_buffer_,
+                                    generation_input_buffer_}) {
+                if (buffer != VK_NULL_HANDLE) {
+                    vk_.destroy_buffer(device_, buffer, nullptr);
+                }
+            }
+        }
+        if (device_ != VK_NULL_HANDLE && vk_.free_memory != nullptr) {
+            for (VkDeviceMemory memory : {page_pool_memory_,
+                                          page_table_memory_,
+                                          feedback_memory_,
+                                          generation_input_memory_}) {
+                if (memory != VK_NULL_HANDLE) {
+                    vk_.free_memory(device_, memory, nullptr);
+                }
+            }
         }
         if (device_ != VK_NULL_HANDLE && vk_.destroy_device != nullptr) {
             vk_.destroy_device(device_, nullptr);

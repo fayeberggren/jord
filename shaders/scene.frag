@@ -3,9 +3,41 @@
 layout(location = 0) in vec2 screen_position;
 layout(location = 0) out vec4 fragment_colour;
 
-layout(set = 0, binding = 0, std430) readonly buffer VoxelBuffer {
-    uint voxels[];
+struct FilteredCell {
+    uint premultiplied_rgba;
+    float geometric_error;
+    uint packed_face_coverage;
+    uint metadata;
 };
+
+struct PageEntry {
+    vec4 centre_and_curvature_error;
+    vec4 x_axis_and_half_extent;
+    vec4 y_axis_and_half_extent;
+    vec4 z_axis_and_half_extent;
+    vec4 metrics;
+    uvec4 data;
+    uvec4 child_indices_0_to_3;
+    uvec4 child_indices_4_to_7;
+};
+
+struct FeedbackRecord {
+    uvec4 data;
+    vec4 priority;
+};
+
+layout(set = 0, binding = 0, std430) readonly buffer PagePool {
+    FilteredCell cells[];
+} page_pool;
+
+layout(set = 0, binding = 1, std430) readonly buffer PageTable {
+    PageEntry pages[];
+} page_table;
+
+layout(set = 0, binding = 2, std430) buffer FeedbackBuffer {
+    uvec4 header;
+    FeedbackRecord records[];
+} feedback;
 
 layout(push_constant) uniform RenderParameters {
     vec4 camera_position;
@@ -13,11 +45,45 @@ layout(push_constant) uniform RenderParameters {
     float camera_pitch_radians;
     float aspect_ratio;
     float vertical_fov_degrees;
-    ivec4 volume_origin_and_edge;
+    float framebuffer_height;
+    float maximum_projected_error_pixels;
+    uint render_mode;
+    uint feedback_capacity;
+    uint page_count;
+    uint root_count;
+    uint frame_index;
+    uint padding;
 } render_parameters;
 
 const float voxel_edge_length = 1.0 / 16.0;
 const float maximum_float = 3.402823466e+38;
+const uint brick_edge = 16u;
+const uint brick_cell_count = 16u * 16u * 16u;
+const uint invalid_page = 0xffffffffu;
+const uint page_flag_root = 1u << 0u;
+const uint page_flag_empty = 1u << 1u;
+const uint page_flag_uniform = 1u << 2u;
+const uint page_flag_unbounded_error = 1u << 3u;
+const uint maximum_stack_size = 64u;
+
+struct Ray {
+    vec3 origin;
+    vec3 direction;
+};
+
+struct LocalRay {
+    vec3 origin;
+    vec3 direction;
+};
+
+struct Hit {
+    bool hit;
+    bool incomplete;
+    float distance;
+    vec3 normal;
+    vec4 colour;
+    uint lod;
+};
 
 bool intersect_axis(float origin,
                     float direction,
@@ -29,9 +95,8 @@ bool intersect_axis(float origin,
                     inout ivec3 entry_normal)
 {
     if (abs(direction) < 1.0e-8) {
-        return origin >= lower_bound && origin < upper_bound;
+        return origin >= lower_bound && origin <= upper_bound;
     }
-
     float first = (lower_bound - origin) / direction;
     float second = (upper_bound - origin) / direction;
     float axis_entry = min(first, second);
@@ -45,20 +110,19 @@ bool intersect_axis(float origin,
     return entry <= exit;
 }
 
-bool intersect_volume(vec3 ray_origin,
-                      vec3 ray_direction,
-                      vec3 lower_bound,
-                      vec3 upper_bound,
-                      out float entry,
-                      out float exit,
-                      out ivec3 entry_normal)
+bool intersect_box(LocalRay ray,
+                   vec3 lower_bound,
+                   vec3 upper_bound,
+                   out float entry,
+                   out float exit,
+                   out ivec3 entry_normal)
 {
     entry = -maximum_float;
     exit = maximum_float;
     entry_normal = ivec3(0);
     for (int axis = 0; axis < 3; ++axis) {
-        if (!intersect_axis(ray_origin[axis],
-                            ray_direction[axis],
+        if (!intersect_axis(ray.origin[axis],
+                            ray.direction[axis],
                             lower_bound[axis],
                             upper_bound[axis],
                             axis,
@@ -68,94 +132,385 @@ bool intersect_volume(vec3 ray_origin,
             return false;
         }
     }
-
-    entry = max(entry, 0.0);
-    if (entry == 0.0) {
-        entry_normal = ivec3(0);
-    }
-    return exit > entry;
-}
-
-bool voxel_is_solid(ivec3 voxel, ivec3 volume_origin, int volume_edge)
-{
-    ivec3 local = voxel - volume_origin;
-    int index = local.x + local.y * volume_edge
-        + local.z * volume_edge * volume_edge;
-    return voxels[index] != 0;
-}
-
-bool trace_voxels(vec3 ray_origin, vec3 ray_direction, out ivec3 surface_normal)
-{
-    ivec3 volume_origin = render_parameters.volume_origin_and_edge.xyz;
-    int volume_edge = render_parameters.volume_origin_and_edge.w;
-    ivec3 volume_end = volume_origin + ivec3(volume_edge);
-
-    float entry;
-    float exit;
-    if (!intersect_volume(ray_origin,
-                          ray_direction,
-                          vec3(volume_origin),
-                          vec3(volume_end),
-                          entry,
-                          exit,
-                          surface_normal)) {
+    if (exit < 0.0) {
         return false;
     }
-
-    vec3 entry_position = ray_origin + ray_direction * entry;
-    ivec3 step = ivec3(sign(ray_direction));
-    ivec3 voxel = ivec3(floor(entry_position));
-    for (int axis = 0; axis < 3; ++axis) {
-        if (step[axis] < 0
-            && abs(entry_position[axis] - float(voxel[axis])) < 1.0e-5) {
-            --voxel[axis];
-        }
+    if (entry < 0.0) {
+        entry = 0.0;
+        entry_normal = ivec3(0);
     }
-    voxel = clamp(voxel, volume_origin, volume_end - ivec3(1));
+    return exit >= entry;
+}
 
-    vec3 t_max;
-    vec3 t_delta;
-    for (int axis = 0; axis < 3; ++axis) {
-        if (step[axis] == 0) {
-            t_max[axis] = maximum_float;
-            t_delta[axis] = maximum_float;
+LocalRay local_ray(PageEntry page, Ray ray)
+{
+    vec3 from_centre = ray.origin - page.centre_and_curvature_error.xyz;
+    LocalRay local;
+    local.origin = vec3(
+        dot(from_centre, page.x_axis_and_half_extent.xyz),
+        dot(from_centre, page.y_axis_and_half_extent.xyz),
+        dot(from_centre, page.z_axis_and_half_extent.xyz)
+    );
+    local.direction = vec3(
+        dot(ray.direction, page.x_axis_and_half_extent.xyz),
+        dot(ray.direction, page.y_axis_and_half_extent.xyz),
+        dot(ray.direction, page.z_axis_and_half_extent.xyz)
+    );
+    return local;
+}
+
+vec3 page_half_extent(PageEntry page)
+{
+    return vec3(page.x_axis_and_half_extent.w,
+                page.y_axis_and_half_extent.w,
+                page.z_axis_and_half_extent.w);
+}
+
+vec3 world_normal(PageEntry page, ivec3 local_normal)
+{
+    return normalize(page.x_axis_and_half_extent.xyz * float(local_normal.x)
+                     + page.y_axis_and_half_extent.xyz * float(local_normal.y)
+                     + page.z_axis_and_half_extent.xyz * float(local_normal.z));
+}
+
+uint child_index(PageEntry page, uint ordinal)
+{
+    return ordinal < 4u ? page.child_indices_0_to_3[ordinal]
+                        : page.child_indices_4_to_7[ordinal - 4u];
+}
+
+uint cell_index(ivec3 cell)
+{
+    return uint(cell.x + cell.y * int(brick_edge)
+                + cell.z * int(brick_edge * brick_edge));
+}
+
+uint face_for_normal(ivec3 normal)
+{
+    if (normal.x < 0) return 0u;
+    if (normal.x > 0) return 1u;
+    if (normal.y < 0) return 2u;
+    if (normal.y > 0) return 3u;
+    if (normal.z < 0) return 4u;
+    return 5u;
+}
+
+float cell_face_coverage(FilteredCell cell, ivec3 normal)
+{
+    if (all(equal(normal, ivec3(0)))) {
+        return float(cell.metadata & 0xffu) / 255.0;
+    }
+    uint face = face_for_normal(normal);
+    return float((cell.packed_face_coverage >> (face * 4u)) & 0xfu) / 15.0;
+}
+
+bool intersect_page_bound(PageEntry page, Ray ray, float maximum_distance, out float entry)
+{
+    LocalRay local = local_ray(page, ray);
+    vec3 half_extent = page_half_extent(page)
+        + vec3(page.centre_and_curvature_error.w);
+    float exit;
+    ivec3 normal;
+    return intersect_box(local, -half_extent, half_extent, entry, exit, normal)
+        && entry <= maximum_distance;
+}
+
+bool intersect_parent_octant(PageEntry page, Ray ray, uint ordinal, float maximum_distance)
+{
+    LocalRay local = local_ray(page, ray);
+    vec3 half_extent = page_half_extent(page);
+    vec3 lower = -half_extent;
+    if ((ordinal & 1u) != 0u) lower.x = 0.0;
+    if ((ordinal & 2u) != 0u) lower.y = 0.0;
+    if ((ordinal & 4u) != 0u) lower.z = 0.0;
+    vec3 upper = lower + half_extent;
+    float margin = page.centre_and_curvature_error.w;
+    float entry;
+    float exit;
+    ivec3 normal;
+    return intersect_box(local, lower - vec3(margin), upper + vec3(margin), entry, exit, normal)
+        && entry <= maximum_distance;
+}
+
+void emit_feedback(uint parent_index,
+                   uint child_ordinal,
+                   uint desired_lod,
+                   float projected_error,
+                   float entry_distance,
+                   float motion_alignment)
+{
+    uint request_index = atomicAdd(feedback.header.x, 1u);
+    if (request_index >= render_parameters.feedback_capacity) {
+        atomicExchange(feedback.header.y, 1u);
+        return;
+    }
+    feedback.records[request_index].data = uvec4(
+        parent_index,
+        child_ordinal,
+        desired_lod,
+        floatBitsToUint(projected_error)
+    );
+    feedback.records[request_index].priority = vec4(
+        projected_error,
+        max(projected_error * 4.0, 1.0),
+        motion_alignment,
+        entry_distance
+    );
+}
+
+bool should_refine(PageEntry page, float entry_distance, uint lod_rounding, bool exact_mode)
+{
+    uint lod = page.data.y;
+    if (lod == 0u) {
+        return false;
+    }
+    if (exact_mode) {
+        return true;
+    }
+    float projection_scale = tan(radians(render_parameters.vertical_fov_degrees) * 0.5);
+    float footprint = max(2.0 * max(entry_distance, voxel_edge_length) * projection_scale
+                              / render_parameters.framebuffer_height,
+                          voxel_edge_length);
+    float desired_lod = clamp(log2(footprint / voxel_edge_length), 0.0, 30.0);
+    float projected_error = (page.metrics.x + page.centre_and_curvature_error.w) / footprint;
+    bool has_resident_child = false;
+    for (uint ordinal = 0u; ordinal < 8u; ++ordinal) {
+        has_resident_child = has_resident_child || child_index(page, ordinal) != invalid_page;
+    }
+    float refinement_threshold = has_resident_child
+        ? render_parameters.maximum_projected_error_pixels * 0.8
+        : render_parameters.maximum_projected_error_pixels;
+    bool footprint_requires_finer = float(lod) > floor(desired_lod) + float(lod_rounding);
+    bool error_requires_finer = projected_error > refinement_threshold;
+    bool detail_requires_finer = (page.data.z & page_flag_unbounded_error) != 0u;
+    return footprint_requires_finer || error_requires_finer || detail_requires_finer;
+}
+
+Hit trace_uniform_page(PageEntry page, Ray ray)
+{
+    Hit result = Hit(false, false, maximum_float, vec3(0.0), vec4(0.0), page.data.y);
+    LocalRay local = local_ray(page, ray);
+    vec3 half_extent = page_half_extent(page);
+    float tangential_margin = max(page.centre_and_curvature_error.w,
+                                  voxel_edge_length * exp2(float(page.data.y)) * 1.0e-5);
+    for (uint face = 0u; face < 6u; ++face) {
+        int axis = int(face / 2u);
+        float direction = local.direction[axis];
+        if (abs(direction) < 1.0e-8) {
+            continue;
+        }
+        float side = (face & 1u) == 0u ? -1.0 : 1.0;
+        float candidate_distance = (side * half_extent[axis] - local.origin[axis]) / direction;
+        if (candidate_distance < 0.0 || candidate_distance >= result.distance) {
+            continue;
+        }
+        vec3 position = local.origin + local.direction * candidate_distance;
+        bool inside = true;
+        for (int other_axis = 0; other_axis < 3; ++other_axis) {
+            if (other_axis != axis
+                && abs(position[other_axis]) > half_extent[other_axis] + tangential_margin) {
+                inside = false;
+            }
+        }
+        if (!inside) {
             continue;
         }
 
-        int next_boundary = voxel[axis] + (step[axis] > 0 ? 1 : 0);
-        t_max[axis] = (float(next_boundary) - ray_origin[axis]) / ray_direction[axis];
-        t_delta[axis] = abs(1.0 / ray_direction[axis]);
+        vec3 normalized_position = clamp(
+            (position + half_extent) / (2.0 * half_extent), vec3(0.0), vec3(0.999999));
+        ivec3 cell_position = ivec3(floor(normalized_position * float(brick_edge)));
+        cell_position[axis] = side < 0.0 ? 0 : int(brick_edge) - 1;
+        FilteredCell cell = page_pool.cells[
+            page.data.x * brick_cell_count + cell_index(cell_position)];
+        ivec3 local_normal = ivec3(0);
+        local_normal[axis] = side < 0.0 ? -1 : 1;
+        float coverage = cell_face_coverage(cell, local_normal);
+        uint occupancy = cell.metadata & 0xffu;
+        if (coverage == 0.0 || occupancy == 0u) {
+            continue;
+        }
+        vec4 colour = unpackUnorm4x8(cell.premultiplied_rgba);
+        if (cell.premultiplied_rgba == 0u) {
+            colour = vec4(1.0);
+        }
+        result.hit = true;
+        result.distance = candidate_distance;
+        result.normal = world_normal(page, local_normal);
+        result.colour = colour * coverage * (float(occupancy) / 255.0);
+    }
+    return result;
+}
+
+Hit trace_page(PageEntry page, Ray ray)
+{
+    if ((page.data.z & page_flag_uniform) != 0u) {
+        return trace_uniform_page(page, ray);
+    }
+    Hit result = Hit(false, false, maximum_float, vec3(0.0), vec4(0.0), page.data.y);
+    LocalRay local = local_ray(page, ray);
+    vec3 half_extent = page_half_extent(page);
+    float seam_margin = max(page.centre_and_curvature_error.w,
+                            voxel_edge_length * exp2(float(page.data.y)) * 1.0e-5);
+    float entry;
+    float exit;
+    ivec3 surface_normal;
+    if (!intersect_box(local,
+                       -half_extent - vec3(seam_margin),
+                       half_extent + vec3(seam_margin),
+                       entry,
+                       exit,
+                       surface_normal)) {
+        return result;
     }
 
-    for (int visited = 0; visited < volume_edge * 3; ++visited) {
-        if (voxel_is_solid(voxel, volume_origin, volume_edge)) {
-            return true;
+    float cell_edge = voxel_edge_length * exp2(float(page.data.y));
+    vec3 entry_position = clamp(local.origin + local.direction * entry,
+                                -half_extent,
+                                half_extent);
+    ivec3 step = ivec3(sign(local.direction));
+    ivec3 cell = ivec3(floor((entry_position + half_extent) / cell_edge));
+    for (int axis = 0; axis < 3; ++axis) {
+        float boundary = -half_extent[axis] + float(cell[axis]) * cell_edge;
+        if (step[axis] < 0 && abs(entry_position[axis] - boundary) < cell_edge * 1.0e-5) {
+            --cell[axis];
+        }
+    }
+    cell = clamp(cell, ivec3(0), ivec3(int(brick_edge) - 1));
+
+    vec3 maximum_t;
+    vec3 delta_t;
+    for (int axis = 0; axis < 3; ++axis) {
+        if (step[axis] == 0) {
+            maximum_t[axis] = maximum_float;
+            delta_t[axis] = maximum_float;
+        } else {
+            float next_boundary = -half_extent[axis]
+                + float(cell[axis] + (step[axis] > 0 ? 1 : 0)) * cell_edge;
+            maximum_t[axis] = (next_boundary - local.origin[axis]) / local.direction[axis];
+            delta_t[axis] = abs(cell_edge / local.direction[axis]);
+        }
+    }
+
+    for (uint visited = 0u; visited < brick_edge * 3u; ++visited) {
+        FilteredCell filtered = page_pool.cells[
+            page.data.x * brick_cell_count + cell_index(cell)];
+        uint occupancy = filtered.metadata & 0xffu;
+        float coverage = cell_face_coverage(filtered, surface_normal);
+        if (occupancy != 0u && coverage > 0.0) {
+            vec4 colour = unpackUnorm4x8(filtered.premultiplied_rgba);
+            if (filtered.premultiplied_rgba == 0u) {
+                colour = vec4(1.0);
+            }
+            colour *= coverage * (float(occupancy) / 255.0);
+            result.hit = true;
+            result.distance = entry;
+            result.normal = all(equal(surface_normal, ivec3(0)))
+                ? normalize(-ray.direction)
+                : world_normal(page, surface_normal);
+            result.colour = colour;
+            return result;
         }
 
         int axis;
-        if (t_max.x < t_max.y) {
-            axis = t_max.x < t_max.z ? 0 : 2;
+        if (maximum_t.x < maximum_t.y) {
+            axis = maximum_t.x < maximum_t.z ? 0 : 2;
         } else {
-            axis = t_max.y < t_max.z ? 1 : 2;
+            axis = maximum_t.y < maximum_t.z ? 1 : 2;
         }
-
-        if (t_max[axis] > exit) {
-            return false;
+        if (maximum_t[axis] > exit) {
+            return result;
         }
-        voxel[axis] += step[axis];
+        cell[axis] += step[axis];
+        if (any(lessThan(cell, ivec3(0)))
+            || any(greaterThanEqual(cell, ivec3(int(brick_edge))))) {
+            return result;
+        }
+        entry = maximum_t[axis];
         surface_normal = ivec3(0);
         surface_normal[axis] = -step[axis];
-        t_max[axis] += t_delta[axis];
-
-        if (any(lessThan(voxel, volume_origin))
-            || any(greaterThanEqual(voxel, volume_end))) {
-            return false;
-        }
+        maximum_t[axis] += delta_t[axis];
     }
-    return false;
+    return result;
 }
 
-void main()
+Hit trace_scene(Ray ray, uint lod_rounding, bool exact_mode)
+{
+    Hit closest = Hit(false, false, maximum_float, vec3(0.0), vec4(0.0), 0u);
+    for (uint root = 0u; root < render_parameters.page_count; ++root) {
+        if ((page_table.pages[root].data.z & page_flag_root) == 0u) {
+            continue;
+        }
+        uint stack[maximum_stack_size];
+        uint stack_size = 1u;
+        stack[0] = root;
+        while (stack_size > 0u) {
+            uint page_index = stack[--stack_size];
+            PageEntry page = page_table.pages[page_index];
+            if ((page.data.z & page_flag_empty) != 0u) {
+                continue;
+            }
+            float entry_distance;
+            if (!intersect_page_bound(page, ray, closest.distance, entry_distance)) {
+                continue;
+            }
+
+            if (should_refine(page, entry_distance, lod_rounding, exact_mode)) {
+                uint intersected_children[8];
+                uint intersected_count = 0u;
+                bool missing_child = false;
+                float projection_scale = tan(radians(render_parameters.vertical_fov_degrees) * 0.5);
+                float footprint = max(2.0 * max(entry_distance, voxel_edge_length) * projection_scale
+                                          / render_parameters.framebuffer_height,
+                                      voxel_edge_length);
+                float projected_error = (page.metrics.x + page.centre_and_curvature_error.w)
+                    / footprint;
+                for (uint ordinal = 0u; ordinal < 8u; ++ordinal) {
+                    if (!intersect_parent_octant(
+                            page, ray, ordinal, closest.distance)) {
+                        continue;
+                    }
+                    uint child = child_index(page, ordinal);
+                    if (child == invalid_page) {
+                        missing_child = true;
+                        emit_feedback(page_index,
+                                      ordinal,
+                                      page.data.y - 1u,
+                                      projected_error,
+                                      entry_distance,
+                                      max(dot(ray.direction,
+                                              normalize(vec3(sin(render_parameters.camera_yaw_radians),
+                                                             0.0,
+                                                             cos(render_parameters.camera_yaw_radians)))),
+                                          0.0));
+                    } else {
+                        intersected_children[intersected_count++] = child;
+                    }
+                }
+                if (!missing_child && intersected_count > 0u
+                    && stack_size + intersected_count <= maximum_stack_size) {
+                    for (uint index = 0u; index < intersected_count; ++index) {
+                        stack[stack_size++] = intersected_children[index];
+                    }
+                    continue;
+                }
+                if (exact_mode) {
+                    closest.incomplete = closest.incomplete || missing_child
+                        || stack_size + intersected_count > maximum_stack_size;
+                    continue;
+                }
+            }
+
+            Hit candidate = trace_page(page, ray);
+            if (candidate.hit && candidate.distance < closest.distance) {
+                candidate.incomplete = closest.incomplete;
+                closest = candidate;
+            }
+        }
+    }
+    return closest;
+}
+
+Ray make_ray(vec2 position)
 {
     float yaw_sine = sin(render_parameters.camera_yaw_radians);
     float yaw_cosine = cos(render_parameters.camera_yaw_radians);
@@ -164,28 +519,103 @@ void main()
     vec3 camera_right = vec3(yaw_cosine, 0.0, -yaw_sine);
     vec3 camera_forward = vec3(
         yaw_sine * pitch_cosine,
-        -pitch_sine,
+        pitch_sine,
         yaw_cosine * pitch_cosine
     );
-    vec3 camera_down = cross(camera_forward, camera_right);
-
+    vec3 camera_down = cross(camera_right, camera_forward);
     float projection_scale = tan(radians(render_parameters.vertical_fov_degrees) * 0.5);
-    vec3 ray_direction = normalize(
-        camera_forward
-        + screen_position.x * render_parameters.aspect_ratio * projection_scale * camera_right
-        + screen_position.y * projection_scale * camera_down
+    return Ray(
+        render_parameters.camera_position.xyz,
+        normalize(camera_forward
+                  + position.x * render_parameters.aspect_ratio * projection_scale * camera_right
+                  + position.y * projection_scale * camera_down)
     );
-    vec3 ray_origin = render_parameters.camera_position.xyz / voxel_edge_length;
+}
 
-    ivec3 surface_normal;
-    if (!trace_voxels(ray_origin, ray_direction, surface_normal)) {
-        fragment_colour = vec4(0.0, 0.0, 0.0, 1.0);
+vec4 shade(Hit hit)
+{
+    if (!hit.hit) {
+        return vec4(0.0, 0.0, 0.0, 1.0);
+    }
+    const vec3 direction_to_light = normalize(vec3(-0.6, 0.8, -1.0));
+    const float ambient_light = 0.18;
+    float diffuse_light = max(dot(hit.normal, direction_to_light), 0.0);
+    float brightness = ambient_light + (1.0 - ambient_light) * diffuse_light;
+    return vec4(hit.colour.rgb * brightness, 1.0);
+}
+
+Hit perceptual_hit(Ray ray)
+{
+    Hit finer = trace_scene(ray, 0u, false);
+    Hit coarser = trace_scene(ray, 1u, false);
+    if (!finer.hit) return coarser;
+    if (!coarser.hit) return finer;
+    float reference_distance = min(finer.distance, coarser.distance);
+    float footprint = max(2.0 * reference_distance
+                              * tan(radians(render_parameters.vertical_fov_degrees) * 0.5)
+                              / render_parameters.framebuffer_height,
+                          voxel_edge_length);
+    float level_blend = fract(clamp(log2(footprint / voxel_edge_length), 0.0, 30.0));
+    Hit blended = finer;
+    blended.distance = mix(finer.distance, coarser.distance, level_blend);
+    blended.normal = normalize(mix(finer.normal, coarser.normal, level_blend));
+    blended.colour = mix(finer.colour, coarser.colour, level_blend);
+    blended.lod = level_blend < 0.5 ? finer.lod : coarser.lod;
+    blended.incomplete = finer.incomplete || coarser.incomplete;
+    return blended;
+}
+
+void main()
+{
+    Ray centre_ray = make_ray(screen_position);
+    Hit perceptual = perceptual_hit(centre_ray);
+
+    if (render_parameters.render_mode == 1u) {
+        vec2 pixel_size = vec2(2.0 / (render_parameters.framebuffer_height
+                                     * render_parameters.aspect_ratio),
+                               2.0 / render_parameters.framebuffer_height);
+        vec4 exact_colour = vec4(0.0);
+        bool incomplete = false;
+        const vec2 offsets[4] = vec2[](
+            vec2(-0.25, -0.25), vec2(0.25, -0.25),
+            vec2(-0.25, 0.25), vec2(0.25, 0.25)
+        );
+        for (uint sample_index = 0u; sample_index < 4u; ++sample_index) {
+            Hit exact_sample = trace_scene(
+                make_ray(screen_position + offsets[sample_index] * pixel_size), 0u, true);
+            exact_colour += shade(exact_sample) * 0.25;
+            incomplete = incomplete || exact_sample.incomplete;
+        }
+        fragment_colour = incomplete ? mix(exact_colour, vec4(1.0, 0.0, 1.0, 1.0), 0.5)
+                                     : exact_colour;
         return;
     }
-
-    const vec3 direction_to_light = normalize(vec3(-0.6, -0.8, -1.0));
-    const float ambient_light = 0.18;
-    float diffuse_light = max(dot(vec3(surface_normal), direction_to_light), 0.0);
-    float brightness = ambient_light + (1.0 - ambient_light) * diffuse_light;
-    fragment_colour = vec4(vec3(brightness), 1.0);
+    if (render_parameters.render_mode == 2u) {
+        fragment_colour = perceptual.hit
+            ? vec4(perceptual.normal * 0.5 + 0.5, 1.0)
+            : vec4(0.0, 0.0, 0.0, 1.0);
+        return;
+    }
+    if (render_parameters.render_mode == 3u) {
+        float depth = perceptual.hit ? 1.0 / (1.0 + perceptual.distance * 0.01) : 0.0;
+        fragment_colour = vec4(vec3(depth), 1.0);
+        return;
+    }
+    if (render_parameters.render_mode == 4u) {
+        Hit exact = trace_scene(centre_ray, 0u, true);
+        if (exact.incomplete) {
+            fragment_colour = vec4(1.0, 0.0, 1.0, 1.0);
+            return;
+        }
+        vec4 colour_error = abs(shade(exact) - shade(perceptual));
+        float depth_error = exact.hit && perceptual.hit
+            ? abs(exact.distance - perceptual.distance) / max(exact.distance, voxel_edge_length)
+            : float(exact.hit != perceptual.hit);
+        float normal_error = exact.hit && perceptual.hit
+            ? 1.0 - max(dot(exact.normal, perceptual.normal), 0.0)
+            : float(exact.hit != perceptual.hit);
+        fragment_colour = vec4(max(colour_error.rgb, vec3(depth_error, normal_error, 0.0)), 1.0);
+        return;
+    }
+    fragment_colour = shade(perceptual);
 }

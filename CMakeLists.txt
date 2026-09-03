@@ -39,6 +39,7 @@ find_program(GLSLC glslc REQUIRED)
 set(generated_shader_dir "${CMAKE_CURRENT_BINARY_DIR}/generated")
 set(vertex_shader "${generated_shader_dir}/scene.vert.inc")
 set(fragment_shader "${generated_shader_dir}/scene.frag.inc")
+set(page_build_shader "${generated_shader_dir}/page_build.comp.inc")
 
 add_custom_command(
     OUTPUT "${vertex_shader}"
@@ -54,9 +55,21 @@ add_custom_command(
     DEPENDS shaders/scene.frag
     VERBATIM
 )
-add_custom_target(jord_shaders DEPENDS "${vertex_shader}" "${fragment_shader}")
+add_custom_command(
+    OUTPUT "${page_build_shader}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${generated_shader_dir}"
+    COMMAND "${GLSLC}" -O -mfmt=c "${CMAKE_CURRENT_SOURCE_DIR}/shaders/page_build.comp" -o "${page_build_shader}"
+    DEPENDS shaders/page_build.comp
+    VERBATIM
+)
+add_custom_target(jord_shaders DEPENDS
+    "${vertex_shader}"
+    "${fragment_shader}"
+    "${page_build_shader}"
+)
 
 add_library(jord_world STATIC
+    src/lod_policy.cpp
     src/residency.cpp
     src/voxel_hierarchy.cpp
     src/voxel_traversal.cpp
@@ -109,6 +122,12 @@ if(BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
     )
     target_link_libraries(jord_residency_test PRIVATE jord_world)
     add_test(NAME residency COMMAND jord_residency_test)
+
+    add_executable(jord_lod_policy_test
+        tests/lod_policy_test.cpp
+    )
+    target_link_libraries(jord_lod_policy_test PRIVATE jord_world)
+    add_test(NAME lod_policy COMMAND jord_lod_policy_test)
 endif()
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
