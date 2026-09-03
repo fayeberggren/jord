@@ -25,11 +25,6 @@ struct PageEntry {
     uvec4 child_indices_4_to_7;
 };
 
-struct FeedbackRecord {
-    uvec4 data;
-    vec4 priority;
-};
-
 layout(set = 0, binding = 0, std430) readonly buffer PagePool {
     FilteredCell cells[];
 } page_pool;
@@ -38,10 +33,9 @@ layout(set = 0, binding = 1, std430) readonly buffer PageTable {
     PageEntry pages[];
 } page_table;
 
-layout(set = 0, binding = 2, std430) buffer FeedbackBuffer {
-    uvec4 header;
-    FeedbackRecord records[];
-} feedback;
+layout(set = 0, binding = 2, std430) buffer RefinementRequests {
+    uint child_masks[];
+} refinement_requests;
 
 layout(push_constant) uniform RenderParameters {
     vec4 camera_position;
@@ -52,15 +46,11 @@ layout(push_constant) uniform RenderParameters {
     float framebuffer_height;
     float maximum_projected_error_pixels;
     uint render_mode;
-    uint feedback_capacity;
     uint page_count;
     uint root_count;
     uint frame_index;
     uint page_capacity;
     float planet_radius;
-    float padding_1;
-    float padding_2;
-    float padding_3;
 } render_parameters;
 
 const float voxel_edge_length = 1.0 / 16.0;
@@ -309,30 +299,9 @@ bool intersect_parent_octant(PageEntry page,
         && entry <= maximum_distance;
 }
 
-void emit_feedback(uint parent_index,
-                   uint child_ordinal,
-                   uint desired_lod,
-                   float projected_error,
-                   float entry_distance,
-                   float motion_alignment)
+void request_refinement(uint parent_index, uint child_ordinal)
 {
-    uint request_index = atomicAdd(feedback.header.x, 1u);
-    if (request_index >= render_parameters.feedback_capacity) {
-        atomicExchange(feedback.header.y, 1u);
-        return;
-    }
-    feedback.records[request_index].data = uvec4(
-        parent_index,
-        child_ordinal,
-        desired_lod,
-        floatBitsToUint(projected_error)
-    );
-    feedback.records[request_index].priority = vec4(
-        projected_error,
-        max(projected_error * 4.0, 1.0),
-        motion_alignment,
-        entry_distance
-    );
+    atomicOr(refinement_requests.child_masks[parent_index], 1u << child_ordinal);
 }
 
 bool should_refine(PageEntry page, float entry_distance, uint lod_rounding, bool exact_mode)
@@ -762,12 +731,6 @@ Hit trace_scene(Ray ray, uint lod_rounding, bool exact_mode)
                 uint intersected_children[8];
                 uint intersected_count = 0u;
                 bool missing_child = false;
-                float projection_scale = tan(radians(render_parameters.vertical_fov_degrees) * 0.5);
-                float footprint = max(2.0 * max(entry_distance, voxel_edge_length) * projection_scale
-                                          / render_parameters.framebuffer_height,
-                                      voxel_edge_length);
-                float projected_error = (page.metrics.x + page.centre_and_curvature_error.w)
-                    / footprint;
 
                 bool procedural_heightfield =
                     (page.data.z & page_flag_procedural_heightfield) != 0u
@@ -812,12 +775,7 @@ Hit trace_scene(Ray ray, uint lod_rounding, bool exact_mode)
                             uint surface_child = child_index(page, surface_child_ordinal);
                             if (surface_child == invalid_page) {
                                 missing_child = true;
-                                emit_feedback(page_index,
-                                              surface_child_ordinal,
-                                              page.data.y - 1u,
-                                              projected_error,
-                                              surface_hit.distance,
-                                              0.0);
+                                request_refinement(page_index, surface_child_ordinal);
                             } else {
                                 intersected_children[intersected_count++] = surface_child;
                             }
@@ -871,12 +829,7 @@ Hit trace_scene(Ray ray, uint lod_rounding, bool exact_mode)
                     }
                     uint nearest_child = child_index(page, surface_child_ordinal);
                     if (nearest_child == invalid_page) {
-                        emit_feedback(page_index,
-                                      surface_child_ordinal,
-                                      page.data.y - 1u,
-                                      projected_error,
-                                      uniform_hit.distance,
-                                      0.0);
+                        request_refinement(page_index, surface_child_ordinal);
                         if (exact_mode) {
                             closest.incomplete = true;
                         } else {
@@ -914,19 +867,7 @@ Hit trace_scene(Ray ray, uint lod_rounding, bool exact_mode)
                     if (child == invalid_page) {
                         missing_child = true;
                         if (exact_mode || render_parameters.render_mode != 4u) {
-                            emit_feedback(
-                                page_index,
-                                ordinal,
-                                page.data.y - 1u,
-                                projected_error,
-                                entry_distance,
-                                max(dot(
-                                        ray.direction,
-                                        normalize(vec3(
-                                            sin(render_parameters.camera_yaw_radians),
-                                            0.0,
-                                            cos(render_parameters.camera_yaw_radians)))),
-                                    0.0));
+                            request_refinement(page_index, ordinal);
                         }
                     } else {
                         intersected_children[intersected_count++] = child;

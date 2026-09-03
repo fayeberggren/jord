@@ -16,8 +16,10 @@ trace the page data while applying Earth curvature at render time.
 
 Normal rendering chooses LOD from the ray's pixel footprint and a 0.25-pixel
 error limit. It blends adjacent levels and renders a resident parent while a
-missing child is queued through GPU feedback. The internal exact mode descends
-mixed nodes to LOD0 and remains available as a reference path.
+missing child sets a deduplicated GPU request bit. Eligible pages are generated
+nearest-first by horizontal distance from the player, giving streaming a stable
+circular frontier. The internal exact mode descends mixed nodes to LOD0 and
+remains available as a reference path.
 
 The swapchain uses mailbox presentation when the surface supports it. If not,
 Jord tries relaxed FIFO before the required FIFO mode. This removes the old

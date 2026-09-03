@@ -11,7 +11,6 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <bit>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -56,20 +55,16 @@ struct RenderParameters {
     float framebuffer_height;
     float maximum_projected_error_pixels;
     std::uint32_t render_mode;
-    std::uint32_t feedback_capacity;
     std::uint32_t page_count;
     std::uint32_t root_count;
     std::uint32_t frame_index;
     std::uint32_t page_capacity;
     float planet_radius;
-    float padding_1;
-    float padding_2;
-    float padding_3;
 };
 
 static_assert(offsetof(RenderParameters, framebuffer_height) == 32);
-static_assert(offsetof(RenderParameters, planet_radius) == 64);
-static_assert(sizeof(RenderParameters) == 80);
+static_assert(offsetof(RenderParameters, planet_radius) == 60);
+static_assert(sizeof(RenderParameters) == 64);
 
 struct GpuPageEntry {
     std::array<float, 4> centre_and_curvature_error;
@@ -81,18 +76,6 @@ struct GpuPageEntry {
     std::array<std::uint32_t, 4> data;
     std::array<std::uint32_t, 4> child_indices_0_to_3;
     std::array<std::uint32_t, 4> child_indices_4_to_7;
-};
-
-struct GpuFeedbackHeader {
-    std::uint32_t count;
-    std::uint32_t overflowed;
-    std::uint32_t reserved_0;
-    std::uint32_t reserved_1;
-};
-
-struct GpuFeedbackRecord {
-    std::array<std::uint32_t, 4> data;
-    std::array<float, 4> priority;
 };
 
 struct GpuGenerationJob {
@@ -120,8 +103,6 @@ struct PendingPageBuild {
 };
 
 static_assert(sizeof(GpuPageEntry) == 144);
-static_assert(sizeof(GpuFeedbackHeader) == 16);
-static_assert(sizeof(GpuFeedbackRecord) == 32);
 static_assert(sizeof(GpuGenerationJob) == 112);
 static_assert(sizeof(GpuSparseEdit) == 32);
 static_assert(sizeof(GpuBatchParameters) == 16);
@@ -670,7 +651,6 @@ private:
     std::uint32_t render_mode_{selected_render_mode()};
     std::size_t physical_page_capacity_{};
     std::size_t maximum_page_jobs_per_frame_{};
-    std::size_t feedback_capacity_{};
 
     VulkanFunctions vk_;
     VkInstance instance_{};
@@ -700,9 +680,9 @@ private:
     VkBuffer page_table_buffer_{};
     VkDeviceMemory page_table_memory_{};
     void* mapped_page_table_{};
-    VkBuffer feedback_buffer_{};
-    VkDeviceMemory feedback_memory_{};
-    void* mapped_feedback_{};
+    VkBuffer refinement_request_buffer_{};
+    VkDeviceMemory refinement_request_memory_{};
+    void* mapped_refinement_requests_{};
     VkBuffer generation_job_buffer_{};
     VkDeviceMemory generation_job_memory_{};
     void* mapped_generation_jobs_{};
@@ -1035,7 +1015,7 @@ private:
 
         if (physical_device_ == VK_NULL_HANDLE) {
             throw std::runtime_error(
-                "No Vulkan device supports drawing, page generation, feedback atomics, and presentation");
+                "No Vulkan device supports drawing, page generation, request atomics, and presentation");
         }
 
         graphics_family_ = *best_families.graphics;
@@ -1404,17 +1384,15 @@ private:
             page_capacity,
             physical_device_properties_.limits.maxComputeWorkGroupCount[2],
         });
-        feedback_capacity_ = std::min<std::size_t>(page_capacity * 32U, 8'192U);
         residency_.emplace(jord::ResidencyConfig{
             .physical_page_capacity = page_capacity,
-            .feedback_capacity = feedback_capacity_,
+            .request_capacity = page_capacity * 8U,
             .bytes_per_page = gpu_page_bytes,
         });
 
         const VkDeviceSize page_pool_size = residency_->pool_byte_budget();
         const VkDeviceSize page_table_size = page_capacity * sizeof(GpuPageEntry);
-        const VkDeviceSize feedback_size = sizeof(GpuFeedbackHeader)
-            + feedback_capacity_ * sizeof(GpuFeedbackRecord);
+        const VkDeviceSize refinement_request_size = page_capacity * sizeof(std::uint32_t);
         const VkDeviceSize generation_job_size =
             maximum_generation_job_records * sizeof(GpuGenerationJob);
         const VkDeviceSize generation_queue_size = generation_job_size
@@ -1432,13 +1410,13 @@ private:
                               page_table_memory_,
                               &mapped_page_table_,
                               "the voxel page table");
-        create_storage_buffer(feedback_size,
+        create_storage_buffer(refinement_request_size,
                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
                                   | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                              feedback_buffer_,
-                              feedback_memory_,
-                              &mapped_feedback_,
-                              "the refinement feedback queue");
+                              refinement_request_buffer_,
+                              refinement_request_memory_,
+                              &mapped_refinement_requests_,
+                              "the refinement request masks");
         create_storage_buffer(generation_queue_size,
                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
                                   | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
@@ -1489,7 +1467,8 @@ private:
         const std::array buffers{
             VkDescriptorBufferInfo{page_pool_buffer_, 0, page_pool_size},
             VkDescriptorBufferInfo{page_table_buffer_, 0, page_table_size},
-            VkDescriptorBufferInfo{feedback_buffer_, 0, feedback_size},
+            VkDescriptorBufferInfo{
+                refinement_request_buffer_, 0, refinement_request_size},
             VkDescriptorBufferInfo{generation_job_buffer_, 0, generation_queue_size},
         };
         std::array<VkWriteDescriptorSet, 4> writes;
@@ -1506,8 +1485,9 @@ private:
             device_, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
         create_compute_pipeline();
 
-        auto* feedback_header = static_cast<GpuFeedbackHeader*>(mapped_feedback_);
-        *feedback_header = {};
+        std::fill_n(static_cast<std::uint32_t*>(mapped_refinement_requests_),
+                    page_capacity,
+                    0U);
         std::clog << "Jord: " << physical_device_properties_.deviceName << ", "
                   << page_capacity << " voxel pages, "
                   << residency_->pool_byte_budget() / (1024U * 1024U) << " MiB page pool\n";
@@ -1906,32 +1886,25 @@ private:
         return description;
     }
 
-    void read_refinement_feedback()
+    void read_refinement_requests()
     {
-        auto* header = static_cast<GpuFeedbackHeader*>(mapped_feedback_);
-        const std::uint32_t count = std::min<std::uint32_t>(
-            header->count, static_cast<std::uint32_t>(feedback_capacity_));
-        const auto* records = reinterpret_cast<const GpuFeedbackRecord*>(header + 1);
-        for (std::uint32_t index = 0; index < count; ++index) {
-            const GpuFeedbackRecord& record = records[index];
-            const std::uint32_t parent_index = record.data[0];
-            const std::uint32_t ordinal = record.data[1];
-            if (parent_index >= gpu_page_keys_.size() || ordinal >= 8) {
-                continue;
-            }
+        auto* request_masks = static_cast<std::uint32_t*>(mapped_refinement_requests_);
+        for (std::size_t parent_index = 0;
+             parent_index < gpu_page_keys_.size();
+             ++parent_index) {
+            const std::uint32_t request_mask = request_masks[parent_index];
+            request_masks[parent_index] = 0U;
             const jord::PageKey parent = gpu_page_keys_[parent_index];
             if (parent.lod == 0) {
                 continue;
             }
-            const jord::PageKey child = jord::child_page_keys(parent)[ordinal];
-            residency_->submit_feedback({
-                .key = child,
-                .projected_error_pixels = std::bit_cast<float>(record.data[3]),
-                .visible_pixel_estimate = record.priority[1],
-                .motion_alignment = record.priority[2],
-            });
+            const auto children = jord::child_page_keys(parent);
+            for (std::size_t ordinal = 0; ordinal < children.size(); ++ordinal) {
+                if ((request_mask & (1U << ordinal)) != 0U) {
+                    residency_->submit_request(children[ordinal]);
+                }
+            }
         }
-        *header = {};
     }
 
     [[nodiscard]] PendingPageBuild make_page_build(
@@ -2019,8 +1992,14 @@ private:
 
     [[nodiscard]] std::vector<PendingPageBuild> prepare_page_builds()
     {
-        residency_->begin_frame(++frame_index_);
-        read_refinement_feedback();
+        const auto& camera_position = camera_.position();
+        const double voxels_per_metre = 1.0 / coordinates_.voxel_edge_length();
+        ++frame_index_;
+        residency_->begin_frame({
+            .voxel_x = camera_position[0] * voxels_per_metre,
+            .voxel_z = camera_position[2] * voxels_per_metre,
+        });
+        read_refinement_requests();
 
         const std::vector<jord::PageKey> selected_roots = select_visible_roots();
         std::vector<jord::PageKey> missing_roots;
@@ -2040,28 +2019,21 @@ private:
         const std::size_t request_budget = maximum_page_jobs_per_frame_ > missing_roots.size()
             ? (maximum_page_jobs_per_frame_ - missing_roots.size()) / 2U
             : 0U;
-        const auto feedback_jobs = residency_->take_generation_jobs(request_budget);
+        const auto generation_requests = residency_->take_generation_jobs(request_budget);
         std::vector<jord::ResidentPageDescription> requested_descriptions;
-        std::vector<jord::PageKey> requested_keys;
-        for (const jord::RefinementFeedback& feedback : feedback_jobs) {
-            if (residency_->contains(feedback.key)) {
-                residency_->mark_used(feedback.key);
+        requested_descriptions.reserve(generation_requests.size());
+        for (jord::PageKey key : generation_requests) {
+            if (residency_->contains(key)) {
                 continue;
             }
-            const jord::ParentLink parent = parent_link_for(feedback.key);
+            const jord::ParentLink parent = parent_link_for(key);
             if (!parent.parent.has_value() || !residency_->contains(*parent.parent)) {
                 continue;
             }
-            requested_descriptions.push_back(page_description(feedback.key, parent));
-            requested_keys.push_back(feedback.key);
+            requested_descriptions.push_back(page_description(key, parent));
         }
-        if (!requested_descriptions.empty()
-            && !residency_->publish(requested_descriptions)) {
-            for (const jord::RefinementFeedback& feedback : feedback_jobs) {
-                residency_->submit_feedback(feedback);
-            }
-            requested_keys.clear();
-        }
+        const std::vector<jord::PageKey> requested_keys =
+            residency_->admit(requested_descriptions);
 
         std::vector<PendingPageBuild> builds;
         builds.reserve(missing_roots.size() + requested_keys.size());
@@ -2398,15 +2370,11 @@ private:
             .framebuffer_height = static_cast<float>(swapchain_extent_.height),
             .maximum_projected_error_pixels = 0.25F,
             .render_mode = render_mode_,
-            .feedback_capacity = static_cast<std::uint32_t>(feedback_capacity_),
             .page_count = static_cast<std::uint32_t>(gpu_page_keys_.size()),
             .root_count = root_count,
             .frame_index = static_cast<std::uint32_t>(frame_index_),
             .page_capacity = static_cast<std::uint32_t>(physical_page_capacity_),
             .planet_radius = static_cast<float>(coordinates_.planet_radius()),
-            .padding_1 = 0.0F,
-            .padding_2 = 0.0F,
-            .padding_3 = 0.0F,
         };
         vk_.cmd_push_constants(command_buffer_,
                                pipeline_layout_,
@@ -2624,8 +2592,8 @@ private:
             if (mapped_page_table_ != nullptr) {
                 vk_.unmap_memory(device_, page_table_memory_);
             }
-            if (mapped_feedback_ != nullptr) {
-                vk_.unmap_memory(device_, feedback_memory_);
+            if (mapped_refinement_requests_ != nullptr) {
+                vk_.unmap_memory(device_, refinement_request_memory_);
             }
             if (mapped_generation_jobs_ != nullptr) {
                 vk_.unmap_memory(device_, generation_job_memory_);
@@ -2634,7 +2602,7 @@ private:
         if (device_ != VK_NULL_HANDLE && vk_.destroy_buffer != nullptr) {
             for (VkBuffer buffer : {page_pool_buffer_,
                                     page_table_buffer_,
-                                    feedback_buffer_,
+                                    refinement_request_buffer_,
                                     generation_job_buffer_}) {
                 if (buffer != VK_NULL_HANDLE) {
                     vk_.destroy_buffer(device_, buffer, nullptr);
@@ -2644,7 +2612,7 @@ private:
         if (device_ != VK_NULL_HANDLE && vk_.free_memory != nullptr) {
             for (VkDeviceMemory memory : {page_pool_memory_,
                                           page_table_memory_,
-                                          feedback_memory_,
+                                          refinement_request_memory_,
                                           generation_job_memory_}) {
                 if (memory != VK_NULL_HANDLE) {
                     vk_.free_memory(device_, memory, nullptr);

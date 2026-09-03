@@ -1,10 +1,10 @@
 #include "residency.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <set>
 #include <stdexcept>
-#include <tuple>
 
 namespace jord {
 namespace {
@@ -20,7 +20,7 @@ std::int64_t floor_divide_by_two(std::int64_t value)
 ResidencyCache::ResidencyCache(ResidencyConfig config)
     : config_(config)
 {
-    if (config_.physical_page_capacity == 0 || config_.feedback_capacity == 0
+    if (config_.physical_page_capacity == 0 || config_.request_capacity == 0
         || config_.bytes_per_page == 0) {
         throw std::invalid_argument("Residency capacities and page size must be non-zero");
     }
@@ -40,9 +40,9 @@ std::size_t ResidencyCache::resident_count() const
     return resident_.size();
 }
 
-std::size_t ResidencyCache::feedback_count() const
+std::size_t ResidencyCache::request_count() const
 {
-    return feedback_.size();
+    return requests_.size();
 }
 
 bool ResidencyCache::contains(PageKey key) const
@@ -82,74 +82,76 @@ std::optional<PageKey> ResidencyCache::best_resident_ancestor(PageKey desired) c
     return std::nullopt;
 }
 
-void ResidencyCache::begin_frame(std::uint64_t frame)
+void ResidencyCache::begin_frame(ResidencyFocus focus)
 {
-    current_frame_ = std::max(current_frame_, frame);
-}
-
-void ResidencyCache::mark_used(PageKey key)
-{
-    const auto page = resident_.find(key);
-    if (page != resident_.end()) {
-        page->second.last_used_frame = current_frame_;
+    if (!std::isfinite(focus.voxel_x) || !std::isfinite(focus.voxel_z)) {
+        throw std::invalid_argument("The residency focus must be finite");
     }
+    focus_ = focus;
+    requests_.clear();
 }
 
-double ResidencyCache::feedback_priority(const RefinementFeedback& feedback)
+double ResidencyCache::horizontal_distance_squared(PageKey key) const
 {
-    return static_cast<double>(std::max(feedback.visible_pixel_estimate, 0.0F))
-            * (1.0 + static_cast<double>(std::max(feedback.motion_alignment, 0.0F)))
-        + static_cast<double>(std::max(feedback.projected_error_pixels, 0.0F)) * 8.0;
+    const VoxelBounds bounds = page_bounds(key);
+    const auto axis_distance = [](double focus, std::int64_t minimum, std::int64_t maximum) {
+        if (focus < static_cast<double>(minimum)) {
+            return static_cast<double>(minimum) - focus;
+        }
+        if (focus > static_cast<double>(maximum)) {
+            return focus - static_cast<double>(maximum);
+        }
+        return 0.0;
+    };
+    const double x_distance = axis_distance(focus_.voxel_x, bounds.minimum.x, bounds.maximum.x);
+    const double z_distance = axis_distance(focus_.voxel_z, bounds.minimum.z, bounds.maximum.z);
+    return x_distance * x_distance + z_distance * z_distance;
 }
 
-void ResidencyCache::submit_feedback(RefinementFeedback feedback)
+bool ResidencyCache::request_precedes(PageKey left, PageKey right) const
 {
-    const auto existing = feedback_.find(feedback.key);
-    if (existing != feedback_.end()) {
-        existing->second.projected_error_pixels = std::max(
-            existing->second.projected_error_pixels, feedback.projected_error_pixels);
-        existing->second.visible_pixel_estimate = std::max(
-            existing->second.visible_pixel_estimate, feedback.visible_pixel_estimate);
-        existing->second.motion_alignment = std::max(
-            existing->second.motion_alignment, feedback.motion_alignment);
+    const double left_distance = horizontal_distance_squared(left);
+    const double right_distance = horizontal_distance_squared(right);
+    if (left_distance != right_distance) {
+        return left_distance < right_distance;
+    }
+    if (left.lod != right.lod) {
+        return left.lod > right.lod;
+    }
+    return left < right;
+}
+
+void ResidencyCache::submit_request(PageKey key)
+{
+    if (requests_.contains(key)) {
         return;
     }
-    if (feedback_.size() < config_.feedback_capacity) {
-        feedback_.emplace(feedback.key, feedback);
+    if (requests_.size() < config_.request_capacity) {
+        requests_.insert(key);
         return;
     }
 
-    const auto lowest = std::ranges::min_element(
-        feedback_,
-        {},
-        [](const auto& item) { return feedback_priority(item.second); });
-    if (lowest != feedback_.end()
-        && feedback_priority(feedback) > feedback_priority(lowest->second)) {
-        feedback_.erase(lowest);
-        feedback_.emplace(feedback.key, feedback);
+    const auto lowest_priority = std::ranges::max_element(
+        requests_, [this](PageKey left, PageKey right) {
+            return request_precedes(left, right);
+        });
+    if (lowest_priority != requests_.end() && request_precedes(key, *lowest_priority)) {
+        requests_.erase(lowest_priority);
+        requests_.insert(key);
     }
 }
 
-std::vector<RefinementFeedback> ResidencyCache::take_generation_jobs(std::size_t maximum_jobs)
+std::vector<PageKey> ResidencyCache::take_generation_jobs(std::size_t maximum_jobs)
 {
-    std::vector<RefinementFeedback> ordered;
-    ordered.reserve(feedback_.size());
-    for (const auto& [key, feedback] : feedback_) {
-        static_cast<void>(key);
-        ordered.push_back(feedback);
-    }
-    std::ranges::sort(ordered, [](const RefinementFeedback& left,
-                                  const RefinementFeedback& right) {
-        const double left_priority = feedback_priority(left);
-        const double right_priority = feedback_priority(right);
-        return left_priority == right_priority ? left.key < right.key
-                                               : left_priority > right_priority;
+    std::vector<PageKey> ordered(requests_.begin(), requests_.end());
+    std::ranges::sort(ordered, [this](PageKey left, PageKey right) {
+        return request_precedes(left, right);
     });
     if (ordered.size() > maximum_jobs) {
         ordered.resize(maximum_jobs);
     }
-    for (const RefinementFeedback& job : ordered) {
-        feedback_.erase(job.key);
+    for (PageKey job : ordered) {
+        requests_.erase(job);
     }
     return ordered;
 }
@@ -179,7 +181,9 @@ bool ResidencyCache::revisions_are_consistent(const std::map<PageKey, ResidentPa
     return true;
 }
 
-bool ResidencyCache::publish(std::span<const ResidentPageDescription> pages)
+bool ResidencyCache::update_residency(std::span<const ResidentPageDescription> pages,
+                                      bool require_all,
+                                      std::vector<PageKey>* admitted)
 {
     if (pages.empty()) {
         return true;
@@ -188,18 +192,18 @@ bool ResidencyCache::publish(std::span<const ResidentPageDescription> pages)
     std::map<PageKey, ResidentPage> proposed = resident_;
     std::set<PageKey> protected_pages;
     for (const ResidentPageDescription& description : pages) {
-        protected_pages.insert(description.key);
+        if (require_all) {
+            protected_pages.insert(description.key);
+        }
         const auto existing = proposed.find(description.key);
         if (existing == proposed.end()) {
             proposed.emplace(description.key,
                              ResidentPage{
                                  .description = description,
                                  .physical_slot = config_.physical_page_capacity,
-                                 .last_used_frame = current_frame_,
                              });
         } else {
             existing->second.description = description;
-            existing->second.last_used_frame = current_frame_;
         }
     }
 
@@ -219,8 +223,26 @@ bool ResidencyCache::publish(std::span<const ResidentPageDescription> pages)
         }
     }
 
-    using EvictionRank = std::tuple<bool, std::uint32_t, std::uint64_t, PageKey>;
-    std::set<EvictionRank> evictable_leaves;
+    struct EvictionRank {
+        bool root;
+        double distance_squared;
+        PageKey key;
+    };
+    const auto eviction_precedes = [](const EvictionRank& left,
+                                       const EvictionRank& right) {
+        if (left.root != right.root) {
+            return !left.root;
+        }
+        if (left.distance_squared != right.distance_squared) {
+            return left.distance_squared > right.distance_squared;
+        }
+        if (left.key.lod != right.key.lod) {
+            return left.key.lod < right.key.lod;
+        }
+        return left.key > right.key;
+    };
+    std::set<EvictionRank, decltype(eviction_precedes)> evictable_leaves(
+        eviction_precedes);
     const auto add_evictable_leaf = [&](PageKey key) {
         const auto page = proposed.find(key);
         const auto child_count = resident_child_counts.find(key);
@@ -228,11 +250,11 @@ bool ResidencyCache::publish(std::span<const ResidentPageDescription> pages)
             || child_count->second != 0 || protected_pages.contains(key)) {
             return;
         }
-        evictable_leaves.emplace(
-            !page->second.description.parent.parent.has_value(),
-            key.lod,
-            page->second.last_used_frame,
-            key);
+        evictable_leaves.insert({
+            .root = !page->second.description.parent.parent.has_value(),
+            .distance_squared = horizontal_distance_squared(key),
+            .key = key,
+        });
     };
     for (const auto& [key, page] : proposed) {
         static_cast<void>(page);
@@ -243,7 +265,7 @@ bool ResidencyCache::publish(std::span<const ResidentPageDescription> pages)
         if (evictable_leaves.empty()) {
             return false;
         }
-        const PageKey eviction_key = std::get<3>(*evictable_leaves.begin());
+        const PageKey eviction_key = evictable_leaves.begin()->key;
         evictable_leaves.erase(evictable_leaves.begin());
         const auto eviction = proposed.find(eviction_key);
         if (eviction == proposed.end()) {
@@ -294,12 +316,34 @@ bool ResidencyCache::publish(std::span<const ResidentPageDescription> pages)
     }
 
     resident_ = std::move(proposed);
+    if (admitted != nullptr) {
+        for (const ResidentPageDescription& description : pages) {
+            if (resident_.contains(description.key)) {
+                admitted->push_back(description.key);
+            }
+        }
+    }
     return true;
+}
+
+bool ResidencyCache::publish(std::span<const ResidentPageDescription> pages)
+{
+    return update_residency(pages, true, nullptr);
 }
 
 bool ResidencyCache::publish(std::initializer_list<ResidentPageDescription> pages)
 {
     return publish(std::span<const ResidentPageDescription>{pages.begin(), pages.size()});
+}
+
+std::vector<PageKey> ResidencyCache::admit(std::span<const ResidentPageDescription> pages)
+{
+    std::vector<PageKey> admitted;
+    admitted.reserve(pages.size());
+    if (!update_residency(pages, false, &admitted)) {
+        admitted.clear();
+    }
+    return admitted;
 }
 
 std::vector<PageTableEntry> ResidencyCache::page_table() const

@@ -40,7 +40,7 @@ int main()
     bool valid = true;
     ResidencyCache cache({
         .physical_page_capacity = 3,
-        .feedback_capacity = 2,
+        .request_capacity = 2,
         .bytes_per_page = sizeof(FilteredCell) * render_brick_cell_count,
     });
     valid &= expect(cache.pool_byte_budget() == 3U * 65'536U,
@@ -81,40 +81,32 @@ int main()
     valid &= expect(cache.best_resident_ancestor(fine) == child,
                     "A missing fine page must fall back to its resident parent");
 
-    cache.submit_feedback({
-        .key = fine,
-        .projected_error_pixels = 2.0F,
-        .visible_pixel_estimate = 20.0F,
-        .motion_alignment = 0.2F,
-    });
-    cache.submit_feedback({
-        .key = fine,
-        .projected_error_pixels = 4.0F,
-        .visible_pixel_estimate = 40.0F,
-        .motion_alignment = 0.8F,
-    });
-    cache.submit_feedback({
-        .key = {.lod = 0, .x = 2, .y = 0, .z = 0},
-        .projected_error_pixels = 1.0F,
-        .visible_pixel_estimate = 4.0F,
-        .motion_alignment = 0.0F,
-    });
-    cache.submit_feedback({
-        .key = {.lod = 0, .x = 3, .y = 0, .z = 0},
-        .projected_error_pixels = 8.0F,
-        .visible_pixel_estimate = 80.0F,
-        .motion_alignment = 1.0F,
-    });
-    valid &= expect(cache.feedback_count() == 2,
-                    "The feedback queue must deduplicate requests and stay bounded");
+    cache.begin_frame({.voxel_x = 0.0, .voxel_z = 0.0});
+    cache.submit_request(fine);
+    cache.submit_request(fine);
+    cache.submit_request({.lod = 0, .x = 2, .y = 0, .z = 0});
+    cache.submit_request({.lod = 0, .x = 3, .y = 0, .z = 0});
+    valid &= expect(cache.request_count() == 2,
+                    "The request queue must deduplicate page keys and stay bounded");
     const auto jobs = cache.take_generation_jobs(2);
-    valid &= expect(jobs.size() == 2 && jobs[0].key.x == 3 && jobs[1].key == fine
-                        && jobs[1].projected_error_pixels == 4.0F,
-                    "Generation jobs must prioritise visibility, error, and camera motion");
+    valid &= expect(jobs.size() == 2 && jobs[0] == fine && jobs[1].x == 2,
+                    "The bounded request queue must retain the nearest pages");
+
+    ResidencyCache radial_requests({
+        .physical_page_capacity = 4,
+        .request_capacity = 4,
+        .bytes_per_page = 1,
+    });
+    radial_requests.begin_frame({.voxel_x = 0.0, .voxel_z = 0.0});
+    radial_requests.submit_request({.lod = 0, .x = 100, .y = 0, .z = 0});
+    radial_requests.submit_request({.lod = 0, .x = 2, .y = 0, .z = 0});
+    const auto radial_jobs = radial_requests.take_generation_jobs(2);
+    valid &= expect(radial_jobs.size() == 2 && radial_jobs[0].x == 2,
+                    "Generation must expand by horizontal distance from the player");
 
     ResidencyCache revisions({
         .physical_page_capacity = 4,
-        .feedback_capacity = 4,
+        .request_capacity = 4,
         .bytes_per_page = 1,
     });
     const PageKey revision_parent{.lod = 1, .x = -1, .y = 0, .z = 0};
@@ -151,11 +143,74 @@ int main()
                         && table[1].key == revision_parent,
                     "Page-table order must keep logical neighbours inspectable and stable");
 
+    ResidencyCache radial_admission({
+        .physical_page_capacity = 3,
+        .request_capacity = 8,
+        .bytes_per_page = 1,
+    });
+    radial_admission.begin_frame({.voxel_x = 0.0, .voxel_z = 0.0});
+    const PageKey admission_root{.lod = 3, .x = 0, .y = 0, .z = 0};
+    const auto admission_children = child_page_keys(admission_root);
+    std::array<std::uint64_t, 8> admission_revisions{};
+    admission_revisions.fill(1);
+    valid &= expect(radial_admission.publish({
+                        description(admission_root, 1, admission_revisions),
+                        description(admission_children[0],
+                                    1,
+                                    {},
+                                    {.parent = admission_root, .child_ordinal = 0}),
+                        description(admission_children[1],
+                                    1,
+                                    {},
+                                    {.parent = admission_root, .child_ordinal = 1}),
+                    }),
+                    "The radial admission fixture must fill with related pages");
+    const std::array far_request{
+        description(admission_children[5],
+                    1,
+                    {},
+                    {.parent = admission_root, .child_ordinal = 5}),
+    };
+    valid &= expect(radial_admission.admit(far_request).empty()
+                        && !radial_admission.contains(admission_children[5]),
+                    "A farther page must not displace a nearer resident page");
+
+    ResidencyCache stable_radial_boundary({
+        .physical_page_capacity = 2,
+        .request_capacity = 8,
+        .bytes_per_page = 1,
+    });
+    stable_radial_boundary.begin_frame({.voxel_x = 0.0, .voxel_z = 0.0});
+    valid &= expect(stable_radial_boundary.publish({
+                        description(admission_root, 1, admission_revisions),
+                        description(admission_children[0],
+                                    1,
+                                    {},
+                                    {.parent = admission_root, .child_ordinal = 0}),
+                    }),
+                    "The radial boundary fixture must fill to capacity");
+    const std::array equal_distance_request{
+        description(admission_children[2],
+                    1,
+                    {},
+                    {.parent = admission_root, .child_ordinal = 2}),
+    };
+    valid &= expect(stable_radial_boundary.admit(equal_distance_request).empty()
+                        && stable_radial_boundary.contains(admission_children[0]),
+                    "Equal-distance admission must converge on a stable page set");
+
+    radial_admission.begin_frame({.voxel_x = 128.0, .voxel_z = 128.0});
+    const auto moved_admission = radial_admission.admit(far_request);
+    valid &= expect(moved_admission.size() == 1
+                        && radial_admission.contains(admission_children[5])
+                        && !radial_admission.contains(admission_children[0]),
+                    "Moving the player must admit nearby pages and evict the farthest leaf");
+
     constexpr std::size_t production_capacity = 3'807;
     constexpr std::size_t production_replacement_batch = 59;
     ResidencyCache saturated({
         .physical_page_capacity = production_capacity,
-        .feedback_capacity = 8'192,
+        .request_capacity = 8'192,
         .bytes_per_page = 1,
     });
     std::vector<ResidentPageDescription> initial_pages;
