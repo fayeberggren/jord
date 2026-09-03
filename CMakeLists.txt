@@ -58,6 +58,7 @@ add_custom_target(jord_shaders DEPENDS "${vertex_shader}" "${fragment_shader}")
 
 add_library(jord_world STATIC
     src/voxel_hierarchy.cpp
+    src/voxel_traversal.cpp
     src/world_coordinates.cpp
     src/world.cpp
 )
@@ -95,6 +96,12 @@ if(BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
     )
     target_link_libraries(jord_voxel_hierarchy_test PRIVATE jord_world)
     add_test(NAME voxel_hierarchy COMMAND jord_voxel_hierarchy_test)
+
+    add_executable(jord_voxel_traversal_test
+        tests/voxel_traversal_test.cpp
+    )
+    target_link_libraries(jord_voxel_traversal_test PRIVATE jord_world)
+    add_test(NAME voxel_traversal COMMAND jord_voxel_traversal_test)
 endif()
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
