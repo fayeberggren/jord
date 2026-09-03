@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -138,6 +139,39 @@ std::uint32_t selected_render_mode()
         "JORD_RENDER_DEBUG must be exact, normal, depth, or compare");
 }
 
+double selected_debug_camera_height()
+{
+    const char* value = std::getenv("JORD_RENDER_DEBUG_CAMERA_HEIGHT");
+    if (value == nullptr) {
+        return 2.0;
+    }
+    char* end = nullptr;
+    errno = 0;
+    const double height = std::strtod(value, &end);
+    if (errno == ERANGE || end == value || *end != '\0' || !std::isfinite(height)) {
+        throw std::runtime_error(
+            "JORD_RENDER_DEBUG_CAMERA_HEIGHT must be a finite number of metres");
+    }
+    return height;
+}
+
+float selected_debug_camera_pitch()
+{
+    const char* value = std::getenv("JORD_RENDER_DEBUG_CAMERA_PITCH");
+    if (value == nullptr) {
+        return 0.0F;
+    }
+    char* end = nullptr;
+    errno = 0;
+    const double degrees = std::strtod(value, &end);
+    if (errno == ERANGE || end == value || *end != '\0' || !std::isfinite(degrees)
+        || degrees < -89.0 || degrees > 89.0) {
+        throw std::runtime_error(
+            "JORD_RENDER_DEBUG_CAMERA_PITCH must be between -89 and 89 degrees");
+    }
+    return static_cast<float>(degrees * std::numbers::pi_v<double> / 180.0);
+}
+
 struct CameraMovement {
     float rightward;
     float upward;
@@ -147,6 +181,12 @@ struct CameraMovement {
 
 class Camera {
 public:
+    Camera(double initial_height, float initial_pitch)
+        : position_{0.0, initial_height, -4.0}
+        , pitch_radians_(initial_pitch)
+    {
+    }
+
     void update(CameraMovement movement, float elapsed_seconds)
     {
         const float movement_length = std::sqrt(
@@ -218,7 +258,7 @@ private:
     static constexpr float mouse_sensitivity_degrees =
         mouse_sensitivity_base * mouse_sensitivity_base * mouse_sensitivity_base * 8.0F * 0.15F;
 
-    std::array<double, 3> position_{0.0, 2.0, -4.0};
+    std::array<double, 3> position_;
     float vertical_fov_degrees_{default_fov_degrees};
     float yaw_radians_{};
     float pitch_radians_{};
@@ -387,7 +427,7 @@ private:
     bool mouse_captured_{};
     double previous_mouse_x_{};
     double previous_mouse_y_{};
-    Camera camera_;
+    Camera camera_{selected_debug_camera_height(), selected_debug_camera_pitch()};
     std::chrono::steady_clock::time_point previous_frame_time_{};
     jord::World world_;
     jord::LodBuilder lod_builder_{world_};
@@ -2026,6 +2066,15 @@ private:
 
         const std::vector<PendingPageBuild> page_builds = prepare_page_builds();
         update_gpu_page_table();
+        if (render_mode_ != 0 && frame_index_ % 120U == 0) {
+            std::uint32_t finest_lod = jord::maximum_lod;
+            for (const jord::PageKey& key : gpu_page_keys_) {
+                finest_lod = std::min(finest_lod, key.lod);
+            }
+            std::cerr << "Jord debug: " << residency_->resident_count()
+                      << " resident pages, " << page_builds.size()
+                      << " builds, finest LOD " << finest_lod << '\n';
+        }
         require_success(vk_.reset_fences(device_, 1, &frame_finished_),
                         "Resetting the frame fence");
         record_command_buffer(image_index, page_builds);

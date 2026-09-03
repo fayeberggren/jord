@@ -85,6 +85,14 @@ struct Hit {
     uint lod;
 };
 
+struct ExactReference {
+    vec4 colour;
+    vec3 encoded_normal;
+    float depth;
+    float coverage;
+    bool incomplete;
+};
+
 bool intersect_axis(float origin,
                     float direction,
                     float lower_bound,
@@ -215,7 +223,12 @@ bool intersect_page_bound(PageEntry page, Ray ray, float maximum_distance, out f
         && entry <= maximum_distance;
 }
 
-bool intersect_parent_octant(PageEntry page, Ray ray, uint ordinal, float maximum_distance)
+bool intersect_parent_octant(PageEntry page,
+                             Ray ray,
+                             uint ordinal,
+                             float maximum_distance,
+                             float margin,
+                             out float entry)
 {
     LocalRay local = local_ray(page, ray);
     vec3 half_extent = page_half_extent(page);
@@ -224,8 +237,6 @@ bool intersect_parent_octant(PageEntry page, Ray ray, uint ordinal, float maximu
     if ((ordinal & 2u) != 0u) lower.y = 0.0;
     if ((ordinal & 4u) != 0u) lower.z = 0.0;
     vec3 upper = lower + half_extent;
-    float margin = page.centre_and_curvature_error.w;
-    float entry;
     float exit;
     ivec3 normal;
     return intersect_box(local, lower - vec3(margin), upper + vec3(margin), entry, exit, normal)
@@ -464,24 +475,74 @@ Hit trace_scene(Ray ray, uint lod_rounding, bool exact_mode)
                                       voxel_edge_length);
                 float projected_error = (page.metrics.x + page.centre_and_curvature_error.w)
                     / footprint;
+
+                if ((page.data.z & page_flag_uniform) != 0u) {
+                    Hit uniform_hit = trace_uniform_page(page, ray);
+                    if (!uniform_hit.hit || uniform_hit.distance >= closest.distance) {
+                        continue;
+                    }
+                    LocalRay uniform_local_ray = local_ray(page, ray);
+                    vec3 hit_position = uniform_local_ray.origin
+                        + uniform_local_ray.direction * uniform_hit.distance;
+                    uint surface_child_ordinal = uint(hit_position.x >= 0.0)
+                        | (uint(hit_position.y >= 0.0) << 1u)
+                        | (uint(hit_position.z >= 0.0) << 2u);
+                    uint nearest_child = child_index(page, surface_child_ordinal);
+                    if (nearest_child == invalid_page) {
+                        emit_feedback(page_index,
+                                      surface_child_ordinal,
+                                      page.data.y - 1u,
+                                      projected_error,
+                                      uniform_hit.distance,
+                                      0.0);
+                        if (exact_mode) {
+                            closest.incomplete = true;
+                        } else {
+                            uniform_hit.incomplete = closest.incomplete;
+                            closest = uniform_hit;
+                        }
+                    } else if (stack_size < maximum_stack_size) {
+                        stack[stack_size++] = nearest_child;
+                    } else {
+                        if (exact_mode) {
+                            closest.incomplete = true;
+                        } else {
+                            uniform_hit.incomplete = closest.incomplete;
+                            closest = uniform_hit;
+                        }
+                    }
+                    continue;
+                }
+
                 for (uint ordinal = 0u; ordinal < 8u; ++ordinal) {
+                    float child_entry;
                     if (!intersect_parent_octant(
-                            page, ray, ordinal, closest.distance)) {
+                            page,
+                            ray,
+                            ordinal,
+                            closest.distance,
+                            page.centre_and_curvature_error.w,
+                            child_entry)) {
                         continue;
                     }
                     uint child = child_index(page, ordinal);
                     if (child == invalid_page) {
                         missing_child = true;
-                        emit_feedback(page_index,
-                                      ordinal,
-                                      page.data.y - 1u,
-                                      projected_error,
-                                      entry_distance,
-                                      max(dot(ray.direction,
-                                              normalize(vec3(sin(render_parameters.camera_yaw_radians),
-                                                             0.0,
-                                                             cos(render_parameters.camera_yaw_radians)))),
-                                          0.0));
+                        if (exact_mode || render_parameters.render_mode != 4u) {
+                            emit_feedback(
+                                page_index,
+                                ordinal,
+                                page.data.y - 1u,
+                                projected_error,
+                                entry_distance,
+                                max(dot(
+                                        ray.direction,
+                                        normalize(vec3(
+                                            sin(render_parameters.camera_yaw_radians),
+                                            0.0,
+                                            cos(render_parameters.camera_yaw_radians)))),
+                                    0.0));
+                        }
                     } else {
                         intersected_children[intersected_count++] = child;
                     }
@@ -565,31 +626,43 @@ Hit perceptual_hit(Ray ray)
     return blended;
 }
 
+ExactReference supersampled_exact_reference(vec2 position)
+{
+    vec2 pixel_size = vec2(2.0 / (render_parameters.framebuffer_height
+                                 * render_parameters.aspect_ratio),
+                           2.0 / render_parameters.framebuffer_height);
+    const vec2 offsets[4] = vec2[](
+        vec2(-0.25, -0.25), vec2(0.25, -0.25),
+        vec2(-0.25, 0.25), vec2(0.25, 0.25)
+    );
+    ExactReference reference = ExactReference(
+        vec4(0.0), vec3(0.0), 0.0, 0.0, false);
+    for (uint sample_index = 0u; sample_index < 4u; ++sample_index) {
+        Hit hit_sample = trace_scene(
+            make_ray(position + offsets[sample_index] * pixel_size), 0u, true);
+        reference.colour += shade(hit_sample) * 0.25;
+        if (hit_sample.hit) {
+            reference.encoded_normal += (hit_sample.normal * 0.5 + 0.5) * 0.25;
+            reference.depth += 1.0 / (1.0 + hit_sample.distance * 0.01) * 0.25;
+            reference.coverage += 0.25;
+        }
+        reference.incomplete = reference.incomplete || hit_sample.incomplete;
+    }
+    return reference;
+}
+
 void main()
 {
     Ray centre_ray = make_ray(screen_position);
-    Hit perceptual = perceptual_hit(centre_ray);
 
     if (render_parameters.render_mode == 1u) {
-        vec2 pixel_size = vec2(2.0 / (render_parameters.framebuffer_height
-                                     * render_parameters.aspect_ratio),
-                               2.0 / render_parameters.framebuffer_height);
-        vec4 exact_colour = vec4(0.0);
-        bool incomplete = false;
-        const vec2 offsets[4] = vec2[](
-            vec2(-0.25, -0.25), vec2(0.25, -0.25),
-            vec2(-0.25, 0.25), vec2(0.25, 0.25)
-        );
-        for (uint sample_index = 0u; sample_index < 4u; ++sample_index) {
-            Hit exact_sample = trace_scene(
-                make_ray(screen_position + offsets[sample_index] * pixel_size), 0u, true);
-            exact_colour += shade(exact_sample) * 0.25;
-            incomplete = incomplete || exact_sample.incomplete;
-        }
-        fragment_colour = incomplete ? mix(exact_colour, vec4(1.0, 0.0, 1.0, 1.0), 0.5)
-                                     : exact_colour;
+        ExactReference exact = supersampled_exact_reference(screen_position);
+        fragment_colour = exact.incomplete
+            ? mix(exact.colour, vec4(1.0, 0.0, 1.0, 1.0), 0.5)
+            : exact.colour;
         return;
     }
+    Hit perceptual = perceptual_hit(centre_ray);
     if (render_parameters.render_mode == 2u) {
         fragment_colour = perceptual.hit
             ? vec4(perceptual.normal * 0.5 + 0.5, 1.0)
@@ -602,19 +675,25 @@ void main()
         return;
     }
     if (render_parameters.render_mode == 4u) {
-        Hit exact = trace_scene(centre_ray, 0u, true);
+        ExactReference exact = supersampled_exact_reference(screen_position);
         if (exact.incomplete) {
             fragment_colour = vec4(1.0, 0.0, 1.0, 1.0);
             return;
         }
-        vec4 colour_error = abs(shade(exact) - shade(perceptual));
-        float depth_error = exact.hit && perceptual.hit
-            ? abs(exact.distance - perceptual.distance) / max(exact.distance, voxel_edge_length)
-            : float(exact.hit != perceptual.hit);
-        float normal_error = exact.hit && perceptual.hit
-            ? 1.0 - max(dot(exact.normal, perceptual.normal), 0.0)
-            : float(exact.hit != perceptual.hit);
-        fragment_colour = vec4(max(colour_error.rgb, vec3(depth_error, normal_error, 0.0)), 1.0);
+        vec4 perceptual_colour = shade(perceptual);
+        float perceptual_depth = perceptual.hit
+            ? 1.0 / (1.0 + perceptual.distance * 0.01)
+            : 0.0;
+        vec3 perceptual_normal = perceptual.hit
+            ? perceptual.normal * 0.5 + 0.5
+            : vec3(0.0);
+        float perceptual_coverage = perceptual.hit ? 1.0 : 0.0;
+        vec4 colour_error = abs(exact.colour - perceptual_colour);
+        float depth_error = abs(exact.depth - perceptual_depth);
+        float normal_error = length(exact.encoded_normal - perceptual_normal);
+        float coverage_error = abs(exact.coverage - perceptual_coverage);
+        fragment_colour = vec4(
+            max(colour_error.rgb, vec3(depth_error, normal_error, coverage_error)), 1.0);
         return;
     }
     fragment_colour = shade(perceptual);
