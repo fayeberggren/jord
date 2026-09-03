@@ -147,6 +147,7 @@ private:
     const World& world_;
 
     [[nodiscard]] Classification classify(VoxelBounds bounds) const;
+    [[nodiscard]] bool has_adjacent_edit(VoxelBounds bounds) const;
     [[nodiscard]] FilteredCell filter_cell(VoxelBounds bounds, std::uint32_t lod) const;
     [[nodiscard]] std::uint8_t exposed_face_coverage(VoxelBounds bounds,
                                                      std::uint32_t lod,

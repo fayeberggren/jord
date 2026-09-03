@@ -6,6 +6,7 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 
 namespace jord {
@@ -40,6 +41,44 @@ bool contains(VoxelBounds bounds, VoxelCoordinate point)
     return point.x >= bounds.minimum.x && point.x < bounds.maximum.x
         && point.y >= bounds.minimum.y && point.y < bounds.maximum.y
         && point.z >= bounds.minimum.z && point.z < bounds.maximum.z;
+}
+
+VoxelBounds expanded_by_one(VoxelBounds bounds)
+{
+    const auto decrement = [](std::int64_t value) {
+        return value == std::numeric_limits<std::int64_t>::min() ? value : value - 1;
+    };
+    const auto increment = [](std::int64_t value) {
+        return value == std::numeric_limits<std::int64_t>::max() ? value : value + 1;
+    };
+    return {
+        .minimum = {decrement(bounds.minimum.x),
+                    decrement(bounds.minimum.y),
+                    decrement(bounds.minimum.z)},
+        .maximum = {increment(bounds.maximum.x),
+                    increment(bounds.maximum.y),
+                    increment(bounds.maximum.z)},
+    };
+}
+
+std::optional<VoxelCoordinate> offset_coordinate(VoxelCoordinate position,
+                                                 VoxelCoordinate offset)
+{
+    const auto add = [](std::int64_t value, std::int64_t delta)
+        -> std::optional<std::int64_t> {
+        if ((delta < 0 && value == std::numeric_limits<std::int64_t>::min())
+            || (delta > 0 && value == std::numeric_limits<std::int64_t>::max())) {
+            return std::nullopt;
+        }
+        return value + delta;
+    };
+    const auto x = add(position.x, offset.x);
+    const auto y = add(position.y, offset.y);
+    const auto z = add(position.z, offset.z);
+    if (!x || !y || !z) {
+        return std::nullopt;
+    }
+    return VoxelCoordinate{*x, *y, *z};
 }
 
 VoxelBounds shifted(VoxelBounds bounds, VoxelFace face)
@@ -358,7 +397,13 @@ WorldGenerator::Classification WorldGenerator::classify(VoxelBounds bounds) cons
     }
 
     const Voxel expected = result == Classification::uniform ? Voxel::solid : Voxel::air;
-    for (const auto& [position, voxel] : world_.edits()) {
+    const auto& edits = world_.edits();
+    for (auto edit = edits.lower_bound({bounds.minimum.x,
+                                        std::numeric_limits<std::int64_t>::min(),
+                                        std::numeric_limits<std::int64_t>::min()});
+         edit != edits.end() && edit->first.x < bounds.maximum.x;
+         ++edit) {
+        const auto& [position, voxel] = *edit;
         if (contains(bounds, position) && voxel != expected) {
             return Classification::mixed;
         }
@@ -366,10 +411,33 @@ WorldGenerator::Classification WorldGenerator::classify(VoxelBounds bounds) cons
     return result;
 }
 
+bool WorldGenerator::has_adjacent_edit(VoxelBounds bounds) const
+{
+    const VoxelBounds expanded = expanded_by_one(bounds);
+    const auto& edits = world_.edits();
+    for (auto edit = edits.lower_bound({expanded.minimum.x,
+                                        std::numeric_limits<std::int64_t>::min(),
+                                        std::numeric_limits<std::int64_t>::min()});
+         edit != edits.end() && edit->first.x < expanded.maximum.x;
+         ++edit) {
+        if (contains(expanded, edit->first) && !contains(bounds, edit->first)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 std::uint64_t WorldGenerator::revision_for(VoxelBounds bounds) const
 {
+    bounds = expanded_by_one(bounds);
     std::uint64_t revision = 1;
-    for (const auto& [position, changed_at] : world_.change_revisions()) {
+    const auto& revisions = world_.change_revisions();
+    for (auto change = revisions.lower_bound({bounds.minimum.x,
+                                              std::numeric_limits<std::int64_t>::min(),
+                                              std::numeric_limits<std::int64_t>::min()});
+         change != revisions.end() && change->first.x < bounds.maximum.x;
+         ++change) {
+        const auto& [position, changed_at] = *change;
         if (contains(bounds, position)) {
             revision = std::max(revision, changed_at);
         }
@@ -381,7 +449,11 @@ HierarchyNode WorldGenerator::exact_node(PageKey key) const
 {
     const VoxelBounds bounds = page_bounds(key);
     const std::uint64_t revision = revision_for(bounds);
-    switch (classify(bounds)) {
+    Classification classification = classify(bounds);
+    if (classification == Classification::uniform && has_adjacent_edit(bounds)) {
+        classification = Classification::mixed;
+    }
+    switch (classification) {
     case Classification::empty:
         return {.key = key, .revision = revision, .payload = EmptyNode{}};
     case Classification::uniform:
@@ -573,16 +645,35 @@ EditInvalidation LodBuilder::edit(VoxelCoordinate position, Voxel voxel)
         return invalidation;
     }
     invalidation.world_revision = world_.revision();
-    invalidation.pages.reserve(maximum_lod + 1);
+    constexpr std::array<VoxelCoordinate, 7> offsets{{
+        {0, 0, 0},
+        {-1, 0, 0},
+        {1, 0, 0},
+        {0, -1, 0},
+        {0, 1, 0},
+        {0, 0, -1},
+        {0, 0, 1},
+    }};
+    invalidation.pages.reserve((maximum_lod + 1) * offsets.size());
     for (std::uint32_t lod = 0; lod <= maximum_lod; ++lod) {
         const std::int64_t edge = page_edge_voxels(lod);
-        const PageKey key{
-            .lod = lod,
-            .x = floor_divide(position.x, edge),
-            .y = floor_divide(position.y, edge),
-            .z = floor_divide(position.z, edge),
-        };
-        invalidation.pages.push_back(key);
+        for (VoxelCoordinate offset : offsets) {
+            const auto affected = offset_coordinate(position, offset);
+            if (!affected) {
+                continue;
+            }
+            invalidation.pages.push_back({
+                .lod = lod,
+                .x = floor_divide(affected->x, edge),
+                .y = floor_divide(affected->y, edge),
+                .z = floor_divide(affected->z, edge),
+            });
+        }
+    }
+    std::ranges::sort(invalidation.pages);
+    const auto unique_end = std::ranges::unique(invalidation.pages).begin();
+    invalidation.pages.erase(unique_end, invalidation.pages.end());
+    for (PageKey key : invalidation.pages) {
         cache_.erase(key);
     }
     return invalidation;

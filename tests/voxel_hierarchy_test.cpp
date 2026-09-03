@@ -1,5 +1,6 @@
 #include "voxel_hierarchy.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <iostream>
@@ -42,6 +43,13 @@ int main()
                     "A page above generated ground must classify as empty");
     valid &= expect(std::holds_alternative<UniformNode>(uniform.payload),
                     "A page below generated ground must classify as exact uniform");
+
+    World bordered_ground(TerrainGeneration::flat_ground);
+    bordered_ground.set_voxel({2, 0, 3}, Voxel::solid);
+    const HierarchyNode border_affected = WorldGenerator(bordered_ground).exact_node(
+        {.lod = 0, .x = 0, .y = -1, .z = 0});
+    valid &= expect(std::holds_alternative<DenseLeafBrick>(border_affected.payload),
+                    "A neighbouring edit must prevent exact-uniform surface collapse");
 
     const VoxelCoordinate edited_voxel{2, -2, 3};
     ground.set_voxel(edited_voxel, Voxel::air);
@@ -103,6 +111,18 @@ int main()
                          {.lod = 0, .x = 31, .y = 0, .z = 0}, 15,
                          "Filtering must read across logical region borders");
 
+    World updated_border_world(TerrainGeneration::empty);
+    LodBuilder updated_border_builder(updated_border_world);
+    static_cast<void>(updated_border_builder.edit({15, 2, 2}, Voxel::solid));
+    const FilteredCell exposed_before_edit = updated_border_builder
+        .filtered_page(boundary_page).cells[cell_index(15, 2, 2)];
+    static_cast<void>(updated_border_builder.edit({16, 2, 2}, Voxel::solid));
+    const FilteredCell hidden_after_edit = updated_border_builder
+        .filtered_page(boundary_page).cells[cell_index(15, 2, 2)];
+    valid &= expect(face_coverage(exposed_before_edit, VoxelFace::positive_x) == 15
+                        && face_coverage(hidden_after_edit, VoxelFace::positive_x) == 0,
+                    "An edit must rebuild filtered border coverage in the neighbouring page");
+
     const FilteredPage deterministic_first = builder.filtered_page(
         {.lod = 2, .x = 0, .y = 0, .z = 0});
     builder.clear_cache();
@@ -113,12 +133,20 @@ int main()
 
     const VoxelCoordinate negative_edit{-1, 0, -17};
     const EditInvalidation invalidation = builder.edit(negative_edit, Voxel::solid);
-    valid &= expect(invalidation.pages.size() == maximum_lod + 1,
-                    "An edit must invalidate exactly one page at every hierarchy level");
-    valid &= expect(invalidation.pages[0] == PageKey{.lod = 0, .x = -1, .y = 0, .z = -2}
-                        && invalidation.pages[1]
-                            == PageKey{.lod = 1, .x = -1, .y = 0, .z = -1},
+    valid &= expect(std::ranges::find(
+                        invalidation.pages,
+                        PageKey{.lod = 0, .x = -1, .y = 0, .z = -2})
+                        != invalidation.pages.end()
+                        && std::ranges::find(
+                               invalidation.pages,
+                               PageKey{.lod = 1, .x = -1, .y = 0, .z = -1})
+                            != invalidation.pages.end(),
                     "Ancestor invalidation must use floor division for negative coordinates");
+    valid &= expect(std::ranges::find(
+                        invalidation.pages,
+                        PageKey{.lod = 0, .x = -1, .y = -1, .z = -2})
+                        != invalidation.pages.end(),
+                    "An edit must invalidate a neighbouring page whose border contribution changed");
     const EditInvalidation repeated = builder.edit(negative_edit, Voxel::solid);
     valid &= expect(repeated.pages.empty()
                         && repeated.world_revision == invalidation.world_revision,
