@@ -67,6 +67,7 @@ target_include_directories(jord_world PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 
 add_executable(jord WIN32
     src/main.cpp
+    src/renderer.cpp
 )
 add_dependencies(jord jord_shaders)
 
