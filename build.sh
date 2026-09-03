@@ -31,7 +31,7 @@ case "${1-}" in
         ;;
     test)
         build debug
-        exec "$repo_dir/build/debug/jord"
+        exec ctest --test-dir "$repo_dir/build/debug" --output-on-failure
         ;;
     run)
         build release

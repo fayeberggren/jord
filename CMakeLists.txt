@@ -4,6 +4,7 @@ project(jord VERSION 0.1.0 LANGUAGES C CXX)
 
 include(FetchContent)
 include(GNUInstallDirs)
+include(CTest)
 
 set(BUILD_SHARED_LIBS OFF)
 set(GLFW_BUILD_DOCS OFF CACHE BOOL "" FORCE)
@@ -55,6 +56,13 @@ add_custom_command(
 )
 add_custom_target(jord_shaders DEPENDS "${vertex_shader}" "${fragment_shader}")
 
+add_library(jord_world STATIC
+    src/world.cpp
+)
+target_compile_features(jord_world PUBLIC cxx_std_23)
+set_target_properties(jord_world PROPERTIES CXX_EXTENSIONS OFF)
+target_include_directories(jord_world PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+
 add_executable(jord WIN32
     src/main.cpp
 )
@@ -64,7 +72,15 @@ target_compile_features(jord PRIVATE cxx_std_23)
 set_target_properties(jord PROPERTIES CXX_EXTENSIONS OFF)
 
 target_include_directories(jord PRIVATE "${generated_shader_dir}")
-target_link_libraries(jord PRIVATE glfw Vulkan::Headers)
+target_link_libraries(jord PRIVATE jord_world glfw Vulkan::Headers)
+
+if(BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
+    add_executable(jord_world_test
+        tests/world_test.cpp
+    )
+    target_link_libraries(jord_world_test PRIVATE jord_world)
+    add_test(NAME world COMMAND jord_world_test)
+endif()
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_link_options(jord PRIVATE -static-libgcc -static-libstdc++)

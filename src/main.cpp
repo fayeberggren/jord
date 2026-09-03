@@ -2,10 +2,13 @@
 #define GLFW_INCLUDE_VULKAN
 #include <GLFW/glfw3.h>
 
+#include "world.hpp"
+
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
@@ -34,7 +37,11 @@ struct RenderParameters {
     float camera_pitch_radians;
     float aspect_ratio;
     float vertical_fov_degrees;
+    std::array<std::int32_t, 4> chunk_position_and_edge;
 };
+
+static_assert(offsetof(RenderParameters, chunk_position_and_edge) == 32);
+static_assert(sizeof(RenderParameters) == 48);
 
 struct CameraMovement {
     float rightward;
@@ -116,7 +123,7 @@ private:
     static constexpr float mouse_sensitivity_degrees =
         mouse_sensitivity_base * mouse_sensitivity_base * mouse_sensitivity_base * 8.0F * 0.15F;
 
-    std::array<float, 3> position_{0.0F, 0.0F, -4.0F};
+    std::array<float, 3> position_{2.0F, 2.0F, -4.0F};
     float vertical_fov_degrees_{default_fov_degrees};
     float yaw_radians_{};
     float pitch_radians_{};
@@ -275,6 +282,8 @@ private:
     double previous_mouse_y_{};
     Camera camera_;
     std::chrono::steady_clock::time_point previous_frame_time_{};
+    jord::World world_;
+    std::vector<jord::ChunkPosition> filled_chunks_{world_.filled_chunk_positions()};
 
     VulkanFunctions vk_;
     VkInstance instance_{};
@@ -1164,6 +1173,7 @@ private:
             .aspect_ratio = static_cast<float>(swapchain_extent_.width)
                 / static_cast<float>(swapchain_extent_.height),
             .vertical_fov_degrees = camera_.vertical_fov_degrees(),
+            .chunk_position_and_edge = {0, 0, 0, jord::chunk_edge_voxels},
         };
         vk_.cmd_push_constants(command_buffer_,
                                pipeline_layout_,
@@ -1171,7 +1181,23 @@ private:
                                0,
                                sizeof(render_parameters),
                                &render_parameters);
-        vk_.cmd_draw(command_buffer_, 42, 1, 0, 0);
+        vk_.cmd_draw(command_buffer_, 6, 1, 0, 0);
+
+        constexpr std::uint32_t face_count = 6;
+        constexpr std::uint32_t voxels_per_face =
+            jord::chunk_edge_voxels * jord::chunk_edge_voxels;
+        for (const jord::ChunkPosition position : filled_chunks_) {
+            RenderParameters chunk_parameters = render_parameters;
+            chunk_parameters.chunk_position_and_edge = {
+                position.x, position.y, position.z, jord::chunk_edge_voxels};
+            vk_.cmd_push_constants(command_buffer_,
+                                   pipeline_layout_,
+                                   VK_SHADER_STAGE_VERTEX_BIT,
+                                   0,
+                                   sizeof(chunk_parameters),
+                                   &chunk_parameters);
+            vk_.cmd_draw(command_buffer_, 6, face_count * voxels_per_face, 6, 0);
+        }
         vk_.cmd_end_render_pass(command_buffer_);
 
         require_success(vk_.end_command_buffer(command_buffer_), "Recording the command buffer");

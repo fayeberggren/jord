@@ -9,6 +9,7 @@ layout(push_constant) uniform RenderParameters {
     float camera_pitch_radians;
     float aspect_ratio;
     float vertical_fov_degrees;
+    ivec4 chunk_position_and_edge;
 } render_parameters;
 
 const vec2 background_positions[6] = vec2[](
@@ -21,36 +22,41 @@ const vec2 background_positions[6] = vec2[](
 );
 
 const float near_plane = 0.05;
-const float cube_edge_length = 1.0 / 16.0;
-const float cube_half_extent = cube_edge_length / 2.0;
+const float voxel_edge_length = 1.0 / 16.0;
 
-const vec3 cube_corners[8] = vec3[](
-    vec3(-cube_half_extent, -cube_half_extent, -cube_half_extent),
-    vec3( cube_half_extent, -cube_half_extent, -cube_half_extent),
-    vec3( cube_half_extent,  cube_half_extent, -cube_half_extent),
-    vec3(-cube_half_extent,  cube_half_extent, -cube_half_extent),
-    vec3(-cube_half_extent, -cube_half_extent,  cube_half_extent),
-    vec3( cube_half_extent, -cube_half_extent,  cube_half_extent),
-    vec3( cube_half_extent,  cube_half_extent,  cube_half_extent),
-    vec3(-cube_half_extent,  cube_half_extent,  cube_half_extent)
+const int quad_corner_indices[6] = int[](0, 1, 2, 0, 2, 3);
+const ivec2 quad_corners[4] = ivec2[](
+    ivec2(0, 0),
+    ivec2(1, 0),
+    ivec2(1, 1),
+    ivec2(0, 1)
 );
 
-const int cube_corner_indices[36] = int[](
-    0, 2, 1, 0, 3, 2,
-    4, 5, 6, 4, 6, 7,
-    0, 4, 7, 0, 7, 3,
-    1, 2, 6, 1, 6, 5,
-    0, 1, 5, 0, 5, 4,
-    3, 7, 6, 3, 6, 2
+const ivec3 face_u_axes[6] = ivec3[](
+    ivec3(0, 1, 0),
+    ivec3(1, 0, 0),
+    ivec3(0, 0, 1),
+    ivec3(0, 1, 0),
+    ivec3(1, 0, 0),
+    ivec3(0, 0, 1)
 );
 
-const vec3 cube_face_normals[6] = vec3[](
-    vec3( 0.0,  0.0, -1.0),
-    vec3( 0.0,  0.0,  1.0),
-    vec3(-1.0,  0.0,  0.0),
-    vec3( 1.0,  0.0,  0.0),
-    vec3( 0.0, -1.0,  0.0),
-    vec3( 0.0,  1.0,  0.0)
+const ivec3 face_v_axes[6] = ivec3[](
+    ivec3(1, 0, 0),
+    ivec3(0, 1, 0),
+    ivec3(0, 1, 0),
+    ivec3(0, 0, 1),
+    ivec3(0, 0, 1),
+    ivec3(1, 0, 0)
+);
+
+const ivec3 face_normals[6] = ivec3[](
+    ivec3( 0,  0, -1),
+    ivec3( 0,  0,  1),
+    ivec3(-1,  0,  0),
+    ivec3( 1,  0,  0),
+    ivec3( 0, -1,  0),
+    ivec3( 0,  1,  0)
 );
 
 void main()
@@ -62,8 +68,18 @@ void main()
         return;
     }
 
-    int cube_vertex_index = gl_VertexIndex - 6;
-    vec3 position = cube_corners[cube_corner_indices[cube_vertex_index]];
+    int chunk_edge_voxels = render_parameters.chunk_position_and_edge.w;
+    int face_index = gl_InstanceIndex / (chunk_edge_voxels * chunk_edge_voxels);
+    int face_voxel_index = gl_InstanceIndex % (chunk_edge_voxels * chunk_edge_voxels);
+    int face_u = face_voxel_index % chunk_edge_voxels;
+    int face_v = face_voxel_index / chunk_edge_voxels;
+    ivec2 corner = quad_corners[quad_corner_indices[gl_VertexIndex - 6]];
+    ivec3 face_origin = max(face_normals[face_index], ivec3(0)) * chunk_edge_voxels;
+    ivec3 position_in_voxels = render_parameters.chunk_position_and_edge.xyz * chunk_edge_voxels
+        + face_origin
+        + face_u_axes[face_index] * (face_u + corner.x)
+        + face_v_axes[face_index] * (face_v + corner.y);
+    vec3 position = vec3(position_in_voxels) * voxel_edge_length;
 
     float yaw_sine = sin(render_parameters.camera_yaw_radians);
     float yaw_cosine = cos(render_parameters.camera_yaw_radians);
@@ -91,5 +107,5 @@ void main()
         view_position.z
     );
     object_kind = 1;
-    surface_normal = cube_face_normals[cube_vertex_index / 6];
+    surface_normal = vec3(face_normals[face_index]);
 }
