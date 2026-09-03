@@ -108,7 +108,9 @@ private:
     static constexpr float default_fov_degrees = 85.0F;
     static constexpr float sprint_fov_degrees = 90.0F;
     static constexpr float fov_response = 8.0F;
-    static constexpr float minecraft_mouse_sensitivity = 0.57F;
+    static constexpr float minecraft_mouse_sensitivity_percent = 57.0F;
+    static constexpr float minecraft_mouse_sensitivity =
+        minecraft_mouse_sensitivity_percent / 200.0F;
     static constexpr float mouse_sensitivity_base =
         minecraft_mouse_sensitivity * 0.6F + 0.2F;
     static constexpr float mouse_sensitivity_degrees =
