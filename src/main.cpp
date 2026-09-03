@@ -166,6 +166,8 @@ struct VulkanFunctions {
     PFN_vkDestroySurfaceKHR destroy_surface{};
     PFN_vkEnumeratePhysicalDevices enumerate_physical_devices{};
     PFN_vkGetPhysicalDeviceProperties get_physical_device_properties{};
+    PFN_vkGetPhysicalDeviceFormatProperties get_physical_device_format_properties{};
+    PFN_vkGetPhysicalDeviceMemoryProperties get_physical_device_memory_properties{};
     PFN_vkGetPhysicalDeviceQueueFamilyProperties get_queue_family_properties{};
     PFN_vkGetPhysicalDeviceSurfaceSupportKHR get_surface_support{};
     PFN_vkEnumerateDeviceExtensionProperties enumerate_device_extensions{};
@@ -183,6 +185,12 @@ struct VulkanFunctions {
     PFN_vkAcquireNextImageKHR acquire_next_image{};
     PFN_vkCreateImageView create_image_view{};
     PFN_vkDestroyImageView destroy_image_view{};
+    PFN_vkCreateImage create_image{};
+    PFN_vkDestroyImage destroy_image{};
+    PFN_vkGetImageMemoryRequirements get_image_memory_requirements{};
+    PFN_vkAllocateMemory allocate_memory{};
+    PFN_vkFreeMemory free_memory{};
+    PFN_vkBindImageMemory bind_image_memory{};
     PFN_vkCreateRenderPass create_render_pass{};
     PFN_vkDestroyRenderPass destroy_render_pass{};
     PFN_vkCreateShaderModule create_shader_module{};
@@ -283,6 +291,10 @@ private:
     VkExtent2D swapchain_extent_{};
     std::vector<VkImage> swapchain_images_;
     std::vector<VkImageView> swapchain_image_views_;
+    // The renderer waits for its only in-flight frame before reusing this attachment.
+    VkImage depth_image_{};
+    VkDeviceMemory depth_image_memory_{};
+    VkImageView depth_image_view_{};
     VkRenderPass render_pass_{};
     VkPipelineLayout pipeline_layout_{};
     VkPipeline graphics_pipeline_{};
@@ -445,6 +457,8 @@ private:
         vk_.destroy_surface = load_instance_function<PFN_vkDestroySurfaceKHR>(instance_, "vkDestroySurfaceKHR");
         vk_.enumerate_physical_devices = load_instance_function<PFN_vkEnumeratePhysicalDevices>(instance_, "vkEnumeratePhysicalDevices");
         vk_.get_physical_device_properties = load_instance_function<PFN_vkGetPhysicalDeviceProperties>(instance_, "vkGetPhysicalDeviceProperties");
+        vk_.get_physical_device_format_properties = load_instance_function<PFN_vkGetPhysicalDeviceFormatProperties>(instance_, "vkGetPhysicalDeviceFormatProperties");
+        vk_.get_physical_device_memory_properties = load_instance_function<PFN_vkGetPhysicalDeviceMemoryProperties>(instance_, "vkGetPhysicalDeviceMemoryProperties");
         vk_.get_queue_family_properties = load_instance_function<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(instance_, "vkGetPhysicalDeviceQueueFamilyProperties");
         vk_.get_surface_support = load_instance_function<PFN_vkGetPhysicalDeviceSurfaceSupportKHR>(instance_, "vkGetPhysicalDeviceSurfaceSupportKHR");
         vk_.enumerate_device_extensions = load_instance_function<PFN_vkEnumerateDeviceExtensionProperties>(instance_, "vkEnumerateDeviceExtensionProperties");
@@ -505,6 +519,15 @@ private:
         });
     }
 
+    [[nodiscard]] bool supports_float_depth(VkPhysicalDevice physical_device) const
+    {
+        VkFormatProperties properties{};
+        vk_.get_physical_device_format_properties(
+            physical_device, VK_FORMAT_D32_SFLOAT, &properties);
+        return (properties.optimalTilingFeatures
+                & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
+    }
+
     [[nodiscard]] SwapchainSupport query_swapchain_support(VkPhysicalDevice physical_device) const
     {
         SwapchainSupport support;
@@ -556,7 +579,9 @@ private:
         QueueFamilies best_families;
         for (VkPhysicalDevice candidate : devices) {
             QueueFamilies families = find_queue_families(candidate);
-            if (!families.complete() || !supports_swapchain(candidate)) {
+            if (!families.complete()
+                || !supports_swapchain(candidate)
+                || !supports_float_depth(candidate)) {
                 continue;
             }
 
@@ -580,7 +605,8 @@ private:
         }
 
         if (physical_device_ == VK_NULL_HANDLE) {
-            throw std::runtime_error("No Vulkan device can draw and present to this window");
+            throw std::runtime_error(
+                "No Vulkan device supports drawing, presentation, and 32-bit floating-point depth");
         }
 
         graphics_family_ = *best_families.graphics;
@@ -631,6 +657,12 @@ private:
         LOAD_DEVICE(acquire_next_image, PFN_vkAcquireNextImageKHR, "vkAcquireNextImageKHR");
         LOAD_DEVICE(create_image_view, PFN_vkCreateImageView, "vkCreateImageView");
         LOAD_DEVICE(destroy_image_view, PFN_vkDestroyImageView, "vkDestroyImageView");
+        LOAD_DEVICE(create_image, PFN_vkCreateImage, "vkCreateImage");
+        LOAD_DEVICE(destroy_image, PFN_vkDestroyImage, "vkDestroyImage");
+        LOAD_DEVICE(get_image_memory_requirements, PFN_vkGetImageMemoryRequirements, "vkGetImageMemoryRequirements");
+        LOAD_DEVICE(allocate_memory, PFN_vkAllocateMemory, "vkAllocateMemory");
+        LOAD_DEVICE(free_memory, PFN_vkFreeMemory, "vkFreeMemory");
+        LOAD_DEVICE(bind_image_memory, PFN_vkBindImageMemory, "vkBindImageMemory");
         LOAD_DEVICE(create_render_pass, PFN_vkCreateRenderPass, "vkCreateRenderPass");
         LOAD_DEVICE(destroy_render_pass, PFN_vkDestroyRenderPass, "vkDestroyRenderPass");
         LOAD_DEVICE(create_shader_module, PFN_vkCreateShaderModule, "vkCreateShaderModule");
@@ -716,6 +748,7 @@ private:
     {
         create_swapchain();
         create_image_views();
+        create_depth_resources();
         create_render_pass();
         create_graphics_pipeline();
         create_framebuffers();
@@ -788,6 +821,65 @@ private:
         }
     }
 
+    [[nodiscard]] std::uint32_t find_memory_type(
+        std::uint32_t supported_types,
+        VkMemoryPropertyFlags required_properties) const
+    {
+        VkPhysicalDeviceMemoryProperties memory_properties{};
+        vk_.get_physical_device_memory_properties(physical_device_, &memory_properties);
+        for (std::uint32_t index = 0; index < memory_properties.memoryTypeCount; ++index) {
+            if ((supported_types & (1U << index)) != 0
+                && (memory_properties.memoryTypes[index].propertyFlags & required_properties)
+                    == required_properties) {
+                return index;
+            }
+        }
+        throw std::runtime_error("No suitable Vulkan memory type is available");
+    }
+
+    void create_depth_resources()
+    {
+        auto image_create_info = make_vulkan_structure<VkImageCreateInfo>(
+            VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
+        image_create_info.imageType = VK_IMAGE_TYPE_2D;
+        image_create_info.format = VK_FORMAT_D32_SFLOAT;
+        image_create_info.extent = {swapchain_extent_.width, swapchain_extent_.height, 1};
+        image_create_info.mipLevels = 1;
+        image_create_info.arrayLayers = 1;
+        image_create_info.samples = VK_SAMPLE_COUNT_1_BIT;
+        image_create_info.tiling = VK_IMAGE_TILING_OPTIMAL;
+        image_create_info.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        image_create_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        image_create_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        require_success(vk_.create_image(device_, &image_create_info, nullptr, &depth_image_),
+                        "Creating the depth image");
+
+        VkMemoryRequirements memory_requirements{};
+        vk_.get_image_memory_requirements(device_, depth_image_, &memory_requirements);
+        auto allocation_info = make_vulkan_structure<VkMemoryAllocateInfo>(
+            VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
+        allocation_info.allocationSize = memory_requirements.size;
+        allocation_info.memoryTypeIndex = find_memory_type(
+            memory_requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        require_success(vk_.allocate_memory(
+                            device_, &allocation_info, nullptr, &depth_image_memory_),
+                        "Allocating depth-image memory");
+        require_success(vk_.bind_image_memory(device_, depth_image_, depth_image_memory_, 0),
+                        "Binding depth-image memory");
+
+        auto view_create_info = make_vulkan_structure<VkImageViewCreateInfo>(
+            VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
+        view_create_info.image = depth_image_;
+        view_create_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        view_create_info.format = VK_FORMAT_D32_SFLOAT;
+        view_create_info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+        view_create_info.subresourceRange.levelCount = 1;
+        view_create_info.subresourceRange.layerCount = 1;
+        require_success(vk_.create_image_view(
+                            device_, &view_create_info, nullptr, &depth_image_view_),
+                        "Creating the depth-image view");
+    }
+
     void create_render_pass()
     {
         VkAttachmentDescription colour_attachment{};
@@ -800,26 +892,44 @@ private:
         colour_attachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         colour_attachment.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
 
+        VkAttachmentDescription depth_attachment{};
+        depth_attachment.format = VK_FORMAT_D32_SFLOAT;
+        depth_attachment.samples = VK_SAMPLE_COUNT_1_BIT;
+        depth_attachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        depth_attachment.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        depth_attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        depth_attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        depth_attachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        depth_attachment.finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        const std::array attachments{colour_attachment, depth_attachment};
+
         VkAttachmentReference colour_reference{};
         colour_reference.attachment = 0;
         colour_reference.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+
+        VkAttachmentReference depth_reference{};
+        depth_reference.attachment = 1;
+        depth_reference.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 
         VkSubpassDescription subpass{};
         subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
         subpass.colorAttachmentCount = 1;
         subpass.pColorAttachments = &colour_reference;
+        subpass.pDepthStencilAttachment = &depth_reference;
 
         VkSubpassDependency dependency{};
         dependency.srcSubpass = VK_SUBPASS_EXTERNAL;
         dependency.dstSubpass = 0;
-        dependency.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-        dependency.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-        dependency.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        dependency.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
+            | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
+        dependency.dstStageMask = dependency.srcStageMask;
+        dependency.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+            | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
 
         auto create_info = make_vulkan_structure<VkRenderPassCreateInfo>(
             VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO);
-        create_info.attachmentCount = 1;
-        create_info.pAttachments = &colour_attachment;
+        create_info.attachmentCount = static_cast<std::uint32_t>(attachments.size());
+        create_info.pAttachments = attachments.data();
         create_info.subpassCount = 1;
         create_info.pSubpasses = &subpass;
         create_info.dependencyCount = 1;
@@ -885,6 +995,12 @@ private:
             VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO);
         multisampling.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
 
+        auto depth_stencil = make_vulkan_structure<VkPipelineDepthStencilStateCreateInfo>(
+            VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO);
+        depth_stencil.depthTestEnable = VK_TRUE;
+        depth_stencil.depthWriteEnable = VK_TRUE;
+        depth_stencil.depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL;
+
         VkPipelineColorBlendAttachmentState colour_blend_attachment{};
         colour_blend_attachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT
             | VK_COLOR_COMPONENT_G_BIT
@@ -923,6 +1039,7 @@ private:
         pipeline_create_info.pViewportState = &viewport_state;
         pipeline_create_info.pRasterizationState = &rasterizer;
         pipeline_create_info.pMultisampleState = &multisampling;
+        pipeline_create_info.pDepthStencilState = &depth_stencil;
         pipeline_create_info.pColorBlendState = &colour_blending;
         pipeline_create_info.pDynamicState = &dynamic_state;
         pipeline_create_info.layout = pipeline_layout_;
@@ -940,11 +1057,12 @@ private:
     {
         framebuffers_.reserve(swapchain_image_views_.size());
         for (VkImageView image_view : swapchain_image_views_) {
+            const std::array attachments{image_view, depth_image_view_};
             auto create_info = make_vulkan_structure<VkFramebufferCreateInfo>(
                 VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO);
             create_info.renderPass = render_pass_;
-            create_info.attachmentCount = 1;
-            create_info.pAttachments = &image_view;
+            create_info.attachmentCount = static_cast<std::uint32_t>(attachments.size());
+            create_info.pAttachments = attachments.data();
             create_info.width = swapchain_extent_.width;
             create_info.height = swapchain_extent_.height;
             create_info.layers = 1;
@@ -1014,14 +1132,16 @@ private:
         require_success(vk_.begin_command_buffer(command_buffer_, &begin_info),
                         "Beginning the command buffer");
 
-        const VkClearValue clear_colour{{{0.0F, 0.0F, 0.0F, 1.0F}}};
+        std::array<VkClearValue, 2> clear_values{};
+        clear_values[0].color.float32[3] = 1.0F;
+        clear_values[1].depthStencil.depth = 0.0F;
         auto render_pass_info = make_vulkan_structure<VkRenderPassBeginInfo>(
             VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
         render_pass_info.renderPass = render_pass_;
         render_pass_info.framebuffer = framebuffers_[image_index];
         render_pass_info.renderArea.extent = swapchain_extent_;
-        render_pass_info.clearValueCount = 1;
-        render_pass_info.pClearValues = &clear_colour;
+        render_pass_info.clearValueCount = static_cast<std::uint32_t>(clear_values.size());
+        render_pass_info.pClearValues = clear_values.data();
 
         vk_.cmd_begin_render_pass(command_buffer_, &render_pass_info, VK_SUBPASS_CONTENTS_INLINE);
         vk_.cmd_bind_pipeline(command_buffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, graphics_pipeline_);
@@ -1153,6 +1273,19 @@ private:
         if (render_pass_ != VK_NULL_HANDLE) {
             vk_.destroy_render_pass(device_, render_pass_, nullptr);
             render_pass_ = VK_NULL_HANDLE;
+        }
+
+        if (depth_image_view_ != VK_NULL_HANDLE) {
+            vk_.destroy_image_view(device_, depth_image_view_, nullptr);
+            depth_image_view_ = VK_NULL_HANDLE;
+        }
+        if (depth_image_ != VK_NULL_HANDLE) {
+            vk_.destroy_image(device_, depth_image_, nullptr);
+            depth_image_ = VK_NULL_HANDLE;
+        }
+        if (depth_image_memory_ != VK_NULL_HANDLE) {
+            vk_.free_memory(device_, depth_image_memory_, nullptr);
+            depth_image_memory_ = VK_NULL_HANDLE;
         }
 
         for (VkImageView image_view : swapchain_image_views_) {

@@ -20,6 +20,8 @@ const vec2 background_positions[6] = vec2[](
     vec2( 1.0,  1.0)
 );
 
+const float near_plane = 0.05;
+
 const vec3 cube_corners[8] = vec3[](
     vec3(-1.0, -1.0, -1.0),
     vec3( 1.0, -1.0, -1.0),
@@ -68,7 +70,7 @@ vec3 rotate_cube(vec3 vector)
 void main()
 {
     if (gl_VertexIndex < 6) {
-        gl_Position = vec4(background_positions[gl_VertexIndex], 1.0, 1.0);
+        gl_Position = vec4(background_positions[gl_VertexIndex], 0.0, 1.0);
         object_kind = 0;
         surface_normal = vec3(0.0);
         return;
@@ -100,7 +102,7 @@ void main()
     gl_Position = vec4(
         view_position.x * perspective_scale / render_parameters.aspect_ratio,
         view_position.y * perspective_scale,
-        view_position.z * 0.5,
+        near_plane,
         view_position.z
     );
     object_kind = 1;
