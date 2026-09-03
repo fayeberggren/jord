@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cerrno>
 #include <chrono>
@@ -18,15 +19,18 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <iostream>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <numbers>
 #include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -143,6 +147,8 @@ constexpr std::size_t terrain_height_grid_sample_count =
 constexpr std::size_t gpu_page_record_count =
     jord::render_brick_cell_count + terrain_height_grid_sample_count;
 constexpr VkDeviceSize gpu_page_bytes = sizeof(jord::FilteredCell) * gpu_page_record_count;
+constexpr std::uint64_t event_dispatch_interval_ns = 50'000'000;
+constexpr double event_dispatch_interval_seconds = 0.05;
 
 std::array<std::uint32_t, 2> split_words(std::int64_t coordinate)
 {
@@ -270,6 +276,115 @@ struct CameraMovement {
     float upward;
     float forward;
     bool sprinting;
+};
+
+class PendingInput {
+public:
+    void set_key(int key, bool pressed)
+    {
+        switch (key) {
+        case GLFW_KEY_A:
+            left_.store(pressed, std::memory_order_relaxed);
+            break;
+        case GLFW_KEY_D:
+            right_.store(pressed, std::memory_order_relaxed);
+            break;
+        case GLFW_KEY_SPACE:
+            up_.store(pressed, std::memory_order_relaxed);
+            break;
+        case GLFW_KEY_LEFT_SHIFT:
+            left_shift_.store(pressed, std::memory_order_relaxed);
+            break;
+        case GLFW_KEY_RIGHT_SHIFT:
+            right_shift_.store(pressed, std::memory_order_relaxed);
+            break;
+        case GLFW_KEY_W:
+            forward_.store(pressed, std::memory_order_relaxed);
+            break;
+        case GLFW_KEY_S:
+            backward_.store(pressed, std::memory_order_relaxed);
+            break;
+        case GLFW_KEY_R:
+            sprint_.store(pressed, std::memory_order_relaxed);
+            break;
+        default:
+            break;
+        }
+    }
+
+    void add_look(float rightward, float upward)
+    {
+        const std::lock_guard lock(look_mutex_);
+        look_movements_.push_back({rightward, upward});
+    }
+
+    [[nodiscard]] CameraMovement movement() const
+    {
+        return {
+            .rightward = static_cast<float>(right_.load(std::memory_order_relaxed))
+                - static_cast<float>(left_.load(std::memory_order_relaxed)),
+            .upward = static_cast<float>(up_.load(std::memory_order_relaxed))
+                - static_cast<float>(left_shift_.load(std::memory_order_relaxed)
+                                     || right_shift_.load(std::memory_order_relaxed)),
+            .forward = static_cast<float>(forward_.load(std::memory_order_relaxed))
+                - static_cast<float>(backward_.load(std::memory_order_relaxed)),
+            .sprinting = sprint_.load(std::memory_order_relaxed),
+        };
+    }
+
+    [[nodiscard]] std::vector<std::array<float, 2>> take_look()
+    {
+        const std::lock_guard lock(look_mutex_);
+        std::vector<std::array<float, 2>> result;
+        result.swap(look_movements_);
+        return result;
+    }
+
+    void clear_look()
+    {
+        static_cast<void>(take_look());
+    }
+
+private:
+    std::atomic_bool left_{};
+    std::atomic_bool right_{};
+    std::atomic_bool up_{};
+    std::atomic_bool left_shift_{};
+    std::atomic_bool right_shift_{};
+    std::atomic_bool forward_{};
+    std::atomic_bool backward_{};
+    std::atomic_bool sprint_{};
+    std::mutex look_mutex_;
+    std::vector<std::array<float, 2>> look_movements_;
+};
+
+class FramebufferState {
+public:
+    struct Snapshot {
+        int width;
+        int height;
+        std::uint64_t generation;
+    };
+
+    void update(int width, int height)
+    {
+        const std::lock_guard lock(mutex_);
+        width_ = width;
+        height_ = height;
+        ++generation_;
+    }
+
+    [[nodiscard]] Snapshot snapshot() const
+    {
+        const std::lock_guard lock(mutex_);
+        return {.width = width_, .height = height_, .generation = generation_};
+    }
+
+private:
+    mutable std::mutex mutex_;
+    int width_{};
+    int height_{};
+    std::uint64_t generation_{};
 };
 
 class Camera {
@@ -503,16 +618,32 @@ public:
     void run()
     {
         initialise_window();
-        initialise_vulkan();
-        previous_frame_time_ = std::chrono::steady_clock::now();
 
-        while (glfwWindowShouldClose(window_) == GLFW_FALSE) {
-            glfwPollEvents();
-            update_camera();
-            draw_frame();
+        std::atomic_bool rendering_finished = false;
+        std::exception_ptr rendering_error;
+        // GLFW dispatch stays on the main thread while the render thread owns mutable render state.
+        std::jthread rendering_thread([this, &rendering_finished, &rendering_error] {
+            try {
+                initialise_vulkan();
+                render_until_stopped();
+            } catch (...) {
+                rendering_error = std::current_exception();
+            }
+            rendering_finished.store(true, std::memory_order_release);
+            glfwPostEmptyEvent();
+        });
+
+        while (!rendering_finished.load(std::memory_order_acquire)) {
+            if (glfwWindowShouldClose(window_) == GLFW_TRUE) {
+                stop_rendering_.store(true, std::memory_order_relaxed);
+            }
+            glfwWaitEventsTimeout(event_dispatch_interval_seconds);
         }
+        rendering_thread.join();
 
-        require_success(vk_.device_wait_idle(device_), "Waiting for the Vulkan device");
+        if (rendering_error) {
+            std::rethrow_exception(rendering_error);
+        }
     }
 
 private:
@@ -521,10 +652,13 @@ private:
 
     GLFWwindow* window_{};
     bool glfw_initialised_{};
-    bool framebuffer_resized_{};
+    FramebufferState framebuffer_state_;
+    std::uint64_t configured_framebuffer_generation_{};
+    std::atomic_bool stop_rendering_{};
     bool mouse_captured_{};
     double previous_mouse_x_{};
     double previous_mouse_y_{};
+    PendingInput pending_input_;
     Camera camera_{selected_debug_camera_height(), selected_debug_camera_pitch()};
     std::chrono::steady_clock::time_point previous_frame_time_{};
     jord::World world_;
@@ -589,10 +723,10 @@ private:
         std::cerr << "GLFW: " << description << '\n';
     }
 
-    static void framebuffer_size_callback(GLFWwindow* window, int, int)
+    static void framebuffer_size_callback(GLFWwindow* window, int width, int height)
     {
         auto* application = static_cast<Application*>(glfwGetWindowUserPointer(window));
-        application->framebuffer_resized_ = true;
+        application->framebuffer_state_.update(width, height);
     }
 
     static void key_callback(GLFWwindow* window, int key, int, int action, int)
@@ -600,6 +734,9 @@ private:
         auto* application = static_cast<Application*>(glfwGetWindowUserPointer(window));
         if (key == GLFW_KEY_ESCAPE && action == GLFW_PRESS) {
             application->set_mouse_capture(!application->mouse_captured_);
+        }
+        if (action == GLFW_PRESS || action == GLFW_RELEASE) {
+            application->pending_input_.set_key(key, action == GLFW_PRESS);
         }
     }
 
@@ -610,7 +747,7 @@ private:
             return;
         }
 
-        application->camera_.look(
+        application->pending_input_.add_look(
             static_cast<float>(x - application->previous_mouse_x_),
             static_cast<float>(application->previous_mouse_y_ - y));
         application->previous_mouse_x_ = x;
@@ -619,6 +756,7 @@ private:
 
     void set_mouse_capture(bool captured)
     {
+        pending_input_.clear_look();
         if (captured) {
             glfwGetCursorPos(window_, &previous_mouse_x_, &previous_mouse_y_);
             mouse_captured_ = true;
@@ -636,11 +774,6 @@ private:
         glfwSetInputMode(window_, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
     }
 
-    [[nodiscard]] bool key_is_down(int key) const
-    {
-        return glfwGetKey(window_, key) == GLFW_PRESS;
-    }
-
     void update_camera()
     {
         const auto now = std::chrono::steady_clock::now();
@@ -648,17 +781,10 @@ private:
             std::chrono::duration<float>(now - previous_frame_time_).count(), 0.1F);
         previous_frame_time_ = now;
 
-        const CameraMovement movement{
-            .rightward = static_cast<float>(key_is_down(GLFW_KEY_D))
-                - static_cast<float>(key_is_down(GLFW_KEY_A)),
-            .upward = static_cast<float>(key_is_down(GLFW_KEY_SPACE))
-                - static_cast<float>(key_is_down(GLFW_KEY_LEFT_SHIFT)
-                                     || key_is_down(GLFW_KEY_RIGHT_SHIFT)),
-            .forward = static_cast<float>(key_is_down(GLFW_KEY_W))
-                - static_cast<float>(key_is_down(GLFW_KEY_S)),
-            .sprinting = key_is_down(GLFW_KEY_R),
-        };
-        camera_.update(movement, elapsed_seconds);
+        for (const auto& look : pending_input_.take_look()) {
+            camera_.look(look[0], look[1]);
+        }
+        camera_.update(pending_input_.movement(), elapsed_seconds);
     }
 
     void initialise_window()
@@ -669,10 +795,6 @@ private:
             throw std::runtime_error("Failed to initialise GLFW");
         }
         glfw_initialised_ = true;
-
-        if (glfwVulkanSupported() != GLFW_TRUE) {
-            throw std::runtime_error("GLFW could not find a Vulkan loader and driver");
-        }
 
         glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
         glfwWindowHint(GLFW_RESIZABLE, GLFW_TRUE);
@@ -686,11 +808,30 @@ private:
         glfwSetFramebufferSizeCallback(window_, framebuffer_size_callback);
         glfwSetKeyCallback(window_, key_callback);
         glfwSetCursorPosCallback(window_, cursor_position_callback);
+        int framebuffer_width = 0;
+        int framebuffer_height = 0;
+        glfwGetFramebufferSize(window_, &framebuffer_width, &framebuffer_height);
+        framebuffer_state_.update(framebuffer_width, framebuffer_height);
         set_mouse_capture(true);
+    }
+
+    void render_until_stopped()
+    {
+        previous_frame_time_ = std::chrono::steady_clock::now();
+        while (!stop_rendering_.load(std::memory_order_relaxed)) {
+            update_camera();
+            if (!draw_frame()) {
+                break;
+            }
+        }
+        require_success(vk_.device_wait_idle(device_), "Waiting for the Vulkan device");
     }
 
     void initialise_vulkan()
     {
+        if (glfwVulkanSupported() != GLFW_TRUE) {
+            throw std::runtime_error("GLFW could not find a Vulkan loader and driver");
+        }
         create_instance();
         load_instance_functions();
         create_surface();
@@ -1012,20 +1153,19 @@ private:
         return preferred != formats.end() ? *preferred : formats.front();
     }
 
-    [[nodiscard]] VkExtent2D choose_extent(const VkSurfaceCapabilitiesKHR& capabilities) const
+    [[nodiscard]] static VkExtent2D choose_extent(
+        const VkSurfaceCapabilitiesKHR& capabilities,
+        FramebufferState::Snapshot framebuffer)
     {
         if (capabilities.currentExtent.width != std::numeric_limits<std::uint32_t>::max()) {
             return capabilities.currentExtent;
         }
 
-        int width = 0;
-        int height = 0;
-        glfwGetFramebufferSize(window_, &width, &height);
         return {
-            std::clamp(static_cast<std::uint32_t>(width),
+            std::clamp(static_cast<std::uint32_t>(framebuffer.width),
                        capabilities.minImageExtent.width,
                        capabilities.maxImageExtent.width),
-            std::clamp(static_cast<std::uint32_t>(height),
+            std::clamp(static_cast<std::uint32_t>(framebuffer.height),
                        capabilities.minImageExtent.height,
                        capabilities.maxImageExtent.height),
         };
@@ -1077,7 +1217,8 @@ private:
     {
         SwapchainSupport support = query_swapchain_support(physical_device_);
         VkSurfaceFormatKHR surface_format = choose_surface_format(support.formats);
-        swapchain_extent_ = choose_extent(support.capabilities);
+        const FramebufferState::Snapshot framebuffer = framebuffer_state_.snapshot();
+        swapchain_extent_ = choose_extent(support.capabilities, framebuffer);
         swapchain_format_ = surface_format.format;
 
         std::uint32_t image_count = support.capabilities.minImageCount + 1;
@@ -1124,6 +1265,7 @@ private:
         require_success(vk_.get_swapchain_images(
                             device_, swapchain_, &image_count, swapchain_images_.data()),
                         "Enumerating swapchain images");
+        configured_framebuffer_generation_ = framebuffer.generation;
     }
 
     void create_image_views()
@@ -2278,18 +2420,62 @@ private:
         require_success(vk_.end_command_buffer(command_buffer_), "Recording the command buffer");
     }
 
-    void draw_frame()
+    [[nodiscard]] bool wait_for_previous_frame()
     {
-        require_success(vk_.wait_for_fences(
-                            device_, 1, &frame_finished_, VK_TRUE, UINT64_MAX),
-                        "Waiting for the previous frame");
+        for (;;) {
+            const VkResult result = vk_.wait_for_fences(
+                device_, 1, &frame_finished_, VK_TRUE, event_dispatch_interval_ns);
+            if (result == VK_SUCCESS) {
+                return true;
+            }
+            if (result != VK_TIMEOUT) {
+                require_success(result, "Waiting for the previous frame");
+            }
+            if (stop_rendering_.load(std::memory_order_relaxed)) {
+                return false;
+            }
+        }
+    }
+
+    [[nodiscard]] VkResult wait_for_device_idle_responsively()
+    {
+        if (window_ == nullptr || glfw_initialised_ == false) {
+            return vk_.device_wait_idle(device_);
+        }
+
+        std::atomic_bool complete = false;
+        VkResult result = VK_SUCCESS;
+        std::jthread waiter([this, &complete, &result] {
+            result = vk_.device_wait_idle(device_);
+            complete.store(true, std::memory_order_release);
+            glfwPostEmptyEvent();
+        });
+        while (!complete.load(std::memory_order_acquire)) {
+            glfwWaitEventsTimeout(event_dispatch_interval_seconds);
+        }
+        return result;
+    }
+
+    [[nodiscard]] bool draw_frame()
+    {
+        if (!wait_for_previous_frame()) {
+            return false;
+        }
 
         std::uint32_t image_index = 0;
         VkResult acquire_result = vk_.acquire_next_image(
-            device_, swapchain_, UINT64_MAX, image_available_, VK_NULL_HANDLE, &image_index);
+            device_,
+            swapchain_,
+            event_dispatch_interval_ns,
+            image_available_,
+            VK_NULL_HANDLE,
+            &image_index);
+        if (acquire_result == VK_TIMEOUT || acquire_result == VK_NOT_READY) {
+            return !stop_rendering_.load(std::memory_order_relaxed);
+        }
         if (acquire_result == VK_ERROR_OUT_OF_DATE_KHR) {
             recreate_swapchain();
-            return;
+            return !stop_rendering_.load(std::memory_order_relaxed);
         }
         if (acquire_result != VK_SUCCESS && acquire_result != VK_SUBOPTIMAL_KHR) {
             require_success(acquire_result, "Acquiring a swapchain image");
@@ -2334,28 +2520,26 @@ private:
         if (present_result == VK_ERROR_OUT_OF_DATE_KHR
             || present_result == VK_SUBOPTIMAL_KHR
             || acquire_result == VK_SUBOPTIMAL_KHR
-            || framebuffer_resized_) {
+            || framebuffer_state_.snapshot().generation != configured_framebuffer_generation_) {
             recreate_swapchain();
         } else {
             require_success(present_result, "Presenting the frame");
         }
+        return !stop_rendering_.load(std::memory_order_relaxed);
     }
 
     void recreate_swapchain()
     {
-        int width = 0;
-        int height = 0;
-        glfwGetFramebufferSize(window_, &width, &height);
-        while ((width == 0 || height == 0)
-               && glfwWindowShouldClose(window_) == GLFW_FALSE) {
-            glfwWaitEvents();
-            glfwGetFramebufferSize(window_, &width, &height);
+        FramebufferState::Snapshot framebuffer = framebuffer_state_.snapshot();
+        while ((framebuffer.width == 0 || framebuffer.height == 0)
+               && !stop_rendering_.load(std::memory_order_relaxed)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            framebuffer = framebuffer_state_.snapshot();
         }
-        if (glfwWindowShouldClose(window_) == GLFW_TRUE) {
+        if (stop_rendering_.load(std::memory_order_relaxed)) {
             return;
         }
 
-        framebuffer_resized_ = false;
         require_success(vk_.device_wait_idle(device_), "Waiting to rebuild the swapchain");
         clean_up_swapchain();
         create_swapchain_resources();
@@ -2402,7 +2586,7 @@ private:
     void clean_up()
     {
         if (device_ != VK_NULL_HANDLE && vk_.device_wait_idle != nullptr) {
-            vk_.device_wait_idle(device_);
+            static_cast<void>(wait_for_device_idle_responsively());
         }
         if (device_ != VK_NULL_HANDLE && vk_.destroy_swapchain != nullptr) {
             clean_up_swapchain();
