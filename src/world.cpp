@@ -45,6 +45,11 @@ bool Chunk::filled() const
     });
 }
 
+std::span<const Voxel, chunk_voxel_count> Chunk::voxels() const
+{
+    return voxels_;
+}
+
 std::size_t Region::chunk_count() const
 {
     return chunks_.size();
@@ -80,25 +85,6 @@ const Chunk* World::chunk_at(ChunkPosition position) const
 
     const auto chunk = region->second.chunks_.find(address.local);
     return chunk == region->second.chunks_.end() ? nullptr : &chunk->second;
-}
-
-std::vector<ChunkPosition> World::filled_chunk_positions() const
-{
-    std::vector<ChunkPosition> positions;
-    positions.reserve(chunk_count());
-    for (const auto& [region_position, region] : regions_) {
-        for (const auto& [local_position, chunk] : region.chunks_) {
-            if (!chunk.filled()) {
-                continue;
-            }
-            positions.push_back({
-                region_position.x * region_edge_chunks + local_position.x,
-                region_position.y * region_edge_chunks + local_position.y,
-                region_position.z * region_edge_chunks + local_position.z,
-            });
-        }
-    }
-    return positions;
 }
 
 World::ChunkAddress World::address_of(ChunkPosition position)

@@ -37,10 +37,10 @@ struct RenderParameters {
     float camera_pitch_radians;
     float aspect_ratio;
     float vertical_fov_degrees;
-    std::array<std::int32_t, 4> chunk_position_and_edge;
+    std::array<std::int32_t, 4> volume_origin_and_edge;
 };
 
-static_assert(offsetof(RenderParameters, chunk_position_and_edge) == 32);
+static_assert(offsetof(RenderParameters, volume_origin_and_edge) == 32);
 static_assert(sizeof(RenderParameters) == 48);
 
 struct CameraMovement {
@@ -173,7 +173,6 @@ struct VulkanFunctions {
     PFN_vkDestroySurfaceKHR destroy_surface{};
     PFN_vkEnumeratePhysicalDevices enumerate_physical_devices{};
     PFN_vkGetPhysicalDeviceProperties get_physical_device_properties{};
-    PFN_vkGetPhysicalDeviceFormatProperties get_physical_device_format_properties{};
     PFN_vkGetPhysicalDeviceMemoryProperties get_physical_device_memory_properties{};
     PFN_vkGetPhysicalDeviceQueueFamilyProperties get_queue_family_properties{};
     PFN_vkGetPhysicalDeviceSurfaceSupportKHR get_surface_support{};
@@ -192,12 +191,20 @@ struct VulkanFunctions {
     PFN_vkAcquireNextImageKHR acquire_next_image{};
     PFN_vkCreateImageView create_image_view{};
     PFN_vkDestroyImageView destroy_image_view{};
-    PFN_vkCreateImage create_image{};
-    PFN_vkDestroyImage destroy_image{};
-    PFN_vkGetImageMemoryRequirements get_image_memory_requirements{};
+    PFN_vkCreateBuffer create_buffer{};
+    PFN_vkDestroyBuffer destroy_buffer{};
+    PFN_vkGetBufferMemoryRequirements get_buffer_memory_requirements{};
     PFN_vkAllocateMemory allocate_memory{};
     PFN_vkFreeMemory free_memory{};
-    PFN_vkBindImageMemory bind_image_memory{};
+    PFN_vkBindBufferMemory bind_buffer_memory{};
+    PFN_vkMapMemory map_memory{};
+    PFN_vkUnmapMemory unmap_memory{};
+    PFN_vkCreateDescriptorSetLayout create_descriptor_set_layout{};
+    PFN_vkDestroyDescriptorSetLayout destroy_descriptor_set_layout{};
+    PFN_vkCreateDescriptorPool create_descriptor_pool{};
+    PFN_vkDestroyDescriptorPool destroy_descriptor_pool{};
+    PFN_vkAllocateDescriptorSets allocate_descriptor_sets{};
+    PFN_vkUpdateDescriptorSets update_descriptor_sets{};
     PFN_vkCreateRenderPass create_render_pass{};
     PFN_vkDestroyRenderPass destroy_render_pass{};
     PFN_vkCreateShaderModule create_shader_module{};
@@ -217,6 +224,7 @@ struct VulkanFunctions {
     PFN_vkCmdBeginRenderPass cmd_begin_render_pass{};
     PFN_vkCmdEndRenderPass cmd_end_render_pass{};
     PFN_vkCmdBindPipeline cmd_bind_pipeline{};
+    PFN_vkCmdBindDescriptorSets cmd_bind_descriptor_sets{};
     PFN_vkCmdSetViewport cmd_set_viewport{};
     PFN_vkCmdSetScissor cmd_set_scissor{};
     PFN_vkCmdPushConstants cmd_push_constants{};
@@ -273,6 +281,7 @@ public:
 private:
     static constexpr int initial_width = 1280;
     static constexpr int initial_height = 720;
+    static constexpr jord::ChunkPosition rendered_chunk_position{0, 0, 0};
 
     GLFWwindow* window_{};
     bool glfw_initialised_{};
@@ -283,7 +292,6 @@ private:
     Camera camera_;
     std::chrono::steady_clock::time_point previous_frame_time_{};
     jord::World world_;
-    std::vector<jord::ChunkPosition> filled_chunks_{world_.filled_chunk_positions()};
 
     VulkanFunctions vk_;
     VkInstance instance_{};
@@ -300,14 +308,16 @@ private:
     VkExtent2D swapchain_extent_{};
     std::vector<VkImage> swapchain_images_;
     std::vector<VkImageView> swapchain_image_views_;
-    // The renderer waits for its only in-flight frame before reusing this attachment.
-    VkImage depth_image_{};
-    VkDeviceMemory depth_image_memory_{};
-    VkImageView depth_image_view_{};
     VkRenderPass render_pass_{};
     VkPipelineLayout pipeline_layout_{};
     VkPipeline graphics_pipeline_{};
     std::vector<VkFramebuffer> framebuffers_;
+
+    VkBuffer voxel_buffer_{};
+    VkDeviceMemory voxel_buffer_memory_{};
+    VkDescriptorSetLayout voxel_descriptor_set_layout_{};
+    VkDescriptorPool voxel_descriptor_pool_{};
+    VkDescriptorSet voxel_descriptor_set_{};
 
     VkCommandPool command_pool_{};
     VkCommandBuffer command_buffer_{};
@@ -428,6 +438,7 @@ private:
         select_physical_device();
         create_logical_device();
         create_command_resources();
+        create_voxel_resources();
         create_swapchain_resources();
         create_synchronisation_objects();
     }
@@ -466,7 +477,6 @@ private:
         vk_.destroy_surface = load_instance_function<PFN_vkDestroySurfaceKHR>(instance_, "vkDestroySurfaceKHR");
         vk_.enumerate_physical_devices = load_instance_function<PFN_vkEnumeratePhysicalDevices>(instance_, "vkEnumeratePhysicalDevices");
         vk_.get_physical_device_properties = load_instance_function<PFN_vkGetPhysicalDeviceProperties>(instance_, "vkGetPhysicalDeviceProperties");
-        vk_.get_physical_device_format_properties = load_instance_function<PFN_vkGetPhysicalDeviceFormatProperties>(instance_, "vkGetPhysicalDeviceFormatProperties");
         vk_.get_physical_device_memory_properties = load_instance_function<PFN_vkGetPhysicalDeviceMemoryProperties>(instance_, "vkGetPhysicalDeviceMemoryProperties");
         vk_.get_queue_family_properties = load_instance_function<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(instance_, "vkGetPhysicalDeviceQueueFamilyProperties");
         vk_.get_surface_support = load_instance_function<PFN_vkGetPhysicalDeviceSurfaceSupportKHR>(instance_, "vkGetPhysicalDeviceSurfaceSupportKHR");
@@ -528,15 +538,6 @@ private:
         });
     }
 
-    [[nodiscard]] bool supports_float_depth(VkPhysicalDevice physical_device) const
-    {
-        VkFormatProperties properties{};
-        vk_.get_physical_device_format_properties(
-            physical_device, VK_FORMAT_D32_SFLOAT, &properties);
-        return (properties.optimalTilingFeatures
-                & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
-    }
-
     [[nodiscard]] SwapchainSupport query_swapchain_support(VkPhysicalDevice physical_device) const
     {
         SwapchainSupport support;
@@ -589,8 +590,7 @@ private:
         for (VkPhysicalDevice candidate : devices) {
             QueueFamilies families = find_queue_families(candidate);
             if (!families.complete()
-                || !supports_swapchain(candidate)
-                || !supports_float_depth(candidate)) {
+                || !supports_swapchain(candidate)) {
                 continue;
             }
 
@@ -615,7 +615,7 @@ private:
 
         if (physical_device_ == VK_NULL_HANDLE) {
             throw std::runtime_error(
-                "No Vulkan device supports drawing, presentation, and 32-bit floating-point depth");
+                "No Vulkan device supports drawing and presentation");
         }
 
         graphics_family_ = *best_families.graphics;
@@ -666,12 +666,20 @@ private:
         LOAD_DEVICE(acquire_next_image, PFN_vkAcquireNextImageKHR, "vkAcquireNextImageKHR");
         LOAD_DEVICE(create_image_view, PFN_vkCreateImageView, "vkCreateImageView");
         LOAD_DEVICE(destroy_image_view, PFN_vkDestroyImageView, "vkDestroyImageView");
-        LOAD_DEVICE(create_image, PFN_vkCreateImage, "vkCreateImage");
-        LOAD_DEVICE(destroy_image, PFN_vkDestroyImage, "vkDestroyImage");
-        LOAD_DEVICE(get_image_memory_requirements, PFN_vkGetImageMemoryRequirements, "vkGetImageMemoryRequirements");
+        LOAD_DEVICE(create_buffer, PFN_vkCreateBuffer, "vkCreateBuffer");
+        LOAD_DEVICE(destroy_buffer, PFN_vkDestroyBuffer, "vkDestroyBuffer");
+        LOAD_DEVICE(get_buffer_memory_requirements, PFN_vkGetBufferMemoryRequirements, "vkGetBufferMemoryRequirements");
         LOAD_DEVICE(allocate_memory, PFN_vkAllocateMemory, "vkAllocateMemory");
         LOAD_DEVICE(free_memory, PFN_vkFreeMemory, "vkFreeMemory");
-        LOAD_DEVICE(bind_image_memory, PFN_vkBindImageMemory, "vkBindImageMemory");
+        LOAD_DEVICE(bind_buffer_memory, PFN_vkBindBufferMemory, "vkBindBufferMemory");
+        LOAD_DEVICE(map_memory, PFN_vkMapMemory, "vkMapMemory");
+        LOAD_DEVICE(unmap_memory, PFN_vkUnmapMemory, "vkUnmapMemory");
+        LOAD_DEVICE(create_descriptor_set_layout, PFN_vkCreateDescriptorSetLayout, "vkCreateDescriptorSetLayout");
+        LOAD_DEVICE(destroy_descriptor_set_layout, PFN_vkDestroyDescriptorSetLayout, "vkDestroyDescriptorSetLayout");
+        LOAD_DEVICE(create_descriptor_pool, PFN_vkCreateDescriptorPool, "vkCreateDescriptorPool");
+        LOAD_DEVICE(destroy_descriptor_pool, PFN_vkDestroyDescriptorPool, "vkDestroyDescriptorPool");
+        LOAD_DEVICE(allocate_descriptor_sets, PFN_vkAllocateDescriptorSets, "vkAllocateDescriptorSets");
+        LOAD_DEVICE(update_descriptor_sets, PFN_vkUpdateDescriptorSets, "vkUpdateDescriptorSets");
         LOAD_DEVICE(create_render_pass, PFN_vkCreateRenderPass, "vkCreateRenderPass");
         LOAD_DEVICE(destroy_render_pass, PFN_vkDestroyRenderPass, "vkDestroyRenderPass");
         LOAD_DEVICE(create_shader_module, PFN_vkCreateShaderModule, "vkCreateShaderModule");
@@ -691,6 +699,7 @@ private:
         LOAD_DEVICE(cmd_begin_render_pass, PFN_vkCmdBeginRenderPass, "vkCmdBeginRenderPass");
         LOAD_DEVICE(cmd_end_render_pass, PFN_vkCmdEndRenderPass, "vkCmdEndRenderPass");
         LOAD_DEVICE(cmd_bind_pipeline, PFN_vkCmdBindPipeline, "vkCmdBindPipeline");
+        LOAD_DEVICE(cmd_bind_descriptor_sets, PFN_vkCmdBindDescriptorSets, "vkCmdBindDescriptorSets");
         LOAD_DEVICE(cmd_set_viewport, PFN_vkCmdSetViewport, "vkCmdSetViewport");
         LOAD_DEVICE(cmd_set_scissor, PFN_vkCmdSetScissor, "vkCmdSetScissor");
         LOAD_DEVICE(cmd_push_constants, PFN_vkCmdPushConstants, "vkCmdPushConstants");
@@ -757,7 +766,6 @@ private:
     {
         create_swapchain();
         create_image_views();
-        create_depth_resources();
         create_render_pass();
         create_graphics_pipeline();
         create_framebuffers();
@@ -846,47 +854,93 @@ private:
         throw std::runtime_error("No suitable Vulkan memory type is available");
     }
 
-    void create_depth_resources()
+    void create_voxel_resources()
     {
-        auto image_create_info = make_vulkan_structure<VkImageCreateInfo>(
-            VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
-        image_create_info.imageType = VK_IMAGE_TYPE_2D;
-        image_create_info.format = VK_FORMAT_D32_SFLOAT;
-        image_create_info.extent = {swapchain_extent_.width, swapchain_extent_.height, 1};
-        image_create_info.mipLevels = 1;
-        image_create_info.arrayLayers = 1;
-        image_create_info.samples = VK_SAMPLE_COUNT_1_BIT;
-        image_create_info.tiling = VK_IMAGE_TILING_OPTIMAL;
-        image_create_info.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
-        image_create_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-        image_create_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        require_success(vk_.create_image(device_, &image_create_info, nullptr, &depth_image_),
-                        "Creating the depth image");
+        VkDescriptorSetLayoutBinding binding{};
+        binding.binding = 0;
+        binding.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        binding.descriptorCount = 1;
+        binding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+
+        auto layout_info = make_vulkan_structure<VkDescriptorSetLayoutCreateInfo>(
+            VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO);
+        layout_info.bindingCount = 1;
+        layout_info.pBindings = &binding;
+        require_success(vk_.create_descriptor_set_layout(
+                            device_, &layout_info, nullptr, &voxel_descriptor_set_layout_),
+                        "Creating the voxel descriptor-set layout");
+
+        constexpr VkDeviceSize buffer_size =
+            jord::chunk_voxel_count * sizeof(std::uint32_t);
+        auto buffer_info = make_vulkan_structure<VkBufferCreateInfo>(
+            VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
+        buffer_info.size = buffer_size;
+        buffer_info.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        buffer_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        require_success(vk_.create_buffer(device_, &buffer_info, nullptr, &voxel_buffer_),
+                        "Creating the voxel buffer");
 
         VkMemoryRequirements memory_requirements{};
-        vk_.get_image_memory_requirements(device_, depth_image_, &memory_requirements);
+        vk_.get_buffer_memory_requirements(device_, voxel_buffer_, &memory_requirements);
         auto allocation_info = make_vulkan_structure<VkMemoryAllocateInfo>(
             VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
         allocation_info.allocationSize = memory_requirements.size;
         allocation_info.memoryTypeIndex = find_memory_type(
-            memory_requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            memory_requirements.memoryTypeBits,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
         require_success(vk_.allocate_memory(
-                            device_, &allocation_info, nullptr, &depth_image_memory_),
-                        "Allocating depth-image memory");
-        require_success(vk_.bind_image_memory(device_, depth_image_, depth_image_memory_, 0),
-                        "Binding depth-image memory");
+                            device_, &allocation_info, nullptr, &voxel_buffer_memory_),
+                        "Allocating voxel-buffer memory");
+        require_success(vk_.bind_buffer_memory(device_, voxel_buffer_, voxel_buffer_memory_, 0),
+                        "Binding voxel-buffer memory");
 
-        auto view_create_info = make_vulkan_structure<VkImageViewCreateInfo>(
-            VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
-        view_create_info.image = depth_image_;
-        view_create_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
-        view_create_info.format = VK_FORMAT_D32_SFLOAT;
-        view_create_info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
-        view_create_info.subresourceRange.levelCount = 1;
-        view_create_info.subresourceRange.layerCount = 1;
-        require_success(vk_.create_image_view(
-                            device_, &view_create_info, nullptr, &depth_image_view_),
-                        "Creating the depth-image view");
+        const jord::Chunk* chunk = world_.chunk_at(rendered_chunk_position);
+        if (chunk == nullptr) {
+            throw std::runtime_error("The rendered voxel chunk is missing");
+        }
+
+        void* mapped_memory = nullptr;
+        require_success(vk_.map_memory(
+                            device_, voxel_buffer_memory_, 0, buffer_size, 0, &mapped_memory),
+                        "Mapping voxel-buffer memory");
+        auto* destination = static_cast<std::uint32_t*>(mapped_memory);
+        std::ranges::transform(chunk->voxels(), destination, [](jord::Voxel voxel) {
+            return static_cast<std::uint32_t>(voxel);
+        });
+        vk_.unmap_memory(device_, voxel_buffer_memory_);
+
+        VkDescriptorPoolSize pool_size{};
+        pool_size.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        pool_size.descriptorCount = 1;
+        auto pool_info = make_vulkan_structure<VkDescriptorPoolCreateInfo>(
+            VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
+        pool_info.maxSets = 1;
+        pool_info.poolSizeCount = 1;
+        pool_info.pPoolSizes = &pool_size;
+        require_success(vk_.create_descriptor_pool(
+                            device_, &pool_info, nullptr, &voxel_descriptor_pool_),
+                        "Creating the voxel descriptor pool");
+
+        auto descriptor_info = make_vulkan_structure<VkDescriptorSetAllocateInfo>(
+            VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO);
+        descriptor_info.descriptorPool = voxel_descriptor_pool_;
+        descriptor_info.descriptorSetCount = 1;
+        descriptor_info.pSetLayouts = &voxel_descriptor_set_layout_;
+        require_success(vk_.allocate_descriptor_sets(
+                            device_, &descriptor_info, &voxel_descriptor_set_),
+                        "Allocating the voxel descriptor set");
+
+        VkDescriptorBufferInfo voxel_buffer_info{};
+        voxel_buffer_info.buffer = voxel_buffer_;
+        voxel_buffer_info.range = buffer_size;
+        auto write = make_vulkan_structure<VkWriteDescriptorSet>(
+            VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
+        write.dstSet = voxel_descriptor_set_;
+        write.dstBinding = 0;
+        write.descriptorCount = 1;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        write.pBufferInfo = &voxel_buffer_info;
+        vk_.update_descriptor_sets(device_, 1, &write, 0, nullptr);
     }
 
     void create_render_pass()
@@ -901,44 +955,26 @@ private:
         colour_attachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         colour_attachment.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
 
-        VkAttachmentDescription depth_attachment{};
-        depth_attachment.format = VK_FORMAT_D32_SFLOAT;
-        depth_attachment.samples = VK_SAMPLE_COUNT_1_BIT;
-        depth_attachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-        depth_attachment.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-        depth_attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-        depth_attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-        depth_attachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        depth_attachment.finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-        const std::array attachments{colour_attachment, depth_attachment};
-
         VkAttachmentReference colour_reference{};
         colour_reference.attachment = 0;
         colour_reference.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-
-        VkAttachmentReference depth_reference{};
-        depth_reference.attachment = 1;
-        depth_reference.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 
         VkSubpassDescription subpass{};
         subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
         subpass.colorAttachmentCount = 1;
         subpass.pColorAttachments = &colour_reference;
-        subpass.pDepthStencilAttachment = &depth_reference;
 
         VkSubpassDependency dependency{};
         dependency.srcSubpass = VK_SUBPASS_EXTERNAL;
         dependency.dstSubpass = 0;
-        dependency.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT
-            | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
+        dependency.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
         dependency.dstStageMask = dependency.srcStageMask;
-        dependency.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
-            | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        dependency.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
 
         auto create_info = make_vulkan_structure<VkRenderPassCreateInfo>(
             VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO);
-        create_info.attachmentCount = static_cast<std::uint32_t>(attachments.size());
-        create_info.pAttachments = attachments.data();
+        create_info.attachmentCount = 1;
+        create_info.pAttachments = &colour_attachment;
         create_info.subpassCount = 1;
         create_info.pSubpasses = &subpass;
         create_info.dependencyCount = 1;
@@ -996,19 +1032,13 @@ private:
         auto rasterizer = make_vulkan_structure<VkPipelineRasterizationStateCreateInfo>(
             VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO);
         rasterizer.polygonMode = VK_POLYGON_MODE_FILL;
-        rasterizer.cullMode = VK_CULL_MODE_BACK_BIT;
+        rasterizer.cullMode = VK_CULL_MODE_NONE;
         rasterizer.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
         rasterizer.lineWidth = 1.0F;
 
         auto multisampling = make_vulkan_structure<VkPipelineMultisampleStateCreateInfo>(
             VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO);
         multisampling.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
-
-        auto depth_stencil = make_vulkan_structure<VkPipelineDepthStencilStateCreateInfo>(
-            VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO);
-        depth_stencil.depthTestEnable = VK_TRUE;
-        depth_stencil.depthWriteEnable = VK_TRUE;
-        depth_stencil.depthCompareOp = VK_COMPARE_OP_GREATER_OR_EQUAL;
 
         VkPipelineColorBlendAttachmentState colour_blend_attachment{};
         colour_blend_attachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT
@@ -1028,11 +1058,13 @@ private:
         dynamic_state.pDynamicStates = dynamic_states.data();
 
         VkPushConstantRange push_constant_range{};
-        push_constant_range.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+        push_constant_range.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
         push_constant_range.size = sizeof(RenderParameters);
 
         auto layout_create_info = make_vulkan_structure<VkPipelineLayoutCreateInfo>(
             VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
+        layout_create_info.setLayoutCount = 1;
+        layout_create_info.pSetLayouts = &voxel_descriptor_set_layout_;
         layout_create_info.pushConstantRangeCount = 1;
         layout_create_info.pPushConstantRanges = &push_constant_range;
         require_success(vk_.create_pipeline_layout(
@@ -1048,7 +1080,6 @@ private:
         pipeline_create_info.pViewportState = &viewport_state;
         pipeline_create_info.pRasterizationState = &rasterizer;
         pipeline_create_info.pMultisampleState = &multisampling;
-        pipeline_create_info.pDepthStencilState = &depth_stencil;
         pipeline_create_info.pColorBlendState = &colour_blending;
         pipeline_create_info.pDynamicState = &dynamic_state;
         pipeline_create_info.layout = pipeline_layout_;
@@ -1066,12 +1097,11 @@ private:
     {
         framebuffers_.reserve(swapchain_image_views_.size());
         for (VkImageView image_view : swapchain_image_views_) {
-            const std::array attachments{image_view, depth_image_view_};
             auto create_info = make_vulkan_structure<VkFramebufferCreateInfo>(
                 VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO);
             create_info.renderPass = render_pass_;
-            create_info.attachmentCount = static_cast<std::uint32_t>(attachments.size());
-            create_info.pAttachments = attachments.data();
+            create_info.attachmentCount = 1;
+            create_info.pAttachments = &image_view;
             create_info.width = swapchain_extent_.width;
             create_info.height = swapchain_extent_.height;
             create_info.layers = 1;
@@ -1141,19 +1171,26 @@ private:
         require_success(vk_.begin_command_buffer(command_buffer_, &begin_info),
                         "Beginning the command buffer");
 
-        std::array<VkClearValue, 2> clear_values{};
-        clear_values[0].color.float32[3] = 1.0F;
-        clear_values[1].depthStencil.depth = 0.0F;
+        VkClearValue clear_value{};
+        clear_value.color.float32[3] = 1.0F;
         auto render_pass_info = make_vulkan_structure<VkRenderPassBeginInfo>(
             VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
         render_pass_info.renderPass = render_pass_;
         render_pass_info.framebuffer = framebuffers_[image_index];
         render_pass_info.renderArea.extent = swapchain_extent_;
-        render_pass_info.clearValueCount = static_cast<std::uint32_t>(clear_values.size());
-        render_pass_info.pClearValues = clear_values.data();
+        render_pass_info.clearValueCount = 1;
+        render_pass_info.pClearValues = &clear_value;
 
         vk_.cmd_begin_render_pass(command_buffer_, &render_pass_info, VK_SUBPASS_CONTENTS_INLINE);
         vk_.cmd_bind_pipeline(command_buffer_, VK_PIPELINE_BIND_POINT_GRAPHICS, graphics_pipeline_);
+        vk_.cmd_bind_descriptor_sets(command_buffer_,
+                                     VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                     pipeline_layout_,
+                                     0,
+                                     1,
+                                     &voxel_descriptor_set_,
+                                     0,
+                                     nullptr);
 
         VkViewport viewport{};
         viewport.width = static_cast<float>(swapchain_extent_.width);
@@ -1173,31 +1210,20 @@ private:
             .aspect_ratio = static_cast<float>(swapchain_extent_.width)
                 / static_cast<float>(swapchain_extent_.height),
             .vertical_fov_degrees = camera_.vertical_fov_degrees(),
-            .chunk_position_and_edge = {0, 0, 0, jord::chunk_edge_voxels},
+            .volume_origin_and_edge = {
+                rendered_chunk_position.x * jord::chunk_edge_voxels,
+                rendered_chunk_position.y * jord::chunk_edge_voxels,
+                rendered_chunk_position.z * jord::chunk_edge_voxels,
+                jord::chunk_edge_voxels,
+            },
         };
         vk_.cmd_push_constants(command_buffer_,
                                pipeline_layout_,
-                               VK_SHADER_STAGE_VERTEX_BIT,
+                               VK_SHADER_STAGE_FRAGMENT_BIT,
                                0,
                                sizeof(render_parameters),
                                &render_parameters);
-        vk_.cmd_draw(command_buffer_, 6, 1, 0, 0);
-
-        constexpr std::uint32_t face_count = 6;
-        constexpr std::uint32_t voxels_per_face =
-            jord::chunk_edge_voxels * jord::chunk_edge_voxels;
-        for (const jord::ChunkPosition position : filled_chunks_) {
-            RenderParameters chunk_parameters = render_parameters;
-            chunk_parameters.chunk_position_and_edge = {
-                position.x, position.y, position.z, jord::chunk_edge_voxels};
-            vk_.cmd_push_constants(command_buffer_,
-                                   pipeline_layout_,
-                                   VK_SHADER_STAGE_VERTEX_BIT,
-                                   0,
-                                   sizeof(chunk_parameters),
-                                   &chunk_parameters);
-            vk_.cmd_draw(command_buffer_, 6, face_count * voxels_per_face, 6, 0);
-        }
+        vk_.cmd_draw(command_buffer_, 3, 1, 0, 0);
         vk_.cmd_end_render_pass(command_buffer_);
 
         require_success(vk_.end_command_buffer(command_buffer_), "Recording the command buffer");
@@ -1301,19 +1327,6 @@ private:
             render_pass_ = VK_NULL_HANDLE;
         }
 
-        if (depth_image_view_ != VK_NULL_HANDLE) {
-            vk_.destroy_image_view(device_, depth_image_view_, nullptr);
-            depth_image_view_ = VK_NULL_HANDLE;
-        }
-        if (depth_image_ != VK_NULL_HANDLE) {
-            vk_.destroy_image(device_, depth_image_, nullptr);
-            depth_image_ = VK_NULL_HANDLE;
-        }
-        if (depth_image_memory_ != VK_NULL_HANDLE) {
-            vk_.free_memory(device_, depth_image_memory_, nullptr);
-            depth_image_memory_ = VK_NULL_HANDLE;
-        }
-
         for (VkImageView image_view : swapchain_image_views_) {
             vk_.destroy_image_view(device_, image_view, nullptr);
         }
@@ -1346,6 +1359,22 @@ private:
         if (device_ != VK_NULL_HANDLE && vk_.destroy_command_pool != nullptr
             && command_pool_ != VK_NULL_HANDLE) {
             vk_.destroy_command_pool(device_, command_pool_, nullptr);
+        }
+        if (device_ != VK_NULL_HANDLE && vk_.destroy_descriptor_pool != nullptr
+            && voxel_descriptor_pool_ != VK_NULL_HANDLE) {
+            vk_.destroy_descriptor_pool(device_, voxel_descriptor_pool_, nullptr);
+        }
+        if (device_ != VK_NULL_HANDLE && vk_.destroy_descriptor_set_layout != nullptr
+            && voxel_descriptor_set_layout_ != VK_NULL_HANDLE) {
+            vk_.destroy_descriptor_set_layout(device_, voxel_descriptor_set_layout_, nullptr);
+        }
+        if (device_ != VK_NULL_HANDLE && vk_.destroy_buffer != nullptr
+            && voxel_buffer_ != VK_NULL_HANDLE) {
+            vk_.destroy_buffer(device_, voxel_buffer_, nullptr);
+        }
+        if (device_ != VK_NULL_HANDLE && vk_.free_memory != nullptr
+            && voxel_buffer_memory_ != VK_NULL_HANDLE) {
+            vk_.free_memory(device_, voxel_buffer_memory_, nullptr);
         }
         if (device_ != VK_NULL_HANDLE && vk_.destroy_device != nullptr) {
             vk_.destroy_device(device_, nullptr);

@@ -1,8 +1,9 @@
 # Jord
 
 Jord is a C++23 Vulkan voxel game project. The current executable opens an
-undecorated GLFW window and draws a solid 64x64x64-voxel chunk at the origin.
-Chunks are grouped into regions that measure 8x8x8 chunks.
+undecorated GLFW window and ray casts a solid 64x64x64-voxel chunk at the
+origin with Amanatides and Woo grid traversal. Chunks are grouped into regions
+that measure 8x8x8 chunks.
 
 ## Requirements
 

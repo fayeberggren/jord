@@ -1,5 +1,6 @@
 #include "world.hpp"
 
+#include <algorithm>
 #include <iostream>
 #include <string_view>
 
@@ -35,6 +36,12 @@ int main()
                         "The first voxel in the origin chunk must be solid");
         valid &= expect(origin->at({63, 63, 63}) == jord::Voxel::solid,
                         "The last voxel in the origin chunk must be solid");
+        valid &= expect(origin->voxels().size() == jord::chunk_voxel_count,
+                        "The origin chunk must expose every voxel to the renderer");
+        valid &= expect(std::ranges::all_of(origin->voxels(), [](jord::Voxel voxel) {
+                            return voxel == jord::Voxel::solid;
+                        }),
+                        "The renderer's voxel data must preserve the solid chunk");
     }
 
     valid &= expect(world.chunk_at({1, 0, 0}) == nullptr,
@@ -44,10 +51,5 @@ int main()
     valid &= expect(world.chunk_at({0, 0, 1}) == nullptr,
                     "No chunk behind the origin may be populated");
 
-    const auto filled_chunks = world.filled_chunk_positions();
-    valid &= expect(filled_chunks.size() == 1,
-                    "The renderer must receive exactly one filled chunk");
-    valid &= expect(!filled_chunks.empty() && filled_chunks.front() == jord::ChunkPosition{0, 0, 0},
-                    "The rendered chunk must be at the origin");
     return valid ? 0 : 1;
 }

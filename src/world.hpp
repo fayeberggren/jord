@@ -5,7 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
-#include <vector>
+#include <span>
 
 namespace jord {
 
@@ -45,6 +45,7 @@ public:
 
     [[nodiscard]] Voxel at(VoxelPosition position) const;
     [[nodiscard]] bool filled() const;
+    [[nodiscard]] std::span<const Voxel, chunk_voxel_count> voxels() const;
 
 private:
     std::array<Voxel, chunk_voxel_count> voxels_;
@@ -75,7 +76,6 @@ public:
     [[nodiscard]] std::size_t region_count() const;
     [[nodiscard]] std::size_t chunk_count() const;
     [[nodiscard]] const Chunk* chunk_at(ChunkPosition position) const;
-    [[nodiscard]] std::vector<ChunkPosition> filled_chunk_positions() const;
 
 private:
     struct RegionPosition {
