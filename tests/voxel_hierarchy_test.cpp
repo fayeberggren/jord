@@ -82,6 +82,21 @@ int main()
     valid &= expect(cell_has_flag(reduced, FilteredCellFlag::appearance_variation),
                     "Mixed high-contrast occupancy must force finer perceptual traversal");
 
+    FilteredCell isolated_feature = make_exact_uniform_cell(0b111111U);
+    for (std::uint32_t lod = 1; lod <= 8; ++lod) {
+        std::array<FilteredCell, 8> sparse_children{};
+        sparse_children.fill(make_exact_empty_cell());
+        sparse_children[0] = isolated_feature;
+        isolated_feature = reduce_filtered_children(
+            sparse_children,
+            static_cast<float>(cell_edge_voxels(lod - 1)) / 16.0F);
+    }
+    valid &= expect(!cell_has_flag(isolated_feature, FilteredCellFlag::exact_empty)
+                        && cell_has_flag(
+                            isolated_feature,
+                            FilteredCellFlag::unbounded_visual_error),
+                    "A sub-quantisation thin feature must remain non-empty and force refinement");
+
     constexpr auto dimensions = mip_dimensions();
     static_assert(dimensions == std::array<std::uint32_t, 5>{16, 8, 4, 2, 1});
     static_assert(mip_sample_count() == 4'681);

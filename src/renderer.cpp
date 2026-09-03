@@ -119,9 +119,12 @@ constexpr std::uint32_t gpu_page_flag_curved_top_only = 1U << 4U;
 constexpr std::uint32_t build_mode_fill = 0;
 constexpr std::uint32_t build_mode_exact = 1;
 constexpr std::uint32_t build_mode_reduce = 2;
-constexpr std::uint32_t build_mode_copy = 3;
+constexpr std::uint32_t build_mode_filter = 3;
+constexpr std::size_t filtered_child_input_bytes_per_job =
+    sizeof(jord::FilteredCell) * jord::render_brick_cell_count * 8U;
 constexpr std::size_t generation_input_bytes_per_job =
-    sizeof(jord::FilteredCell) * jord::render_brick_cell_count;
+    std::max(filtered_child_input_bytes_per_job,
+             sizeof(std::uint32_t) * 18U * 18U * 18U);
 
 std::uint32_t selected_render_mode()
 {
@@ -177,6 +180,41 @@ float selected_debug_camera_pitch()
             "JORD_RENDER_DEBUG_CAMERA_PITCH must be between -89 and 89 degrees");
     }
     return static_cast<float>(degrees * std::numbers::pi_v<double> / 180.0);
+}
+
+void populate_debug_world(jord::World& world)
+{
+    const char* value = std::getenv("JORD_RENDER_DEBUG_SCENE");
+    if (value == nullptr) {
+        return;
+    }
+    if (std::string_view(value) != "stress") {
+        throw std::runtime_error("JORD_RENDER_DEBUG_SCENE must be stress");
+    }
+
+    for (std::int64_t z = 32; z < 48; ++z) {
+        for (std::int64_t x = -8; x < 8; ++x) {
+            if (((x + z) & 1) == 0) {
+                world.set_voxel({x, 0, z}, jord::Voxel::solid);
+            }
+        }
+    }
+    for (std::int64_t y = 1; y < 64; ++y) {
+        world.set_voxel({0, y, 96}, jord::Voxel::solid);
+    }
+    for (std::int64_t x = -32; x <= 32; ++x) {
+        world.set_voxel({x, 32, 64}, jord::Voxel::solid);
+    }
+    for (std::int64_t step = 0; step < 32; ++step) {
+        for (std::int64_t y = 0; y <= step / 4; ++y) {
+            world.set_voxel({step - 16, y, step + 80}, jord::Voxel::solid);
+        }
+    }
+    for (std::int64_t z = 80; z < 96; ++z) {
+        for (std::int64_t x = 20; x < 36; ++x) {
+            world.set_voxel({x, 16, z}, jord::Voxel::solid);
+        }
+    }
 }
 
 struct CameraMovement {
@@ -404,6 +442,11 @@ struct SwapchainSupport {
 
 class Application {
 public:
+    Application()
+    {
+        populate_debug_world(world_);
+    }
+
     ~Application()
     {
         clean_up();
@@ -1544,7 +1587,11 @@ private:
         while (root_lod < jord::maximum_lod) {
             const double page_width = std::exp2(static_cast<double>(root_lod));
             const double pages_across = std::ceil(2.0 * visible_radius / page_width) + 3.0;
-            if (pages_across * pages_across <= static_cast<double>(root_budget)) {
+            const double vertical_pages = maximum_height > 0.0
+                ? std::ceil(maximum_height / page_width) + 1.0
+                : 1.0;
+            if (pages_across * pages_across * vertical_pages
+                <= static_cast<double>(root_budget)) {
                 break;
             }
             ++root_lod;
@@ -1558,18 +1605,22 @@ private:
         const std::int64_t maximum_x = page_axis(anchor.x + selection_radius + page_width);
         const std::int64_t minimum_z = page_axis(anchor.z - selection_radius - page_width);
         const std::int64_t maximum_z = page_axis(anchor.z + selection_radius + page_width);
+        const std::int64_t maximum_y = maximum_height > 0.0
+            ? static_cast<std::int64_t>(std::ceil(maximum_height / page_width)) - 1
+            : -1;
 
         std::vector<jord::PageKey> roots;
         for (std::int64_t z = minimum_z; z <= maximum_z; ++z) {
             for (std::int64_t x = minimum_x; x <= maximum_x; ++x) {
-                const jord::PageKey key{.lod = root_lod, .x = x, .y = -1, .z = z};
-                jord::LogicalBounds bounds = logical_bounds_in_metres(key);
-                bounds.maximum.y = maximum_height;
-                const double angular_margin = std::sqrt(2.0) * page_width
-                    / coordinates_.planet_radius();
-                if (coordinates_.might_be_visible(
-                        anchor, camera_height, bounds, angular_margin)) {
-                    roots.push_back(key);
+                for (std::int64_t y = -1; y <= maximum_y; ++y) {
+                    const jord::PageKey key{.lod = root_lod, .x = x, .y = y, .z = z};
+                    const jord::LogicalBounds bounds = logical_bounds_in_metres(key);
+                    const double angular_margin = std::sqrt(2.0) * page_width
+                        / coordinates_.planet_radius();
+                    if (coordinates_.might_be_visible(
+                            anchor, camera_height, bounds, angular_margin)) {
+                        roots.push_back(key);
+                    }
                 }
             }
         }
@@ -1663,8 +1714,7 @@ private:
             build.parameters.job[3] = 0;
             return build;
         }
-        if (std::holds_alternative<jord::UniformNode>(node.payload)
-            && world_.edits().empty()) {
+        if (std::holds_alternative<jord::UniformNode>(node.payload)) {
             build.parameters.job[1] = build_mode_fill;
             build.parameters.job[3] = 1;
             const jord::VoxelBounds bounds = jord::page_bounds(key);
@@ -1728,9 +1778,42 @@ private:
             return build;
         }
 
-        build.parameters.job[1] = build_mode_copy;
-        const jord::FilteredPage& filtered = lod_builder_.filtered_page(key);
-        std::memcpy(input_bytes, filtered.cells.data(), generation_input_bytes_per_job);
+        build.parameters.job[1] = build_mode_filter;
+        const auto child_keys = jord::child_page_keys(key);
+        std::array<const jord::FilteredPage*, 8> child_pages;
+        for (std::size_t ordinal = 0; ordinal < child_pages.size(); ++ordinal) {
+            child_pages[ordinal] = &lod_builder_.filtered_page(child_keys[ordinal]);
+        }
+        auto* filtered_children = reinterpret_cast<jord::FilteredCell*>(input_bytes);
+        for (std::int64_t z = 0; z < jord::render_brick_edge; ++z) {
+            for (std::int64_t y = 0; y < jord::render_brick_edge; ++y) {
+                for (std::int64_t x = 0; x < jord::render_brick_edge; ++x) {
+                    const std::size_t parent_index = static_cast<std::size_t>(
+                        x + y * jord::render_brick_edge
+                        + z * jord::render_brick_edge * jord::render_brick_edge);
+                    for (std::size_t child = 0; child < 8; ++child) {
+                        const std::int64_t virtual_x = x * 2
+                            + static_cast<std::int64_t>(child & 1U);
+                        const std::int64_t virtual_y = y * 2
+                            + static_cast<std::int64_t>((child >> 1U) & 1U);
+                        const std::int64_t virtual_z = z * 2
+                            + static_cast<std::int64_t>((child >> 2U) & 1U);
+                        const std::size_t page_ordinal = static_cast<std::size_t>(
+                            virtual_x / jord::render_brick_edge
+                            | ((virtual_y / jord::render_brick_edge) << 1)
+                            | ((virtual_z / jord::render_brick_edge) << 2));
+                        const std::int64_t local_x = virtual_x % jord::render_brick_edge;
+                        const std::int64_t local_y = virtual_y % jord::render_brick_edge;
+                        const std::int64_t local_z = virtual_z % jord::render_brick_edge;
+                        const std::size_t local_index = static_cast<std::size_t>(
+                            local_x + local_y * jord::render_brick_edge
+                            + local_z * jord::render_brick_edge * jord::render_brick_edge);
+                        filtered_children[parent_index * 8U + child] =
+                            child_pages[page_ordinal]->cells[local_index];
+                    }
+                }
+            }
+        }
         return build;
     }
 

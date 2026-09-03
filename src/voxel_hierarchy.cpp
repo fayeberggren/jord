@@ -291,6 +291,7 @@ FilteredCell reduce_filtered_children(const std::array<FilteredCell, 8>& childre
     float maximum_error = 0.0F;
     bool inherited_variation = false;
     bool inherited_unbounded = false;
+    bool all_empty = true;
     bool all_uniform = true;
     std::array<std::uint64_t, 4> colour_sums{};
     std::uint64_t colour_weight = 0;
@@ -304,6 +305,7 @@ FilteredCell reduce_filtered_children(const std::array<FilteredCell, 8>& childre
         maximum_error = std::max(maximum_error, child.geometric_error);
         inherited_variation |= cell_has_flag(child, FilteredCellFlag::appearance_variation);
         inherited_unbounded |= cell_has_flag(child, FilteredCellFlag::unbounded_visual_error);
+        all_empty &= cell_has_flag(child, FilteredCellFlag::exact_empty);
         all_uniform &= cell_has_flag(child, FilteredCellFlag::exact_uniform);
 
         std::uint32_t weight = 0;
@@ -336,7 +338,6 @@ FilteredCell reduce_filtered_children(const std::array<FilteredCell, 8>& childre
         }
     }
 
-    const bool all_empty = maximum_occupancy == 0;
     const bool exact_uniform = all_uniform && minimum_occupancy == 255;
     const bool variation = inherited_variation || minimum_occupancy != maximum_occupancy;
     std::uint8_t flags = 0;

@@ -31,7 +31,7 @@ const uint bordered_edge = 18;
 const uint mode_fill = 0;
 const uint mode_exact = 1;
 const uint mode_reduce = 2;
-const uint mode_copy = 3;
+const uint mode_filter = 3;
 const uint flag_exact_empty = 1u << 0u;
 const uint flag_exact_uniform = 1u << 1u;
 const uint flag_appearance_variation = 1u << 2u;
@@ -99,9 +99,8 @@ FilteredCell load_child_cell(uvec3 virtual_position)
     return page_pool.cells[child_slot(ordinal) * brick_cell_count + cell_index(local)];
 }
 
-FilteredCell reduce_children(uvec3 parent_position)
+FilteredCell reduce_eight(FilteredCell children[8])
 {
-    FilteredCell children[8];
     uint occupancy_sum = 0u;
     uint minimum_occupancy = 255u;
     uint maximum_occupancy = 0u;
@@ -109,13 +108,12 @@ FilteredCell reduce_children(uvec3 parent_position)
     float maximum_error = 0.0;
     bool inherited_variation = false;
     bool inherited_unbounded = false;
+    bool all_empty = true;
     bool all_uniform = true;
     uvec4 colour_sum = uvec4(0u);
     uint colour_weight = 0u;
 
     for (uint child = 0u; child < 8u; ++child) {
-        uvec3 offset = uvec3(child & 1u, (child >> 1u) & 1u, (child >> 2u) & 1u);
-        children[child] = load_child_cell(parent_position * 2u + offset);
         uint child_occupancy = occupancy(children[child]);
         occupancy_sum += child_occupancy;
         minimum_occupancy = min(minimum_occupancy, child_occupancy);
@@ -126,6 +124,8 @@ FilteredCell reduce_children(uvec3 parent_position)
             || (flags(children[child]) & flag_appearance_variation) != 0u;
         inherited_unbounded = inherited_unbounded
             || (flags(children[child]) & flag_unbounded_visual_error) != 0u;
+        all_empty = all_empty
+            && (flags(children[child]) & flag_exact_empty) != 0u;
         all_uniform = all_uniform
             && (flags(children[child]) & flag_exact_uniform) != 0u;
 
@@ -158,7 +158,6 @@ FilteredCell reduce_children(uvec3 parent_position)
         }
     }
 
-    bool all_empty = maximum_occupancy == 0u;
     bool exact_uniform = all_uniform && minimum_occupancy == 255u;
     bool variation = inherited_variation || minimum_occupancy != maximum_occupancy;
     uint output_flags = 0u;
@@ -180,6 +179,31 @@ FilteredCell reduce_children(uvec3 parent_position)
                                maximum_emissive,
                                output_flags);
     return result;
+}
+
+FilteredCell reduce_resident_children(uvec3 parent_position)
+{
+    FilteredCell children[8];
+    for (uint child = 0u; child < 8u; ++child) {
+        uvec3 offset = uvec3(child & 1u, (child >> 1u) & 1u, (child >> 2u) & 1u);
+        children[child] = load_child_cell(parent_position * 2u + offset);
+    }
+    return reduce_eight(children);
+}
+
+FilteredCell filtered_input_cell(uint parent_index)
+{
+    FilteredCell children[8];
+    uint first_word = parameters.job.z + parent_index * 8u * 4u;
+    for (uint child = 0u; child < 8u; ++child) {
+        uint input_offset = first_word + child * 4u;
+        children[child].premultiplied_rgba = generation_input.words[input_offset];
+        children[child].geometric_error = uintBitsToFloat(
+            generation_input.words[input_offset + 1u]);
+        children[child].packed_face_coverage = generation_input.words[input_offset + 2u];
+        children[child].metadata = generation_input.words[input_offset + 3u];
+    }
+    return reduce_eight(children);
 }
 
 FilteredCell fill_cell(uvec3 position)
@@ -243,17 +267,6 @@ FilteredCell exact_cell(uvec3 position)
     return solid_cell;
 }
 
-FilteredCell copied_cell(uint index)
-{
-    uint input_offset = parameters.job.z + index * 4u;
-    FilteredCell result;
-    result.premultiplied_rgba = generation_input.words[input_offset];
-    result.geometric_error = uintBitsToFloat(generation_input.words[input_offset + 1u]);
-    result.packed_face_coverage = generation_input.words[input_offset + 2u];
-    result.metadata = generation_input.words[input_offset + 3u];
-    return result;
-}
-
 void main()
 {
     uvec3 position = gl_GlobalInvocationID.xyz;
@@ -267,9 +280,9 @@ void main()
     } else if (parameters.job.y == mode_exact) {
         result = exact_cell(position);
     } else if (parameters.job.y == mode_reduce) {
-        result = reduce_children(position);
+        result = reduce_resident_children(position);
     } else {
-        result = copied_cell(index);
+        result = filtered_input_cell(index);
     }
     page_pool.cells[parameters.job.x * brick_cell_count + index] = result;
 }
