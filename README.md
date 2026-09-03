@@ -89,3 +89,6 @@ nearby ground so that its LOD0 pages fit in the bounded pool:
 ```sh
 JORD_RENDER_DEBUG=exact JORD_RENDER_DEBUG_CAMERA_PITCH=-89 ./build/debug/jord
 ```
+
+Set `JORD_RENDER_DEBUG_SCENE=stress` to add the checkerboard, pole, wire,
+stair-step, and overhang scene used for live LOD inspection.
