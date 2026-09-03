@@ -57,6 +57,7 @@ add_custom_command(
 add_custom_target(jord_shaders DEPENDS "${vertex_shader}" "${fragment_shader}")
 
 add_library(jord_world STATIC
+    src/world_coordinates.cpp
     src/world.cpp
 )
 target_compile_features(jord_world PUBLIC cxx_std_23)
@@ -80,6 +81,12 @@ if(BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
     )
     target_link_libraries(jord_world_test PRIVATE jord_world)
     add_test(NAME world COMMAND jord_world_test)
+
+    add_executable(jord_world_coordinates_test
+        tests/world_coordinates_test.cpp
+    )
+    target_link_libraries(jord_world_coordinates_test PRIVATE jord_world)
+    add_test(NAME world_coordinates COMMAND jord_world_coordinates_test)
 endif()
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")

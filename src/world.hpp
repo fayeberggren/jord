@@ -32,11 +32,32 @@ struct VoxelPosition {
 };
 
 struct ChunkPosition {
+    std::int64_t x;
+    std::int64_t y;
+    std::int64_t z;
+
+    auto operator<=>(const ChunkPosition&) const = default;
+};
+
+struct RegionPosition {
+    std::int64_t x;
+    std::int64_t y;
+    std::int64_t z;
+
+    auto operator<=>(const RegionPosition&) const = default;
+};
+
+struct LocalChunkPosition {
     std::int32_t x;
     std::int32_t y;
     std::int32_t z;
 
-    auto operator<=>(const ChunkPosition&) const = default;
+    auto operator<=>(const LocalChunkPosition&) const = default;
+};
+
+struct ChunkAddress {
+    RegionPosition region;
+    LocalChunkPosition local;
 };
 
 class Chunk {
@@ -56,14 +77,6 @@ public:
     [[nodiscard]] std::size_t chunk_count() const;
 
 private:
-    struct LocalChunkPosition {
-        std::int32_t x;
-        std::int32_t y;
-        std::int32_t z;
-
-        auto operator<=>(const LocalChunkPosition&) const = default;
-    };
-
     std::map<LocalChunkPosition, Chunk> chunks_;
 
     friend class World;
@@ -76,24 +89,11 @@ public:
     [[nodiscard]] std::size_t region_count() const;
     [[nodiscard]] std::size_t chunk_count() const;
     [[nodiscard]] const Chunk* chunk_at(ChunkPosition position) const;
+    [[nodiscard]] static ChunkAddress address_of(ChunkPosition position);
 
 private:
-    struct RegionPosition {
-        std::int32_t x;
-        std::int32_t y;
-        std::int32_t z;
-
-        auto operator<=>(const RegionPosition&) const = default;
-    };
-
-    struct ChunkAddress {
-        RegionPosition region;
-        Region::LocalChunkPosition local;
-    };
-
     std::map<RegionPosition, Region> regions_;
 
-    [[nodiscard]] static ChunkAddress address_of(ChunkPosition position);
     void place_chunk(ChunkPosition position, Voxel fill);
 };
 

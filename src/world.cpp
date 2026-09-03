@@ -19,11 +19,11 @@ std::size_t voxel_index(VoxelPosition position)
         + static_cast<std::size_t>(position.z) * chunk_edge_voxels * chunk_edge_voxels;
 }
 
-std::int32_t region_axis(std::int32_t chunk_axis)
+std::int64_t region_axis(std::int64_t chunk_axis)
 {
-    const std::int32_t quotient = chunk_axis / region_edge_chunks;
-    const std::int32_t remainder = chunk_axis % region_edge_chunks;
-    return quotient - static_cast<std::int32_t>(remainder < 0);
+    const std::int64_t quotient = chunk_axis / region_edge_chunks;
+    const std::int64_t remainder = chunk_axis % region_edge_chunks;
+    return quotient - static_cast<std::int64_t>(remainder < 0);
 }
 
 }
@@ -87,7 +87,7 @@ const Chunk* World::chunk_at(ChunkPosition position) const
     return chunk == region->second.chunks_.end() ? nullptr : &chunk->second;
 }
 
-World::ChunkAddress World::address_of(ChunkPosition position)
+ChunkAddress World::address_of(ChunkPosition position)
 {
     const RegionPosition region{
         region_axis(position.x),
@@ -97,9 +97,9 @@ World::ChunkAddress World::address_of(ChunkPosition position)
     return {
         .region = region,
         .local = {
-            position.x - region.x * region_edge_chunks,
-            position.y - region.y * region_edge_chunks,
-            position.z - region.z * region_edge_chunks,
+            static_cast<std::int32_t>(position.x - region.x * region_edge_chunks),
+            static_cast<std::int32_t>(position.y - region.y * region_edge_chunks),
+            static_cast<std::int32_t>(position.z - region.z * region_edge_chunks),
         },
     };
 }

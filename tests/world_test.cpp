@@ -51,5 +51,17 @@ int main()
     valid &= expect(world.chunk_at({0, 0, 1}) == nullptr,
                     "No chunk behind the origin may be populated");
 
+    constexpr std::int64_t large_coordinate = 4'000'000'000LL;
+    const jord::ChunkAddress negative = jord::World::address_of({-1, -8, -9});
+    valid &= expect(negative.region == jord::RegionPosition{-1, -1, -2},
+                    "Negative chunks must use floor division across region boundaries");
+    valid &= expect(negative.local == jord::LocalChunkPosition{7, 0, 7},
+                    "Negative chunks must retain small non-negative local coordinates");
+    const jord::ChunkAddress large = jord::World::address_of(
+        {large_coordinate, -large_coordinate, large_coordinate + 7});
+    valid &= expect(large.region
+                        == jord::RegionPosition{500'000'000, -500'000'000, 500'000'000},
+                    "Chunk and region addresses must preserve coordinates beyond 32-bit range");
+
     return valid ? 0 : 1;
 }
