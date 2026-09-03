@@ -5,6 +5,8 @@ layout(location = 1) flat out vec3 surface_normal;
 
 layout(push_constant) uniform RenderParameters {
     vec4 camera_position;
+    float camera_yaw_radians;
+    float camera_pitch_radians;
     float aspect_ratio;
     float vertical_fov_degrees;
 } render_parameters;
@@ -76,7 +78,24 @@ void main()
     vec3 position = cube_corners[cube_corner_indices[cube_vertex_index]];
     vec3 rotated = rotate_cube(position);
 
-    vec3 view_position = rotated - render_parameters.camera_position.xyz;
+    float yaw_sine = sin(render_parameters.camera_yaw_radians);
+    float yaw_cosine = cos(render_parameters.camera_yaw_radians);
+    float pitch_sine = sin(render_parameters.camera_pitch_radians);
+    float pitch_cosine = cos(render_parameters.camera_pitch_radians);
+    vec3 camera_right = vec3(yaw_cosine, 0.0, -yaw_sine);
+    vec3 camera_forward = vec3(
+        yaw_sine * pitch_cosine,
+        -pitch_sine,
+        yaw_cosine * pitch_cosine
+    );
+    vec3 camera_down = cross(camera_forward, camera_right);
+
+    vec3 camera_relative_position = rotated - render_parameters.camera_position.xyz;
+    vec3 view_position = vec3(
+        dot(camera_relative_position, camera_right),
+        dot(camera_relative_position, camera_down),
+        dot(camera_relative_position, camera_forward)
+    );
     float perspective_scale = 1.0 / tan(radians(render_parameters.vertical_fov_degrees) * 0.5);
     gl_Position = vec4(
         view_position.x * perspective_scale / render_parameters.aspect_ratio,

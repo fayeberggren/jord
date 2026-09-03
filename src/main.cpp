@@ -10,6 +10,7 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <numbers>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -29,6 +30,8 @@ constexpr std::uint32_t fragment_shader_code[] =
 
 struct RenderParameters {
     std::array<float, 4> camera_position;
+    float camera_yaw_radians;
+    float camera_pitch_radians;
     float aspect_ratio;
     float vertical_fov_degrees;
 };
@@ -51,14 +54,32 @@ public:
         if (movement_length > 0.0F) {
             const float speed = movement.sprinting ? sprint_speed : movement_speed;
             const float distance_scale = speed * elapsed_seconds / movement_length;
-            position_[0] += movement.rightward * distance_scale;
+            const float yaw_sine = std::sin(yaw_radians_);
+            const float yaw_cosine = std::cos(yaw_radians_);
+            position_[0] += (movement.rightward * yaw_cosine
+                             + movement.forward * yaw_sine) * distance_scale;
             position_[1] -= movement.upward * distance_scale;
-            position_[2] += movement.forward * distance_scale;
+            position_[2] += (movement.forward * yaw_cosine
+                             - movement.rightward * yaw_sine) * distance_scale;
         }
 
         const float target_fov = movement.sprinting ? sprint_fov_degrees : default_fov_degrees;
         const float fov_blend = 1.0F - std::exp(-fov_response * elapsed_seconds);
         vertical_fov_degrees_ = std::lerp(vertical_fov_degrees_, target_fov, fov_blend);
+    }
+
+    void look(float rightward_pixels, float upward_pixels)
+    {
+        constexpr float radians_per_degree = std::numbers::pi_v<float> / 180.0F;
+        constexpr float pitch_limit = 89.0F * radians_per_degree;
+
+        yaw_radians_ = std::remainder(
+            yaw_radians_ + rightward_pixels * mouse_sensitivity_degrees * radians_per_degree,
+            2.0F * std::numbers::pi_v<float>);
+        pitch_radians_ = std::clamp(
+            pitch_radians_ + upward_pixels * mouse_sensitivity_degrees * radians_per_degree,
+            -pitch_limit,
+            pitch_limit);
     }
 
     [[nodiscard]] const std::array<float, 3>& position() const
@@ -71,15 +92,32 @@ public:
         return vertical_fov_degrees_;
     }
 
+    [[nodiscard]] float yaw_radians() const
+    {
+        return yaw_radians_;
+    }
+
+    [[nodiscard]] float pitch_radians() const
+    {
+        return pitch_radians_;
+    }
+
 private:
     static constexpr float movement_speed = 2.5F;
     static constexpr float sprint_speed = 6.0F;
     static constexpr float default_fov_degrees = 85.0F;
     static constexpr float sprint_fov_degrees = 90.0F;
     static constexpr float fov_response = 8.0F;
+    static constexpr float minecraft_mouse_sensitivity = 0.57F;
+    static constexpr float mouse_sensitivity_base =
+        minecraft_mouse_sensitivity * 0.6F + 0.2F;
+    static constexpr float mouse_sensitivity_degrees =
+        mouse_sensitivity_base * mouse_sensitivity_base * mouse_sensitivity_base * 8.0F * 0.15F;
 
     std::array<float, 3> position_{0.0F, 0.0F, -4.0F};
     float vertical_fov_degrees_{default_fov_degrees};
+    float yaw_radians_{};
+    float pitch_radians_{};
 };
 
 void require_success(VkResult result, std::string_view operation)
@@ -222,6 +260,9 @@ private:
     GLFWwindow* window_{};
     bool glfw_initialised_{};
     bool framebuffer_resized_{};
+    bool mouse_captured_{};
+    double previous_mouse_x_{};
+    double previous_mouse_y_{};
     Camera camera_;
     std::chrono::steady_clock::time_point previous_frame_time_{};
 
@@ -260,6 +301,47 @@ private:
     {
         auto* application = static_cast<Application*>(glfwGetWindowUserPointer(window));
         application->framebuffer_resized_ = true;
+    }
+
+    static void key_callback(GLFWwindow* window, int key, int, int action, int)
+    {
+        auto* application = static_cast<Application*>(glfwGetWindowUserPointer(window));
+        if (key == GLFW_KEY_ESCAPE && action == GLFW_PRESS) {
+            application->set_mouse_capture(!application->mouse_captured_);
+        }
+    }
+
+    static void cursor_position_callback(GLFWwindow* window, double x, double y)
+    {
+        auto* application = static_cast<Application*>(glfwGetWindowUserPointer(window));
+        if (!application->mouse_captured_) {
+            return;
+        }
+
+        application->camera_.look(
+            static_cast<float>(x - application->previous_mouse_x_),
+            static_cast<float>(application->previous_mouse_y_ - y));
+        application->previous_mouse_x_ = x;
+        application->previous_mouse_y_ = y;
+    }
+
+    void set_mouse_capture(bool captured)
+    {
+        if (captured) {
+            glfwGetCursorPos(window_, &previous_mouse_x_, &previous_mouse_y_);
+            mouse_captured_ = true;
+            glfwSetInputMode(window_, GLFW_CURSOR, GLFW_CURSOR_DISABLED);
+            if (glfwRawMouseMotionSupported() == GLFW_TRUE) {
+                glfwSetInputMode(window_, GLFW_RAW_MOUSE_MOTION, GLFW_TRUE);
+            }
+            return;
+        }
+
+        mouse_captured_ = false;
+        if (glfwRawMouseMotionSupported() == GLFW_TRUE) {
+            glfwSetInputMode(window_, GLFW_RAW_MOUSE_MOTION, GLFW_FALSE);
+        }
+        glfwSetInputMode(window_, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
     }
 
     [[nodiscard]] bool key_is_down(int key) const
@@ -310,6 +392,9 @@ private:
 
         glfwSetWindowUserPointer(window_, this);
         glfwSetFramebufferSizeCallback(window_, framebuffer_size_callback);
+        glfwSetKeyCallback(window_, key_callback);
+        glfwSetCursorPosCallback(window_, cursor_position_callback);
+        set_mouse_capture(true);
     }
 
     void initialise_vulkan()
@@ -952,6 +1037,8 @@ private:
         const RenderParameters render_parameters{
             .camera_position = {
                 camera_position[0], camera_position[1], camera_position[2], 0.0F},
+            .camera_yaw_radians = camera_.yaw_radians(),
+            .camera_pitch_radians = camera_.pitch_radians(),
             .aspect_ratio = static_cast<float>(swapchain_extent_.width)
                 / static_cast<float>(swapchain_extent_.height),
             .vertical_fov_degrees = camera_.vertical_fov_degrees(),
