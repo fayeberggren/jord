@@ -203,42 +203,66 @@ bool ResidencyCache::publish(std::span<const ResidentPageDescription> pages)
         }
     }
 
-    while (proposed.size() > config_.physical_page_capacity) {
-        auto eviction = proposed.end();
-        for (auto candidate = proposed.begin(); candidate != proposed.end(); ++candidate) {
-            if (protected_pages.contains(candidate->first)) {
-                continue;
-            }
-            const bool has_resident_child = std::ranges::any_of(
-                proposed,
-                [&](const auto& item) {
-                    return item.second.description.parent.parent == candidate->first;
-                });
-            if (has_resident_child) {
-                continue;
-            }
-            if (eviction == proposed.end()) {
-                eviction = candidate;
-                continue;
-            }
-            const auto eviction_rank = std::tuple{
-                !eviction->second.description.parent.parent.has_value(),
-                eviction->first.lod,
-                eviction->second.last_used_frame,
-            };
-            const auto candidate_rank = std::tuple{
-                !candidate->second.description.parent.parent.has_value(),
-                candidate->first.lod,
-                candidate->second.last_used_frame,
-            };
-            if (candidate_rank < eviction_rank) {
-                eviction = candidate;
-            }
+    std::map<PageKey, std::size_t> resident_child_counts;
+    for (const auto& [key, page] : proposed) {
+        static_cast<void>(page);
+        resident_child_counts.emplace(key, 0);
+    }
+    for (const auto& [key, page] : proposed) {
+        static_cast<void>(key);
+        if (!page.description.parent.parent.has_value()) {
+            continue;
         }
+        const auto parent = resident_child_counts.find(*page.description.parent.parent);
+        if (parent != resident_child_counts.end()) {
+            ++parent->second;
+        }
+    }
+
+    using EvictionRank = std::tuple<bool, std::uint32_t, std::uint64_t, PageKey>;
+    std::set<EvictionRank> evictable_leaves;
+    const auto add_evictable_leaf = [&](PageKey key) {
+        const auto page = proposed.find(key);
+        const auto child_count = resident_child_counts.find(key);
+        if (page == proposed.end() || child_count == resident_child_counts.end()
+            || child_count->second != 0 || protected_pages.contains(key)) {
+            return;
+        }
+        evictable_leaves.emplace(
+            !page->second.description.parent.parent.has_value(),
+            key.lod,
+            page->second.last_used_frame,
+            key);
+    };
+    for (const auto& [key, page] : proposed) {
+        static_cast<void>(page);
+        add_evictable_leaf(key);
+    }
+
+    while (proposed.size() > config_.physical_page_capacity) {
+        if (evictable_leaves.empty()) {
+            return false;
+        }
+        const PageKey eviction_key = std::get<3>(*evictable_leaves.begin());
+        evictable_leaves.erase(evictable_leaves.begin());
+        const auto eviction = proposed.find(eviction_key);
         if (eviction == proposed.end()) {
             return false;
         }
+        const std::optional<PageKey> parent_key = eviction->second.description.parent.parent;
         proposed.erase(eviction);
+        resident_child_counts.erase(eviction_key);
+
+        if (parent_key.has_value()) {
+            const auto parent_child_count = resident_child_counts.find(*parent_key);
+            if (parent_child_count != resident_child_counts.end()
+                && parent_child_count->second > 0) {
+                --parent_child_count->second;
+                if (parent_child_count->second == 0) {
+                    add_evictable_leaf(*parent_key);
+                }
+            }
+        }
     }
 
     if (!revisions_are_consistent(proposed)) {

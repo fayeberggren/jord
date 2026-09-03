@@ -1,10 +1,12 @@
 #include "residency.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
 #include <string_view>
+#include <vector>
 
 namespace {
 
@@ -148,6 +150,43 @@ int main()
     valid &= expect(table.size() == 2 && table[0].key == revision_child
                         && table[1].key == revision_parent,
                     "Page-table order must keep logical neighbours inspectable and stable");
+
+    constexpr std::size_t production_capacity = 3'807;
+    constexpr std::size_t production_replacement_batch = 59;
+    ResidencyCache saturated({
+        .physical_page_capacity = production_capacity,
+        .feedback_capacity = 8'192,
+        .bytes_per_page = 1,
+    });
+    std::vector<ResidentPageDescription> initial_pages;
+    initial_pages.reserve(production_capacity);
+    for (std::size_t index = 0; index < production_capacity; ++index) {
+        initial_pages.push_back(description(
+            {.lod = maximum_lod,
+             .x = static_cast<std::int64_t>(index),
+             .y = 0,
+             .z = 0},
+            1));
+    }
+    valid &= expect(saturated.publish(initial_pages),
+                    "The production-sized residency cache must fill to capacity");
+
+    std::vector<ResidentPageDescription> replacements;
+    replacements.reserve(production_replacement_batch);
+    for (std::size_t index = 0; index < production_replacement_batch; ++index) {
+        replacements.push_back(description(
+            {.lod = maximum_lod,
+             .x = static_cast<std::int64_t>(production_capacity + index),
+             .y = 0,
+             .z = 0},
+            1));
+    }
+    const auto replacement_start = std::chrono::steady_clock::now();
+    valid &= expect(saturated.publish(replacements),
+                    "A full cache must accept a production-sized replacement batch");
+    const auto replacement_time = std::chrono::steady_clock::now() - replacement_start;
+    valid &= expect(replacement_time < std::chrono::seconds(1),
+                    "A full-cache replacement batch must not rescan the complete cache per page");
 
     return valid ? 0 : 1;
 }
