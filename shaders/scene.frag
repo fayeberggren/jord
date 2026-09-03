@@ -16,6 +16,7 @@ struct PageEntry {
     vec4 y_axis_and_half_extent;
     vec4 z_axis_and_half_extent;
     vec4 metrics;
+    vec4 logical_bounds;
     uvec4 data;
     uvec4 child_indices_0_to_3;
     uvec4 child_indices_4_to_7;
@@ -53,6 +54,10 @@ layout(push_constant) uniform RenderParameters {
     uint root_count;
     uint frame_index;
     uint padding;
+    float planet_radius;
+    float padding_1;
+    float padding_2;
+    float padding_3;
 } render_parameters;
 
 const float voxel_edge_length = 1.0 / 16.0;
@@ -64,6 +69,7 @@ const uint page_flag_root = 1u << 0u;
 const uint page_flag_empty = 1u << 1u;
 const uint page_flag_uniform = 1u << 2u;
 const uint page_flag_unbounded_error = 1u << 3u;
+const uint page_flag_curved_top_only = 1u << 4u;
 const uint maximum_stack_size = 64u;
 
 struct Ray {
@@ -275,8 +281,11 @@ bool should_refine(PageEntry page, float entry_distance, uint lod_rounding, bool
     if (lod == 0u) {
         return false;
     }
+    if ((page.data.z & page_flag_curved_top_only) != 0u) {
+        return false;
+    }
     if (exact_mode) {
-        return true;
+        return (page.data.z & page_flag_uniform) == 0u;
     }
     float projection_scale = tan(radians(render_parameters.vertical_fov_degrees) * 0.5);
     float footprint = max(2.0 * max(entry_distance, voxel_edge_length) * projection_scale
@@ -297,14 +306,90 @@ bool should_refine(PageEntry page, float entry_distance, uint lod_rounding, bool
     return footprint_requires_finer || error_requires_finer || detail_requires_finer;
 }
 
+void trace_curved_top(PageEntry page, Ray ray, inout Hit result)
+{
+    float surface_elevation = page.logical_bounds.w;
+    if (ray.origin.y < surface_elevation) {
+        return;
+    }
+    float radius = render_parameters.planet_radius;
+    float half_b = dot(ray.origin, ray.direction) + radius * ray.direction.y;
+    float constant = dot(ray.origin, ray.origin)
+        + 2.0 * radius * (ray.origin.y - surface_elevation)
+        - surface_elevation * surface_elevation;
+    float discriminant = half_b * half_b - constant;
+    if (discriminant < 0.0) {
+        return;
+    }
+    float root = sqrt(discriminant);
+    float stable_root = -half_b - (half_b >= 0.0 ? root : -root);
+    float first_distance = stable_root;
+    float second_distance = abs(stable_root) > 1.0e-8
+        ? constant / stable_root
+        : maximum_float;
+    float distance = maximum_float;
+    if (first_distance >= 0.0) {
+        distance = first_distance;
+    }
+    if (second_distance >= 0.0) {
+        distance = min(distance, second_distance);
+    }
+    if (distance == maximum_float) {
+        return;
+    }
+    if (distance < 0.0 || distance >= result.distance) {
+        return;
+    }
+
+    vec3 position = ray.origin + ray.direction * distance;
+    float horizontal = length(position.xz);
+    float theta = atan(horizontal, position.y + radius);
+    vec2 logical_horizontal = horizontal > 0.0
+        ? position.xz * (radius * theta / horizontal)
+        : vec2(0.0);
+    float margin = max(page.centre_and_curvature_error.w, voxel_edge_length);
+    vec2 minimum = page.logical_bounds.xy;
+    float width = page.logical_bounds.z;
+    if (any(lessThan(logical_horizontal, minimum - vec2(margin)))
+        || any(greaterThan(logical_horizontal, minimum + vec2(width + margin)))) {
+        return;
+    }
+
+    vec2 cell_position = clamp(
+        (logical_horizontal - minimum) / width, vec2(0.0), vec2(0.999999));
+    ivec3 cell = ivec3(floor(cell_position.x * float(brick_edge)),
+                       int(brick_edge) - 1,
+                       floor(cell_position.y * float(brick_edge)));
+    FilteredCell filtered = page_pool.cells[
+        page.data.x * brick_cell_count + cell_index(cell)];
+    ivec3 local_normal = ivec3(0, 1, 0);
+    float coverage = cell_face_coverage(filtered, local_normal);
+    uint occupancy = filtered.metadata & 0xffu;
+    if (coverage == 0.0 || occupancy == 0u) {
+        return;
+    }
+    vec4 colour = unpackUnorm4x8(filtered.premultiplied_rgba);
+    if (filtered.premultiplied_rgba == 0u) {
+        colour = vec4(1.0);
+    }
+    result.hit = true;
+    result.distance = distance;
+    result.normal = normalize(vec3(position.x, position.y + radius, position.z));
+    result.colour = colour * coverage * (float(occupancy) / 255.0);
+}
+
 Hit trace_uniform_page(PageEntry page, Ray ray)
 {
     Hit result = Hit(false, false, maximum_float, vec3(0.0), vec4(0.0), page.data.y);
+    trace_curved_top(page, ray, result);
     LocalRay local = local_ray(page, ray);
     vec3 half_extent = page_half_extent(page);
     float tangential_margin = max(page.centre_and_curvature_error.w,
                                   voxel_edge_length * exp2(float(page.data.y)) * 1.0e-5);
     for (uint face = 0u; face < 6u; ++face) {
+        if (face == 3u) {
+            continue;
+        }
         int axis = int(face / 2u);
         float direction = local.direction[axis];
         if (abs(direction) < 1.0e-8) {
@@ -447,6 +532,7 @@ Hit trace_page(PageEntry page, Ray ray)
 Hit trace_scene(Ray ray, uint lod_rounding, bool exact_mode)
 {
     Hit closest = Hit(false, false, maximum_float, vec3(0.0), vec4(0.0), 0u);
+    Hit resident_fallback = closest;
     for (uint root = 0u; root < render_parameters.page_count; ++root) {
         if ((page_table.pages[root].data.z & page_flag_root) == 0u) {
             continue;
@@ -487,6 +573,23 @@ Hit trace_scene(Ray ray, uint lod_rounding, bool exact_mode)
                     uint surface_child_ordinal = uint(hit_position.x >= 0.0)
                         | (uint(hit_position.y >= 0.0) << 1u)
                         | (uint(hit_position.z >= 0.0) << 2u);
+                    if (dot(uniform_hit.normal, page.y_axis_and_half_extent.xyz) > 0.5) {
+                        vec3 curved_position = ray.origin
+                            + ray.direction * uniform_hit.distance;
+                        float horizontal = length(curved_position.xz);
+                        float theta = atan(
+                            horizontal,
+                            curved_position.y + render_parameters.planet_radius);
+                        vec2 logical_horizontal = horizontal > 0.0
+                            ? curved_position.xz
+                                * (render_parameters.planet_radius * theta / horizontal)
+                            : vec2(0.0);
+                        vec2 logical_middle = page.logical_bounds.xy
+                            + vec2(page.logical_bounds.z * 0.5);
+                        surface_child_ordinal = uint(logical_horizontal.x >= logical_middle.x)
+                            | 2u
+                            | (uint(logical_horizontal.y >= logical_middle.y) << 2u);
+                    }
                     uint nearest_child = child_index(page, surface_child_ordinal);
                     if (nearest_child == invalid_page) {
                         emit_feedback(page_index,
@@ -502,6 +605,9 @@ Hit trace_scene(Ray ray, uint lod_rounding, bool exact_mode)
                             closest = uniform_hit;
                         }
                     } else if (stack_size < maximum_stack_size) {
+                        if (!exact_mode && uniform_hit.distance < resident_fallback.distance) {
+                            resident_fallback = uniform_hit;
+                        }
                         stack[stack_size++] = nearest_child;
                     } else {
                         if (exact_mode) {
@@ -568,7 +674,7 @@ Hit trace_scene(Ray ray, uint lod_rounding, bool exact_mode)
             }
         }
     }
-    return closest;
+    return !closest.hit && resident_fallback.hit ? resident_fallback : closest;
 }
 
 Ray make_ray(vec2 position)

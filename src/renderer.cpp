@@ -57,10 +57,15 @@ struct RenderParameters {
     std::uint32_t root_count;
     std::uint32_t frame_index;
     std::uint32_t padding;
+    float planet_radius;
+    float padding_1;
+    float padding_2;
+    float padding_3;
 };
 
 static_assert(offsetof(RenderParameters, framebuffer_height) == 32);
-static_assert(sizeof(RenderParameters) == 64);
+static_assert(offsetof(RenderParameters, planet_radius) == 64);
+static_assert(sizeof(RenderParameters) == 80);
 
 struct GpuPageEntry {
     std::array<float, 4> centre_and_curvature_error;
@@ -68,6 +73,7 @@ struct GpuPageEntry {
     std::array<float, 4> y_axis_and_half_extent;
     std::array<float, 4> z_axis_and_half_extent;
     std::array<float, 4> metrics;
+    std::array<float, 4> logical_bounds;
     std::array<std::uint32_t, 4> data;
     std::array<std::uint32_t, 4> child_indices_0_to_3;
     std::array<std::uint32_t, 4> child_indices_4_to_7;
@@ -98,7 +104,7 @@ struct PendingPageBuild {
     GpuBuildParameters parameters;
 };
 
-static_assert(sizeof(GpuPageEntry) == 128);
+static_assert(sizeof(GpuPageEntry) == 144);
 static_assert(sizeof(GpuFeedbackHeader) == 16);
 static_assert(sizeof(GpuFeedbackRecord) == 32);
 static_assert(sizeof(GpuBuildParameters) == 80);
@@ -109,6 +115,7 @@ constexpr std::uint32_t gpu_page_flag_root = 1U << 0U;
 constexpr std::uint32_t gpu_page_flag_empty = 1U << 1U;
 constexpr std::uint32_t gpu_page_flag_uniform = 1U << 2U;
 constexpr std::uint32_t gpu_page_flag_unbounded_error = 1U << 3U;
+constexpr std::uint32_t gpu_page_flag_curved_top_only = 1U << 4U;
 constexpr std::uint32_t build_mode_fill = 0;
 constexpr std::uint32_t build_mode_exact = 1;
 constexpr std::uint32_t build_mode_reduce = 2;
@@ -1825,8 +1832,8 @@ private:
             GpuPageEntry entry{};
             entry.child_indices_0_to_3.fill(invalid_gpu_page);
             entry.child_indices_4_to_7.fill(invalid_gpu_page);
-            const jord::OrientedBrick brick = coordinates_.orient_brick(
-                anchor, logical_bounds_in_metres(source.key));
+            const jord::LogicalBounds logical_bounds = logical_bounds_in_metres(source.key);
+            const jord::OrientedBrick brick = coordinates_.orient_brick(anchor, logical_bounds);
             entry.centre_and_curvature_error = {
                 static_cast<float>(brick.frame.centre.x),
                 static_cast<float>(brick.frame.centre.y),
@@ -1857,6 +1864,7 @@ private:
             bool every_empty = true;
             bool every_uniform = true;
             bool has_unbounded_error = false;
+            bool has_non_top_surface = false;
             std::uint8_t maximum_emissive = 0;
             for (const jord::FilteredCell& cell : filtered.cells) {
                 maximum_error = std::max(maximum_error, cell.geometric_error);
@@ -1866,11 +1874,23 @@ private:
                     cell, jord::FilteredCellFlag::unbounded_visual_error);
                 maximum_emissive = std::max(
                     maximum_emissive, jord::cell_emissive_importance(cell));
+                for (std::uint32_t face = 0; face < 6; ++face) {
+                    if (face != static_cast<std::uint32_t>(jord::VoxelFace::positive_y)
+                        && jord::face_coverage(cell, static_cast<jord::VoxelFace>(face)) != 0) {
+                        has_non_top_surface = true;
+                    }
+                }
             }
             entry.metrics = {maximum_error,
                              static_cast<float>(maximum_emissive) / 255.0F,
                              0.0F,
                              0.0F};
+            entry.logical_bounds = {
+                static_cast<float>(logical_bounds.minimum.x - anchor.x),
+                static_cast<float>(logical_bounds.minimum.z - anchor.z),
+                static_cast<float>(logical_bounds.maximum.x - logical_bounds.minimum.x),
+                static_cast<float>(logical_bounds.maximum.y),
+            };
             std::uint32_t flags = 0;
             if (std::ranges::find(visible_roots_, source.key) != visible_roots_.end()) {
                 flags |= gpu_page_flag_root;
@@ -1883,6 +1903,9 @@ private:
             }
             if (has_unbounded_error || maximum_emissive != 0) {
                 flags |= gpu_page_flag_unbounded_error;
+            }
+            if (every_uniform && !has_non_top_surface) {
+                flags |= gpu_page_flag_curved_top_only;
             }
             entry.data = {
                 static_cast<std::uint32_t>(source.physical_slot),
@@ -2034,6 +2057,10 @@ private:
             .root_count = root_count,
             .frame_index = static_cast<std::uint32_t>(frame_index_),
             .padding = 0,
+            .planet_radius = static_cast<float>(coordinates_.planet_radius()),
+            .padding_1 = 0.0F,
+            .padding_2 = 0.0F,
+            .padding_3 = 0.0F,
         };
         vk_.cmd_push_constants(command_buffer_,
                                pipeline_layout_,
