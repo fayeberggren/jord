@@ -762,6 +762,22 @@ private:
         throw std::runtime_error("The window surface has no supported composite alpha mode");
     }
 
+    [[nodiscard]] static VkPresentModeKHR choose_present_mode(
+        const std::vector<VkPresentModeKHR>& present_modes)
+    {
+        constexpr std::array preferred_modes{
+            VK_PRESENT_MODE_MAILBOX_KHR,
+            VK_PRESENT_MODE_FIFO_RELAXED_KHR,
+            VK_PRESENT_MODE_FIFO_KHR,
+        };
+        for (VkPresentModeKHR preferred : preferred_modes) {
+            if (std::ranges::find(present_modes, preferred) != present_modes.end()) {
+                return preferred;
+            }
+        }
+        return VK_PRESENT_MODE_FIFO_KHR;
+    }
+
     void create_swapchain_resources()
     {
         create_swapchain();
@@ -804,7 +820,7 @@ private:
 
         create_info.preTransform = support.capabilities.currentTransform;
         create_info.compositeAlpha = choose_composite_alpha(support.capabilities.supportedCompositeAlpha);
-        create_info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+        create_info.presentMode = choose_present_mode(support.present_modes);
         create_info.clipped = VK_TRUE;
 
         require_success(vk_.create_swapchain(device_, &create_info, nullptr, &swapchain_),
