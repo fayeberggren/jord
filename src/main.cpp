@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
@@ -26,7 +28,58 @@ constexpr std::uint32_t fragment_shader_code[] =
 ;
 
 struct RenderParameters {
+    std::array<float, 4> camera_position;
     float aspect_ratio;
+    float vertical_fov_degrees;
+};
+
+struct CameraMovement {
+    float rightward;
+    float upward;
+    float forward;
+    bool sprinting;
+};
+
+class Camera {
+public:
+    void update(CameraMovement movement, float elapsed_seconds)
+    {
+        const float movement_length = std::sqrt(
+            movement.rightward * movement.rightward
+            + movement.upward * movement.upward
+            + movement.forward * movement.forward);
+        if (movement_length > 0.0F) {
+            const float speed = movement.sprinting ? sprint_speed : movement_speed;
+            const float distance_scale = speed * elapsed_seconds / movement_length;
+            position_[0] += movement.rightward * distance_scale;
+            position_[1] -= movement.upward * distance_scale;
+            position_[2] += movement.forward * distance_scale;
+        }
+
+        const float target_fov = movement.sprinting ? sprint_fov_degrees : default_fov_degrees;
+        const float fov_blend = 1.0F - std::exp(-fov_response * elapsed_seconds);
+        vertical_fov_degrees_ = std::lerp(vertical_fov_degrees_, target_fov, fov_blend);
+    }
+
+    [[nodiscard]] const std::array<float, 3>& position() const
+    {
+        return position_;
+    }
+
+    [[nodiscard]] float vertical_fov_degrees() const
+    {
+        return vertical_fov_degrees_;
+    }
+
+private:
+    static constexpr float movement_speed = 2.5F;
+    static constexpr float sprint_speed = 6.0F;
+    static constexpr float default_fov_degrees = 85.0F;
+    static constexpr float sprint_fov_degrees = 90.0F;
+    static constexpr float fov_response = 8.0F;
+
+    std::array<float, 3> position_{0.0F, 0.0F, -4.0F};
+    float vertical_fov_degrees_{default_fov_degrees};
 };
 
 void require_success(VkResult result, std::string_view operation)
@@ -151,9 +204,11 @@ public:
     {
         initialise_window();
         initialise_vulkan();
+        previous_frame_time_ = std::chrono::steady_clock::now();
 
         while (glfwWindowShouldClose(window_) == GLFW_FALSE) {
             glfwPollEvents();
+            update_camera();
             draw_frame();
         }
 
@@ -167,6 +222,8 @@ private:
     GLFWwindow* window_{};
     bool glfw_initialised_{};
     bool framebuffer_resized_{};
+    Camera camera_;
+    std::chrono::steady_clock::time_point previous_frame_time_{};
 
     VulkanFunctions vk_;
     VkInstance instance_{};
@@ -203,6 +260,31 @@ private:
     {
         auto* application = static_cast<Application*>(glfwGetWindowUserPointer(window));
         application->framebuffer_resized_ = true;
+    }
+
+    [[nodiscard]] bool key_is_down(int key) const
+    {
+        return glfwGetKey(window_, key) == GLFW_PRESS;
+    }
+
+    void update_camera()
+    {
+        const auto now = std::chrono::steady_clock::now();
+        const float elapsed_seconds = std::min(
+            std::chrono::duration<float>(now - previous_frame_time_).count(), 0.1F);
+        previous_frame_time_ = now;
+
+        const CameraMovement movement{
+            .rightward = static_cast<float>(key_is_down(GLFW_KEY_D))
+                - static_cast<float>(key_is_down(GLFW_KEY_A)),
+            .upward = static_cast<float>(key_is_down(GLFW_KEY_SPACE))
+                - static_cast<float>(key_is_down(GLFW_KEY_LEFT_SHIFT)
+                                     || key_is_down(GLFW_KEY_RIGHT_SHIFT)),
+            .forward = static_cast<float>(key_is_down(GLFW_KEY_W))
+                - static_cast<float>(key_is_down(GLFW_KEY_S)),
+            .sprinting = key_is_down(GLFW_KEY_R),
+        };
+        camera_.update(movement, elapsed_seconds);
     }
 
     void initialise_window()
@@ -866,9 +948,13 @@ private:
         VkRect2D scissor{{0, 0}, swapchain_extent_};
         vk_.cmd_set_scissor(command_buffer_, 0, 1, &scissor);
 
+        const auto& camera_position = camera_.position();
         const RenderParameters render_parameters{
+            .camera_position = {
+                camera_position[0], camera_position[1], camera_position[2], 0.0F},
             .aspect_ratio = static_cast<float>(swapchain_extent_.width)
                 / static_cast<float>(swapchain_extent_.height),
+            .vertical_fov_degrees = camera_.vertical_fov_degrees(),
         };
         vk_.cmd_push_constants(command_buffer_,
                                pipeline_layout_,

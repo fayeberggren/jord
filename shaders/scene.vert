@@ -4,7 +4,9 @@ layout(location = 0) flat out int object_kind;
 layout(location = 1) flat out vec3 surface_normal;
 
 layout(push_constant) uniform RenderParameters {
+    vec4 camera_position;
     float aspect_ratio;
+    float vertical_fov_degrees;
 } render_parameters;
 
 const vec2 background_positions[6] = vec2[](
@@ -74,11 +76,14 @@ void main()
     vec3 position = cube_corners[cube_corner_indices[cube_vertex_index]];
     vec3 rotated = rotate_cube(position);
 
-    float perspective_scale = 1.4 / (rotated.z + 4.0);
-    vec2 viewport_scale = render_parameters.aspect_ratio >= 1.0
-        ? vec2(1.0 / render_parameters.aspect_ratio, 1.0)
-        : vec2(1.0, render_parameters.aspect_ratio);
-    gl_Position = vec4(rotated.xy * perspective_scale * viewport_scale, 0.5, 1.0);
+    vec3 view_position = rotated - render_parameters.camera_position.xyz;
+    float perspective_scale = 1.0 / tan(radians(render_parameters.vertical_fov_degrees) * 0.5);
+    gl_Position = vec4(
+        view_position.x * perspective_scale / render_parameters.aspect_ratio,
+        view_position.y * perspective_scale,
+        view_position.z * 0.5,
+        view_position.z
+    );
     object_kind = 1;
     surface_normal = rotate_cube(cube_face_normals[cube_vertex_index / 6]);
 }
