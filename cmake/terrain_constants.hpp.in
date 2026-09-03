@@ -1,0 +1,28 @@
+#pragma once
+
+#include <cstdint>
+
+namespace jord::terrain_constants {
+
+inline constexpr std::uint32_t default_world_seed = @JORD_TERRAIN_WORLD_SEED@U;
+inline constexpr std::uint32_t warp_seed_x = @JORD_TERRAIN_WARP_SEED_X@U;
+inline constexpr std::uint32_t warp_seed_z = @JORD_TERRAIN_WARP_SEED_Z@U;
+inline constexpr std::uint32_t broad_seed_0 = @JORD_TERRAIN_BROAD_SEED_0@U;
+inline constexpr std::uint32_t broad_seed_1 = @JORD_TERRAIN_BROAD_SEED_1@U;
+inline constexpr std::uint32_t ridge_seed = @JORD_TERRAIN_RIDGE_SEED@U;
+inline constexpr std::uint32_t detail_seed = @JORD_TERRAIN_DETAIL_SEED@U;
+
+inline constexpr std::uint32_t wavelength_128m_shift = @JORD_TERRAIN_WAVELENGTH_128M_SHIFT@U;
+inline constexpr std::uint32_t wavelength_64m_shift = @JORD_TERRAIN_WAVELENGTH_64M_SHIFT@U;
+inline constexpr std::uint32_t wavelength_32m_shift = @JORD_TERRAIN_WAVELENGTH_32M_SHIFT@U;
+inline constexpr std::uint32_t wavelength_8m_shift = @JORD_TERRAIN_WAVELENGTH_8M_SHIFT@U;
+
+inline constexpr float warp_amplitude_voxels = @JORD_TERRAIN_WARP_AMPLITUDE_VOXELS@F;
+inline constexpr float base_height_voxels = @JORD_TERRAIN_BASE_HEIGHT_VOXELS@F;
+inline constexpr float broad_amplitude_voxels = @JORD_TERRAIN_BROAD_AMPLITUDE_VOXELS@F;
+inline constexpr float ridge_amplitude_voxels = @JORD_TERRAIN_RIDGE_AMPLITUDE_VOXELS@F;
+inline constexpr float detail_amplitude_voxels = @JORD_TERRAIN_DETAIL_AMPLITUDE_VOXELS@F;
+inline constexpr float minimum_height_voxels = @JORD_TERRAIN_MINIMUM_HEIGHT_VOXELS@F;
+inline constexpr float maximum_height_voxels = @JORD_TERRAIN_MAXIMUM_HEIGHT_VOXELS@F;
+
+}

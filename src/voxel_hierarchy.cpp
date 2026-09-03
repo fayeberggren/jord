@@ -322,10 +322,17 @@ FilteredCell reduce_filtered_children(const std::array<FilteredCell, 8>& childre
     std::uint32_t packed_faces = 0;
     for (std::uint32_t face = 0; face < 6; ++face) {
         std::uint32_t sum = 0;
+        const std::size_t axis_bit = std::size_t{1} << (face / 2U);
+        const std::size_t front_side = (face & 1U) == 0 ? 0 : axis_bit;
         for (std::size_t child = 0; child < children.size(); ++child) {
-            if (child_is_on_face(child, static_cast<VoxelFace>(face))) {
-                sum += face_coverage(children[child], static_cast<VoxelFace>(face));
+            if ((child & axis_bit) != front_side) {
+                continue;
             }
+            const std::uint32_t front = face_coverage(
+                children[child], static_cast<VoxelFace>(face));
+            const std::uint32_t behind = face_coverage(
+                children[child ^ axis_bit], static_cast<VoxelFace>(face));
+            sum += front + ((15U - front) * behind + 7U) / 15U;
         }
         packed_faces |= static_cast<std::uint32_t>(average_four(sum)) << (face * 4U);
     }
@@ -347,12 +354,14 @@ FilteredCell reduce_filtered_children(const std::array<FilteredCell, 8>& childre
     if (exact_uniform) {
         flags |= flag_bits(FilteredCellFlag::exact_uniform);
     }
+    const bool newly_unbounded_variation = !inherited_variation
+        && minimum_occupancy != maximum_occupancy;
     if (variation) {
         flags |= static_cast<std::uint8_t>(
             flag_bits(FilteredCellFlag::appearance_variation)
-            | flag_bits(FilteredCellFlag::high_contrast)
-            | flag_bits(FilteredCellFlag::unbounded_visual_error));
-    } else if (inherited_unbounded) {
+            | flag_bits(FilteredCellFlag::high_contrast));
+    }
+    if (inherited_unbounded || newly_unbounded_variation) {
         flags |= flag_bits(FilteredCellFlag::unbounded_visual_error);
     }
 
@@ -386,10 +395,15 @@ WorldGenerator::Classification WorldGenerator::classify(VoxelBounds bounds) cons
     }
 
     Classification result = Classification::empty;
-    if (world_.terrain_generation() == TerrainGeneration::flat_ground) {
-        if (bounds.maximum.y <= 0) {
+    if (world_.terrain_generation() == TerrainGeneration::procedural) {
+        const TerrainHeightEnvelope envelope = terrain_height_envelope_voxels();
+        const auto guaranteed_solid_y = static_cast<std::int64_t>(
+            std::floor(envelope.minimum - 0.5F));
+        const auto possible_solid_y = static_cast<std::int64_t>(
+            std::floor(envelope.maximum - 0.5F));
+        if (bounds.maximum.y - 1 <= guaranteed_solid_y) {
             result = Classification::uniform;
-        } else if (bounds.minimum.y < 0) {
+        } else if (bounds.minimum.y <= possible_solid_y) {
             result = Classification::mixed;
         }
     }

@@ -25,31 +25,17 @@ int main()
 
     const jord::World world;
     bool valid = true;
-    valid &= expect(world.region_count() == 1, "The initial world must contain one region");
-    valid &= expect(world.chunk_count() == 1, "The initial world must contain one chunk");
-
-    const jord::Chunk* origin = world.chunk_at({0, -1, 0});
-    valid &= expect(origin != nullptr, "The generated ground chunk below the origin must exist");
-    if (origin != nullptr) {
-        valid &= expect(origin->filled(), "The origin chunk must be filled");
-        valid &= expect(origin->at({0, 0, 0}) == jord::Voxel::solid,
-                        "The first voxel in the origin chunk must be solid");
-        valid &= expect(origin->at({63, 63, 63}) == jord::Voxel::solid,
-                        "The last voxel in the origin chunk must be solid");
-        valid &= expect(origin->voxels().size() == jord::chunk_voxel_count,
-                        "The origin chunk must expose every voxel to the renderer");
-        valid &= expect(std::ranges::all_of(origin->voxels(), [](jord::Voxel voxel) {
-                            return voxel == jord::Voxel::solid;
-                        }),
-                        "The renderer's voxel data must preserve the solid chunk");
-    }
+    valid &= expect(world.terrain_generation() == jord::TerrainGeneration::procedural,
+                    "The initial world must select procedural terrain");
+    valid &= expect(world.region_count() == 0 && world.chunk_count() == 0,
+                    "Procedural terrain must not allocate dense CPU chunks");
 
     valid &= expect(world.chunk_at({1, 0, 0}) == nullptr,
-                    "No second chunk may be populated");
+                    "Procedural terrain must not populate a second CPU chunk");
     valid &= expect(world.chunk_at({0, 0, 0}) == nullptr,
-                    "No chunk above the origin may be populated");
+                    "Procedural terrain must not populate a CPU chunk above the origin");
     valid &= expect(world.chunk_at({0, 0, 1}) == nullptr,
-                    "No chunk behind the origin may be populated");
+                    "Procedural terrain must not populate a CPU chunk behind the origin");
 
     constexpr std::int64_t large_coordinate = 4'000'000'000LL;
     const jord::ChunkAddress negative = jord::World::address_of({-1, -8, -9});

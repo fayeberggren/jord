@@ -56,7 +56,7 @@ struct RenderParameters {
     std::uint32_t page_count;
     std::uint32_t root_count;
     std::uint32_t frame_index;
-    std::uint32_t padding;
+    std::uint32_t page_capacity;
     float planet_radius;
     float padding_1;
     float padding_2;
@@ -91,23 +91,36 @@ struct GpuFeedbackRecord {
     std::array<float, 4> priority;
 };
 
-struct GpuBuildParameters {
-    std::array<std::uint32_t, 4> job;
+struct GpuGenerationJob {
+    std::array<std::uint32_t, 4> dispatch;
+    std::array<std::uint32_t, 4> origin_xz;
+    std::array<std::uint32_t, 4> origin_y_revision;
+    std::array<std::uint32_t, 4> edits;
     std::array<std::uint32_t, 4> child_slots_0_to_3;
     std::array<std::uint32_t, 4> child_slots_4_to_7;
-    std::array<std::uint32_t, 4> fill;
     std::array<float, 4> metrics;
+};
+
+struct GpuSparseEdit {
+    std::array<std::uint32_t, 4> x_y;
+    std::array<std::uint32_t, 4> z_value;
+};
+
+struct GpuBatchParameters {
+    std::array<std::uint32_t, 4> batch;
 };
 
 struct PendingPageBuild {
     jord::PageKey key;
-    GpuBuildParameters parameters;
+    GpuGenerationJob job;
 };
 
 static_assert(sizeof(GpuPageEntry) == 144);
 static_assert(sizeof(GpuFeedbackHeader) == 16);
 static_assert(sizeof(GpuFeedbackRecord) == 32);
-static_assert(sizeof(GpuBuildParameters) == 80);
+static_assert(sizeof(GpuGenerationJob) == 112);
+static_assert(sizeof(GpuSparseEdit) == 32);
+static_assert(sizeof(GpuBatchParameters) == 16);
 static_assert(sizeof(jord::FilteredCell) == 16);
 
 constexpr std::uint32_t invalid_gpu_page = std::numeric_limits<std::uint32_t>::max();
@@ -116,15 +129,50 @@ constexpr std::uint32_t gpu_page_flag_empty = 1U << 1U;
 constexpr std::uint32_t gpu_page_flag_uniform = 1U << 2U;
 constexpr std::uint32_t gpu_page_flag_unbounded_error = 1U << 3U;
 constexpr std::uint32_t gpu_page_flag_curved_top_only = 1U << 4U;
-constexpr std::uint32_t build_mode_fill = 0;
-constexpr std::uint32_t build_mode_exact = 1;
-constexpr std::uint32_t build_mode_reduce = 2;
-constexpr std::uint32_t build_mode_filter = 3;
-constexpr std::size_t filtered_child_input_bytes_per_job =
-    sizeof(jord::FilteredCell) * jord::render_brick_cell_count * 8U;
-constexpr std::size_t generation_input_bytes_per_job =
-    std::max(filtered_child_input_bytes_per_job,
-             sizeof(std::uint32_t) * 18U * 18U * 18U);
+constexpr std::uint32_t gpu_page_flag_procedural_heightfield = 1U << 5U;
+constexpr std::uint32_t build_mode_generate = 0;
+constexpr std::uint32_t build_mode_reduce = 1;
+constexpr std::uint32_t generator_empty = 0;
+constexpr std::uint32_t generator_procedural = 1;
+constexpr std::size_t maximum_generation_job_records = 128;
+constexpr std::size_t maximum_sparse_edit_records = 8'192;
+constexpr std::size_t terrain_height_grid_edge = jord::render_brick_edge + 1U;
+constexpr std::size_t terrain_height_grid_sample_count =
+    terrain_height_grid_edge * terrain_height_grid_edge;
+// The page pool stores all bricks first, followed by one 17x17 boundary grid per slot.
+constexpr std::size_t gpu_page_record_count =
+    jord::render_brick_cell_count + terrain_height_grid_sample_count;
+constexpr VkDeviceSize gpu_page_bytes = sizeof(jord::FilteredCell) * gpu_page_record_count;
+
+std::array<std::uint32_t, 2> split_words(std::int64_t coordinate)
+{
+    const jord::SplitCoordinate split = jord::split_coordinate(coordinate);
+    return {split.low, split.high};
+}
+
+std::array<std::uint32_t, 2> split_unsigned_words(std::uint64_t value)
+{
+    return {
+        static_cast<std::uint32_t>(value),
+        static_cast<std::uint32_t>(value >> 32U),
+    };
+}
+
+bool coordinate_affects_page(jord::VoxelCoordinate coordinate,
+                             jord::VoxelBounds bounds)
+{
+    const auto axis_affects = [](std::int64_t value,
+                                 std::int64_t minimum,
+                                 std::int64_t maximum) {
+        const std::int64_t bordered_minimum = minimum == std::numeric_limits<std::int64_t>::min()
+            ? minimum
+            : minimum - 1;
+        return value >= bordered_minimum && value <= maximum;
+    };
+    return axis_affects(coordinate.x, bounds.minimum.x, bounds.maximum.x)
+        && axis_affects(coordinate.y, bounds.minimum.y, bounds.maximum.y)
+        && axis_affects(coordinate.z, bounds.minimum.z, bounds.maximum.z);
+}
 
 std::uint32_t selected_render_mode()
 {
@@ -153,7 +201,7 @@ double selected_debug_camera_height()
 {
     const char* value = std::getenv("JORD_RENDER_DEBUG_CAMERA_HEIGHT");
     if (value == nullptr) {
-        return 2.0;
+        return 40.0;
     }
     char* end = nullptr;
     errno = 0;
@@ -169,7 +217,7 @@ float selected_debug_camera_pitch()
 {
     const char* value = std::getenv("JORD_RENDER_DEBUG_CAMERA_PITCH");
     if (value == nullptr) {
-        return 0.0F;
+        return -15.0F * std::numbers::pi_v<float> / 180.0F;
     }
     char* end = nullptr;
     errno = 0;
@@ -227,7 +275,7 @@ struct CameraMovement {
 class Camera {
 public:
     Camera(double initial_height, float initial_pitch)
-        : position_{0.0, initial_height, -4.0}
+        : position_{96.0, initial_height, -160.0}
         , pitch_radians_(initial_pitch)
     {
     }
@@ -480,13 +528,13 @@ private:
     Camera camera_{selected_debug_camera_height(), selected_debug_camera_pitch()};
     std::chrono::steady_clock::time_point previous_frame_time_{};
     jord::World world_;
-    jord::LodBuilder lod_builder_{world_};
     jord::WorldCoordinateSystem coordinates_;
     std::optional<jord::ResidencyCache> residency_;
     std::vector<jord::PageKey> visible_roots_;
     std::vector<jord::PageKey> gpu_page_keys_;
     std::uint64_t frame_index_{};
     std::uint32_t render_mode_{selected_render_mode()};
+    std::size_t physical_page_capacity_{};
     std::size_t maximum_page_jobs_per_frame_{};
     std::size_t feedback_capacity_{};
 
@@ -521,9 +569,9 @@ private:
     VkBuffer feedback_buffer_{};
     VkDeviceMemory feedback_memory_{};
     void* mapped_feedback_{};
-    VkBuffer generation_input_buffer_{};
-    VkDeviceMemory generation_input_memory_{};
-    void* mapped_generation_input_{};
+    VkBuffer generation_job_buffer_{};
+    VkDeviceMemory generation_job_memory_{};
+    void* mapped_generation_jobs_{};
     VkDescriptorSetLayout page_descriptor_set_layout_{};
     VkDescriptorPool page_descriptor_pool_{};
     VkDescriptorSet page_descriptor_set_{};
@@ -823,14 +871,13 @@ private:
             VkPhysicalDeviceProperties properties{};
             vk_.get_physical_device_properties(candidate, &properties);
             const VkPhysicalDeviceLimits& limits = properties.limits;
-            constexpr VkDeviceSize page_bytes =
-                sizeof(jord::FilteredCell) * jord::render_brick_cell_count;
             if (limits.maxComputeWorkGroupInvocations < 64
                 || limits.maxComputeWorkGroupSize[0] < 8
                 || limits.maxComputeWorkGroupSize[1] < 8
-                || limits.maxComputeWorkGroupCount[2] < 16
-                || limits.maxPushConstantsSize < sizeof(GpuBuildParameters)
-                || limits.maxStorageBufferRange < page_bytes) {
+                || limits.maxComputeWorkGroupCount[2] == 0
+                || limits.maxComputeSharedMemorySize < sizeof(float) * 4U * 10U * 10U
+                || limits.maxPushConstantsSize < sizeof(GpuBatchParameters)
+                || limits.maxStorageBufferRange < gpu_page_bytes) {
                 continue;
             }
             std::uint32_t score = properties.limits.maxImageDimension2D;
@@ -1158,15 +1205,13 @@ private:
                 largest_device_heap = std::max(largest_device_heap, heap.size);
             }
         }
-        constexpr VkDeviceSize maximum_budget = 64U * 1024U * 1024U;
-        constexpr VkDeviceSize page_bytes =
-            sizeof(jord::FilteredCell) * jord::render_brick_cell_count;
+        constexpr VkDeviceSize maximum_budget = 256U * 1024U * 1024U;
         const VkDeviceSize target_budget = std::clamp(
-            largest_device_heap / 64U, page_bytes, maximum_budget);
+            largest_device_heap / 64U, gpu_page_bytes, maximum_budget);
         const VkDeviceSize range_limited_pages =
-            physical_device_properties_.limits.maxStorageBufferRange / page_bytes;
+            physical_device_properties_.limits.maxStorageBufferRange / gpu_page_bytes;
         const VkDeviceSize page_capacity = std::min(
-            target_budget / page_bytes, range_limited_pages);
+            target_budget / gpu_page_bytes, range_limited_pages);
         if (page_capacity == 0) {
             throw std::runtime_error(
                 "The Vulkan storage-buffer range cannot contain one voxel page");
@@ -1186,7 +1231,7 @@ private:
 
         VkPushConstantRange push_constant_range{};
         push_constant_range.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-        push_constant_range.size = sizeof(GpuBuildParameters);
+        push_constant_range.size = sizeof(GpuBatchParameters);
         auto layout_info = make_vulkan_structure<VkPipelineLayoutCreateInfo>(
             VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
         layout_info.setLayoutCount = 1;
@@ -1210,20 +1255,28 @@ private:
     void create_page_resources()
     {
         const std::size_t page_capacity = choose_physical_page_capacity();
-        maximum_page_jobs_per_frame_ = std::clamp<std::size_t>(page_capacity / 128U, 1U, 8U);
+        physical_page_capacity_ = page_capacity;
+        maximum_page_jobs_per_frame_ = std::min<std::size_t>({
+            std::max<std::size_t>(page_capacity / 32U, 64U),
+            maximum_generation_job_records,
+            page_capacity,
+            physical_device_properties_.limits.maxComputeWorkGroupCount[2],
+        });
         feedback_capacity_ = std::min<std::size_t>(page_capacity * 32U, 8'192U);
         residency_.emplace(jord::ResidencyConfig{
             .physical_page_capacity = page_capacity,
             .feedback_capacity = feedback_capacity_,
-            .bytes_per_page = sizeof(jord::FilteredCell) * jord::render_brick_cell_count,
+            .bytes_per_page = gpu_page_bytes,
         });
 
         const VkDeviceSize page_pool_size = residency_->pool_byte_budget();
         const VkDeviceSize page_table_size = page_capacity * sizeof(GpuPageEntry);
         const VkDeviceSize feedback_size = sizeof(GpuFeedbackHeader)
             + feedback_capacity_ * sizeof(GpuFeedbackRecord);
-        const VkDeviceSize generation_input_size =
-            maximum_page_jobs_per_frame_ * generation_input_bytes_per_job;
+        const VkDeviceSize generation_job_size =
+            maximum_generation_job_records * sizeof(GpuGenerationJob);
+        const VkDeviceSize generation_queue_size = generation_job_size
+            + maximum_sparse_edit_records * sizeof(GpuSparseEdit);
         create_storage_buffer(page_pool_size,
                               VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
                               page_pool_buffer_,
@@ -1244,14 +1297,13 @@ private:
                               feedback_memory_,
                               &mapped_feedback_,
                               "the refinement feedback queue");
-        create_storage_buffer(generation_input_size,
+        create_storage_buffer(generation_queue_size,
                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
                                   | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                              generation_input_buffer_,
-                              generation_input_memory_,
-                              &mapped_generation_input_,
-                              "the bounded page-generation input queue");
-
+                              generation_job_buffer_,
+                              generation_job_memory_,
+                              &mapped_generation_jobs_,
+                              "the bounded page-generation and sparse-edit queue");
         std::array<VkDescriptorSetLayoutBinding, 4> bindings{};
         for (std::uint32_t index = 0; index < bindings.size(); ++index) {
             bindings[index].binding = index;
@@ -1296,7 +1348,7 @@ private:
             VkDescriptorBufferInfo{page_pool_buffer_, 0, page_pool_size},
             VkDescriptorBufferInfo{page_table_buffer_, 0, page_table_size},
             VkDescriptorBufferInfo{feedback_buffer_, 0, feedback_size},
-            VkDescriptorBufferInfo{generation_input_buffer_, 0, generation_input_size},
+            VkDescriptorBufferInfo{generation_job_buffer_, 0, generation_queue_size},
         };
         std::array<VkWriteDescriptorSet, 4> writes;
         for (std::uint32_t index = 0; index < writes.size(); ++index) {
@@ -1551,14 +1603,28 @@ private:
         };
     }
 
-    [[nodiscard]] double maximum_solid_height() const
+    [[nodiscard]] std::array<double, 2> generated_surface_height_range() const
     {
-        double maximum_height = 0.0;
+        const jord::TerrainHeightEnvelope envelope = jord::terrain_height_envelope_voxels();
+        const double voxel_edge = coordinates_.voxel_edge_length();
+        if (world_.terrain_generation() == jord::TerrainGeneration::procedural) {
+            return {
+                static_cast<double>(envelope.minimum) * voxel_edge,
+                static_cast<double>(envelope.maximum) * voxel_edge,
+            };
+        }
+        return {0.0, 0.0};
+    }
+
+    [[nodiscard]] double maximum_render_height() const
+    {
+        double maximum_height = generated_surface_height_range()[1];
+        const double voxel_edge = coordinates_.voxel_edge_length();
         for (const auto& [position, voxel] : world_.edits()) {
             if (voxel == jord::Voxel::solid) {
                 maximum_height = std::max(
                     maximum_height,
-                    static_cast<double>(position.y + 1) * coordinates_.voxel_edge_length());
+                    (static_cast<double>(position.y) + 1.0) * voxel_edge);
             }
         }
         return maximum_height;
@@ -1572,24 +1638,26 @@ private:
             .z = camera_position[2],
         };
         const double camera_height = camera_position[1];
-        const double maximum_height = maximum_solid_height();
+        const auto [minimum_height, maximum_height] = generated_surface_height_range();
+        const double culling_maximum_height = maximum_render_height();
         const double visible_angle = camera_height >= 0.0
             ? coordinates_.horizon_angle(camera_height)
-                + coordinates_.horizon_angle(maximum_height)
+                + coordinates_.horizon_angle(culling_maximum_height)
             : 0.0;
         const double visible_radius = coordinates_.planet_radius() * visible_angle;
-        const std::size_t page_capacity = residency_->pool_byte_budget()
-            / (sizeof(jord::FilteredCell) * jord::render_brick_cell_count);
+        const std::size_t page_capacity = residency_->pool_byte_budget() / gpu_page_bytes;
         const std::size_t root_budget = std::max<std::size_t>(
-            1, std::min<std::size_t>(64, page_capacity / 4));
+            1,
+            std::min({std::size_t{64},
+                      page_capacity / 4,
+                      maximum_page_jobs_per_frame_}));
 
         std::uint32_t root_lod = 0;
         while (root_lod < jord::maximum_lod) {
             const double page_width = std::exp2(static_cast<double>(root_lod));
             const double pages_across = std::ceil(2.0 * visible_radius / page_width) + 3.0;
-            const double vertical_pages = maximum_height > 0.0
-                ? std::ceil(maximum_height / page_width) + 1.0
-                : 1.0;
+            const double vertical_pages = std::ceil(
+                (maximum_height - minimum_height) / page_width) + 2.0;
             if (pages_across * pages_across * vertical_pages
                 <= static_cast<double>(root_budget)) {
                 break;
@@ -1605,14 +1673,13 @@ private:
         const std::int64_t maximum_x = page_axis(anchor.x + selection_radius + page_width);
         const std::int64_t minimum_z = page_axis(anchor.z - selection_radius - page_width);
         const std::int64_t maximum_z = page_axis(anchor.z + selection_radius + page_width);
-        const std::int64_t maximum_y = maximum_height > 0.0
-            ? static_cast<std::int64_t>(std::ceil(maximum_height / page_width)) - 1
-            : -1;
+        const std::int64_t minimum_y = page_axis(minimum_height);
+        const std::int64_t maximum_y = page_axis(maximum_height);
 
         std::vector<jord::PageKey> roots;
         for (std::int64_t z = minimum_z; z <= maximum_z; ++z) {
             for (std::int64_t x = minimum_x; x <= maximum_x; ++x) {
-                for (std::int64_t y = -1; y <= maximum_y; ++y) {
+                for (std::int64_t y = minimum_y; y <= maximum_y; ++y) {
                     const jord::PageKey key{.lod = root_lod, .x = x, .y = y, .z = z};
                     const jord::LogicalBounds bounds = logical_bounds_in_metres(key);
                     const double angular_margin = std::sqrt(2.0) * page_width
@@ -1624,15 +1691,36 @@ private:
                 }
             }
         }
+        for (const auto& [position, voxel] : world_.edits()) {
+            static_cast<void>(voxel);
+            const jord::PageKey key{
+                .lod = root_lod,
+                .x = page_axis(static_cast<double>(position.x)
+                               * coordinates_.voxel_edge_length()),
+                .y = page_axis(static_cast<double>(position.y)
+                               * coordinates_.voxel_edge_length()),
+                .z = page_axis(static_cast<double>(position.z)
+                               * coordinates_.voxel_edge_length()),
+            };
+            const jord::LogicalBounds bounds = logical_bounds_in_metres(key);
+            const double angular_margin = std::sqrt(2.0) * page_width
+                / coordinates_.planet_radius();
+            if (coordinates_.might_be_visible(
+                    anchor, camera_height, bounds, angular_margin)) {
+                roots.push_back(key);
+            }
+        }
         if (roots.empty()) {
             roots.push_back({
                 .lod = root_lod,
                 .x = page_axis(anchor.x),
-                .y = -1,
+                .y = page_axis((minimum_height + maximum_height) * 0.5),
                 .z = page_axis(anchor.z),
             });
         }
         std::ranges::sort(roots);
+        const auto unique_end = std::ranges::unique(roots).begin();
+        roots.erase(unique_end, roots.end());
         return roots;
     }
 
@@ -1658,13 +1746,22 @@ private:
         jord::PageKey key,
         jord::ParentLink parent = {})
     {
-        const jord::FilteredPage& page = lod_builder_.filtered_page(key);
-        return {
+        const jord::WorldGenerator generator(world_);
+        const std::uint64_t revision = generator.revision_for(jord::page_bounds(key));
+        jord::ResidentPageDescription description{
             .key = key,
-            .revision = page.revision,
-            .child_revisions = page.child_revisions,
+            .revision = revision,
+            .child_revisions = {},
             .parent = parent,
         };
+        if (key.lod > 0) {
+            const auto children = jord::child_page_keys(key);
+            for (std::size_t ordinal = 0; ordinal < children.size(); ++ordinal) {
+                description.child_revisions[ordinal] = generator.revision_for(
+                    jord::page_bounds(children[ordinal]));
+            }
+        }
+        return description;
     }
 
     void read_refinement_feedback()
@@ -1695,37 +1792,42 @@ private:
         *header = {};
     }
 
-    [[nodiscard]] PendingPageBuild make_page_build(jord::PageKey key,
-                                                   std::size_t& input_job_count)
+    [[nodiscard]] PendingPageBuild make_page_build(
+        jord::PageKey key,
+        std::vector<GpuSparseEdit>& edit_records)
     {
-        PendingPageBuild build{.key = key, .parameters = {}};
-        build.parameters.child_slots_0_to_3.fill(invalid_gpu_page);
-        build.parameters.child_slots_4_to_7.fill(invalid_gpu_page);
+        PendingPageBuild build{.key = key, .job = {}};
+        build.job.child_slots_0_to_3.fill(invalid_gpu_page);
+        build.job.child_slots_4_to_7.fill(invalid_gpu_page);
         const auto output_slot = residency_->physical_slot(key);
         if (!output_slot.has_value()) {
             throw std::logic_error("A GPU page build has no physical allocation");
         }
-        build.parameters.job[0] = static_cast<std::uint32_t>(*output_slot);
 
-        const jord::WorldGenerator generator(world_);
-        const jord::HierarchyNode node = generator.exact_node(key);
-        if (std::holds_alternative<jord::EmptyNode>(node.payload)) {
-            build.parameters.job[1] = build_mode_fill;
-            build.parameters.job[3] = 0;
-            return build;
-        }
-        if (std::holds_alternative<jord::UniformNode>(node.payload)) {
-            build.parameters.job[1] = build_mode_fill;
-            build.parameters.job[3] = 1;
-            const jord::VoxelBounds bounds = jord::page_bounds(key);
-            if (bounds.maximum.y == 0) {
-                build.parameters.fill[0] = 1U << static_cast<std::uint32_t>(
-                    jord::VoxelFace::positive_y);
-            }
-            return build;
-        }
+        const jord::VoxelBounds bounds = jord::page_bounds(key);
+        const auto origin_x = split_words(bounds.minimum.x);
+        const auto origin_y = split_words(bounds.minimum.y);
+        const auto origin_z = split_words(bounds.minimum.z);
+        const auto revision = split_unsigned_words(world_.revision());
+        build.job.dispatch = {
+            build_mode_generate,
+            static_cast<std::uint32_t>(*output_slot),
+            key.lod,
+            world_.terrain_generation() == jord::TerrainGeneration::procedural
+                ? generator_procedural
+                : generator_empty,
+        };
+        build.job.origin_xz = {origin_x[0], origin_x[1], origin_z[0], origin_z[1]};
+        build.job.origin_y_revision = {
+            origin_y[0], origin_y[1], revision[0], revision[1]};
+        build.job.edits[0] = static_cast<std::uint32_t>(edit_records.size());
+        build.job.edits[2] = world_.world_seed();
+        build.job.metrics[0] = static_cast<float>(
+            static_cast<double>(jord::cell_edge_voxels(key.lod))
+            * coordinates_.voxel_edge_length());
+        build.job.metrics[1] = jord::terrain_lod_omitted_error_metres(key.lod);
 
-        if (key.lod > 0 && std::holds_alternative<jord::MixedNode>(node.payload)) {
+        if (key.lod > 0) {
             const auto children = jord::child_page_keys(key);
             bool all_children_resident = true;
             for (std::size_t ordinal = 0; ordinal < children.size(); ++ordinal) {
@@ -1734,86 +1836,42 @@ private:
                     all_children_resident = false;
                     break;
                 }
-                const std::uint32_t gpu_slot = static_cast<std::uint32_t>(*slot);
                 if (ordinal < 4) {
-                    build.parameters.child_slots_0_to_3[ordinal] = gpu_slot;
+                    build.job.child_slots_0_to_3[ordinal] =
+                        static_cast<std::uint32_t>(*slot);
                 } else {
-                    build.parameters.child_slots_4_to_7[ordinal - 4] = gpu_slot;
+                    build.job.child_slots_4_to_7[ordinal - 4] =
+                        static_cast<std::uint32_t>(*slot);
                 }
             }
             if (all_children_resident) {
-                build.parameters.job[1] = build_mode_reduce;
-                build.parameters.metrics[0] = static_cast<float>(
+                build.job.dispatch[0] = build_mode_reduce;
+                build.job.metrics[0] = static_cast<float>(
                     static_cast<double>(jord::cell_edge_voxels(key.lod - 1))
                     * coordinates_.voxel_edge_length());
                 return build;
             }
+            build.job.child_slots_0_to_3.fill(invalid_gpu_page);
+            build.job.child_slots_4_to_7.fill(invalid_gpu_page);
         }
 
-        if (input_job_count >= maximum_page_jobs_per_frame_) {
-            throw std::runtime_error("The bounded page-generation input queue is full");
-        }
-        const std::size_t input_byte_offset =
-            input_job_count * generation_input_bytes_per_job;
-        build.parameters.job[2] = static_cast<std::uint32_t>(input_byte_offset / sizeof(std::uint32_t));
-        auto* input_bytes = static_cast<std::byte*>(mapped_generation_input_) + input_byte_offset;
-        ++input_job_count;
-
-        if (key.lod == 0) {
-            build.parameters.job[1] = build_mode_exact;
-            auto* voxels = reinterpret_cast<std::uint32_t*>(input_bytes);
-            const jord::VoxelBounds bounds = jord::page_bounds(key);
-            std::size_t destination = 0;
-            for (std::int64_t z = -1; z <= jord::render_brick_edge; ++z) {
-                for (std::int64_t y = -1; y <= jord::render_brick_edge; ++y) {
-                    for (std::int64_t x = -1; x <= jord::render_brick_edge; ++x) {
-                        voxels[destination++] = static_cast<std::uint32_t>(world_.voxel_at({
-                            bounds.minimum.x + x,
-                            bounds.minimum.y + y,
-                            bounds.minimum.z + z,
-                        }));
-                    }
-                }
+        for (const auto& [position, voxel] : world_.edits()) {
+            if (!coordinate_affects_page(position, bounds)) {
+                continue;
             }
-            return build;
-        }
-
-        build.parameters.job[1] = build_mode_filter;
-        const auto child_keys = jord::child_page_keys(key);
-        std::array<const jord::FilteredPage*, 8> child_pages;
-        for (std::size_t ordinal = 0; ordinal < child_pages.size(); ++ordinal) {
-            child_pages[ordinal] = &lod_builder_.filtered_page(child_keys[ordinal]);
-        }
-        auto* filtered_children = reinterpret_cast<jord::FilteredCell*>(input_bytes);
-        for (std::int64_t z = 0; z < jord::render_brick_edge; ++z) {
-            for (std::int64_t y = 0; y < jord::render_brick_edge; ++y) {
-                for (std::int64_t x = 0; x < jord::render_brick_edge; ++x) {
-                    const std::size_t parent_index = static_cast<std::size_t>(
-                        x + y * jord::render_brick_edge
-                        + z * jord::render_brick_edge * jord::render_brick_edge);
-                    for (std::size_t child = 0; child < 8; ++child) {
-                        const std::int64_t virtual_x = x * 2
-                            + static_cast<std::int64_t>(child & 1U);
-                        const std::int64_t virtual_y = y * 2
-                            + static_cast<std::int64_t>((child >> 1U) & 1U);
-                        const std::int64_t virtual_z = z * 2
-                            + static_cast<std::int64_t>((child >> 2U) & 1U);
-                        const std::size_t page_ordinal = static_cast<std::size_t>(
-                            virtual_x / jord::render_brick_edge
-                            | ((virtual_y / jord::render_brick_edge) << 1)
-                            | ((virtual_z / jord::render_brick_edge) << 2));
-                        const std::int64_t local_x = virtual_x % jord::render_brick_edge;
-                        const std::int64_t local_y = virtual_y % jord::render_brick_edge;
-                        const std::int64_t local_z = virtual_z % jord::render_brick_edge;
-                        const std::size_t local_index = static_cast<std::size_t>(
-                            local_x + local_y * jord::render_brick_edge
-                            + local_z * jord::render_brick_edge * jord::render_brick_edge);
-                        filtered_children[parent_index * 8U + child] =
-                            child_pages[page_ordinal]->cells[local_index];
-                    }
-                }
+            if (edit_records.size() >= maximum_sparse_edit_records) {
+                throw std::runtime_error("The sparse voxel-edit queue is full");
             }
+            const auto x = split_words(position.x);
+            const auto y = split_words(position.y);
+            const auto z = split_words(position.z);
+            edit_records.push_back({
+                .x_y = {x[0], x[1], y[0], y[1]},
+                .z_value = {z[0], z[1], static_cast<std::uint32_t>(voxel), 0U},
+            });
         }
+        build.job.edits[1] = static_cast<std::uint32_t>(edit_records.size())
+            - build.job.edits[0];
         return build;
     }
 
@@ -1837,8 +1895,10 @@ private:
         }
         visible_roots_ = selected_roots;
 
-        const auto feedback_jobs = residency_->take_generation_jobs(
-            maximum_page_jobs_per_frame_);
+        const std::size_t request_budget = maximum_page_jobs_per_frame_ > missing_roots.size()
+            ? (maximum_page_jobs_per_frame_ - missing_roots.size()) / 2U
+            : 0U;
+        const auto feedback_jobs = residency_->take_generation_jobs(request_budget);
         std::vector<jord::ResidentPageDescription> requested_descriptions;
         std::vector<jord::PageKey> requested_keys;
         for (const jord::RefinementFeedback& feedback : feedback_jobs) {
@@ -1863,12 +1923,12 @@ private:
 
         std::vector<PendingPageBuild> builds;
         builds.reserve(missing_roots.size() + requested_keys.size());
-        std::size_t input_job_count = 0;
+        std::vector<GpuSparseEdit> edit_records;
         for (jord::PageKey key : missing_roots) {
-            builds.push_back(make_page_build(key, input_job_count));
+            builds.push_back(make_page_build(key, edit_records));
         }
         for (jord::PageKey key : requested_keys) {
-            builds.push_back(make_page_build(key, input_job_count));
+            builds.push_back(make_page_build(key, edit_records));
         }
 
         std::set<jord::PageKey> rebuilt_parents;
@@ -1882,20 +1942,43 @@ private:
             for (jord::PageKey sibling : jord::child_page_keys(*parent.parent)) {
                 all_children_resident &= residency_->contains(sibling);
             }
-            if (all_children_resident) {
-                PendingPageBuild parent_build = make_page_build(*parent.parent, input_job_count);
-                if (parent_build.parameters.job[1] == build_mode_reduce) {
+            if (all_children_resident && builds.size() < maximum_page_jobs_per_frame_) {
+                PendingPageBuild parent_build = make_page_build(*parent.parent, edit_records);
+                if (parent_build.job.dispatch[0] == build_mode_reduce) {
                     builds.push_back(parent_build);
                     rebuilt_parents.insert(*parent.parent);
                 }
             }
         }
+
+        std::ranges::stable_sort(builds, [](const PendingPageBuild& left,
+                                            const PendingPageBuild& right) {
+            if (left.job.dispatch[0] != right.job.dispatch[0]) {
+                return left.job.dispatch[0] < right.job.dispatch[0];
+            }
+            return left.key.lod < right.key.lod;
+        });
+        auto* gpu_jobs = static_cast<GpuGenerationJob*>(mapped_generation_jobs_);
+        for (std::size_t index = 0; index < builds.size(); ++index) {
+            gpu_jobs[index] = builds[index].job;
+        }
+        auto* gpu_edits = reinterpret_cast<GpuSparseEdit*>(
+            gpu_jobs + maximum_generation_job_records);
+        std::ranges::copy(edit_records, gpu_edits);
         return builds;
     }
 
     void update_gpu_page_table()
     {
-        const std::vector<jord::PageTableEntry> table = residency_->page_table();
+        std::vector<jord::PageTableEntry> table = residency_->page_table();
+        std::ranges::stable_sort(table, [&](const jord::PageTableEntry& left,
+                                            const jord::PageTableEntry& right) {
+            const bool left_root = std::ranges::find(visible_roots_, left.key)
+                != visible_roots_.end();
+            const bool right_root = std::ranges::find(visible_roots_, right.key)
+                != visible_roots_.end();
+            return left_root && !right_root;
+        });
         std::map<jord::PageKey, std::uint32_t> indices;
         gpu_page_keys_.clear();
         gpu_page_keys_.reserve(table.size());
@@ -1942,30 +2025,34 @@ private:
                 static_cast<float>(brick.half_extent.z),
             };
 
-            const jord::FilteredPage& filtered = lod_builder_.filtered_page(source.key);
-            float maximum_error = 0.0F;
-            bool every_empty = true;
-            bool every_uniform = true;
-            bool has_unbounded_error = false;
-            bool has_non_top_surface = false;
-            std::uint8_t maximum_emissive = 0;
-            for (const jord::FilteredCell& cell : filtered.cells) {
-                maximum_error = std::max(maximum_error, cell.geometric_error);
-                every_empty &= jord::cell_has_flag(cell, jord::FilteredCellFlag::exact_empty);
-                every_uniform &= jord::cell_has_flag(cell, jord::FilteredCellFlag::exact_uniform);
-                has_unbounded_error |= jord::cell_has_flag(
-                    cell, jord::FilteredCellFlag::unbounded_visual_error);
-                maximum_emissive = std::max(
-                    maximum_emissive, jord::cell_emissive_importance(cell));
-                for (std::uint32_t face = 0; face < 6; ++face) {
-                    if (face != static_cast<std::uint32_t>(jord::VoxelFace::positive_y)
-                        && jord::face_coverage(cell, static_cast<jord::VoxelFace>(face)) != 0) {
-                        has_non_top_surface = true;
-                    }
-                }
-            }
+            const jord::VoxelBounds voxel_bounds = jord::page_bounds(source.key);
+            const jord::TerrainHeightEnvelope envelope = jord::terrain_height_envelope_voxels();
+            const auto guaranteed_solid_y = static_cast<std::int64_t>(
+                std::floor(envelope.minimum - 0.5F));
+            const auto possible_solid_y = static_cast<std::int64_t>(
+                std::floor(envelope.maximum - 0.5F));
+            const bool has_edits = std::ranges::any_of(
+                world_.edits(),
+                [&](const auto& edit) {
+                    return coordinate_affects_page(edit.first, voxel_bounds);
+                });
+            const bool every_uniform = world_.terrain_generation()
+                    == jord::TerrainGeneration::procedural
+                && voxel_bounds.maximum.y - 1 <= guaranteed_solid_y
+                && !has_edits;
+            const bool every_empty = (world_.terrain_generation()
+                                           == jord::TerrainGeneration::empty
+                                       || voxel_bounds.minimum.y > possible_solid_y)
+                && !has_edits;
+            const float cell_edge_metres = static_cast<float>(
+                static_cast<double>(jord::cell_edge_voxels(source.key.lod))
+                * coordinates_.voxel_edge_length());
+            const float maximum_error = source.key.lod == 0 || every_empty || every_uniform
+                ? 0.0F
+                : jord::terrain_lod_omitted_error_metres(source.key.lod)
+                    + cell_edge_metres * static_cast<float>(std::sqrt(3.0));
             entry.metrics = {maximum_error,
-                             static_cast<float>(maximum_emissive) / 255.0F,
+                             jord::terrain_lod_omitted_error_metres(source.key.lod),
                              0.0F,
                              0.0F};
             entry.logical_bounds = {
@@ -1984,11 +2071,11 @@ private:
             if (every_uniform) {
                 flags |= gpu_page_flag_uniform;
             }
-            if (has_unbounded_error || maximum_emissive != 0) {
+            if (has_edits) {
                 flags |= gpu_page_flag_unbounded_error;
             }
-            if (every_uniform && !has_non_top_surface) {
-                flags |= gpu_page_flag_curved_top_only;
+            if (world_.terrain_generation() == jord::TerrainGeneration::procedural) {
+                flags |= gpu_page_flag_procedural_heightfield;
             }
             entry.data = {
                 static_cast<std::uint32_t>(source.physical_slot),
@@ -2047,24 +2134,43 @@ private:
                                      &page_descriptor_set_,
                                      0,
                                      nullptr);
-        for (const PendingPageBuild& build : builds) {
+        std::size_t first_job = 0;
+        while (first_job < builds.size()) {
+            std::size_t stage_end = first_job + 1;
+            while (stage_end < builds.size()
+                   && builds[stage_end].job.dispatch[0]
+                       == builds[first_job].job.dispatch[0]
+                   && (builds[first_job].job.dispatch[0] == build_mode_generate
+                       || builds[stage_end].key.lod == builds[first_job].key.lod)) {
+                ++stage_end;
+            }
+            const GpuBatchParameters batch{
+                .batch = {static_cast<std::uint32_t>(first_job),
+                          static_cast<std::uint32_t>(physical_page_capacity_),
+                          0U,
+                          0U},
+            };
             vk_.cmd_push_constants(command_buffer_,
                                    compute_pipeline_layout_,
                                    VK_SHADER_STAGE_COMPUTE_BIT,
                                    0,
-                                   sizeof(build.parameters),
-                                   &build.parameters);
-            vk_.cmd_dispatch(command_buffer_, 2, 2, 16);
-
+                                   sizeof(batch),
+                                   &batch);
+            vk_.cmd_dispatch(command_buffer_,
+                             2,
+                             2,
+                             static_cast<std::uint32_t>(stage_end - first_job));
+            first_job = stage_end;
+            if (first_job == builds.size()) {
+                break;
+            }
             VkMemoryBarrier page_barrier{};
             page_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
             page_barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-            page_barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT
-                | VK_ACCESS_SHADER_WRITE_BIT;
+            page_barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
             vk_.cmd_pipeline_barrier(command_buffer_,
                                      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
-                                         | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                      0,
                                      1,
                                      &page_barrier,
@@ -2073,6 +2179,21 @@ private:
                                      0,
                                      nullptr);
         }
+
+        VkMemoryBarrier render_barrier{};
+        render_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        render_barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        render_barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vk_.cmd_pipeline_barrier(command_buffer_,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                 0,
+                                 1,
+                                 &render_barrier,
+                                 0,
+                                 nullptr,
+                                 0,
+                                 nullptr);
     }
 
     void record_command_buffer(std::uint32_t image_index,
@@ -2139,7 +2260,7 @@ private:
             .page_count = static_cast<std::uint32_t>(gpu_page_keys_.size()),
             .root_count = root_count,
             .frame_index = static_cast<std::uint32_t>(frame_index_),
-            .padding = 0,
+            .page_capacity = static_cast<std::uint32_t>(physical_page_capacity_),
             .planet_radius = static_cast<float>(coordinates_.planet_radius()),
             .padding_1 = 0.0F,
             .padding_2 = 0.0F,
@@ -2322,15 +2443,15 @@ private:
             if (mapped_feedback_ != nullptr) {
                 vk_.unmap_memory(device_, feedback_memory_);
             }
-            if (mapped_generation_input_ != nullptr) {
-                vk_.unmap_memory(device_, generation_input_memory_);
+            if (mapped_generation_jobs_ != nullptr) {
+                vk_.unmap_memory(device_, generation_job_memory_);
             }
         }
         if (device_ != VK_NULL_HANDLE && vk_.destroy_buffer != nullptr) {
             for (VkBuffer buffer : {page_pool_buffer_,
                                     page_table_buffer_,
                                     feedback_buffer_,
-                                    generation_input_buffer_}) {
+                                    generation_job_buffer_}) {
                 if (buffer != VK_NULL_HANDLE) {
                     vk_.destroy_buffer(device_, buffer, nullptr);
                 }
@@ -2340,7 +2461,7 @@ private:
             for (VkDeviceMemory memory : {page_pool_memory_,
                                           page_table_memory_,
                                           feedback_memory_,
-                                          generation_input_memory_}) {
+                                          generation_job_memory_}) {
                 if (memory != VK_NULL_HANDLE) {
                     vk_.free_memory(device_, memory, nullptr);
                 }

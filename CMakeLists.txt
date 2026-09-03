@@ -37,6 +37,12 @@ FetchContent_MakeAvailable(glfw vulkan_headers)
 find_program(GLSLC glslc REQUIRED)
 
 set(generated_shader_dir "${CMAKE_CURRENT_BINARY_DIR}/generated")
+file(MAKE_DIRECTORY "${generated_shader_dir}")
+include(cmake/TerrainConstants.cmake)
+configure_file(cmake/terrain_constants.hpp.in
+               "${generated_shader_dir}/terrain_constants.hpp" @ONLY)
+configure_file(cmake/terrain_constants.glsl.in
+               "${generated_shader_dir}/terrain_constants.glsl" @ONLY)
 set(vertex_shader "${generated_shader_dir}/scene.vert.inc")
 set(fragment_shader "${generated_shader_dir}/scene.frag.inc")
 set(page_build_shader "${generated_shader_dir}/page_build.comp.inc")
@@ -51,15 +57,15 @@ add_custom_command(
 add_custom_command(
     OUTPUT "${fragment_shader}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${generated_shader_dir}"
-    COMMAND "${GLSLC}" -O -mfmt=c "${CMAKE_CURRENT_SOURCE_DIR}/shaders/scene.frag" -o "${fragment_shader}"
-    DEPENDS shaders/scene.frag
+    COMMAND "${GLSLC}" -O -I "${generated_shader_dir}" -mfmt=c "${CMAKE_CURRENT_SOURCE_DIR}/shaders/scene.frag" -o "${fragment_shader}"
+    DEPENDS shaders/scene.frag "${generated_shader_dir}/terrain_constants.glsl"
     VERBATIM
 )
 add_custom_command(
     OUTPUT "${page_build_shader}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${generated_shader_dir}"
-    COMMAND "${GLSLC}" -O -mfmt=c "${CMAKE_CURRENT_SOURCE_DIR}/shaders/page_build.comp" -o "${page_build_shader}"
-    DEPENDS shaders/page_build.comp
+    COMMAND "${GLSLC}" -O -I "${generated_shader_dir}" -mfmt=c "${CMAKE_CURRENT_SOURCE_DIR}/shaders/page_build.comp" -o "${page_build_shader}"
+    DEPENDS shaders/page_build.comp "${generated_shader_dir}/terrain_constants.glsl"
     VERBATIM
 )
 add_custom_target(jord_shaders DEPENDS
@@ -71,6 +77,7 @@ add_custom_target(jord_shaders DEPENDS
 add_library(jord_world STATIC
     src/lod_policy.cpp
     src/residency.cpp
+    src/terrain.cpp
     src/voxel_hierarchy.cpp
     src/voxel_traversal.cpp
     src/world_coordinates.cpp
@@ -78,7 +85,10 @@ add_library(jord_world STATIC
 )
 target_compile_features(jord_world PUBLIC cxx_std_23)
 set_target_properties(jord_world PROPERTIES CXX_EXTENSIONS OFF)
-target_include_directories(jord_world PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_include_directories(jord_world PUBLIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${generated_shader_dir}"
+)
 
 add_executable(jord WIN32
     src/main.cpp
@@ -98,6 +108,12 @@ if(BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
     )
     target_link_libraries(jord_world_test PRIVATE jord_world)
     add_test(NAME world COMMAND jord_world_test)
+
+    add_executable(jord_terrain_test
+        tests/terrain_test.cpp
+    )
+    target_link_libraries(jord_terrain_test PRIVATE jord_world)
+    add_test(NAME terrain COMMAND jord_terrain_test)
 
     add_executable(jord_world_coordinates_test
         tests/world_coordinates_test.cpp

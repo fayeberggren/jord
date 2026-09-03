@@ -1,6 +1,7 @@
 #include "world.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <stdexcept>
 
 namespace jord {
@@ -67,12 +68,10 @@ std::size_t Region::chunk_count() const
     return chunks_.size();
 }
 
-World::World(TerrainGeneration terrain_generation)
+World::World(TerrainGeneration terrain_generation, std::uint32_t world_seed)
     : terrain_generation_(terrain_generation)
+    , world_seed_(world_seed)
 {
-    if (terrain_generation_ == TerrainGeneration::flat_ground) {
-        place_chunk({0, -1, 0}, Voxel::solid);
-    }
 }
 
 std::size_t World::region_count() const
@@ -145,14 +144,23 @@ Voxel World::voxel_at(VoxelCoordinate position) const
 
 Voxel World::generated_voxel_at(VoxelCoordinate position) const
 {
-    return terrain_generation_ == TerrainGeneration::flat_ground && position.y < 0
-        ? Voxel::solid
-        : Voxel::air;
+    if (terrain_generation_ == TerrainGeneration::empty) {
+        return Voxel::air;
+    }
+    const float height = terrain_height_voxels(
+        split_coordinate(position.x), split_coordinate(position.z), world_seed_);
+    const auto highest_solid_y = static_cast<std::int64_t>(std::floor(height - 0.5F));
+    return position.y <= highest_solid_y ? Voxel::solid : Voxel::air;
 }
 
 TerrainGeneration World::terrain_generation() const
 {
     return terrain_generation_;
+}
+
+std::uint32_t World::world_seed() const
+{
+    return world_seed_;
 }
 
 std::uint64_t World::revision() const

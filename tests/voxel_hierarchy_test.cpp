@@ -35,38 +35,46 @@ int main()
     static_assert(render_brick_edge == 16);
     static_assert(render_brick_cell_count == 16U * 16U * 16U);
 
-    World ground(TerrainGeneration::flat_ground);
+    World ground;
     WorldGenerator generator(ground);
-    const HierarchyNode empty = generator.exact_node({.lod = 0, .x = 0, .y = 0, .z = 0});
-    const HierarchyNode uniform = generator.exact_node({.lod = 0, .x = 0, .y = -1, .z = 0});
+    const PageKey empty_key{.lod = 0, .x = 0, .y = 64, .z = 0};
+    const PageKey uniform_key{.lod = 0, .x = 0, .y = -64, .z = 0};
+    const HierarchyNode empty = generator.exact_node(empty_key);
+    const HierarchyNode uniform = generator.exact_node(uniform_key);
     valid &= expect(std::holds_alternative<EmptyNode>(empty.payload),
                     "A page above generated ground must classify as empty");
     valid &= expect(std::holds_alternative<UniformNode>(uniform.payload),
                     "A page below generated ground must classify as exact uniform");
 
-    World bordered_ground(TerrainGeneration::flat_ground);
-    bordered_ground.set_voxel({2, 0, 3}, Voxel::solid);
-    const HierarchyNode border_affected = WorldGenerator(bordered_ground).exact_node(
-        {.lod = 0, .x = 0, .y = -1, .z = 0});
+    World bordered_ground;
+    const VoxelBounds uniform_bounds = page_bounds(uniform_key);
+    bordered_ground.set_voxel(
+        {uniform_bounds.minimum.x + 2, uniform_bounds.maximum.y, uniform_bounds.minimum.z + 3},
+        Voxel::air);
+    const HierarchyNode border_affected = WorldGenerator(bordered_ground).exact_node(uniform_key);
     valid &= expect(std::holds_alternative<DenseLeafBrick>(border_affected.payload),
                     "A neighbouring edit must prevent exact-uniform surface collapse");
 
-    const VoxelCoordinate edited_voxel{2, -2, 3};
+    const VoxelCoordinate edited_voxel{
+        uniform_bounds.minimum.x + 2,
+        uniform_bounds.minimum.y + 14,
+        uniform_bounds.minimum.z + 3,
+    };
     ground.set_voxel(edited_voxel, Voxel::air);
-    const HierarchyNode mixed = generator.exact_node({.lod = 0, .x = 0, .y = -1, .z = 0});
+    const HierarchyNode mixed = generator.exact_node(uniform_key);
     valid &= expect(std::holds_alternative<DenseLeafBrick>(mixed.payload),
                     "A mixed LOD0 page must retain exact dense voxel data");
     const auto& dense = std::get<DenseLeafBrick>(mixed.payload);
     valid &= expect(dense.voxels[cell_index(2, 14, 3)] == Voxel::air,
                     "The dense leaf must preserve the edited voxel");
 
-    const HierarchyNode coarse = generator.exact_node({.lod = 1, .x = 0, .y = -1, .z = 0});
+    const HierarchyNode coarse = generator.exact_node({.lod = 1, .x = 0, .y = 0, .z = 0});
     valid &= expect(std::holds_alternative<MixedNode>(coarse.payload),
                     "A mixed coarse page must identify all eight logical children");
     if (std::holds_alternative<MixedNode>(coarse.payload)) {
         const auto& children = std::get<MixedNode>(coarse.payload).children;
-        valid &= expect(children[0] == PageKey{.lod = 0, .x = 0, .y = -2, .z = 0}
-                            && children[7] == PageKey{.lod = 0, .x = 1, .y = -1, .z = 1},
+        valid &= expect(children[0] == PageKey{.lod = 0, .x = 0, .y = 0, .z = 0}
+                            && children[7] == PageKey{.lod = 0, .x = 1, .y = 1, .z = 1},
                         "Mixed-node children must be contiguous octants in stable order");
     }
 
@@ -81,6 +89,15 @@ int main()
                     "Parent reduction must retain directional exposed-face coverage");
     valid &= expect(cell_has_flag(reduced, FilteredCellFlag::appearance_variation),
                     "Mixed high-contrast occupancy must force finer perceptual traversal");
+
+    std::array<FilteredCell, 8> covered_surface_children{};
+    covered_surface_children.fill(make_exact_empty_cell());
+    covered_surface_children[0] = make_exact_uniform_cell(
+        1U << static_cast<std::uint32_t>(VoxelFace::positive_y));
+    const FilteredCell covered_surface = reduce_filtered_children(
+        covered_surface_children, 0.0625F);
+    valid &= expect(face_coverage(covered_surface, VoxelFace::positive_y) > 0,
+                    "Parent reduction must retain an exposed surface behind an empty child");
 
     FilteredCell isolated_feature = make_exact_uniform_cell(0b111111U);
     for (std::uint32_t lod = 1; lod <= 8; ++lod) {

@@ -8,11 +8,11 @@ One world unit is one metre, and each voxel is 1/16 metre. Logical chunks
 contain 64x64x64 voxels. Logical regions contain 8x8x8 chunks. The curvature
 mapping uses an Earth mean radius of 6,371,000 metres.
 
-The renderer keeps exact voxel state in `World` and streams 16x16x16 render
-pages through a bounded Vulkan page pool. Compute shaders generate exact pages
-and reduce all eight children into filtered mip pages. Fragment rays traverse
-curved, oriented page bounds and run Amanatides-Woo DDA in each leaf page's
-local frame.
+`World` keeps sparse edits and a scalar terrain reference for queries. The
+renderer streams 16x16x16 pages through a bounded Vulkan page pool; a batched
+compute shader generates the domain-warped ridged heightfield directly in that
+pool and reduces resident children into filtered parent pages. Fragment rays
+trace the page data while applying Earth curvature at render time.
 
 Normal rendering chooses LOD from the ray's pixel footprint and a 0.25-pixel
 error limit. It blends adjacent levels and renders a resident parent while a
@@ -83,8 +83,8 @@ JORD_RENDER_DEBUG=depth JORD_RENDER_DEBUG_CAMERA_HEIGHT=1000 ./build/debug/jord
 ```
 
 `JORD_RENDER_DEBUG_CAMERA_PITCH` sets the initial pitch between -89 and 89
-degrees. Negative values look down. This command limits the exact reference to
-nearby ground so that its LOD0 pages fit in the bounded pool:
+degrees. Negative values look down. This command points the exact reference at
+nearby ground; magenta remains visible while required LOD0 pages are missing:
 
 ```sh
 JORD_RENDER_DEBUG=exact JORD_RENDER_DEBUG_CAMERA_PITCH=-89 ./build/debug/jord

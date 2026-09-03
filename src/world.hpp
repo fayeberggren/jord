@@ -1,5 +1,7 @@
 #pragma once
 
+#include "terrain.hpp"
+
 #include <array>
 #include <compare>
 #include <cstddef>
@@ -27,7 +29,7 @@ enum class Voxel : std::uint8_t {
 
 enum class TerrainGeneration : std::uint8_t {
     empty,
-    flat_ground,
+    procedural,
 };
 
 struct VoxelCoordinate {
@@ -99,7 +101,8 @@ private:
 
 class World {
 public:
-    explicit World(TerrainGeneration terrain_generation = TerrainGeneration::flat_ground);
+    explicit World(TerrainGeneration terrain_generation = TerrainGeneration::procedural,
+                   std::uint32_t world_seed = terrain_constants::default_world_seed);
 
     [[nodiscard]] std::size_t region_count() const;
     [[nodiscard]] std::size_t chunk_count() const;
@@ -108,6 +111,7 @@ public:
     [[nodiscard]] Voxel voxel_at(VoxelCoordinate position) const;
     [[nodiscard]] Voxel generated_voxel_at(VoxelCoordinate position) const;
     [[nodiscard]] TerrainGeneration terrain_generation() const;
+    [[nodiscard]] std::uint32_t world_seed() const;
     [[nodiscard]] std::uint64_t revision() const;
     [[nodiscard]] const std::map<VoxelCoordinate, Voxel>& edits() const;
     [[nodiscard]] const std::map<VoxelCoordinate, std::uint64_t>& change_revisions() const;
@@ -116,6 +120,7 @@ public:
 
 private:
     TerrainGeneration terrain_generation_;
+    std::uint32_t world_seed_;
     std::uint64_t revision_{1};
     std::map<RegionPosition, Region> regions_;
     std::map<VoxelCoordinate, Voxel> edits_;
