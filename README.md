@@ -1,7 +1,7 @@
 # Jord
 
 Jord is a C++23 Vulkan voxel game project. The current executable opens an
-undecorated GLFW window and draws an HSL gradient across two full-screen triangles.
+undecorated GLFW window and draws a white cube over two black full-screen triangles.
 
 ## Requirements
 

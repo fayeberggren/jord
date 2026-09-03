@@ -36,21 +36,21 @@ FetchContent_MakeAvailable(glfw vulkan_headers)
 find_program(GLSLC glslc REQUIRED)
 
 set(generated_shader_dir "${CMAKE_CURRENT_BINARY_DIR}/generated")
-set(vertex_shader "${generated_shader_dir}/gradient.vert.inc")
-set(fragment_shader "${generated_shader_dir}/gradient.frag.inc")
+set(vertex_shader "${generated_shader_dir}/scene.vert.inc")
+set(fragment_shader "${generated_shader_dir}/scene.frag.inc")
 
 add_custom_command(
     OUTPUT "${vertex_shader}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${generated_shader_dir}"
-    COMMAND "${GLSLC}" -O -mfmt=c "${CMAKE_CURRENT_SOURCE_DIR}/shaders/gradient.vert" -o "${vertex_shader}"
-    DEPENDS shaders/gradient.vert
+    COMMAND "${GLSLC}" -O -mfmt=c "${CMAKE_CURRENT_SOURCE_DIR}/shaders/scene.vert" -o "${vertex_shader}"
+    DEPENDS shaders/scene.vert
     VERBATIM
 )
 add_custom_command(
     OUTPUT "${fragment_shader}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${generated_shader_dir}"
-    COMMAND "${GLSLC}" -O -mfmt=c "${CMAKE_CURRENT_SOURCE_DIR}/shaders/gradient.frag" -o "${fragment_shader}"
-    DEPENDS shaders/gradient.frag
+    COMMAND "${GLSLC}" -O -mfmt=c "${CMAKE_CURRENT_SOURCE_DIR}/shaders/scene.frag" -o "${fragment_shader}"
+    DEPENDS shaders/scene.frag
     VERBATIM
 )
 add_custom_target(jord_shaders DEPENDS "${vertex_shader}" "${fragment_shader}")

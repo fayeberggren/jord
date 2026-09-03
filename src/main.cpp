@@ -18,12 +18,16 @@
 namespace {
 
 constexpr std::uint32_t vertex_shader_code[] =
-#include "gradient.vert.inc"
+#include "scene.vert.inc"
 ;
 
 constexpr std::uint32_t fragment_shader_code[] =
-#include "gradient.frag.inc"
+#include "scene.frag.inc"
 ;
+
+struct RenderParameters {
+    float aspect_ratio;
+};
 
 void require_success(VkResult result, std::string_view operation)
 {
@@ -107,6 +111,7 @@ struct VulkanFunctions {
     PFN_vkCmdBindPipeline cmd_bind_pipeline{};
     PFN_vkCmdSetViewport cmd_set_viewport{};
     PFN_vkCmdSetScissor cmd_set_scissor{};
+    PFN_vkCmdPushConstants cmd_push_constants{};
     PFN_vkCmdDraw cmd_draw{};
     PFN_vkCreateSemaphore create_semaphore{};
     PFN_vkDestroySemaphore destroy_semaphore{};
@@ -478,6 +483,7 @@ private:
         LOAD_DEVICE(cmd_bind_pipeline, PFN_vkCmdBindPipeline, "vkCmdBindPipeline");
         LOAD_DEVICE(cmd_set_viewport, PFN_vkCmdSetViewport, "vkCmdSetViewport");
         LOAD_DEVICE(cmd_set_scissor, PFN_vkCmdSetScissor, "vkCmdSetScissor");
+        LOAD_DEVICE(cmd_push_constants, PFN_vkCmdPushConstants, "vkCmdPushConstants");
         LOAD_DEVICE(cmd_draw, PFN_vkCmdDraw, "vkCmdDraw");
         LOAD_DEVICE(create_semaphore, PFN_vkCreateSemaphore, "vkCreateSemaphore");
         LOAD_DEVICE(destroy_semaphore, PFN_vkDestroySemaphore, "vkDestroySemaphore");
@@ -727,8 +733,14 @@ private:
         dynamic_state.dynamicStateCount = static_cast<std::uint32_t>(dynamic_states.size());
         dynamic_state.pDynamicStates = dynamic_states.data();
 
+        VkPushConstantRange push_constant_range{};
+        push_constant_range.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+        push_constant_range.size = sizeof(RenderParameters);
+
         auto layout_create_info = make_vulkan_structure<VkPipelineLayoutCreateInfo>(
             VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO);
+        layout_create_info.pushConstantRangeCount = 1;
+        layout_create_info.pPushConstantRanges = &push_constant_range;
         require_success(vk_.create_pipeline_layout(
                             device_, &layout_create_info, nullptr, &pipeline_layout_),
                         "Creating the pipeline layout");
@@ -853,7 +865,18 @@ private:
 
         VkRect2D scissor{{0, 0}, swapchain_extent_};
         vk_.cmd_set_scissor(command_buffer_, 0, 1, &scissor);
-        vk_.cmd_draw(command_buffer_, 6, 1, 0, 0);
+
+        const RenderParameters render_parameters{
+            .aspect_ratio = static_cast<float>(swapchain_extent_.width)
+                / static_cast<float>(swapchain_extent_.height),
+        };
+        vk_.cmd_push_constants(command_buffer_,
+                               pipeline_layout_,
+                               VK_SHADER_STAGE_VERTEX_BIT,
+                               0,
+                               sizeof(render_parameters),
+                               &render_parameters);
+        vk_.cmd_draw(command_buffer_, 42, 1, 0, 0);
         vk_.cmd_end_render_pass(command_buffer_);
 
         require_success(vk_.end_command_buffer(command_buffer_), "Recording the command buffer");
