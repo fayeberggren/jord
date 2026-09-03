@@ -1,9 +1,28 @@
 # Jord
 
-Jord is a C++23 Vulkan voxel game project. The current executable opens an
-undecorated GLFW window and ray casts a solid 64x64x64-voxel chunk at the
-origin with Amanatides and Woo grid traversal. Chunks are grouped into regions
-that measure 8x8x8 chunks.
+Jord is a C++23 Vulkan voxel game project. Its logical world is an unbounded
+Cartesian voxel grid. A camera-relative spherical mapping gives the rendered
+world Earth-like curvature without adding a seam, pole, or world edge.
+
+One world unit is one metre, and each voxel is 1/16 metre. Logical chunks
+contain 64x64x64 voxels. Logical regions contain 8x8x8 chunks. The curvature
+mapping uses an Earth mean radius of 6,371,000 metres.
+
+The renderer keeps exact voxel state in `World` and streams 16x16x16 render
+pages through a bounded Vulkan page pool. Compute shaders generate exact pages
+and reduce all eight children into filtered mip pages. Fragment rays traverse
+curved, oriented page bounds and run Amanatides-Woo DDA in each leaf page's
+local frame.
+
+Normal rendering chooses LOD from the ray's pixel footprint and a 0.25-pixel
+error limit. It blends adjacent levels and renders a resident parent while a
+missing child is queued through GPU feedback. The internal exact mode descends
+mixed nodes to LOD0 and remains available as a reference path.
+
+The swapchain uses mailbox presentation when the surface supports it. If not,
+Jord tries relaxed FIFO before the required FIFO mode. This removes the old
+refresh-rate frame cap on surfaces with mailbox support while retaining
+synchronised presentation.
 
 ## Requirements
 
@@ -43,3 +62,30 @@ cmake --build --preset debug
 `./build.sh test`, `./build.sh run`, and `./build.sh install` build only the
 Linux executable. The install command copies that executable and
 `jord.desktop` under `$HOME/.local`.
+
+## Inspect render data
+
+`JORD_RENDER_DEBUG` selects internal render diagnostics. These values do not
+add an in-game setting:
+
+- `exact` renders a four-sample-per-pixel exact LOD0 reference. Magenta marks
+  pixels whose required exact pages are not resident yet.
+- `normal` displays the first-hit surface normal.
+- `depth` displays first-hit distance.
+- `compare` displays color, depth, normal, and coverage error against the
+  supersampled exact reference. Magenta marks missing exact data.
+
+Set `JORD_RENDER_DEBUG_CAMERA_HEIGHT` to a height in metres to inspect horizon
+behavior at altitude. For example:
+
+```sh
+JORD_RENDER_DEBUG=depth JORD_RENDER_DEBUG_CAMERA_HEIGHT=1000 ./build/debug/jord
+```
+
+`JORD_RENDER_DEBUG_CAMERA_PITCH` sets the initial pitch between -89 and 89
+degrees. Negative values look down. This command limits the exact reference to
+nearby ground so that its LOD0 pages fit in the bounded pool:
+
+```sh
+JORD_RENDER_DEBUG=exact JORD_RENDER_DEBUG_CAMERA_PITCH=-89 ./build/debug/jord
+```
