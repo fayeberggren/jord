@@ -16,7 +16,7 @@ build() {
 }
 
 usage() {
-    printf 'usage: %s [test|run|install|update]\n' "${0##*/}" >&2
+    printf 'usage: %s [release|test|run|install|update]\n' "${0##*/}" >&2
 }
 
 if [ "$#" -gt 1 ]; then
@@ -25,8 +25,9 @@ if [ "$#" -gt 1 ]; then
 fi
 
 case "${1-}" in
-    '')
+    ''|release)
         build release
+        build windows-release
         ;;
     test)
         build debug
