@@ -21,7 +21,7 @@ const vec2 background_positions[6] = vec2[](
 );
 
 const float near_plane = 0.05;
-const float cube_edge_length = 1.0 / 20.0;
+const float cube_edge_length = 1.0 / 16.0;
 const float cube_half_extent = cube_edge_length / 2.0;
 
 const vec3 cube_corners[8] = vec3[](
