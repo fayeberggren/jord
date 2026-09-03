@@ -281,7 +281,7 @@ public:
 private:
     static constexpr int initial_width = 1280;
     static constexpr int initial_height = 720;
-    static constexpr jord::ChunkPosition rendered_chunk_position{0, 0, 0};
+    static constexpr jord::ChunkPosition rendered_chunk_position{0, -1, 0};
 
     GLFWwindow* window_{};
     bool glfw_initialised_{};

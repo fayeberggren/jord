@@ -26,6 +26,13 @@ std::int64_t region_axis(std::int64_t chunk_axis)
     return quotient - static_cast<std::int64_t>(remainder < 0);
 }
 
+std::int64_t floor_divide(std::int64_t numerator, std::int64_t positive_denominator)
+{
+    const std::int64_t quotient = numerator / positive_denominator;
+    const std::int64_t remainder = numerator % positive_denominator;
+    return quotient - static_cast<std::int64_t>(remainder < 0);
+}
+
 }
 
 Chunk::Chunk(Voxel fill)
@@ -50,14 +57,22 @@ std::span<const Voxel, chunk_voxel_count> Chunk::voxels() const
     return voxels_;
 }
 
+void Chunk::set(VoxelPosition position, Voxel voxel)
+{
+    voxels_[voxel_index(position)] = voxel;
+}
+
 std::size_t Region::chunk_count() const
 {
     return chunks_.size();
 }
 
-World::World()
+World::World(TerrainGeneration terrain_generation)
+    : terrain_generation_(terrain_generation)
 {
-    place_chunk({0, 0, 0}, Voxel::solid);
+    if (terrain_generation_ == TerrainGeneration::flat_ground) {
+        place_chunk({0, -1, 0}, Voxel::solid);
+    }
 }
 
 std::size_t World::region_count() const
@@ -76,6 +91,18 @@ std::size_t World::chunk_count() const
 }
 
 const Chunk* World::chunk_at(ChunkPosition position) const
+{
+    const ChunkAddress address = address_of(position);
+    const auto region = regions_.find(address.region);
+    if (region == regions_.end()) {
+        return nullptr;
+    }
+
+    const auto chunk = region->second.chunks_.find(address.local);
+    return chunk == region->second.chunks_.end() ? nullptr : &chunk->second;
+}
+
+Chunk* World::mutable_chunk_at(ChunkPosition position)
 {
     const ChunkAddress address = address_of(position);
     const auto region = regions_.find(address.region);
@@ -108,6 +135,72 @@ void World::place_chunk(ChunkPosition position, Voxel fill)
 {
     const ChunkAddress address = address_of(position);
     regions_[address.region].chunks_.try_emplace(address.local, fill);
+}
+
+Voxel World::voxel_at(VoxelCoordinate position) const
+{
+    const auto edit = edits_.find(position);
+    return edit == edits_.end() ? generated_voxel_at(position) : edit->second;
+}
+
+Voxel World::generated_voxel_at(VoxelCoordinate position) const
+{
+    return terrain_generation_ == TerrainGeneration::flat_ground && position.y < 0
+        ? Voxel::solid
+        : Voxel::air;
+}
+
+TerrainGeneration World::terrain_generation() const
+{
+    return terrain_generation_;
+}
+
+std::uint64_t World::revision() const
+{
+    return revision_;
+}
+
+const std::map<VoxelCoordinate, Voxel>& World::edits() const
+{
+    return edits_;
+}
+
+const std::map<VoxelCoordinate, std::uint64_t>& World::change_revisions() const
+{
+    return change_revisions_;
+}
+
+bool World::set_voxel(VoxelCoordinate position, Voxel voxel)
+{
+    if (voxel_at(position) == voxel) {
+        return false;
+    }
+
+    ++revision_;
+    if (voxel == generated_voxel_at(position)) {
+        edits_.erase(position);
+    } else {
+        edits_[position] = voxel;
+    }
+    change_revisions_[position] = revision_;
+
+    const ChunkPosition chunk_position{
+        floor_divide(position.x, chunk_edge_voxels),
+        floor_divide(position.y, chunk_edge_voxels),
+        floor_divide(position.z, chunk_edge_voxels),
+    };
+    if (Chunk* chunk = mutable_chunk_at(chunk_position); chunk != nullptr) {
+        chunk->set({
+                       static_cast<std::int32_t>(position.x
+                                                 - chunk_position.x * chunk_edge_voxels),
+                       static_cast<std::int32_t>(position.y
+                                                 - chunk_position.y * chunk_edge_voxels),
+                       static_cast<std::int32_t>(position.z
+                                                 - chunk_position.z * chunk_edge_voxels),
+                   },
+                   voxel);
+    }
+    return true;
 }
 
 }
