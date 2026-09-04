@@ -114,6 +114,7 @@ const uint cell_flag_high_contrast = 1u << 3u;
 const uint cell_flag_unbounded_visual_error = 1u << 4u;
 const uint page_feedback_used = 1u << 31u;
 const uint maximum_frontier_size = 64u;
+const uint frontier_field_mask = 0xffffu;
 
 bool diagnostic_sample()
 {
@@ -935,54 +936,48 @@ bool frontier_precedes(float left_entry,
 
 void frontier_swap(uint left,
                    uint right,
-                   inout uint pages[maximum_frontier_size],
-                   inout float entries[maximum_frontier_size],
-                   inout uint lineages[maximum_frontier_size])
+                   inout uint nodes[maximum_frontier_size],
+                   inout float entries[maximum_frontier_size])
 {
-    uint page = pages[left];
+    uint node = nodes[left];
     float entry = entries[left];
-    uint lineage = lineages[left];
-    pages[left] = pages[right];
+    nodes[left] = nodes[right];
     entries[left] = entries[right];
-    lineages[left] = lineages[right];
-    pages[right] = page;
+    nodes[right] = node;
     entries[right] = entry;
-    lineages[right] = lineage;
 }
 
 bool frontier_push(uint page,
                    float entry,
                    uint lineage,
                    inout uint size,
-                   inout uint pages[maximum_frontier_size],
-                   inout float entries[maximum_frontier_size],
-                   inout uint lineages[maximum_frontier_size])
+                   inout uint nodes[maximum_frontier_size],
+                   inout float entries[maximum_frontier_size])
 {
     if (size == maximum_frontier_size) {
         return false;
     }
     uint position = size++;
-    pages[position] = page;
+    uint packed_lineage = lineage == invalid_page ? frontier_field_mask : lineage;
+    nodes[position] = page | (packed_lineage << 16u);
     entries[position] = entry;
-    lineages[position] = lineage;
     while (position != 0u) {
         uint parent = (position - 1u) / 2u;
         if (!frontier_precedes(entries[position],
-                               pages[position],
+                               nodes[position] & frontier_field_mask,
                                entries[parent],
-                               pages[parent])) {
+                               nodes[parent] & frontier_field_mask)) {
             break;
         }
-        frontier_swap(position, parent, pages, entries, lineages);
+        frontier_swap(position, parent, nodes, entries);
         position = parent;
     }
     return true;
 }
 
 bool frontier_pop(inout uint size,
-                  inout uint pages[maximum_frontier_size],
+                  inout uint nodes[maximum_frontier_size],
                   inout float entries[maximum_frontier_size],
-                  inout uint lineages[maximum_frontier_size],
                   out uint page,
                   out float entry,
                   out uint lineage)
@@ -990,16 +985,17 @@ bool frontier_pop(inout uint size,
     if (size == 0u) {
         return false;
     }
-    page = pages[0];
+    uint node = nodes[0];
+    page = node & frontier_field_mask;
     entry = entries[0];
-    lineage = lineages[0];
+    uint packed_lineage = node >> 16u;
+    lineage = packed_lineage == frontier_field_mask ? invalid_page : packed_lineage;
     --size;
     if (size == 0u) {
         return true;
     }
-    pages[0] = pages[size];
+    nodes[0] = nodes[size];
     entries[0] = entries[size];
-    lineages[0] = lineages[size];
     uint position = 0u;
     for (;;) {
         uint left = position * 2u + 1u;
@@ -1009,16 +1005,19 @@ bool frontier_pop(inout uint size,
         uint right = left + 1u;
         uint nearer = left;
         if (right < size
-            && frontier_precedes(entries[right], pages[right], entries[left], pages[left])) {
+            && frontier_precedes(entries[right],
+                                 nodes[right] & frontier_field_mask,
+                                 entries[left],
+                                 nodes[left] & frontier_field_mask)) {
             nearer = right;
         }
         if (!frontier_precedes(entries[nearer],
-                               pages[nearer],
+                               nodes[nearer] & frontier_field_mask,
                                entries[position],
-                               pages[position])) {
+                               nodes[position] & frontier_field_mask)) {
             break;
         }
-        frontier_swap(position, nearer, pages, entries, lineages);
+        frontier_swap(position, nearer, nodes, entries);
         position = nearer;
     }
     return true;
@@ -1076,9 +1075,8 @@ TraversalResult trace_hierarchy(Ray ray, bool exact_mode)
     Hit empty = empty_hit(0u);
     TraversalResult result = TraversalResult(
         empty, empty, empty, 0.0, invalid_page, invalid_page, true, false, false);
-    uint frontier_pages[maximum_frontier_size];
+    uint frontier_nodes[maximum_frontier_size];
     float frontier_entries[maximum_frontier_size];
-    uint frontier_lineages[maximum_frontier_size];
     uint frontier_size = 0u;
     bool frontier_overflow = false;
     float nearest_missing_entry = maximum_float;
@@ -1097,9 +1095,8 @@ TraversalResult trace_hierarchy(Ray ray, bool exact_mode)
                            entry,
                            invalid_page,
                            frontier_size,
-                           frontier_pages,
-                           frontier_entries,
-                           frontier_lineages)) {
+                           frontier_nodes,
+                           frontier_entries)) {
             record_frontier_overflow();
             frontier_overflow = true;
             nearest_missing_entry = min(nearest_missing_entry, entry);
@@ -1139,9 +1136,8 @@ TraversalResult trace_hierarchy(Ray ray, bool exact_mode)
         float entry_distance;
         uint inherited_lineage;
         if (!frontier_pop(frontier_size,
-                          frontier_pages,
+                          frontier_nodes,
                           frontier_entries,
-                          frontier_lineages,
                           page_index,
                           entry_distance,
                           inherited_lineage)) {
@@ -1271,9 +1267,8 @@ TraversalResult trace_hierarchy(Ray ray, bool exact_mode)
                                child_entry,
                                descendant_lineage,
                                frontier_size,
-                               frontier_pages,
-                               frontier_entries,
-                               frontier_lineages)) {
+                               frontier_nodes,
+                               frontier_entries)) {
                 record_frontier_overflow();
                 frontier_overflow = true;
                 nearest_missing_entry = min(nearest_missing_entry, child_entry);
