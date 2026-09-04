@@ -620,13 +620,15 @@ void trace_coarse_fixed_point(PageEntry page, Ray ray, inout Hit result)
     }
     coarse_surface_sample(
         page, logical_horizontal, terrain_elevation, coverage, gradient);
+    bool owns_approximation = terrain_elevation >= minimum_elevation
+        && terrain_elevation < maximum_elevation;
     result.hit = true;
     result.distance = distance;
     result.coverage = coverage;
     result.error_radius = page.metrics.x
         + page.centre_and_curvature_error.w
         + abs(elevation - terrain_elevation);
-    result.unsafe_approximation = false;
+    result.unsafe_approximation = !owns_approximation;
     result.normal = normalize(
         page.y_axis_and_half_extent.xyz
         - page.x_axis_and_half_extent.xyz * gradient.x
@@ -1305,7 +1307,7 @@ TraversalResult trace_hierarchy(Ray ray, bool exact_mode)
 
         record_hierarchy_descent();
 
-        if (!exact_mode && candidate.hit
+        if (!exact_mode && candidate.hit && !candidate.unsafe_approximation
             && candidate.distance < result.parent_fallback.distance) {
             result.parent_fallback = candidate;
             retain_page(page_index);

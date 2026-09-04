@@ -79,6 +79,9 @@ int main()
         valid &= expect(hierarchy.find("parent_fallback") != std::string::npos
                             && hierarchy.find("request_refinement") != std::string::npos,
                         "Missing fine pages must request refinement while retaining a parent fallback");
+        valid &= expect(hierarchy.find("!candidate.unsafe_approximation")
+                                != std::string::npos,
+                        "Uncertainty-only page proxies must not replace a drawable parent fallback");
         valid &= expect(hierarchy.find("intersect_parent_octant") != std::string::npos
                             && hierarchy.find("ordinal < 8u") != std::string::npos,
                         "Procedural refinement must test every potentially intersected child octant");
@@ -104,6 +107,10 @@ int main()
                         "Fixed-point terrain tracing must retain vertically overlapping pages");
         valid &= expect(fixed_point.find("clamp(terrain_elevation") != std::string::npos,
                         "Fixed-point terrain tracing must remain inside the page elevation band");
+        valid &= expect(fixed_point.find("owns_approximation") != std::string::npos
+                            && fixed_point.find("result.unsafe_approximation")
+                                != std::string::npos,
+                        "Fixed-point overlap outside a page band must remain refinement-only");
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         valid = false;
