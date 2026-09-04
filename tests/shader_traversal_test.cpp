@@ -86,6 +86,24 @@ int main()
                             && hierarchy.find("if (!candidate.hit)") != std::string::npos
                             && hierarchy.find("page_flag_uniform") != std::string::npos,
                         "Exact empty paths and exact uniform pages must stop hierarchy descent");
+
+        const std::string coarse = function_body(
+            source, "void trace_coarse_curved_terrain(PageEntry page, Ray ray, inout Hit result)");
+        valid &= expect(coarse.find("trace_coarse_fixed_point") != std::string::npos,
+                        "Coarse terrain misses must try the page-local fixed-point trace");
+        valid &= expect(coarse.find("if (!inside_horizontal)") != std::string::npos
+                            && coarse.find("have_above_sample = false") != std::string::npos,
+                        "Coarse terrain brackets must not cross a horizontal page boundary");
+
+        const std::string fixed_point = function_body(
+            source, "void trace_coarse_fixed_point(PageEntry page, Ray ray, inout Hit result)");
+        valid &= expect(fixed_point.find("terrain_elevation + surface_uncertainty")
+                                != std::string::npos
+                            && fixed_point.find("terrain_elevation - surface_uncertainty")
+                                != std::string::npos,
+                        "Fixed-point terrain tracing must retain vertically overlapping pages");
+        valid &= expect(fixed_point.find("clamp(terrain_elevation") != std::string::npos,
+                        "Fixed-point terrain tracing must remain inside the page elevation band");
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         valid = false;
