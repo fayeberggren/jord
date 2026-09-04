@@ -144,6 +144,14 @@ if(BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
     )
     target_link_libraries(jord_lod_policy_test PRIVATE jord_world)
     add_test(NAME lod_policy COMMAND jord_lod_policy_test)
+
+    add_executable(jord_shader_traversal_test
+        tests/shader_traversal_test.cpp
+    )
+    target_compile_definitions(jord_shader_traversal_test PRIVATE
+        JORD_SCENE_SHADER="${CMAKE_CURRENT_SOURCE_DIR}/shaders/scene.frag"
+    )
+    add_test(NAME shader_traversal COMMAND jord_shader_traversal_test)
 endif()
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")

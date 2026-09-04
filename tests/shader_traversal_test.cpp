@@ -1,0 +1,90 @@
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+
+namespace {
+
+bool expect(bool condition, std::string_view message)
+{
+    if (!condition) {
+        std::cerr << message << '\n';
+    }
+    return condition;
+}
+
+std::string function_body(std::string_view source, std::string_view signature)
+{
+    const std::size_t signature_position = source.find(signature);
+    if (signature_position == std::string_view::npos) {
+        throw std::runtime_error("Required shader function is absent");
+    }
+    const std::size_t opening = source.find('{', signature_position + signature.size());
+    if (opening == std::string_view::npos) {
+        throw std::runtime_error("Shader function has no body");
+    }
+    std::size_t depth = 0;
+    for (std::size_t position = opening; position < source.size(); ++position) {
+        if (source[position] == '{') {
+            ++depth;
+        } else if (source[position] == '}' && --depth == 0) {
+            return std::string(source.substr(opening + 1, position - opening - 1));
+        }
+    }
+    throw std::runtime_error("Shader function body is unterminated");
+}
+
+std::size_t count_occurrences(std::string_view text, std::string_view needle)
+{
+    std::size_t count = 0;
+    for (std::size_t position = 0;
+         (position = text.find(needle, position)) != std::string_view::npos;
+         position += needle.size()) {
+        ++count;
+    }
+    return count;
+}
+
+}
+
+int main()
+{
+    std::ifstream input(JORD_SCENE_SHADER);
+    std::ostringstream contents;
+    contents << input.rdbuf();
+    const std::string source = contents.str();
+
+    bool valid = expect(input.good() || input.eof(),
+                        "The production scene shader must be readable by its contract test");
+    try {
+        const std::string perceptual = function_body(source, "Hit perceptual_hit(Ray ray)");
+        valid &= expect(count_occurrences(perceptual, "trace_hierarchy(") == 1,
+                        "Normal perceptual rendering must invoke one shared hierarchy traversal");
+        valid &= expect(perceptual.find("trace_scene(") == std::string::npos,
+                        "Normal perceptual rendering must not retain the dual trace_scene path");
+
+        const std::string exact = function_body(
+            source, "ExactReference supersampled_exact_reference(vec2 position)");
+        valid &= expect(exact.find("trace_hierarchy(") != std::string::npos
+                            && exact.find("true") != std::string::npos,
+                        "Exact comparison rendering must select the exact hierarchy path");
+
+        const std::string hierarchy = function_body(
+            source, "TraversalResult trace_hierarchy(Ray ray, bool exact_mode)");
+        valid &= expect(hierarchy.find("frontier_push") != std::string::npos
+                            && hierarchy.find("frontier_pop") != std::string::npos,
+                        "Hierarchy traversal must use its bounded near-to-far frontier");
+        valid &= expect(hierarchy.find("parent_fallback") != std::string::npos
+                            && hierarchy.find("request_refinement") != std::string::npos,
+                        "Missing fine pages must request refinement while retaining a parent fallback");
+        valid &= expect(hierarchy.find("intersect_parent_octant") != std::string::npos
+                            && hierarchy.find("ordinal < 8u") != std::string::npos,
+                        "Procedural refinement must test every potentially intersected child octant");
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        valid = false;
+    }
+    return valid ? 0 : 1;
+}

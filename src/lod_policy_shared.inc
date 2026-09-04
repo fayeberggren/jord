@@ -39,3 +39,13 @@ JORD_LOD_SCALAR jord_shared_level_blend(JORD_LOD_SCALAR continuous_level)
 {
     return continuous_level - JORD_LOD_FLOOR(continuous_level);
 }
+
+bool jord_shared_surface_intervals_overlap(JORD_LOD_SCALAR first_distance,
+                                           JORD_LOD_SCALAR first_error,
+                                           JORD_LOD_SCALAR second_distance,
+                                           JORD_LOD_SCALAR second_error)
+{
+    return JORD_LOD_ABS(first_distance - second_distance)
+        <= JORD_LOD_MAX(first_error, JORD_LOD_SCALAR(0.0))
+            + JORD_LOD_MAX(second_error, JORD_LOD_SCALAR(0.0));
+}

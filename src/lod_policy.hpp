@@ -38,7 +38,13 @@ struct LodDecision {
                                      std::uint32_t framebuffer_height);
 [[nodiscard]] double continuous_lod(double pixel_footprint,
                                     double voxel_edge_length);
+[[nodiscard]] std::uint32_t finer_lod(double continuous_level);
+[[nodiscard]] std::uint32_t coarser_lod(double continuous_level);
 [[nodiscard]] double level_blend(double continuous_level);
+[[nodiscard]] bool surface_intervals_overlap(double first_distance,
+                                             double first_error,
+                                             double second_distance,
+                                             double second_error);
 
 class LodPolicy {
 public:

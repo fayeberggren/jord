@@ -11,6 +11,7 @@
 #define JORD_LOD_TAN tan
 #define JORD_LOD_LOG2 log2
 #define JORD_LOD_FLOOR floor
+#define JORD_LOD_ABS abs
 #define JORD_LOD_RADIANS radians
 #define JORD_LOD_TO_UINT(value) uint(value)
 #define JORD_LOD_FROM_UINT(value) float(value)
@@ -18,6 +19,7 @@
 #undef JORD_LOD_FROM_UINT
 #undef JORD_LOD_TO_UINT
 #undef JORD_LOD_RADIANS
+#undef JORD_LOD_ABS
 #undef JORD_LOD_FLOOR
 #undef JORD_LOD_LOG2
 #undef JORD_LOD_TAN
@@ -90,7 +92,12 @@ const uint page_flag_uniform = 1u << 2u;
 const uint page_flag_unbounded_error = 1u << 3u;
 const uint page_flag_curved_top_only = 1u << 4u;
 const uint page_flag_procedural_heightfield = 1u << 5u;
-const uint maximum_stack_size = 64u;
+const uint cell_flag_exact_empty = 1u << 0u;
+const uint cell_flag_exact_uniform = 1u << 1u;
+const uint cell_flag_appearance_variation = 1u << 2u;
+const uint cell_flag_high_contrast = 1u << 3u;
+const uint cell_flag_unbounded_visual_error = 1u << 4u;
+const uint maximum_frontier_size = 128u;
 
 struct Ray {
     vec3 origin;
@@ -105,10 +112,25 @@ struct LocalRay {
 struct Hit {
     bool hit;
     bool incomplete;
+    bool unsafe_approximation;
     float distance;
+    float coverage;
+    float error_radius;
     vec3 normal;
     vec4 colour;
     uint lod;
+};
+
+struct TraversalResult {
+    Hit fine;
+    Hit coarse;
+    Hit parent_fallback;
+    float blend;
+    uint fine_lineage;
+    uint coarse_page;
+    bool fine_complete;
+    bool parent_fallback_used;
+    bool refinement_requested;
 };
 
 struct ExactReference {
@@ -118,6 +140,19 @@ struct ExactReference {
     float coverage;
     bool incomplete;
 };
+
+Hit empty_hit(uint lod)
+{
+    return Hit(false,
+               false,
+               false,
+               maximum_float,
+               0.0,
+               0.0,
+               vec3(0.0),
+               vec4(0.0),
+               lod);
+}
 
 bool intersect_axis(float origin,
                     float direction,
@@ -297,12 +332,6 @@ bool intersect_page_interval(PageEntry page,
         && entry <= maximum_distance;
 }
 
-bool intersect_page_bound(PageEntry page, Ray ray, float maximum_distance, out float entry)
-{
-    float exit;
-    return intersect_page_interval(page, ray, maximum_distance, entry, exit);
-}
-
 bool intersect_parent_octant(PageEntry page,
                              Ray ray,
                              uint ordinal,
@@ -326,38 +355,6 @@ bool intersect_parent_octant(PageEntry page,
 void request_refinement(uint parent_index, uint child_ordinal)
 {
     atomicOr(refinement_requests.child_masks[parent_index], 1u << child_ordinal);
-}
-
-bool should_refine(PageEntry page, float entry_distance, uint lod_rounding, bool exact_mode)
-{
-    uint lod = page.data.y;
-    if (lod == 0u) {
-        return false;
-    }
-    if ((page.data.z & page_flag_curved_top_only) != 0u) {
-        return false;
-    }
-    if (exact_mode) {
-        return (page.data.z & page_flag_uniform) == 0u;
-    }
-    float footprint = jord_shared_pixel_footprint(
-        max(entry_distance, 0.0),
-        render_parameters.vertical_fov_degrees,
-        render_parameters.framebuffer_height,
-        voxel_edge_length);
-    float desired_lod = jord_shared_continuous_lod(footprint, voxel_edge_length, 30u);
-    float projected_error = (page.metrics.x + page.centre_and_curvature_error.w) / footprint;
-    bool has_resident_child = false;
-    for (uint ordinal = 0u; ordinal < 8u; ++ordinal) {
-        has_resident_child = has_resident_child || child_index(page, ordinal) != invalid_page;
-    }
-    float refinement_threshold = has_resident_child
-        ? render_parameters.maximum_projected_error_pixels * 0.8
-        : render_parameters.maximum_projected_error_pixels;
-    bool footprint_requires_finer = float(lod) > floor(desired_lod) + float(lod_rounding);
-    bool error_requires_finer = projected_error > refinement_threshold;
-    bool detail_requires_finer = (page.data.z & page_flag_unbounded_error) != 0u;
-    return footprint_requires_finer || error_requires_finer || detail_requires_finer;
 }
 
 bool intersect_curved_elevation(Ray ray,
@@ -449,15 +446,21 @@ void trace_curved_top(PageEntry page, Ray ray, inout Hit result)
     }
     result.hit = true;
     result.distance = distance;
+    result.coverage = coverage * (float(occupancy) / 255.0);
+    result.error_radius = 0.0;
+    result.unsafe_approximation = false;
     result.normal = normalize(vec3(
         position.x, position.y + render_parameters.planet_radius, position.z));
-    result.colour = colour * coverage * (float(occupancy) / 255.0);
+    result.colour = colour * result.coverage;
 }
 
 void set_refinement_surface_proxy(PageEntry page, float distance, inout Hit result)
 {
     result.hit = true;
     result.distance = distance;
+    result.coverage = 1.0;
+    result.error_radius = page.metrics.x + page.centre_and_curvature_error.w;
+    result.unsafe_approximation = true;
     result.normal = page.y_axis_and_half_extent.xyz;
     result.colour = vec4(1.0);
 }
@@ -596,6 +599,9 @@ void trace_coarse_curved_terrain(PageEntry page, Ray ray, inout Hit result)
         }
         result.hit = true;
         result.distance = distance;
+        result.coverage = coverage;
+        result.error_radius = page.metrics.x + page.centre_and_curvature_error.w;
+        result.unsafe_approximation = false;
         result.normal = normalize(
             page.y_axis_and_half_extent.xyz
             - page.x_axis_and_half_extent.xyz * gradient.x
@@ -610,7 +616,7 @@ void trace_coarse_curved_terrain(PageEntry page, Ray ray, inout Hit result)
 
 Hit trace_uniform_page(PageEntry page, Ray ray)
 {
-    Hit result = Hit(false, false, maximum_float, vec3(0.0), vec4(0.0), page.data.y);
+    Hit result = empty_hit(page.data.y);
     trace_curved_top(page, ray, result);
     LocalRay local = local_ray(page, ray);
     vec3 half_extent = page_half_extent(page);
@@ -661,8 +667,11 @@ Hit trace_uniform_page(PageEntry page, Ray ray)
         }
         result.hit = true;
         result.distance = candidate_distance;
+        result.coverage = coverage * (float(occupancy) / 255.0);
+        result.error_radius = 0.0;
+        result.unsafe_approximation = false;
         result.normal = world_normal(page, local_normal);
-        result.colour = colour * coverage * (float(occupancy) / 255.0);
+        result.colour = colour * result.coverage;
     }
     return result;
 }
@@ -672,7 +681,7 @@ Hit trace_page(PageEntry page, Ray ray)
     if ((page.data.z & page_flag_uniform) != 0u) {
         return trace_uniform_page(page, ray);
     }
-    Hit result = Hit(false, false, maximum_float, vec3(0.0), vec4(0.0), page.data.y);
+    Hit result = empty_hit(page.data.y);
     trace_coarse_curved_terrain(page, ray, result);
     if (page.data.y != 0u
         && (page.data.z & page_flag_procedural_heightfield) != 0u
@@ -742,13 +751,38 @@ Hit trace_page(PageEntry page, Ray ray)
             page.data.x * brick_cell_count + cell_index(cell)];
         uint occupancy = filtered.metadata & 0xffu;
         uint filtered_flags = (filtered.metadata >> 16u) & 0xffu;
+        uint emissive_importance = (filtered.metadata >> 8u) & 0xffu;
         float coverage = cell_face_coverage(filtered, surface_normal);
+        bool unsafe_filtered_cell = page.data.y != 0u
+            && ((filtered_flags
+                 & (cell_flag_appearance_variation
+                    | cell_flag_high_contrast
+                    | cell_flag_unbounded_visual_error)) != 0u
+                || emissive_importance != 0u);
         bool starts_inside_uncertain_cell = all(equal(surface_normal, ivec3(0)))
-            && (filtered_flags & ((1u << 0u) | (1u << 1u))) == 0u;
+            && (filtered_flags & (cell_flag_exact_empty | cell_flag_exact_uniform)) == 0u;
         bool curved_top_face = page.data.y != 0u
             && (page.data.z & page_flag_procedural_heightfield) != 0u
             && (page.data.z & page_flag_unbounded_error) == 0u
             && surface_normal.y > 0;
+        if (unsafe_filtered_cell && entry < result.distance) {
+            vec4 colour = unpackUnorm4x8(filtered.premultiplied_rgba);
+            if (filtered.premultiplied_rgba == 0u) {
+                colour = vec4(1.0);
+            }
+            result.hit = true;
+            result.distance = entry;
+            result.coverage = max(
+                coverage * (float(occupancy) / 255.0), 1.0 / 255.0);
+            result.error_radius = filtered.geometric_error
+                + page.metrics.y + page.centre_and_curvature_error.w;
+            result.unsafe_approximation = true;
+            result.normal = all(equal(surface_normal, ivec3(0)))
+                ? normalize(-ray.direction)
+                : world_normal(page, surface_normal);
+            result.colour = colour * result.coverage;
+            return result;
+        }
         if (!curved_top_face && !starts_inside_uncertain_cell
             && occupancy != 0u && coverage > 0.0
             && entry < result.distance) {
@@ -759,6 +793,11 @@ Hit trace_page(PageEntry page, Ray ray)
             colour *= coverage * (float(occupancy) / 255.0);
             result.hit = true;
             result.distance = entry;
+            result.coverage = coverage * (float(occupancy) / 255.0);
+            result.error_radius = filtered.geometric_error
+                + page.metrics.y + page.centre_and_curvature_error.w;
+            result.unsafe_approximation = page.data.y != 0u
+                && (page.data.z & page_flag_unbounded_error) != 0u;
             result.normal = all(equal(surface_normal, ivec3(0)))
                 ? normalize(-ray.direction)
                 : world_normal(page, surface_normal);
@@ -792,177 +831,368 @@ Hit trace_page(PageEntry page, Ray ray)
     return result;
 }
 
-Hit trace_scene(Ray ray, uint lod_rounding, bool exact_mode)
+bool frontier_precedes(float left_entry,
+                       uint left_page,
+                       float right_entry,
+                       uint right_page)
 {
-    Hit closest = Hit(false, false, maximum_float, vec3(0.0), vec4(0.0), 0u);
-    Hit resident_fallback = closest;
+    return left_entry < right_entry
+        || (left_entry == right_entry && left_page < right_page);
+}
+
+void frontier_swap(uint left,
+                   uint right,
+                   inout uint pages[maximum_frontier_size],
+                   inout float entries[maximum_frontier_size],
+                   inout uint lineages[maximum_frontier_size])
+{
+    uint page = pages[left];
+    float entry = entries[left];
+    uint lineage = lineages[left];
+    pages[left] = pages[right];
+    entries[left] = entries[right];
+    lineages[left] = lineages[right];
+    pages[right] = page;
+    entries[right] = entry;
+    lineages[right] = lineage;
+}
+
+bool frontier_push(uint page,
+                   float entry,
+                   uint lineage,
+                   inout uint size,
+                   inout uint pages[maximum_frontier_size],
+                   inout float entries[maximum_frontier_size],
+                   inout uint lineages[maximum_frontier_size])
+{
+    if (size == maximum_frontier_size) {
+        return false;
+    }
+    uint position = size++;
+    pages[position] = page;
+    entries[position] = entry;
+    lineages[position] = lineage;
+    while (position != 0u) {
+        uint parent = (position - 1u) / 2u;
+        if (!frontier_precedes(entries[position],
+                               pages[position],
+                               entries[parent],
+                               pages[parent])) {
+            break;
+        }
+        frontier_swap(position, parent, pages, entries, lineages);
+        position = parent;
+    }
+    return true;
+}
+
+bool frontier_pop(inout uint size,
+                  inout uint pages[maximum_frontier_size],
+                  inout float entries[maximum_frontier_size],
+                  inout uint lineages[maximum_frontier_size],
+                  out uint page,
+                  out float entry,
+                  out uint lineage)
+{
+    if (size == 0u) {
+        return false;
+    }
+    page = pages[0];
+    entry = entries[0];
+    lineage = lineages[0];
+    --size;
+    if (size == 0u) {
+        return true;
+    }
+    pages[0] = pages[size];
+    entries[0] = entries[size];
+    lineages[0] = lineages[size];
+    uint position = 0u;
+    for (;;) {
+        uint left = position * 2u + 1u;
+        if (left >= size) {
+            break;
+        }
+        uint right = left + 1u;
+        uint nearer = left;
+        if (right < size
+            && frontier_precedes(entries[right], pages[right], entries[left], pages[left])) {
+            nearer = right;
+        }
+        if (!frontier_precedes(entries[nearer],
+                               pages[nearer],
+                               entries[position],
+                               pages[position])) {
+            break;
+        }
+        frontier_swap(position, nearer, pages, entries, lineages);
+        position = nearer;
+    }
+    return true;
+}
+
+void page_lod_decision(PageEntry page,
+                       Hit candidate,
+                       float entry_distance,
+                       out float continuous_level,
+                       out uint finer_level,
+                       out uint coarser_level,
+                       out float blend,
+                       out bool bounded_candidate,
+                       out bool refine)
+{
+    float evaluation_distance = candidate.hit ? candidate.distance : entry_distance;
+    float footprint = jord_shared_pixel_footprint(
+        max(evaluation_distance, 0.0),
+        render_parameters.vertical_fov_degrees,
+        render_parameters.framebuffer_height,
+        voxel_edge_length);
+    continuous_level = jord_shared_continuous_lod(footprint, voxel_edge_length, 30u);
+    finer_level = jord_shared_finer_lod(continuous_level);
+    coarser_level = jord_shared_coarser_lod(continuous_level, 30u);
+    blend = jord_shared_level_blend(continuous_level);
+
+    float conservative_error = candidate.hit
+        ? candidate.error_radius
+        : page.metrics.x + page.centre_and_curvature_error.w;
+    bool unsafe = candidate.hit
+        ? candidate.unsafe_approximation
+        : (page.data.z & page_flag_unbounded_error) != 0u;
+    float projected_error = conservative_error / footprint;
+    bool has_resident_child = false;
+    for (uint ordinal = 0u; ordinal < 8u; ++ordinal) {
+        has_resident_child = has_resident_child
+            || child_index(page, ordinal) != invalid_page;
+    }
+    float refinement_threshold = has_resident_child
+        ? render_parameters.maximum_projected_error_pixels * 0.8
+        : render_parameters.maximum_projected_error_pixels;
+    bounded_candidate = candidate.hit && !candidate.unsafe_approximation
+        && projected_error <= render_parameters.maximum_projected_error_pixels;
+    bool exact_representation = (page.data.z & page_flag_uniform) != 0u
+        || (page.data.z & page_flag_curved_top_only) != 0u;
+    refine = page.data.y != 0u && !exact_representation
+        && (page.data.y > finer_level
+            || projected_error > refinement_threshold
+            || unsafe);
+}
+
+TraversalResult trace_hierarchy(Ray ray, bool exact_mode)
+{
+    Hit empty = empty_hit(0u);
+    TraversalResult result = TraversalResult(
+        empty, empty, empty, 0.0, invalid_page, invalid_page, true, false, false);
+    uint frontier_pages[maximum_frontier_size];
+    float frontier_entries[maximum_frontier_size];
+    uint frontier_lineages[maximum_frontier_size];
+    uint frontier_size = 0u;
+    bool frontier_overflow = false;
+    float nearest_missing_entry = maximum_float;
+
     for (uint root = 0u; root < render_parameters.root_count; ++root) {
-        uint stack[maximum_stack_size];
-        uint stack_size = 1u;
-        stack[0] = root;
-        while (stack_size > 0u) {
-            uint page_index = stack[--stack_size];
-            PageEntry page = page_table.pages[page_index];
-            if ((page.data.z & page_flag_empty) != 0u) {
-                continue;
-            }
-            float entry_distance;
-            if (!intersect_page_bound(page, ray, closest.distance, entry_distance)) {
-                continue;
-            }
-            if (should_refine(page, entry_distance, lod_rounding, exact_mode)) {
-                uint intersected_children[8];
-                uint intersected_count = 0u;
-                bool missing_child = false;
-
-                bool procedural_heightfield =
-                    (page.data.z & page_flag_procedural_heightfield) != 0u
-                    && (page.data.z & page_flag_unbounded_error) == 0u;
-                if (procedural_heightfield) {
-                    Hit surface_hit = trace_page(page, ray);
-                    if (!surface_hit.hit || surface_hit.distance >= closest.distance) {
-                        if (!exact_mode) {
-                            continue;
-                        }
-                    } else {
-                        for (uint ordinal = 0u; ordinal < 8u; ++ordinal) {
-                            float child_entry;
-                            if (!intersect_parent_octant(
-                                    page,
-                                    ray,
-                                    ordinal,
-                                    surface_hit.distance + page.logical_bounds.z,
-                                    page.centre_and_curvature_error.w,
-                                    child_entry)) {
-                                continue;
-                            }
-                            uint surface_child = child_index(page, ordinal);
-                            if (surface_child == invalid_page) {
-                                missing_child = true;
-                                request_refinement(page_index, ordinal);
-                            } else {
-                                intersected_children[intersected_count++] = surface_child;
-                            }
-                        }
-                        bool can_descend = intersected_count != 0u
-                            && stack_size + intersected_count <= maximum_stack_size;
-                        if (!exact_mode && surface_hit.hit
-                            && surface_hit.distance < resident_fallback.distance) {
-                            resident_fallback = surface_hit;
-                        }
-                        if (can_descend) {
-                            for (uint index = 0u; index < intersected_count; ++index) {
-                                stack[stack_size++] = intersected_children[index];
-                            }
-                        }
-                        if (exact_mode
-                            && (missing_child || !can_descend)) {
-                            closest.incomplete = true;
-                        }
-                        continue;
-                    }
+        PageEntry page = page_table.pages[root];
+        if ((page.data.z & page_flag_empty) != 0u) {
+            continue;
+        }
+        float entry;
+        float exit;
+        if (!intersect_page_interval(page, ray, maximum_float, entry, exit)) {
+            continue;
+        }
+        if (!frontier_push(root,
+                           entry,
+                           invalid_page,
+                           frontier_size,
+                           frontier_pages,
+                           frontier_entries,
+                           frontier_lineages)) {
+            frontier_overflow = true;
+            nearest_missing_entry = min(nearest_missing_entry, entry);
+            if (!exact_mode) {
+                Hit root_fallback = trace_page(page, ray);
+                if (!root_fallback.hit
+                    && (page.data.z & page_flag_unbounded_error) != 0u) {
+                    root_fallback.hit = true;
+                    root_fallback.unsafe_approximation = true;
+                    root_fallback.distance = entry;
+                    root_fallback.coverage = 1.0;
+                    root_fallback.error_radius = page.metrics.x
+                        + page.centre_and_curvature_error.w;
+                    root_fallback.normal = normalize(-ray.direction);
+                    root_fallback.colour = vec4(1.0);
                 }
-
-                if ((page.data.z & page_flag_uniform) != 0u) {
-                    Hit uniform_hit = trace_uniform_page(page, ray);
-                    if (!uniform_hit.hit || uniform_hit.distance >= closest.distance) {
-                        continue;
-                    }
-                    LocalRay uniform_local_ray = local_ray(page, ray);
-                    vec3 hit_position = uniform_local_ray.origin
-                        + uniform_local_ray.direction * uniform_hit.distance;
-                    uint surface_child_ordinal = uint(hit_position.x >= 0.0)
-                        | (uint(hit_position.y >= 0.0) << 1u)
-                        | (uint(hit_position.z >= 0.0) << 2u);
-                    if (dot(uniform_hit.normal, page.y_axis_and_half_extent.xyz) > 0.5) {
-                        vec3 curved_position = ray.origin
-                            + ray.direction * uniform_hit.distance;
-                        float horizontal = length(curved_position.xz);
-                        float theta = atan(
-                            horizontal,
-                            curved_position.y + render_parameters.planet_radius);
-                        vec2 logical_horizontal = horizontal > 0.0
-                            ? curved_position.xz
-                                * (render_parameters.planet_radius * theta / horizontal)
-                            : vec2(0.0);
-                        vec2 logical_middle = page.logical_bounds.xy
-                            + vec2(page.logical_bounds.z * 0.5);
-                        surface_child_ordinal = uint(logical_horizontal.x >= logical_middle.x)
-                            | 2u
-                            | (uint(logical_horizontal.y >= logical_middle.y) << 2u);
-                    }
-                    uint nearest_child = child_index(page, surface_child_ordinal);
-                    if (nearest_child == invalid_page) {
-                        request_refinement(page_index, surface_child_ordinal);
-                        if (exact_mode) {
-                            closest.incomplete = true;
-                        } else if (uniform_hit.distance < resident_fallback.distance) {
-                            resident_fallback = uniform_hit;
-                        }
-                    } else if (stack_size < maximum_stack_size) {
-                        if (!exact_mode && uniform_hit.distance < resident_fallback.distance) {
-                            resident_fallback = uniform_hit;
-                        }
-                        stack[stack_size++] = nearest_child;
-                    } else {
-                        if (exact_mode) {
-                            closest.incomplete = true;
-                        } else if (uniform_hit.distance < resident_fallback.distance) {
-                            resident_fallback = uniform_hit;
-                        }
-                    }
-                    continue;
+                if (root_fallback.hit
+                    && root_fallback.distance < result.parent_fallback.distance) {
+                    result.parent_fallback = root_fallback;
                 }
-
-                for (uint ordinal = 0u; ordinal < 8u; ++ordinal) {
-                    float child_entry;
-                    if (!intersect_parent_octant(
-                            page,
-                            ray,
-                            ordinal,
-                            closest.distance,
-                            page.centre_and_curvature_error.w,
-                            child_entry)) {
-                        continue;
-                    }
-                    uint child = child_index(page, ordinal);
-                    if (child == invalid_page) {
-                        missing_child = true;
-                        if (exact_mode || render_parameters.render_mode != 4u) {
-                            request_refinement(page_index, ordinal);
-                        }
-                    } else {
-                        intersected_children[intersected_count++] = child;
-                    }
-                }
-                bool can_descend = intersected_count > 0u
-                    && stack_size + intersected_count <= maximum_stack_size;
-                if (!exact_mode) {
-                    Hit fallback = trace_page(page, ray);
-                    if (fallback.hit && fallback.distance < resident_fallback.distance) {
-                        resident_fallback = fallback;
-                    }
-                }
-                if (can_descend) {
-                    for (uint index = 0u; index < intersected_count; ++index) {
-                        stack[stack_size++] = intersected_children[index];
-                    }
-                }
-                if (exact_mode) {
-                    closest.incomplete = closest.incomplete || missing_child
-                        || !can_descend;
-                }
-                continue;
-            }
-
-            Hit candidate = trace_page(page, ray);
-            if (candidate.hit && candidate.distance < closest.distance) {
-                candidate.incomplete = closest.incomplete;
-                closest = candidate;
             }
         }
     }
-    return !closest.hit && resident_fallback.hit ? resident_fallback : closest;
+
+    for (uint visited = 0u;
+         visited < render_parameters.page_count && frontier_size != 0u;
+         ++visited) {
+        if (result.fine.hit) {
+            float final_distance = result.fine.distance + result.fine.error_radius;
+            if (frontier_entries[0] > final_distance
+                && nearest_missing_entry > final_distance) {
+                break;
+            }
+        }
+
+        uint page_index;
+        float entry_distance;
+        uint inherited_lineage;
+        if (!frontier_pop(frontier_size,
+                          frontier_pages,
+                          frontier_entries,
+                          frontier_lineages,
+                          page_index,
+                          entry_distance,
+                          inherited_lineage)) {
+            break;
+        }
+        PageEntry page = page_table.pages[page_index];
+        if ((page.data.z & page_flag_empty) != 0u) {
+            continue;
+        }
+
+        Hit candidate = trace_page(page, ray);
+        bool exact_representation = page.data.y == 0u
+            || (page.data.z & page_flag_uniform) != 0u
+            || (page.data.z & page_flag_curved_top_only) != 0u;
+        if (exact_mode && exact_representation) {
+            if (candidate.hit && candidate.distance < result.fine.distance) {
+                result.fine = candidate;
+                result.fine_lineage = inherited_lineage;
+            }
+            continue;
+        }
+
+        float continuous_level;
+        uint finer_level;
+        uint coarser_level;
+        float candidate_blend;
+        bool bounded_candidate;
+        bool refine;
+        page_lod_decision(page,
+                          candidate,
+                          entry_distance,
+                          continuous_level,
+                          finer_level,
+                          coarser_level,
+                          candidate_blend,
+                          bounded_candidate,
+                          refine);
+        if (exact_mode) {
+            refine = page.data.y != 0u;
+        }
+
+        uint descendant_lineage = inherited_lineage;
+        if (!exact_mode && bounded_candidate && page.data.y == coarser_level) {
+            descendant_lineage = page_index;
+            if (candidate.distance < result.coarse.distance) {
+                result.coarse = candidate;
+                result.coarse_page = page_index;
+            }
+        }
+
+        bool competing_surface = result.fine.hit && candidate.hit
+            && descendant_lineage != result.fine_lineage
+            && jord_shared_surface_intervals_overlap(
+                result.fine.distance,
+                result.fine.error_radius,
+                candidate.distance,
+                candidate.error_radius);
+        if (!exact_mode && competing_surface && page.data.y != 0u) {
+            refine = true;
+        }
+        bool pending_first_occluder = candidate.hit && frontier_size != 0u
+            && frontier_entries[0] <= candidate.distance + candidate.error_radius;
+        if (!exact_mode && pending_first_occluder && page.data.y != 0u) {
+            refine = true;
+        }
+
+        if (!refine) {
+            if (candidate.hit && candidate.distance < result.fine.distance) {
+                result.fine = candidate;
+                result.fine_lineage = descendant_lineage;
+                result.blend = candidate_blend;
+            }
+            continue;
+        }
+
+        if (!exact_mode && !candidate.hit
+            && (page.data.z & page_flag_unbounded_error) != 0u) {
+            candidate.hit = true;
+            candidate.unsafe_approximation = true;
+            candidate.distance = entry_distance;
+            candidate.coverage = 1.0;
+            candidate.error_radius = page.metrics.x + page.centre_and_curvature_error.w;
+            candidate.normal = normalize(-ray.direction);
+            candidate.colour = vec4(1.0);
+        }
+        if (!exact_mode && candidate.hit
+            && candidate.distance < result.parent_fallback.distance) {
+            result.parent_fallback = candidate;
+        }
+
+        float maximum_child_distance = result.fine.hit
+            ? result.fine.distance + result.fine.error_radius
+            : maximum_float;
+        if (candidate.hit) {
+            maximum_child_distance = min(
+                maximum_child_distance,
+                candidate.distance + max(candidate.error_radius, page.logical_bounds.z));
+        }
+        for (uint ordinal = 0u; ordinal < 8u; ++ordinal) {
+            float parent_child_entry;
+            if (!intersect_parent_octant(page,
+                                         ray,
+                                         ordinal,
+                                         maximum_child_distance,
+                                         page.centre_and_curvature_error.w,
+                                         parent_child_entry)) {
+                continue;
+            }
+            uint child = child_index(page, ordinal);
+            if (child == invalid_page) {
+                nearest_missing_entry = min(nearest_missing_entry, parent_child_entry);
+                request_refinement(page_index, ordinal);
+                result.refinement_requested = true;
+                continue;
+            }
+            PageEntry child_page = page_table.pages[child];
+            if ((child_page.data.z & page_flag_empty) != 0u) {
+                continue;
+            }
+            float child_entry;
+            float child_exit;
+            if (!intersect_page_interval(
+                    child_page, ray, maximum_child_distance, child_entry, child_exit)) {
+                continue;
+            }
+            if (!frontier_push(child,
+                               child_entry,
+                               descendant_lineage,
+                               frontier_size,
+                               frontier_pages,
+                               frontier_entries,
+                               frontier_lineages)) {
+                frontier_overflow = true;
+                nearest_missing_entry = min(nearest_missing_entry, child_entry);
+            }
+        }
+    }
+
+    float fine_final_distance = result.fine.hit
+        ? result.fine.distance + result.fine.error_radius
+        : maximum_float;
+    result.fine_complete = !frontier_overflow
+        && (nearest_missing_entry == maximum_float
+            || (result.fine.hit && fine_final_distance < nearest_missing_entry));
+    result.fine.incomplete = !result.fine_complete;
+    return result;
 }
 
 Ray make_ray(vec2 position)
@@ -1001,22 +1231,48 @@ vec4 shade(Hit hit)
 
 Hit perceptual_hit(Ray ray)
 {
-    Hit finer = trace_scene(ray, 0u, false);
-    Hit coarser = trace_scene(ray, 1u, false);
-    if (!finer.hit) return coarser;
-    if (!coarser.hit) return finer;
-    float reference_distance = min(finer.distance, coarser.distance);
-    float footprint = max(2.0 * reference_distance
-                              * tan(radians(render_parameters.vertical_fov_degrees) * 0.5)
-                              / render_parameters.framebuffer_height,
-                          voxel_edge_length);
-    float level_blend = fract(clamp(log2(footprint / voxel_edge_length), 0.0, 30.0));
-    Hit blended = finer;
-    blended.distance = mix(finer.distance, coarser.distance, level_blend);
-    blended.normal = normalize(mix(finer.normal, coarser.normal, level_blend));
-    blended.colour = mix(finer.colour, coarser.colour, level_blend);
-    blended.lod = level_blend < 0.5 ? finer.lod : coarser.lod;
-    blended.incomplete = finer.incomplete || coarser.incomplete;
+    TraversalResult traversal = trace_hierarchy(ray, false);
+    if (!traversal.fine_complete) {
+        traversal.parent_fallback_used = traversal.parent_fallback.hit;
+        if (traversal.parent_fallback.hit) {
+            traversal.parent_fallback.incomplete = true;
+            return traversal.parent_fallback;
+        }
+        return traversal.fine;
+    }
+    if (!traversal.fine.hit || !traversal.coarse.hit
+        || traversal.fine_lineage != traversal.coarse_page) {
+        return traversal.fine;
+    }
+
+    float footprint = jord_shared_pixel_footprint(
+        traversal.fine.distance,
+        render_parameters.vertical_fov_degrees,
+        render_parameters.framebuffer_height,
+        voxel_edge_length);
+    float continuous_level = jord_shared_continuous_lod(footprint, voxel_edge_length, 30u);
+    uint coarser_level = jord_shared_coarser_lod(continuous_level, 30u);
+    float blend = jord_shared_level_blend(continuous_level);
+    bool same_surface_interval = traversal.coarse.lod == coarser_level
+        && !traversal.fine.unsafe_approximation
+        && !traversal.coarse.unsafe_approximation
+        && jord_shared_surface_intervals_overlap(
+            traversal.fine.distance,
+            traversal.fine.error_radius,
+            traversal.coarse.distance,
+            traversal.coarse.error_radius);
+    if (!same_surface_interval || blend == 0.0) {
+        return traversal.fine;
+    }
+
+    Hit blended = traversal.fine;
+    blended.distance = mix(traversal.fine.distance, traversal.coarse.distance, blend);
+    blended.coverage = mix(traversal.fine.coverage, traversal.coarse.coverage, blend);
+    blended.error_radius = mix(
+        traversal.fine.error_radius, traversal.coarse.error_radius, blend);
+    blended.normal = normalize(mix(traversal.fine.normal, traversal.coarse.normal, blend));
+    blended.colour = mix(traversal.fine.colour, traversal.coarse.colour, blend);
+    blended.lod = blend < 0.5 ? traversal.fine.lod : traversal.coarse.lod;
     return blended;
 }
 
@@ -1032,13 +1288,14 @@ ExactReference supersampled_exact_reference(vec2 position)
     ExactReference reference = ExactReference(
         vec4(0.0), vec3(0.0), 0.0, 0.0, false);
     for (uint sample_index = 0u; sample_index < 4u; ++sample_index) {
-        Hit hit_sample = trace_scene(
-            make_ray(position + offsets[sample_index] * pixel_size), 0u, true);
+        TraversalResult traversal = trace_hierarchy(
+            make_ray(position + offsets[sample_index] * pixel_size), true);
+        Hit hit_sample = traversal.fine;
         reference.colour += shade(hit_sample) * 0.25;
         if (hit_sample.hit) {
             reference.encoded_normal += (hit_sample.normal * 0.5 + 0.5) * 0.25;
             reference.depth += 1.0 / (1.0 + hit_sample.distance * 0.01) * 0.25;
-            reference.coverage += 0.25;
+            reference.coverage += hit_sample.coverage * 0.25;
         }
         reference.incomplete = reference.incomplete || hit_sample.incomplete;
     }
@@ -1081,7 +1338,7 @@ void main()
         vec3 perceptual_normal = perceptual.hit
             ? perceptual.normal * 0.5 + 0.5
             : vec3(0.0);
-        float perceptual_coverage = perceptual.hit ? 1.0 : 0.0;
+        float perceptual_coverage = perceptual.hit ? perceptual.coverage : 0.0;
         vec4 colour_error = abs(exact.colour - perceptual_colour);
         float depth_error = abs(exact.depth - perceptual_depth);
         float normal_error = length(exact.encoded_normal - perceptual_normal);

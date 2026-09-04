@@ -46,6 +46,15 @@ int main()
                     "Continuous LOD must follow the ray footprint instead of distance rings");
     valid &= expect(near(level_blend(level), level - std::floor(level), 1.0e-12),
                     "Adjacent mip levels must use the fractional continuous-LOD blend");
+    valid &= expect(finer_lod(2.0) == 2 && coarser_lod(2.0) == 2
+                        && level_blend(2.0) == 0.0,
+                    "An exact integer footprint must not blend with an unnecessarily coarser level");
+    valid &= expect(finer_lod(2.25) == 2 && coarser_lod(2.25) == 3,
+                    "A fractional footprint must retain its adjacent fine and coarse levels");
+    valid &= expect(surface_intervals_overlap(100.0, 0.2, 100.3, 0.1),
+                    "Overlapping conservative depth intervals may identify one surface");
+    valid &= expect(!surface_intervals_overlap(100.0, 0.1, 100.3, 0.1),
+                    "Separated conservative depth intervals must not blend through an occluder");
 
     const double level_25m = continuous_lod(pixel_footprint(25.0, 85.0, 720), 1.0 / 16.0);
     const double level_100m = continuous_lod(pixel_footprint(100.0, 85.0, 720), 1.0 / 16.0);
