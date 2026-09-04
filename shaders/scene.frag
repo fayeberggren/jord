@@ -731,7 +731,8 @@ Hit trace_page(PageEntry page, Ray ray)
         } else {
             float next_boundary = -half_extent[axis]
                 + float(cell[axis] + (step[axis] > 0 ? 1 : 0)) * cell_edge;
-            maximum_t[axis] = (next_boundary - local.origin[axis]) / local.direction[axis];
+            maximum_t[axis] = max(
+                entry, (next_boundary - local.origin[axis]) / local.direction[axis]);
             delta_t[axis] = abs(cell_edge / local.direction[axis]);
         }
     }
@@ -765,24 +766,28 @@ Hit trace_page(PageEntry page, Ray ray)
             return result;
         }
 
-        int axis;
-        if (maximum_t.x < maximum_t.y) {
-            axis = maximum_t.x < maximum_t.z ? 0 : 2;
-        } else {
-            axis = maximum_t.y < maximum_t.z ? 1 : 2;
-        }
-        if (maximum_t[axis] > exit) {
+        float next_crossing = min(maximum_t.x, min(maximum_t.y, maximum_t.z));
+        if (next_crossing > exit) {
             return result;
         }
-        cell[axis] += step[axis];
-        if (any(lessThan(cell, ivec3(0)))
-            || any(greaterThanEqual(cell, ivec3(int(brick_edge))))) {
-            return result;
-        }
-        entry = maximum_t[axis];
+        float tie_tolerance = max(1.0e-6, abs(next_crossing) * 1.0e-6);
+        entry = max(entry, next_crossing);
         surface_normal = ivec3(0);
-        surface_normal[axis] = -step[axis];
-        maximum_t[axis] += delta_t[axis];
+        bool have_surface_normal = false;
+        for (int axis = 0; axis < 3; ++axis) {
+            if (maximum_t[axis] > next_crossing + tie_tolerance) {
+                continue;
+            }
+            cell[axis] += step[axis];
+            if (cell[axis] < 0 || cell[axis] >= int(brick_edge)) {
+                return result;
+            }
+            if (!have_surface_normal) {
+                surface_normal[axis] = -step[axis];
+                have_surface_normal = true;
+            }
+            maximum_t[axis] += delta_t[axis];
+        }
     }
     return result;
 }

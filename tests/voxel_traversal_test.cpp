@@ -23,6 +23,12 @@ jord::Vec3d normalised(jord::Vec3d value)
     return value * (1.0 / magnitude);
 }
 
+jord::Vec3d world_from_local(const jord::TangentFrame& frame, jord::Vec3d local)
+{
+    return frame.centre + frame.x_axis * local.x
+        + frame.y_axis * local.y + frame.z_axis * local.z;
+}
+
 bool same_hit(const jord::FirstHit& hierarchical, const jord::FirstHit& brute_force)
 {
     if (hierarchical.hit != brute_force.hit) {
@@ -141,6 +147,118 @@ int main()
         distant, coordinates, {.x = 0.0, .z = 0.0}, distant_roots, distant_ray);
     valid &= expect(distant_hierarchy.hit && same_hit(distant_hierarchy, distant_brute),
                     "Curved distant bricks must be intersected in their local tangent frame");
+
+    World tied_crossing_world(TerrainGeneration::empty);
+    tied_crossing_world.set_voxel({1, 0, 0}, Voxel::solid);
+    const PageKey tied_page{.lod = 0, .x = 0, .y = 0, .z = 0};
+    const LogicalBounds tied_logical_bounds{
+        .minimum = {0.0, 0.0, 0.0},
+        .maximum = {1.0, 1.0, 1.0},
+    };
+    const OrientedBrick tied_brick = coordinates.orient_brick(
+        {.x = 0.5, .z = 0.5}, tied_logical_bounds);
+    const double voxel_edge = coordinates.voxel_edge_length();
+    const Vec3d tied_origin = world_from_local(
+        tied_brick.frame,
+        {-tied_brick.half_extent.x - voxel_edge,
+         -tied_brick.half_extent.y - voxel_edge,
+         -tied_brick.half_extent.z + voxel_edge * 0.5});
+    const Ray tied_ray{
+        .origin = tied_origin,
+        .direction = normalised(tied_brick.frame.x_axis + tied_brick.frame.y_axis),
+    };
+    const std::array tied_roots{tied_page};
+    valid &= expect(!trace_exact_hierarchy(tied_crossing_world,
+                                           coordinates,
+                                           {.x = 0.5, .z = 0.5},
+                                           tied_roots,
+                                           tied_ray)
+                            .hit,
+                    "A tied DDA crossing must not visit a cell touched only at an edge");
+
+    for (int x_sign : {-1, 1}) {
+        for (int y_sign : {-1, 1}) {
+            for (int z_sign : {-1, 1}) {
+                const int entry_x = x_sign > 0 ? 0 : 15;
+                const int entry_y = y_sign > 0 ? 0 : 15;
+                const int entry_z = z_sign > 0 ? 0 : 15;
+                World corner_world(TerrainGeneration::empty);
+                corner_world.set_voxel(
+                    {entry_x + x_sign, entry_y, entry_z}, Voxel::solid);
+                const Vec3d corner_origin = world_from_local(
+                    tied_brick.frame,
+                    {x_sign > 0 ? -tied_brick.half_extent.x - voxel_edge
+                                : tied_brick.half_extent.x + voxel_edge,
+                     y_sign > 0 ? -tied_brick.half_extent.y - voxel_edge
+                                : tied_brick.half_extent.y + voxel_edge,
+                     z_sign > 0 ? -tied_brick.half_extent.z - voxel_edge
+                                : tied_brick.half_extent.z + voxel_edge});
+                const Ray corner_ray{
+                    .origin = corner_origin,
+                    .direction = normalised(tied_brick.frame.x_axis * x_sign
+                                            + tied_brick.frame.y_axis * y_sign
+                                            + tied_brick.frame.z_axis * z_sign),
+                };
+                valid &= expect(!trace_exact_hierarchy(corner_world,
+                                                       coordinates,
+                                                       {.x = 0.5, .z = 0.5},
+                                                       tied_roots,
+                                                       corner_ray)
+                                    .hit,
+                                "Tied DDA crossings must advance every signed axis together");
+            }
+        }
+    }
+
+    World axis_world(TerrainGeneration::empty);
+    axis_world.set_voxel({0, 0, 0}, Voxel::solid);
+    const Ray axis_ray{
+        .origin = world_from_local(
+            tied_brick.frame,
+            {-tied_brick.half_extent.x - voxel_edge,
+             -tied_brick.half_extent.y + voxel_edge * 0.5,
+             -tied_brick.half_extent.z + voxel_edge * 0.5}),
+        .direction = tied_brick.frame.x_axis,
+    };
+    valid &= expect(trace_exact_hierarchy(axis_world,
+                                          coordinates,
+                                          {.x = 0.5, .z = 0.5},
+                                          tied_roots,
+                                          axis_ray)
+                            .voxel
+                        == VoxelCoordinate{0, 0, 0},
+                    "Zero DDA direction components must retain the occupied entry cell");
+
+    World negative_world(TerrainGeneration::empty);
+    negative_world.set_voxel({-1, -1, -1}, Voxel::solid);
+    const PageKey negative_page{.lod = 0, .x = -1, .y = -1, .z = -1};
+    const LogicalBounds negative_bounds{
+        .minimum = {-1.0, -1.0, -1.0},
+        .maximum = {0.0, 0.0, 0.0},
+    };
+    const HorizontalAnchor negative_anchor{.x = -0.5, .z = -0.5};
+    const OrientedBrick negative_brick = coordinates.orient_brick(
+        negative_anchor, negative_bounds);
+    const Ray negative_ray{
+        .origin = world_from_local(
+            negative_brick.frame,
+            {negative_brick.half_extent.x + voxel_edge,
+             negative_brick.half_extent.y + voxel_edge,
+             negative_brick.half_extent.z + voxel_edge}),
+        .direction = normalised((negative_brick.frame.x_axis
+                                 + negative_brick.frame.y_axis
+                                 + negative_brick.frame.z_axis)
+                                * -1.0),
+    };
+    const std::array negative_roots{negative_page};
+    valid &= expect(trace_exact_hierarchy(negative_world,
+                                          coordinates,
+                                          negative_anchor,
+                                          negative_roots,
+                                          negative_ray)
+                            .voxel
+                        == VoxelCoordinate{-1, -1, -1},
+                    "DDA entry must preserve negative world coordinates");
 
     return valid ? 0 : 1;
 }

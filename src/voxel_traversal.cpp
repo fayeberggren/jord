@@ -180,7 +180,8 @@ FirstHit trace_lod0_brick(const World& world,
         }
         const double next_boundary = local_lower[axis]
             + (voxel[axis] + (step[axis] > 0 ? 1 : 0)) * cell_edge;
-        maximum_t[axis] = (next_boundary - origins[axis]) / directions[axis];
+        maximum_t[axis] = std::max(
+            entry, (next_boundary - origins[axis]) / directions[axis]);
         delta_t[axis] = std::abs(cell_edge / directions[axis]);
     }
 
@@ -207,24 +208,28 @@ FirstHit trace_lod0_brick(const World& world,
             };
         }
 
-        std::size_t axis = 0;
-        if (maximum_t[1] < maximum_t[axis]) {
-            axis = 1;
-        }
-        if (maximum_t[2] < maximum_t[axis]) {
-            axis = 2;
-        }
-        if (maximum_t[axis] > exit) {
+        const double next_crossing = std::min({maximum_t[0], maximum_t[1], maximum_t[2]});
+        if (next_crossing > exit) {
             return {};
         }
-        voxel[axis] += step[axis];
-        if (voxel[axis] < 0 || voxel[axis] >= render_brick_edge) {
-            return {};
-        }
-        entry = maximum_t[axis];
+        const double tie_tolerance = std::max(1.0e-12, std::abs(next_crossing) * 1.0e-12);
+        entry = std::max(entry, next_crossing);
         surface_normal = {};
-        surface_normal[axis] = -step[axis];
-        maximum_t[axis] += delta_t[axis];
+        bool have_surface_normal = false;
+        for (std::size_t axis = 0; axis < 3; ++axis) {
+            if (maximum_t[axis] > next_crossing + tie_tolerance) {
+                continue;
+            }
+            voxel[axis] += step[axis];
+            if (voxel[axis] < 0 || voxel[axis] >= render_brick_edge) {
+                return {};
+            }
+            if (!have_surface_normal) {
+                surface_normal[axis] = -step[axis];
+                have_surface_normal = true;
+            }
+            maximum_t[axis] += delta_t[axis];
+        }
     }
     return {};
 }
