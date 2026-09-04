@@ -21,10 +21,9 @@ nearest-first by horizontal distance from the player, giving streaming a stable
 circular frontier. The internal exact mode descends mixed nodes to LOD0 and
 remains available as a reference path.
 
-The swapchain uses mailbox presentation when the surface supports it. If not,
-Jord tries relaxed FIFO before the required FIFO mode. This removes the old
-refresh-rate frame cap on surfaces with mailbox support while retaining
-synchronised presentation.
+The swapchain uses FIFO presentation so rendering is paced by the display
+refresh cycle. This prevents the renderer from continuously submitting frames
+that the compositor will never display.
 
 ## Requirements
 

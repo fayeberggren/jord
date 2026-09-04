@@ -1267,19 +1267,8 @@ private:
         throw std::runtime_error("The window surface has no supported composite alpha mode");
     }
 
-    [[nodiscard]] static VkPresentModeKHR choose_present_mode(
-        const std::vector<VkPresentModeKHR>& present_modes)
+    [[nodiscard]] static VkPresentModeKHR choose_present_mode()
     {
-        constexpr std::array preferred_modes{
-            VK_PRESENT_MODE_MAILBOX_KHR,
-            VK_PRESENT_MODE_FIFO_RELAXED_KHR,
-            VK_PRESENT_MODE_FIFO_KHR,
-        };
-        for (VkPresentModeKHR preferred : preferred_modes) {
-            if (std::ranges::find(present_modes, preferred) != present_modes.end()) {
-                return preferred;
-            }
-        }
         return VK_PRESENT_MODE_FIFO_KHR;
     }
 
@@ -1326,7 +1315,7 @@ private:
 
         create_info.preTransform = support.capabilities.currentTransform;
         create_info.compositeAlpha = choose_composite_alpha(support.capabilities.supportedCompositeAlpha);
-        present_mode_ = choose_present_mode(support.present_modes);
+        present_mode_ = choose_present_mode();
         create_info.presentMode = present_mode_;
         create_info.clipped = VK_TRUE;
 
