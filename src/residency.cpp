@@ -127,7 +127,7 @@ bool ResidencyCache::request_precedes(PageKey left, PageKey right) const
         return left_distance < right_distance;
     }
     if (left.lod != right.lod) {
-        return left.lod > right.lod;
+        return left.lod < right.lod;
     }
     return left < right;
 }
@@ -242,9 +242,6 @@ bool ResidencyCache::update_residency(std::span<const ResidentPageDescription> p
     };
     const auto eviction_precedes = [](const EvictionRank& left,
                                        const EvictionRank& right) {
-        if (left.last_touched_frame != right.last_touched_frame) {
-            return left.last_touched_frame < right.last_touched_frame;
-        }
         if (left.root != right.root) {
             return !left.root;
         }
@@ -252,7 +249,10 @@ bool ResidencyCache::update_residency(std::span<const ResidentPageDescription> p
             return left.distance_squared > right.distance_squared;
         }
         if (left.key.lod != right.key.lod) {
-            return left.key.lod < right.key.lod;
+            return left.key.lod > right.key.lod;
+        }
+        if (left.last_touched_frame != right.last_touched_frame) {
+            return left.last_touched_frame < right.last_touched_frame;
         }
         return left.key > right.key;
     };

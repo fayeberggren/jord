@@ -231,6 +231,68 @@ int main()
                         && !radial_admission.contains(admission_children[0]),
                     "Moving the player must admit nearby pages and evict the farthest leaf");
 
+    ResidencyCache saturated_near_admission({
+        .physical_page_capacity = 3,
+        .request_capacity = 8,
+        .bytes_per_page = 1,
+    });
+    saturated_near_admission.begin_frame({.voxel_x = 128.0, .voxel_z = 128.0});
+    valid &= expect(saturated_near_admission.publish({
+                        description(admission_root, 1, admission_revisions),
+                        description(admission_children[0],
+                                    1,
+                                    {},
+                                    {.parent = admission_root, .child_ordinal = 0}),
+                        description(admission_children[1],
+                                    1,
+                                    {},
+                                    {.parent = admission_root, .child_ordinal = 1}),
+                    }),
+                    "The near-admission fixture must fill to capacity");
+    saturated_near_admission.touch(admission_children[0]);
+    saturated_near_admission.touch(admission_children[1]);
+    saturated_near_admission.touch(admission_children[5]);
+    const auto nearer_request = saturated_near_admission.admit(far_request);
+    valid &= expect(nearer_request.size() == 1
+                        && saturated_near_admission.contains(admission_children[5])
+                        && !saturated_near_admission.contains(admission_children[0]),
+                    "A nearer missing page must displace a recently used farther leaf");
+
+    ResidencyCache equal_distance_refinement({
+        .physical_page_capacity = 3,
+        .request_capacity = 8,
+        .bytes_per_page = 1,
+    });
+    equal_distance_refinement.begin_frame({.voxel_x = 64.0, .voxel_z = 0.0});
+    std::array<std::uint64_t, 8> grandchild_revisions{};
+    grandchild_revisions.fill(1);
+    valid &= expect(equal_distance_refinement.publish({
+                        description(admission_root, 1, admission_revisions),
+                        description(admission_children[0],
+                                    1,
+                                    grandchild_revisions,
+                                    {.parent = admission_root, .child_ordinal = 0}),
+                        description(admission_children[1],
+                                    1,
+                                    {},
+                                    {.parent = admission_root, .child_ordinal = 1}),
+                    }),
+                    "The equal-distance refinement fixture must fill to capacity");
+    equal_distance_refinement.touch(admission_children[0]);
+    equal_distance_refinement.touch(admission_children[1]);
+    const PageKey nearer_grandchild = child_page_keys(admission_children[0])[1];
+    const std::array grandchild_request{
+        description(nearer_grandchild,
+                    1,
+                    {},
+                    {.parent = admission_children[0], .child_ordinal = 1}),
+    };
+    const auto refined_request = equal_distance_refinement.admit(grandchild_request);
+    valid &= expect(refined_request.size() == 1
+                        && equal_distance_refinement.contains(nearer_grandchild)
+                        && !equal_distance_refinement.contains(admission_children[1]),
+                    "A finer requested page must displace an equally near coarse leaf");
+
     constexpr std::size_t production_capacity = 3'807;
     constexpr std::size_t production_replacement_batch = 59;
     ResidencyCache saturated({
