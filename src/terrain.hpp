@@ -36,5 +36,6 @@ struct TerrainHeightEnvelope {
     };
 }
 [[nodiscard]] float terrain_lod_omitted_error_metres(std::uint32_t lod);
+[[nodiscard]] float terrain_lod_surface_uncertainty_metres(std::uint32_t lod);
 
 }

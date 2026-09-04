@@ -263,4 +263,22 @@ float terrain_lod_omitted_error_metres(std::uint32_t lod)
         / voxels_per_metre;
 }
 
+float terrain_lod_surface_uncertainty_metres(std::uint32_t lod)
+{
+    constexpr float voxels_per_metre = 16.0F;
+    constexpr float height_span_metres =
+        (terrain_constants::maximum_height_voxels
+         - terrain_constants::minimum_height_voxels)
+        / voxels_per_metre;
+    constexpr float height_quantization_step = height_span_metres / 255.0F;
+    const float interpolation_error = lod <= terrain_constants::wavelength_128m_shift
+        ? std::min(std::ldexp(1.0F / voxels_per_metre, static_cast<int>(lod))
+                       * std::sqrt(3.0F),
+                   height_span_metres)
+        : 0.0F;
+    return terrain_lod_omitted_error_metres(lod)
+        + interpolation_error
+        + height_quantization_step;
+}
+
 }

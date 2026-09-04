@@ -429,6 +429,14 @@ void trace_curved_top(PageEntry page, Ray ray, inout Hit result)
     result.colour = colour * coverage * (float(occupancy) / 255.0);
 }
 
+void set_refinement_surface_proxy(PageEntry page, float distance, inout Hit result)
+{
+    result.hit = true;
+    result.distance = distance;
+    result.normal = page.y_axis_and_half_extent.xyz;
+    result.colour = vec4(1.0);
+}
+
 void trace_coarse_curved_terrain(PageEntry page, Ray ray, inout Hit result)
 {
     if (page.data.y == 0u
@@ -439,6 +447,8 @@ void trace_coarse_curved_terrain(PageEntry page, Ray ray, inout Hit result)
     float page_width = page.logical_bounds.z;
     float horizontal_margin = page_width * 1.0e-5;
     vec2 minimum = page.logical_bounds.xy;
+    float page_minimum_y = page.logical_bounds.w - page_width;
+    float surface_uncertainty = page.metrics.z;
     float interval_entry;
     float interval_exit;
     if (!intersect_page_interval(
@@ -449,7 +459,14 @@ void trace_coarse_curved_terrain(PageEntry page, Ray ray, inout Hit result)
 
     const uint interval_steps = 12u;
     bool have_above_sample = false;
+    bool may_intersect_surface = false;
+    bool have_possible_surface_interval = false;
+    float previous_elevation = 0.0;
+    float previous_possible_minimum = 0.0;
+    float previous_possible_maximum = 0.0;
     float above_distance = interval_entry;
+    float nearest_residual = maximum_float;
+    float nearest_residual_distance = interval_entry;
     for (uint step_index = 0u; step_index <= interval_steps; ++step_index) {
         float distance = mix(
             interval_entry, interval_exit, float(step_index) / float(interval_steps));
@@ -467,6 +484,41 @@ void trace_coarse_curved_terrain(PageEntry page, Ray ray, inout Hit result)
         coarse_surface_sample(
             page, logical_horizontal, terrain_elevation, coverage, gradient);
         float residual = elevation - terrain_elevation;
+        bool inside_horizontal = all(greaterThanEqual(
+            logical_horizontal, minimum - vec2(horizontal_margin)))
+            && all(lessThanEqual(
+                logical_horizontal,
+                minimum + vec2(page_width + horizontal_margin)));
+        float possible_minimum_elevation = max(
+            max(terrain_elevation - surface_uncertainty, page_minimum_y),
+            terrain_minimum_height_voxels * voxel_edge_length);
+        float possible_maximum_elevation = min(
+            min(terrain_elevation + surface_uncertainty, page.logical_bounds.w),
+            terrain_maximum_height_voxels * voxel_edge_length);
+        bool valid_possible_interval = inside_horizontal
+            && possible_minimum_elevation <= possible_maximum_elevation;
+        if (valid_possible_interval) {
+            bool inside_possible_interval = elevation >= possible_minimum_elevation
+                && elevation <= possible_maximum_elevation;
+            bool crossed_possible_interval = have_possible_surface_interval
+                && ((previous_elevation > previous_possible_maximum
+                     && elevation < possible_minimum_elevation)
+                    || (previous_elevation < previous_possible_minimum
+                        && elevation > possible_maximum_elevation));
+            may_intersect_surface = may_intersect_surface
+                || inside_possible_interval
+                || crossed_possible_interval;
+            have_possible_surface_interval = true;
+            previous_elevation = elevation;
+            previous_possible_minimum = possible_minimum_elevation;
+            previous_possible_maximum = possible_maximum_elevation;
+        } else {
+            have_possible_surface_interval = false;
+        }
+        if (inside_horizontal && abs(residual) < nearest_residual) {
+            nearest_residual = abs(residual);
+            nearest_residual_distance = distance;
+        }
         if (residual >= 0.0) {
             have_above_sample = true;
             above_distance = distance;
@@ -506,16 +558,15 @@ void trace_coarse_curved_terrain(PageEntry page, Ray ray, inout Hit result)
             ? position.xz * (render_parameters.planet_radius * theta / horizontal)
             : vec2(0.0);
         coarse_surface_sample(page, logical_horizontal, terrain_elevation, coverage, gradient);
-        float page_minimum_y = page.logical_bounds.w - page_width;
-        float vertical_margin = page.metrics.y
-            + (terrain_maximum_height_voxels - terrain_minimum_height_voxels)
-                * voxel_edge_length / 255.0;
         if (any(lessThan(logical_horizontal, minimum - vec2(horizontal_margin)))
             || any(greaterThan(
                 logical_horizontal,
                 minimum + vec2(page_width + horizontal_margin)))
-            || terrain_elevation + vertical_margin < page_minimum_y
-            || terrain_elevation - vertical_margin >= page.logical_bounds.w) {
+            || terrain_elevation < page_minimum_y
+            || terrain_elevation >= page.logical_bounds.w) {
+            if (may_intersect_surface) {
+                set_refinement_surface_proxy(page, nearest_residual_distance, result);
+            }
             return;
         }
         result.hit = true;
@@ -526,6 +577,9 @@ void trace_coarse_curved_terrain(PageEntry page, Ray ray, inout Hit result)
             - page.z_axis_and_half_extent.xyz * gradient.y);
         result.colour = vec4(1.0);
         return;
+    }
+    if (may_intersect_surface) {
+        set_refinement_surface_proxy(page, nearest_residual_distance, result);
     }
 }
 
@@ -726,7 +780,6 @@ Hit trace_scene(Ray ray, uint lod_rounding, bool exact_mode)
             if (!intersect_page_bound(page, ray, closest.distance, entry_distance)) {
                 continue;
             }
-
             if (should_refine(page, entry_distance, lod_rounding, exact_mode)) {
                 uint intersected_children[8];
                 uint intersected_count = 0u;
@@ -742,58 +795,39 @@ Hit trace_scene(Ray ray, uint lod_rounding, bool exact_mode)
                             continue;
                         }
                     } else {
-                        vec3 surface_position = ray.origin
-                            + ray.direction * surface_hit.distance;
-                        float horizontal = length(surface_position.xz);
-                        float theta = atan(
-                            horizontal,
-                            surface_position.y + render_parameters.planet_radius);
-                        vec2 logical_horizontal = horizontal > 0.0
-                            ? surface_position.xz
-                                * (render_parameters.planet_radius * theta / horizontal)
-                            : vec2(0.0);
-                        float logical_elevation = curved_elevation(surface_position);
-                        vec2 logical_middle = page.logical_bounds.xy
-                            + vec2(page.logical_bounds.z * 0.5);
-                        float logical_middle_y = page.logical_bounds.w
-                            - page.logical_bounds.z * 0.5;
-                        uint horizontal_ordinal = uint(
-                            logical_horizontal.x >= logical_middle.x)
-                            | (uint(logical_horizontal.y >= logical_middle.y) << 2u);
-                        float cell_edge = voxel_edge_length * exp2(float(page.data.y));
-                        float vertical_uncertainty = page.metrics.y + cell_edge * 0.5;
-                        bool visit_lower = logical_elevation - vertical_uncertainty
-                            < logical_middle_y;
-                        bool visit_upper = logical_elevation + vertical_uncertainty
-                            >= logical_middle_y;
-                        for (uint y_half = 0u; y_half < 2u; ++y_half) {
-                            if ((y_half == 0u && !visit_lower)
-                                || (y_half == 1u && !visit_upper)) {
+                        for (uint ordinal = 0u; ordinal < 8u; ++ordinal) {
+                            float child_entry;
+                            if (!intersect_parent_octant(
+                                    page,
+                                    ray,
+                                    ordinal,
+                                    surface_hit.distance + page.logical_bounds.z,
+                                    page.centre_and_curvature_error.w,
+                                    child_entry)) {
                                 continue;
                             }
-                            uint surface_child_ordinal = horizontal_ordinal | (y_half << 1u);
-                            uint surface_child = child_index(page, surface_child_ordinal);
+                            uint surface_child = child_index(page, ordinal);
                             if (surface_child == invalid_page) {
                                 missing_child = true;
-                                request_refinement(page_index, surface_child_ordinal);
+                                request_refinement(page_index, ordinal);
                             } else {
                                 intersected_children[intersected_count++] = surface_child;
                             }
                         }
-                        if (!missing_child && intersected_count != 0u
-                            && stack_size + intersected_count <= maximum_stack_size) {
-                            if (!exact_mode
-                                && surface_hit.distance < resident_fallback.distance) {
-                                resident_fallback = surface_hit;
-                            }
+                        bool can_descend = intersected_count != 0u
+                            && stack_size + intersected_count <= maximum_stack_size;
+                        if (!exact_mode && surface_hit.hit
+                            && surface_hit.distance < resident_fallback.distance) {
+                            resident_fallback = surface_hit;
+                        }
+                        if (can_descend) {
                             for (uint index = 0u; index < intersected_count; ++index) {
                                 stack[stack_size++] = intersected_children[index];
                             }
-                        } else if (exact_mode) {
+                        }
+                        if (exact_mode
+                            && (missing_child || !can_descend)) {
                             closest.incomplete = true;
-                        } else {
-                            surface_hit.incomplete = closest.incomplete;
-                            closest = surface_hit;
                         }
                         continue;
                     }
@@ -832,9 +866,8 @@ Hit trace_scene(Ray ray, uint lod_rounding, bool exact_mode)
                         request_refinement(page_index, surface_child_ordinal);
                         if (exact_mode) {
                             closest.incomplete = true;
-                        } else {
-                            uniform_hit.incomplete = closest.incomplete;
-                            closest = uniform_hit;
+                        } else if (uniform_hit.distance < resident_fallback.distance) {
+                            resident_fallback = uniform_hit;
                         }
                     } else if (stack_size < maximum_stack_size) {
                         if (!exact_mode && uniform_hit.distance < resident_fallback.distance) {
@@ -844,9 +877,8 @@ Hit trace_scene(Ray ray, uint lod_rounding, bool exact_mode)
                     } else {
                         if (exact_mode) {
                             closest.incomplete = true;
-                        } else {
-                            uniform_hit.incomplete = closest.incomplete;
-                            closest = uniform_hit;
+                        } else if (uniform_hit.distance < resident_fallback.distance) {
+                            resident_fallback = uniform_hit;
                         }
                     }
                     continue;
@@ -873,24 +905,24 @@ Hit trace_scene(Ray ray, uint lod_rounding, bool exact_mode)
                         intersected_children[intersected_count++] = child;
                     }
                 }
-                if (!missing_child && intersected_count > 0u
-                    && stack_size + intersected_count <= maximum_stack_size) {
-                    if (!exact_mode) {
-                        Hit fallback = trace_page(page, ray);
-                        if (fallback.hit && fallback.distance < resident_fallback.distance) {
-                            resident_fallback = fallback;
-                        }
+                bool can_descend = intersected_count > 0u
+                    && stack_size + intersected_count <= maximum_stack_size;
+                if (!exact_mode) {
+                    Hit fallback = trace_page(page, ray);
+                    if (fallback.hit && fallback.distance < resident_fallback.distance) {
+                        resident_fallback = fallback;
                     }
+                }
+                if (can_descend) {
                     for (uint index = 0u; index < intersected_count; ++index) {
                         stack[stack_size++] = intersected_children[index];
                     }
-                    continue;
                 }
                 if (exact_mode) {
                     closest.incomplete = closest.incomplete || missing_child
-                        || stack_size + intersected_count > maximum_stack_size;
-                    continue;
+                        || !can_descend;
                 }
+                continue;
             }
 
             Hit candidate = trace_page(page, ray);

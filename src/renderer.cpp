@@ -2167,7 +2167,7 @@ private:
                     + cell_edge_metres * static_cast<float>(std::sqrt(3.0));
             entry.metrics = {maximum_error,
                              jord::terrain_lod_omitted_error_metres(source.key.lod),
-                             0.0F,
+                             jord::terrain_lod_surface_uncertainty_metres(source.key.lod),
                              0.0F};
             entry.logical_bounds = {
                 static_cast<float>(logical_bounds.minimum.x - anchor.x),
