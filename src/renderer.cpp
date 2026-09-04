@@ -582,6 +582,10 @@ struct VulkanFunctions {
     PFN_vkDestroySwapchainKHR destroy_swapchain{};
     PFN_vkGetSwapchainImagesKHR get_swapchain_images{};
     PFN_vkAcquireNextImageKHR acquire_next_image{};
+    PFN_vkCreateImage create_image{};
+    PFN_vkDestroyImage destroy_image{};
+    PFN_vkGetImageMemoryRequirements get_image_memory_requirements{};
+    PFN_vkBindImageMemory bind_image_memory{};
     PFN_vkCreateImageView create_image_view{};
     PFN_vkDestroyImageView destroy_image_view{};
     PFN_vkCreateBuffer create_buffer{};
@@ -624,6 +628,7 @@ struct VulkanFunctions {
     PFN_vkCmdPushConstants cmd_push_constants{};
     PFN_vkCmdDraw cmd_draw{};
     PFN_vkCmdDispatch cmd_dispatch{};
+    PFN_vkCmdBlitImage cmd_blit_image{};
     PFN_vkCmdPipelineBarrier cmd_pipeline_barrier{};
     PFN_vkCreateQueryPool create_query_pool{};
     PFN_vkDestroyQueryPool destroy_query_pool{};
@@ -704,6 +709,14 @@ private:
     static constexpr int initial_width = 1280;
     static constexpr int initial_height = 720;
 
+    struct RenderTarget {
+        VkExtent2D extent{};
+        VkImage image{};
+        VkDeviceMemory memory{};
+        VkImageView view{};
+        VkFramebuffer framebuffer{};
+    };
+
     GLFWwindow* window_{};
     bool glfw_initialised_{};
     FramebufferState framebuffer_state_;
@@ -749,11 +762,10 @@ private:
     VkFormat swapchain_format_{};
     VkExtent2D swapchain_extent_{};
     std::vector<VkImage> swapchain_images_;
-    std::vector<VkImageView> swapchain_image_views_;
+    RenderTarget render_target_;
     VkRenderPass render_pass_{};
     VkPipelineLayout pipeline_layout_{};
     VkPipeline graphics_pipeline_{};
-    std::vector<VkFramebuffer> framebuffers_;
 
     VkBuffer page_pool_buffer_{};
     VkDeviceMemory page_pool_memory_{};
@@ -1162,6 +1174,10 @@ private:
         LOAD_DEVICE(destroy_swapchain, PFN_vkDestroySwapchainKHR, "vkDestroySwapchainKHR");
         LOAD_DEVICE(get_swapchain_images, PFN_vkGetSwapchainImagesKHR, "vkGetSwapchainImagesKHR");
         LOAD_DEVICE(acquire_next_image, PFN_vkAcquireNextImageKHR, "vkAcquireNextImageKHR");
+        LOAD_DEVICE(create_image, PFN_vkCreateImage, "vkCreateImage");
+        LOAD_DEVICE(destroy_image, PFN_vkDestroyImage, "vkDestroyImage");
+        LOAD_DEVICE(get_image_memory_requirements, PFN_vkGetImageMemoryRequirements, "vkGetImageMemoryRequirements");
+        LOAD_DEVICE(bind_image_memory, PFN_vkBindImageMemory, "vkBindImageMemory");
         LOAD_DEVICE(create_image_view, PFN_vkCreateImageView, "vkCreateImageView");
         LOAD_DEVICE(destroy_image_view, PFN_vkDestroyImageView, "vkDestroyImageView");
         LOAD_DEVICE(create_buffer, PFN_vkCreateBuffer, "vkCreateBuffer");
@@ -1204,6 +1220,7 @@ private:
         LOAD_DEVICE(cmd_push_constants, PFN_vkCmdPushConstants, "vkCmdPushConstants");
         LOAD_DEVICE(cmd_draw, PFN_vkCmdDraw, "vkCmdDraw");
         LOAD_DEVICE(cmd_dispatch, PFN_vkCmdDispatch, "vkCmdDispatch");
+        LOAD_DEVICE(cmd_blit_image, PFN_vkCmdBlitImage, "vkCmdBlitImage");
         LOAD_DEVICE(cmd_pipeline_barrier, PFN_vkCmdPipelineBarrier, "vkCmdPipelineBarrier");
         LOAD_DEVICE(create_query_pool, PFN_vkCreateQueryPool, "vkCreateQueryPool");
         LOAD_DEVICE(destroy_query_pool, PFN_vkDestroyQueryPool, "vkDestroyQueryPool");
@@ -1272,13 +1289,27 @@ private:
         return VK_PRESENT_MODE_FIFO_KHR;
     }
 
+    [[nodiscard]] static VkExtent2D choose_render_extent(VkExtent2D output_extent)
+    {
+        constexpr std::uint32_t maximum_width = 1280;
+        constexpr std::uint32_t maximum_height = 720;
+        const double scale = std::min({
+            1.0,
+            static_cast<double>(maximum_width) / output_extent.width,
+            static_cast<double>(maximum_height) / output_extent.height,
+        });
+        return {
+            std::max(1U, static_cast<std::uint32_t>(output_extent.width * scale)),
+            std::max(1U, static_cast<std::uint32_t>(output_extent.height * scale)),
+        };
+    }
+
     void create_swapchain_resources()
     {
         create_swapchain();
-        create_image_views();
         create_render_pass();
+        create_render_target();
         create_graphics_pipeline();
-        create_framebuffers();
     }
 
     void create_swapchain()
@@ -1302,7 +1333,11 @@ private:
         create_info.imageColorSpace = surface_format.colorSpace;
         create_info.imageExtent = swapchain_extent_;
         create_info.imageArrayLayers = 1;
-        create_info.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        if ((support.capabilities.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT) == 0) {
+            throw std::runtime_error(
+                "The window surface cannot receive the upscaled render target");
+        }
+        create_info.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 
         const std::array queue_family_indices{graphics_family_, present_family_};
         if (graphics_family_ != present_family_) {
@@ -1336,23 +1371,76 @@ private:
         configured_framebuffer_generation_ = framebuffer.generation;
     }
 
-    void create_image_views()
+    void create_render_target()
     {
-        swapchain_image_views_.reserve(swapchain_images_.size());
-        for (VkImage image : swapchain_images_) {
-            auto create_info = make_vulkan_structure<VkImageViewCreateInfo>(
-                VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
-            create_info.image = image;
-            create_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
-            create_info.format = swapchain_format_;
-            create_info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-            create_info.subresourceRange.levelCount = 1;
-            create_info.subresourceRange.layerCount = 1;
+        render_target_.extent = choose_render_extent(swapchain_extent_);
 
-            VkImageView image_view{};
-            require_success(vk_.create_image_view(device_, &create_info, nullptr, &image_view),
-                            "Creating a swapchain image view");
-            swapchain_image_views_.push_back(image_view);
+        auto image_info = make_vulkan_structure<VkImageCreateInfo>(
+            VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
+        image_info.imageType = VK_IMAGE_TYPE_2D;
+        image_info.format = swapchain_format_;
+        image_info.extent = {
+            render_target_.extent.width,
+            render_target_.extent.height,
+            1,
+        };
+        image_info.mipLevels = 1;
+        image_info.arrayLayers = 1;
+        image_info.samples = VK_SAMPLE_COUNT_1_BIT;
+        image_info.tiling = VK_IMAGE_TILING_OPTIMAL;
+        image_info.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+            | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        image_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        image_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        require_success(vk_.create_image(
+                            device_, &image_info, nullptr, &render_target_.image),
+                        "Creating the bounded render target");
+
+        VkMemoryRequirements requirements{};
+        vk_.get_image_memory_requirements(
+            device_, render_target_.image, &requirements);
+        auto allocation_info = make_vulkan_structure<VkMemoryAllocateInfo>(
+            VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
+        allocation_info.allocationSize = requirements.size;
+        allocation_info.memoryTypeIndex = find_memory_type(
+            requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        require_success(vk_.allocate_memory(
+                            device_, &allocation_info, nullptr, &render_target_.memory),
+                        "Allocating the bounded render target");
+        require_success(vk_.bind_image_memory(
+                            device_, render_target_.image, render_target_.memory, 0),
+                        "Binding the bounded render target");
+
+        auto view_info = make_vulkan_structure<VkImageViewCreateInfo>(
+            VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
+        view_info.image = render_target_.image;
+        view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        view_info.format = swapchain_format_;
+        view_info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        view_info.subresourceRange.levelCount = 1;
+        view_info.subresourceRange.layerCount = 1;
+        require_success(vk_.create_image_view(
+                            device_, &view_info, nullptr, &render_target_.view),
+                        "Creating the bounded render-target view");
+
+        auto framebuffer_info = make_vulkan_structure<VkFramebufferCreateInfo>(
+            VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO);
+        framebuffer_info.renderPass = render_pass_;
+        framebuffer_info.attachmentCount = 1;
+        framebuffer_info.pAttachments = &render_target_.view;
+        framebuffer_info.width = render_target_.extent.width;
+        framebuffer_info.height = render_target_.extent.height;
+        framebuffer_info.layers = 1;
+        require_success(vk_.create_framebuffer(
+                            device_, &framebuffer_info, nullptr, &render_target_.framebuffer),
+                        "Creating the bounded render-target framebuffer");
+
+        if (render_target_.extent.width != swapchain_extent_.width
+            || render_target_.extent.height != swapchain_extent_.height) {
+            std::clog << "Jord: rendering at " << render_target_.extent.width << 'x'
+                      << render_target_.extent.height << " for "
+                      << swapchain_extent_.width << 'x' << swapchain_extent_.height
+                      << " output\n";
         }
     }
 
@@ -1605,7 +1693,7 @@ private:
         colour_attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
         colour_attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
         colour_attachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        colour_attachment.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        colour_attachment.finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
 
         VkAttachmentReference colour_reference{};
         colour_reference.attachment = 0;
@@ -1616,12 +1704,18 @@ private:
         subpass.colorAttachmentCount = 1;
         subpass.pColorAttachments = &colour_reference;
 
-        VkSubpassDependency dependency{};
-        dependency.srcSubpass = VK_SUBPASS_EXTERNAL;
-        dependency.dstSubpass = 0;
-        dependency.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-        dependency.dstStageMask = dependency.srcStageMask;
-        dependency.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        std::array<VkSubpassDependency, 2> dependencies{};
+        dependencies[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+        dependencies[0].dstSubpass = 0;
+        dependencies[0].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        dependencies[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        dependencies[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        dependencies[1].srcSubpass = 0;
+        dependencies[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+        dependencies[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        dependencies[1].dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        dependencies[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        dependencies[1].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
 
         auto create_info = make_vulkan_structure<VkRenderPassCreateInfo>(
             VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO);
@@ -1629,8 +1723,8 @@ private:
         create_info.pAttachments = &colour_attachment;
         create_info.subpassCount = 1;
         create_info.pSubpasses = &subpass;
-        create_info.dependencyCount = 1;
-        create_info.pDependencies = &dependency;
+        create_info.dependencyCount = static_cast<std::uint32_t>(dependencies.size());
+        create_info.pDependencies = dependencies.data();
 
         require_success(vk_.create_render_pass(device_, &create_info, nullptr, &render_pass_),
                         "Creating the render pass");
@@ -1743,26 +1837,6 @@ private:
         vk_.destroy_shader_module(device_, fragment_shader, nullptr);
         vk_.destroy_shader_module(device_, vertex_shader, nullptr);
         require_success(result, "Creating the graphics pipeline");
-    }
-
-    void create_framebuffers()
-    {
-        framebuffers_.reserve(swapchain_image_views_.size());
-        for (VkImageView image_view : swapchain_image_views_) {
-            auto create_info = make_vulkan_structure<VkFramebufferCreateInfo>(
-                VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO);
-            create_info.renderPass = render_pass_;
-            create_info.attachmentCount = 1;
-            create_info.pAttachments = &image_view;
-            create_info.width = swapchain_extent_.width;
-            create_info.height = swapchain_extent_.height;
-            create_info.layers = 1;
-
-            VkFramebuffer framebuffer{};
-            require_success(vk_.create_framebuffer(device_, &create_info, nullptr, &framebuffer),
-                            "Creating a framebuffer");
-            framebuffers_.push_back(framebuffer);
-        }
     }
 
     void create_command_resources()
@@ -2459,8 +2533,8 @@ private:
         auto render_pass_info = make_vulkan_structure<VkRenderPassBeginInfo>(
             VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO);
         render_pass_info.renderPass = render_pass_;
-        render_pass_info.framebuffer = framebuffers_[image_index];
-        render_pass_info.renderArea.extent = swapchain_extent_;
+        render_pass_info.framebuffer = render_target_.framebuffer;
+        render_pass_info.renderArea.extent = render_target_.extent;
         render_pass_info.clearValueCount = 1;
         render_pass_info.pClearValues = &clear_value;
 
@@ -2476,12 +2550,12 @@ private:
                                      nullptr);
 
         VkViewport viewport{};
-        viewport.width = static_cast<float>(swapchain_extent_.width);
-        viewport.height = static_cast<float>(swapchain_extent_.height);
+        viewport.width = static_cast<float>(render_target_.extent.width);
+        viewport.height = static_cast<float>(render_target_.extent.height);
         viewport.maxDepth = 1.0F;
         vk_.cmd_set_viewport(command_buffer_, 0, 1, &viewport);
 
-        VkRect2D scissor{{0, 0}, swapchain_extent_};
+        VkRect2D scissor{{0, 0}, render_target_.extent};
         vk_.cmd_set_scissor(command_buffer_, 0, 1, &scissor);
 
         const auto& camera_position = camera_.position();
@@ -2495,10 +2569,10 @@ private:
                 0.0F, static_cast<float>(camera_position[1]), 0.0F, 0.0F},
             .camera_yaw_radians = camera_.yaw_radians(),
             .camera_pitch_radians = camera_.pitch_radians(),
-            .aspect_ratio = static_cast<float>(swapchain_extent_.width)
-                / static_cast<float>(swapchain_extent_.height),
+            .aspect_ratio = static_cast<float>(render_target_.extent.width)
+                / static_cast<float>(render_target_.extent.height),
             .vertical_fov_degrees = camera_.vertical_fov_degrees(),
-            .framebuffer_height = static_cast<float>(swapchain_extent_.height),
+            .framebuffer_height = static_cast<float>(render_target_.extent.height),
             .maximum_projected_error_pixels = static_cast<float>(
                 jord::lod_maximum_projected_error_pixels),
             .render_mode = render_mode_,
@@ -2518,6 +2592,68 @@ private:
                                &render_parameters);
         vk_.cmd_draw(command_buffer_, 3, 1, 0, 0);
         vk_.cmd_end_render_pass(command_buffer_);
+
+        VkImageMemoryBarrier output_barrier{};
+        output_barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        output_barrier.srcAccessMask = 0;
+        output_barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        output_barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        output_barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        output_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        output_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        output_barrier.image = swapchain_images_[image_index];
+        output_barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        output_barrier.subresourceRange.levelCount = 1;
+        output_barrier.subresourceRange.layerCount = 1;
+        vk_.cmd_pipeline_barrier(command_buffer_,
+                                 VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 0,
+                                 0,
+                                 nullptr,
+                                 0,
+                                 nullptr,
+                                 1,
+                                 &output_barrier);
+
+        VkImageBlit blit{};
+        blit.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        blit.srcSubresource.layerCount = 1;
+        blit.srcOffsets[1] = {
+            static_cast<std::int32_t>(render_target_.extent.width),
+            static_cast<std::int32_t>(render_target_.extent.height),
+            1,
+        };
+        blit.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        blit.dstSubresource.layerCount = 1;
+        blit.dstOffsets[1] = {
+            static_cast<std::int32_t>(swapchain_extent_.width),
+            static_cast<std::int32_t>(swapchain_extent_.height),
+            1,
+        };
+        vk_.cmd_blit_image(command_buffer_,
+                           render_target_.image,
+                           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           swapchain_images_[image_index],
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                           1,
+                           &blit,
+                           VK_FILTER_LINEAR);
+
+        output_barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        output_barrier.dstAccessMask = 0;
+        output_barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        output_barrier.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        vk_.cmd_pipeline_barrier(command_buffer_,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                 0,
+                                 0,
+                                 nullptr,
+                                 0,
+                                 nullptr,
+                                 1,
+                                 &output_barrier);
         if (traversal_diagnostics_enabled_) {
             vk_.cmd_write_timestamp(command_buffer_,
                                     VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
@@ -2716,7 +2852,7 @@ private:
                         "Resetting the frame fence");
         record_command_buffer(image_index, page_builds);
 
-        constexpr VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        constexpr VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
         auto submit_info = make_vulkan_structure<VkSubmitInfo>(VK_STRUCTURE_TYPE_SUBMIT_INFO);
         submit_info.waitSemaphoreCount = 1;
         submit_info.pWaitSemaphores = &image_available_;
@@ -2774,10 +2910,10 @@ private:
         }
         render_finished_.clear();
 
-        for (VkFramebuffer framebuffer : framebuffers_) {
-            vk_.destroy_framebuffer(device_, framebuffer, nullptr);
+        if (render_target_.framebuffer != VK_NULL_HANDLE) {
+            vk_.destroy_framebuffer(device_, render_target_.framebuffer, nullptr);
+            render_target_.framebuffer = VK_NULL_HANDLE;
         }
-        framebuffers_.clear();
 
         if (graphics_pipeline_ != VK_NULL_HANDLE) {
             vk_.destroy_pipeline(device_, graphics_pipeline_, nullptr);
@@ -2792,10 +2928,19 @@ private:
             render_pass_ = VK_NULL_HANDLE;
         }
 
-        for (VkImageView image_view : swapchain_image_views_) {
-            vk_.destroy_image_view(device_, image_view, nullptr);
+        if (render_target_.view != VK_NULL_HANDLE) {
+            vk_.destroy_image_view(device_, render_target_.view, nullptr);
+            render_target_.view = VK_NULL_HANDLE;
         }
-        swapchain_image_views_.clear();
+        if (render_target_.image != VK_NULL_HANDLE) {
+            vk_.destroy_image(device_, render_target_.image, nullptr);
+            render_target_.image = VK_NULL_HANDLE;
+        }
+        if (render_target_.memory != VK_NULL_HANDLE) {
+            vk_.free_memory(device_, render_target_.memory, nullptr);
+            render_target_.memory = VK_NULL_HANDLE;
+        }
+        render_target_.extent = {};
         swapchain_images_.clear();
 
         if (swapchain_ != VK_NULL_HANDLE) {
