@@ -97,7 +97,9 @@ void ResidencyCache::begin_frame(ResidencyFocus focus)
 
 void ResidencyCache::touch(PageKey key)
 {
-    last_touched_frame_[key] = frame_index_;
+    if (resident_.contains(key)) {
+        last_touched_frame_[key] = frame_index_;
+    }
 }
 
 double ResidencyCache::horizontal_distance_squared(PageKey key) const

@@ -1415,9 +1415,9 @@ private:
                 largest_device_heap = std::max(largest_device_heap, heap.size);
             }
         }
-        constexpr VkDeviceSize maximum_budget = 1024U * 1024U * 1024U;
+        constexpr VkDeviceSize maximum_budget = 256U * 1024U * 1024U;
         const VkDeviceSize target_budget = std::clamp(
-            largest_device_heap / 16U, gpu_page_bytes, maximum_budget);
+            largest_device_heap / 64U, gpu_page_bytes, maximum_budget);
         const VkDeviceSize range_limited_pages =
             physical_device_properties_.limits.maxStorageBufferRange / gpu_page_bytes;
         const VkDeviceSize page_capacity = std::min(

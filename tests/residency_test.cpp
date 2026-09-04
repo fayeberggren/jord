@@ -199,13 +199,13 @@ int main()
                         && stable_radial_boundary.contains(admission_children[0]),
                     "Equal-distance admission must converge on a stable page set");
 
-    ResidencyCache visible_admission({
+    ResidencyCache stable_missing_admission({
         .physical_page_capacity = 3,
         .request_capacity = 8,
         .bytes_per_page = 1,
     });
-    visible_admission.begin_frame({.voxel_x = 0.0, .voxel_z = 0.0});
-    valid &= expect(visible_admission.publish({
+    stable_missing_admission.begin_frame({.voxel_x = 0.0, .voxel_z = 0.0});
+    valid &= expect(stable_missing_admission.publish({
                         description(admission_root, 1, admission_revisions),
                         description(admission_children[0],
                                     1,
@@ -216,12 +216,13 @@ int main()
                                     {},
                                     {.parent = admission_root, .child_ordinal = 1}),
                     }),
-                    "The visibility-priority fixture must fill to capacity");
-    visible_admission.touch(admission_children[5]);
-    const auto visible_request = visible_admission.admit(far_request);
-    valid &= expect(visible_request.size() == 1
-                        && visible_admission.contains(admission_children[5]),
-                    "A visibly requested child must displace a stale leaf");
+                    "The stable missing-page fixture must fill to capacity");
+    stable_missing_admission.touch(admission_children[5]);
+    const auto missing_request = stable_missing_admission.admit(far_request);
+    valid &= expect(missing_request.empty()
+                        && !stable_missing_admission.contains(admission_children[5])
+                        && stable_missing_admission.contains(admission_children[0]),
+                    "Touching a missing page must not let it displace a nearer resident leaf");
 
     radial_admission.begin_frame({.voxel_x = 128.0, .voxel_z = 128.0});
     const auto moved_admission = radial_admission.admit(far_request);
