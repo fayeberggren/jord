@@ -109,7 +109,7 @@ const uint cell_flag_exact_uniform = 1u << 1u;
 const uint cell_flag_appearance_variation = 1u << 2u;
 const uint cell_flag_high_contrast = 1u << 3u;
 const uint cell_flag_unbounded_visual_error = 1u << 4u;
-const uint maximum_frontier_size = 128u;
+const uint maximum_frontier_size = 64u;
 
 bool diagnostic_sample()
 {
