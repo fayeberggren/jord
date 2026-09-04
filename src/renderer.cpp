@@ -1762,11 +1762,8 @@ private:
         const double camera_height = camera_position[1];
         const auto [minimum_height, maximum_height] = generated_surface_height_range();
         const double culling_maximum_height = maximum_render_height();
-        const double visible_angle = camera_height >= 0.0
-            ? coordinates_.horizon_angle(camera_height)
-                + coordinates_.horizon_angle(culling_maximum_height)
-            : 0.0;
-        const double visible_radius = coordinates_.planet_radius() * visible_angle;
+        const double visible_radius = coordinates_.visible_surface_radius(
+            camera_height, culling_maximum_height);
         const std::size_t page_capacity = residency_->pool_byte_budget() / gpu_page_bytes;
         const std::size_t root_budget = std::max<std::size_t>(
             1,

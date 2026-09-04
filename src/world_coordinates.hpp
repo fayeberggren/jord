@@ -80,6 +80,8 @@ public:
     [[nodiscard]] CurvedBounds conservative_bounds(HorizontalAnchor anchor,
                                                    LogicalBounds logical_bounds) const;
     [[nodiscard]] double horizon_angle(double elevation) const;
+    [[nodiscard]] double visible_surface_radius(double observer_elevation,
+                                                double surface_elevation) const;
     [[nodiscard]] bool might_be_visible(HorizontalAnchor anchor,
                                         double camera_height,
                                         LogicalBounds node_bounds,

@@ -76,6 +76,10 @@ int main()
                     "An eye-height observer must see about 4.7 kilometres");
     valid &= expect(mountain_horizon > eye_horizon,
                     "Increasing elevation must increase the visible horizon");
+    valid &= expect(near(coordinates.visible_surface_radius(-2.0, 1'000.0),
+                         mountain_horizon * coordinates.planet_radius(),
+                         1.0e-9),
+                    "Elevated terrain must remain in range below the reference surface");
 
     const LogicalBounds sea_level_node{
         .minimum = {5'000.0, -10.0, -1.0},

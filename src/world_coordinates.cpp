@@ -140,6 +140,13 @@ double WorldCoordinateSystem::horizon_angle(double elevation) const
     return std::acos(planet_radius_ / (planet_radius_ + elevation));
 }
 
+double WorldCoordinateSystem::visible_surface_radius(double observer_elevation,
+                                                     double surface_elevation) const
+{
+    return planet_radius_
+        * (horizon_angle(observer_elevation) + horizon_angle(surface_elevation));
+}
+
 bool WorldCoordinateSystem::might_be_visible(HorizontalAnchor anchor,
                                               double camera_height,
                                               LogicalBounds node_bounds,
@@ -153,11 +160,12 @@ bool WorldCoordinateSystem::might_be_visible(HorizontalAnchor anchor,
         anchor.x, node_bounds.minimum.x, node_bounds.maximum.x);
     const double dz = minimum_axis_distance(
         anchor.z, node_bounds.minimum.z, node_bounds.maximum.z);
-    const double separation_angle = std::hypot(dx, dz) / planet_radius_;
-    const double visible_angle = horizon_angle(camera_height)
-        + horizon_angle(node_bounds.maximum.y)
-        + std::max(conservative_angular_margin, 0.0);
-    return separation_angle <= visible_angle;
+    const double separation = std::hypot(dx, dz);
+    const double visible_radius = visible_surface_radius(
+        camera_height, node_bounds.maximum.y);
+    const double conservative_margin = planet_radius_
+        * std::max(conservative_angular_margin, 0.0);
+    return separation <= visible_radius + conservative_margin;
 }
 
 }
