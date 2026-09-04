@@ -94,3 +94,22 @@ JORD_RENDER_DEBUG=exact JORD_RENDER_DEBUG_CAMERA_PITCH=-89 ./build/debug/jord
 
 Set `JORD_RENDER_DEBUG_SCENE=stress` to add the checkerboard, pole, wire,
 stair-step, and overhang scene used for live LOD inspection.
+
+Set `JORD_TRAVERSAL_DIAGNOSTICS=1` to print sampled adaptive-traversal counters
+every 60 frames. The shader samples one pixel in each 8x8 block. Each line
+reports page intersections, DDA cell steps, hierarchy descents, parent
+fallbacks, refinement requests, frontier overflows, generated and resident
+page counts, the finest reached LOD, GPU frame time, and LOD0 surface-page
+residency within 8-page and 16-page radii. The refinement feedback uses one
+fixed bit per child, so its overflow count is always zero.
+
+Set `JORD_DIAGNOSTIC_CAMERA_FRAMES` to run the same camera path and exit after
+the specified number of frames. This option also enables traversal diagnostics.
+The path crosses page boundaries while looking toward the stress scene. For
+example, this command captures initial streaming and steady state from the
+release executable:
+
+```sh
+JORD_RENDER_DEBUG=compare JORD_RENDER_DEBUG_SCENE=stress \
+JORD_DIAGNOSTIC_CAMERA_FRAMES=1200 ./build/release/jord
+```

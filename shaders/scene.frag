@@ -63,6 +63,17 @@ layout(set = 0, binding = 2, std430) buffer RefinementRequests {
     uint child_masks[];
 } refinement_requests;
 
+layout(set = 0, binding = 4, std430) buffer TraversalDiagnostics {
+    uint page_intersections;
+    uint dda_cell_steps;
+    uint hierarchy_descents;
+    uint parent_fallbacks;
+    uint refinement_requests;
+    uint frontier_overflows;
+    uint traced_rays;
+    uint finest_reached_lod;
+} traversal_diagnostics;
+
 layout(push_constant) uniform RenderParameters {
     vec4 camera_position;
     float camera_yaw_radians;
@@ -77,6 +88,7 @@ layout(push_constant) uniform RenderParameters {
     uint frame_index;
     uint page_capacity;
     float planet_radius;
+    uint diagnostics_enabled;
 } render_parameters;
 
 const float voxel_edge_length = 1.0 / 16.0;
@@ -98,6 +110,69 @@ const uint cell_flag_appearance_variation = 1u << 2u;
 const uint cell_flag_high_contrast = 1u << 3u;
 const uint cell_flag_unbounded_visual_error = 1u << 4u;
 const uint maximum_frontier_size = 128u;
+
+bool diagnostic_sample()
+{
+    return render_parameters.diagnostics_enabled != 0u
+        && (uint(gl_FragCoord.x) & 7u) == 0u
+        && (uint(gl_FragCoord.y) & 7u) == 0u;
+}
+
+void record_page_intersection()
+{
+    if (diagnostic_sample()) {
+        atomicAdd(traversal_diagnostics.page_intersections, 1u);
+    }
+}
+
+void record_dda_cell_step()
+{
+    if (diagnostic_sample()) {
+        atomicAdd(traversal_diagnostics.dda_cell_steps, 1u);
+    }
+}
+
+void record_hierarchy_descent()
+{
+    if (diagnostic_sample()) {
+        atomicAdd(traversal_diagnostics.hierarchy_descents, 1u);
+    }
+}
+
+void record_parent_fallback()
+{
+    if (diagnostic_sample()) {
+        atomicAdd(traversal_diagnostics.parent_fallbacks, 1u);
+    }
+}
+
+void record_refinement_request()
+{
+    if (diagnostic_sample()) {
+        atomicAdd(traversal_diagnostics.refinement_requests, 1u);
+    }
+}
+
+void record_frontier_overflow()
+{
+    if (diagnostic_sample()) {
+        atomicAdd(traversal_diagnostics.frontier_overflows, 1u);
+    }
+}
+
+void record_traced_ray()
+{
+    if (diagnostic_sample()) {
+        atomicAdd(traversal_diagnostics.traced_rays, 1u);
+    }
+}
+
+void record_reached_lod(uint lod)
+{
+    if (diagnostic_sample()) {
+        atomicMin(traversal_diagnostics.finest_reached_lod, lod);
+    }
+}
 
 struct Ray {
     vec3 origin;
@@ -324,6 +399,7 @@ bool intersect_page_interval(PageEntry page,
                              out float entry,
                              out float exit)
 {
+    record_page_intersection();
     LocalRay local = local_ray(page, ray);
     vec3 half_extent = page_half_extent(page)
         + vec3(page.centre_and_curvature_error.w);
@@ -354,6 +430,7 @@ bool intersect_parent_octant(PageEntry page,
 
 void request_refinement(uint parent_index, uint child_ordinal)
 {
+    record_refinement_request();
     atomicOr(refinement_requests.child_masks[parent_index], 1u << child_ordinal);
 }
 
@@ -747,6 +824,7 @@ Hit trace_page(PageEntry page, Ray ray)
     }
 
     for (uint visited = 0u; visited < brick_edge * 3u; ++visited) {
+        record_dda_cell_step();
         FilteredCell filtered = page_pool.cells[
             page.data.x * brick_cell_count + cell_index(cell)];
         uint occupancy = filtered.metadata & 0xffu;
@@ -979,6 +1057,7 @@ void page_lod_decision(PageEntry page,
 
 TraversalResult trace_hierarchy(Ray ray, bool exact_mode)
 {
+    record_traced_ray();
     Hit empty = empty_hit(0u);
     TraversalResult result = TraversalResult(
         empty, empty, empty, 0.0, invalid_page, invalid_page, true, false, false);
@@ -1006,6 +1085,7 @@ TraversalResult trace_hierarchy(Ray ray, bool exact_mode)
                            frontier_pages,
                            frontier_entries,
                            frontier_lineages)) {
+            record_frontier_overflow();
             frontier_overflow = true;
             nearest_missing_entry = min(nearest_missing_entry, entry);
             if (!exact_mode) {
@@ -1053,6 +1133,7 @@ TraversalResult trace_hierarchy(Ray ray, bool exact_mode)
             break;
         }
         PageEntry page = page_table.pages[page_index];
+        record_reached_lod(page.data.y);
         if ((page.data.z & page_flag_empty) != 0u) {
             continue;
         }
@@ -1122,6 +1203,8 @@ TraversalResult trace_hierarchy(Ray ray, bool exact_mode)
             continue;
         }
 
+        record_hierarchy_descent();
+
         if (!exact_mode && !candidate.hit
             && (page.data.z & page_flag_unbounded_error) != 0u) {
             candidate.hit = true;
@@ -1179,6 +1262,7 @@ TraversalResult trace_hierarchy(Ray ray, bool exact_mode)
                                frontier_pages,
                                frontier_entries,
                                frontier_lineages)) {
+                record_frontier_overflow();
                 frontier_overflow = true;
                 nearest_missing_entry = min(nearest_missing_entry, child_entry);
             }
@@ -1235,6 +1319,7 @@ Hit perceptual_hit(Ray ray)
     if (!traversal.fine_complete) {
         traversal.parent_fallback_used = traversal.parent_fallback.hit;
         if (traversal.parent_fallback.hit) {
+            record_parent_fallback();
             traversal.parent_fallback.incomplete = true;
             return traversal.parent_fallback;
         }

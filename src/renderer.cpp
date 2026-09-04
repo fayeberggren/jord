@@ -5,6 +5,7 @@
 #include "lod_policy.hpp"
 #include "residency.hpp"
 #include "renderer.hpp"
+#include "terrain.hpp"
 #include "voxel_hierarchy.hpp"
 #include "world.hpp"
 #include "world_coordinates.hpp"
@@ -61,11 +62,24 @@ struct RenderParameters {
     std::uint32_t frame_index;
     std::uint32_t page_capacity;
     float planet_radius;
+    std::uint32_t diagnostics_enabled;
+};
+
+struct GpuTraversalDiagnostics {
+    std::uint32_t page_intersections;
+    std::uint32_t dda_cell_steps;
+    std::uint32_t hierarchy_descents;
+    std::uint32_t parent_fallbacks;
+    std::uint32_t refinement_requests;
+    std::uint32_t frontier_overflows;
+    std::uint32_t traced_rays;
+    std::uint32_t finest_reached_lod;
 };
 
 static_assert(offsetof(RenderParameters, framebuffer_height) == 32);
 static_assert(offsetof(RenderParameters, planet_radius) == 60);
-static_assert(sizeof(RenderParameters) == 64);
+static_assert(sizeof(RenderParameters) == 68);
+static_assert(sizeof(GpuTraversalDiagnostics) == 32);
 
 struct GpuPageEntry {
     std::array<float, 4> centre_and_curvature_error;
@@ -216,6 +230,34 @@ float selected_debug_camera_pitch()
             "JORD_RENDER_DEBUG_CAMERA_PITCH must be between -89 and 89 degrees");
     }
     return static_cast<float>(degrees * std::numbers::pi_v<double> / 180.0);
+}
+
+bool selected_traversal_diagnostics()
+{
+    const char* value = std::getenv("JORD_TRAVERSAL_DIAGNOSTICS");
+    if (value == nullptr || std::string_view(value) == "0") {
+        return false;
+    }
+    if (std::string_view(value) == "1") {
+        return true;
+    }
+    throw std::runtime_error("JORD_TRAVERSAL_DIAGNOSTICS must be 0 or 1");
+}
+
+std::optional<std::uint64_t> selected_diagnostic_camera_frames()
+{
+    const char* value = std::getenv("JORD_DIAGNOSTIC_CAMERA_FRAMES");
+    if (value == nullptr) {
+        return std::nullopt;
+    }
+    char* end = nullptr;
+    errno = 0;
+    const unsigned long long frames = std::strtoull(value, &end, 10);
+    if (errno == ERANGE || end == value || *end != '\0' || frames < 2) {
+        throw std::runtime_error(
+            "JORD_DIAGNOSTIC_CAMERA_FRAMES must be an integer of at least 2");
+    }
+    return static_cast<std::uint64_t>(frames);
 }
 
 void populate_debug_world(jord::World& world)
@@ -414,6 +456,25 @@ public:
             pitch_limit);
     }
 
+    void follow_diagnostic_path(std::uint64_t frame, std::uint64_t frame_count)
+    {
+        const double progress = static_cast<double>(std::min(frame, frame_count - 1))
+            / static_cast<double>(frame_count - 1);
+        position_ = {
+            -128.0 + progress * 256.0,
+            40.0 + std::sin(progress * 2.0 * std::numbers::pi_v<double>) * 8.0,
+            -160.0 + std::sin(progress * 4.0 * std::numbers::pi_v<double>) * 24.0,
+        };
+        const std::array target{0.0, 2.0, 80.0};
+        const double target_x = target[0] - position_[0];
+        const double target_y = target[1] - position_[1];
+        const double target_z = target[2] - position_[2];
+        yaw_radians_ = static_cast<float>(std::atan2(target_x, target_z));
+        pitch_radians_ = static_cast<float>(
+            std::atan2(target_y, std::hypot(target_x, target_z)));
+        vertical_fov_degrees_ = default_fov_degrees;
+    }
+
     [[nodiscard]] const std::array<double, 3>& position() const
     {
         return position_;
@@ -558,6 +619,11 @@ struct VulkanFunctions {
     PFN_vkCmdDraw cmd_draw{};
     PFN_vkCmdDispatch cmd_dispatch{};
     PFN_vkCmdPipelineBarrier cmd_pipeline_barrier{};
+    PFN_vkCreateQueryPool create_query_pool{};
+    PFN_vkDestroyQueryPool destroy_query_pool{};
+    PFN_vkCmdResetQueryPool cmd_reset_query_pool{};
+    PFN_vkCmdWriteTimestamp cmd_write_timestamp{};
+    PFN_vkGetQueryPoolResults get_query_pool_results{};
     PFN_vkCreateSemaphore create_semaphore{};
     PFN_vkDestroySemaphore destroy_semaphore{};
     PFN_vkCreateFence create_fence{};
@@ -641,6 +707,10 @@ private:
     double previous_mouse_x_{};
     double previous_mouse_y_{};
     PendingInput pending_input_;
+    std::optional<std::uint64_t> diagnostic_camera_frames_{
+        selected_diagnostic_camera_frames()};
+    bool traversal_diagnostics_enabled_{
+        selected_traversal_diagnostics() || diagnostic_camera_frames_.has_value()};
     Camera camera_{selected_debug_camera_height(), selected_debug_camera_pitch()};
     std::chrono::steady_clock::time_point previous_frame_time_{};
     jord::World world_;
@@ -652,6 +722,8 @@ private:
     std::uint32_t render_mode_{selected_render_mode()};
     std::size_t physical_page_capacity_{};
     std::size_t maximum_page_jobs_per_frame_{};
+    std::size_t previous_generated_page_count_{};
+    bool submitted_diagnostic_frame_{};
 
     VulkanFunctions vk_;
     VkInstance instance_{};
@@ -662,6 +734,7 @@ private:
     VkDevice device_{};
     std::uint32_t graphics_family_{};
     std::uint32_t present_family_{};
+    std::uint32_t timestamp_valid_bits_{};
     VkQueue graphics_queue_{};
     VkQueue present_queue_{};
 
@@ -687,6 +760,9 @@ private:
     VkBuffer generation_job_buffer_{};
     VkDeviceMemory generation_job_memory_{};
     void* mapped_generation_jobs_{};
+    VkBuffer traversal_diagnostics_buffer_{};
+    VkDeviceMemory traversal_diagnostics_memory_{};
+    void* mapped_traversal_diagnostics_{};
     VkDescriptorSetLayout page_descriptor_set_layout_{};
     VkDescriptorPool page_descriptor_pool_{};
     VkDescriptorSet page_descriptor_set_{};
@@ -698,6 +774,7 @@ private:
     VkSemaphore image_available_{};
     std::vector<VkSemaphore> render_finished_;
     VkFence frame_finished_{};
+    VkQueryPool frame_timestamp_queries_{};
 
     static void glfw_error_callback(int, const char* description)
     {
@@ -757,6 +834,11 @@ private:
 
     void update_camera()
     {
+        if (diagnostic_camera_frames_.has_value()) {
+            pending_input_.clear_look();
+            camera_.follow_diagnostic_path(frame_index_, *diagnostic_camera_frames_);
+            return;
+        }
         const auto now = std::chrono::steady_clock::now();
         const float elapsed_seconds = std::min(
             std::chrono::duration<float>(now - previous_frame_time_).count(), 0.1F);
@@ -804,8 +886,13 @@ private:
             if (!draw_frame()) {
                 break;
             }
+            if (diagnostic_camera_frames_.has_value()
+                && frame_index_ >= *diagnostic_camera_frames_) {
+                break;
+            }
         }
         require_success(vk_.device_wait_idle(device_), "Waiting for the Vulkan device");
+        report_traversal_diagnostics(true);
     }
 
     void initialise_vulkan()
@@ -1112,6 +1199,11 @@ private:
         LOAD_DEVICE(cmd_draw, PFN_vkCmdDraw, "vkCmdDraw");
         LOAD_DEVICE(cmd_dispatch, PFN_vkCmdDispatch, "vkCmdDispatch");
         LOAD_DEVICE(cmd_pipeline_barrier, PFN_vkCmdPipelineBarrier, "vkCmdPipelineBarrier");
+        LOAD_DEVICE(create_query_pool, PFN_vkCreateQueryPool, "vkCreateQueryPool");
+        LOAD_DEVICE(destroy_query_pool, PFN_vkDestroyQueryPool, "vkDestroyQueryPool");
+        LOAD_DEVICE(cmd_reset_query_pool, PFN_vkCmdResetQueryPool, "vkCmdResetQueryPool");
+        LOAD_DEVICE(cmd_write_timestamp, PFN_vkCmdWriteTimestamp, "vkCmdWriteTimestamp");
+        LOAD_DEVICE(get_query_pool_results, PFN_vkGetQueryPoolResults, "vkGetQueryPoolResults");
         LOAD_DEVICE(create_semaphore, PFN_vkCreateSemaphore, "vkCreateSemaphore");
         LOAD_DEVICE(destroy_semaphore, PFN_vkDestroySemaphore, "vkDestroySemaphore");
         LOAD_DEVICE(create_fence, PFN_vkCreateFence, "vkCreateFence");
@@ -1398,6 +1490,7 @@ private:
             maximum_generation_job_records * sizeof(GpuGenerationJob);
         const VkDeviceSize generation_queue_size = generation_job_size
             + maximum_sparse_edit_records * sizeof(GpuSparseEdit);
+        constexpr VkDeviceSize traversal_diagnostics_size = sizeof(GpuTraversalDiagnostics);
         create_storage_buffer(page_pool_size,
                               VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
                               page_pool_buffer_,
@@ -1425,7 +1518,14 @@ private:
                               generation_job_memory_,
                               &mapped_generation_jobs_,
                               "the bounded page-generation and sparse-edit queue");
-        std::array<VkDescriptorSetLayoutBinding, 4> bindings{};
+        create_storage_buffer(traversal_diagnostics_size,
+                              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+                                  | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                              traversal_diagnostics_buffer_,
+                              traversal_diagnostics_memory_,
+                              &mapped_traversal_diagnostics_,
+                              "the optional traversal diagnostic counters");
+        std::array<VkDescriptorSetLayoutBinding, 5> bindings{};
         for (std::uint32_t index = 0; index < bindings.size(); ++index) {
             bindings[index].binding = index;
             bindings[index].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -1435,6 +1535,7 @@ private:
         bindings[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
         bindings[2].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
         bindings[3].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        bindings[4].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
 
         auto layout_info = make_vulkan_structure<VkDescriptorSetLayoutCreateInfo>(
             VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO);
@@ -1471,8 +1572,10 @@ private:
             VkDescriptorBufferInfo{
                 refinement_request_buffer_, 0, refinement_request_size},
             VkDescriptorBufferInfo{generation_job_buffer_, 0, generation_queue_size},
+            VkDescriptorBufferInfo{
+                traversal_diagnostics_buffer_, 0, traversal_diagnostics_size},
         };
-        std::array<VkWriteDescriptorSet, 4> writes;
+        std::array<VkWriteDescriptorSet, 5> writes;
         for (std::uint32_t index = 0; index < writes.size(); ++index) {
             writes[index] = make_vulkan_structure<VkWriteDescriptorSet>(
                 VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET);
@@ -1489,6 +1592,9 @@ private:
         std::fill_n(static_cast<std::uint32_t*>(mapped_refinement_requests_),
                     page_capacity,
                     0U);
+        *static_cast<GpuTraversalDiagnostics*>(mapped_traversal_diagnostics_) = {
+            .finest_reached_lod = jord::maximum_lod,
+        };
         std::clog << "Jord: " << physical_device_properties_.deviceName << ", "
                   << page_capacity << " voxel pages, "
                   << residency_->pool_byte_budget() / (1024U * 1024U) << " MiB page pool\n";
@@ -1685,6 +1791,26 @@ private:
 
     void create_synchronisation_objects()
     {
+        if (traversal_diagnostics_enabled_) {
+            std::uint32_t queue_family_count = 0;
+            vk_.get_queue_family_properties(
+                physical_device_, &queue_family_count, nullptr);
+            std::vector<VkQueueFamilyProperties> queue_families(queue_family_count);
+            vk_.get_queue_family_properties(
+                physical_device_, &queue_family_count, queue_families.data());
+            timestamp_valid_bits_ = queue_families.at(graphics_family_).timestampValidBits;
+            if (timestamp_valid_bits_ == 0) {
+                throw std::runtime_error(
+                    "The graphics queue does not support traversal timestamp diagnostics");
+            }
+            auto query_info = make_vulkan_structure<VkQueryPoolCreateInfo>(
+                VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO);
+            query_info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+            query_info.queryCount = 2;
+            require_success(vk_.create_query_pool(
+                                device_, &query_info, nullptr, &frame_timestamp_queries_),
+                            "Creating traversal timestamp queries");
+        }
         auto semaphore_create_info = make_vulkan_structure<VkSemaphoreCreateInfo>(
             VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO);
         require_success(vk_.create_semaphore(
@@ -2318,6 +2444,13 @@ private:
             VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO);
         require_success(vk_.begin_command_buffer(command_buffer_, &begin_info),
                         "Beginning the command buffer");
+        if (traversal_diagnostics_enabled_) {
+            vk_.cmd_reset_query_pool(command_buffer_, frame_timestamp_queries_, 0, 2);
+            vk_.cmd_write_timestamp(command_buffer_,
+                                    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                    frame_timestamp_queries_,
+                                    0);
+        }
 
         record_page_builds(page_builds);
 
@@ -2374,6 +2507,8 @@ private:
             .frame_index = static_cast<std::uint32_t>(frame_index_),
             .page_capacity = static_cast<std::uint32_t>(physical_page_capacity_),
             .planet_radius = static_cast<float>(coordinates_.planet_radius()),
+            .diagnostics_enabled = static_cast<std::uint32_t>(
+                traversal_diagnostics_enabled_),
         };
         vk_.cmd_push_constants(command_buffer_,
                                pipeline_layout_,
@@ -2383,6 +2518,12 @@ private:
                                &render_parameters);
         vk_.cmd_draw(command_buffer_, 3, 1, 0, 0);
         vk_.cmd_end_render_pass(command_buffer_);
+        if (traversal_diagnostics_enabled_) {
+            vk_.cmd_write_timestamp(command_buffer_,
+                                    VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                                    frame_timestamp_queries_,
+                                    1);
+        }
 
         require_success(vk_.end_command_buffer(command_buffer_), "Recording the command buffer");
     }
@@ -2423,10 +2564,114 @@ private:
         return result;
     }
 
+    [[nodiscard]] std::pair<std::size_t, std::size_t> audit_surface_pages(
+        std::int64_t radius) const
+    {
+        if (world_.terrain_generation() != jord::TerrainGeneration::procedural) {
+            return {};
+        }
+        const auto floor_divide = [](std::int64_t numerator, std::int64_t denominator) {
+            const std::int64_t quotient = numerator / denominator;
+            return quotient - static_cast<std::int64_t>(numerator % denominator < 0);
+        };
+        const double voxels_per_metre = 1.0 / coordinates_.voxel_edge_length();
+        const std::int64_t camera_voxel_x = static_cast<std::int64_t>(
+            std::floor(camera_.position()[0] * voxels_per_metre));
+        const std::int64_t camera_voxel_z = static_cast<std::int64_t>(
+            std::floor(camera_.position()[2] * voxels_per_metre));
+        const std::int64_t camera_page_x = floor_divide(
+            camera_voxel_x, jord::render_brick_edge);
+        const std::int64_t camera_page_z = floor_divide(
+            camera_voxel_z, jord::render_brick_edge);
+        std::size_t resident = 0;
+        std::size_t total = 0;
+        for (std::int64_t z = -radius; z < radius; ++z) {
+            for (std::int64_t x = -radius; x < radius; ++x) {
+                const std::int64_t page_x = camera_page_x + x;
+                const std::int64_t page_z = camera_page_z + z;
+                const std::int64_t sample_x = page_x * jord::render_brick_edge
+                    + jord::render_brick_edge / 2;
+                const std::int64_t sample_z = page_z * jord::render_brick_edge
+                    + jord::render_brick_edge / 2;
+                const float height = jord::terrain_height_voxels(
+                    jord::split_coordinate(sample_x),
+                    jord::split_coordinate(sample_z),
+                    world_.world_seed());
+                const std::int64_t surface_y = static_cast<std::int64_t>(
+                    std::floor(height - 0.5F));
+                const jord::PageKey surface_page{
+                    .lod = 0,
+                    .x = page_x,
+                    .y = floor_divide(surface_y, jord::render_brick_edge),
+                    .z = page_z,
+                };
+                resident += static_cast<std::size_t>(residency_->contains(surface_page));
+                ++total;
+            }
+        }
+        return {resident, total};
+    }
+
+    void report_traversal_diagnostics(bool force)
+    {
+        if (!traversal_diagnostics_enabled_ || !submitted_diagnostic_frame_
+            || (!force && frame_index_ % 60U != 0U)) {
+            return;
+        }
+        std::array<std::uint64_t, 2> timestamps{};
+        require_success(vk_.get_query_pool_results(device_,
+                                                   frame_timestamp_queries_,
+                                                   0,
+                                                   2,
+                                                   sizeof(timestamps),
+                                                   timestamps.data(),
+                                                   sizeof(std::uint64_t),
+                                                   VK_QUERY_RESULT_64_BIT),
+                        "Reading traversal timestamp queries");
+        std::uint64_t timestamp_delta = timestamps[1] - timestamps[0];
+        if (timestamp_valid_bits_ < 64) {
+            timestamp_delta &= (std::uint64_t{1} << timestamp_valid_bits_) - 1U;
+        }
+        const double gpu_frame_ms = static_cast<double>(timestamp_delta)
+            * static_cast<double>(physical_device_properties_.limits.timestampPeriod)
+            / 1'000'000.0;
+        const auto counters = *static_cast<const GpuTraversalDiagnostics*>(
+            mapped_traversal_diagnostics_);
+        const auto audit_8 = audit_surface_pages(8);
+        const auto audit_16 = audit_surface_pages(16);
+        std::cerr << "Jord traversal: frame " << frame_index_
+                  << ", sampled rays " << counters.traced_rays
+                  << ", page intersections " << counters.page_intersections
+                  << ", DDA steps " << counters.dda_cell_steps
+                  << ", descents " << counters.hierarchy_descents
+                  << ", parent fallbacks " << counters.parent_fallbacks
+                  << ", refinement requests " << counters.refinement_requests
+                  << ", frontier overflows " << counters.frontier_overflows
+                  << ", feedback overflow 0"
+                  << ", generated pages " << previous_generated_page_count_
+                  << ", resident pages " << residency_->resident_count()
+                  << ", finest reached LOD " << counters.finest_reached_lod
+                  << ", GPU frame " << gpu_frame_ms << " ms"
+                  << ", surface radius 8 " << audit_8.first << '/' << audit_8.second
+                  << ", surface radius 16 " << audit_16.first << '/' << audit_16.second
+                  << ", pixel sample stride 8\n";
+    }
+
+    void reset_traversal_diagnostics()
+    {
+        *static_cast<GpuTraversalDiagnostics*>(mapped_traversal_diagnostics_) = {
+            .finest_reached_lod = jord::maximum_lod,
+        };
+    }
+
     [[nodiscard]] bool draw_frame()
     {
         if (!wait_for_previous_frame()) {
             return false;
+        }
+        report_traversal_diagnostics(false);
+        if (traversal_diagnostics_enabled_) {
+            reset_traversal_diagnostics();
         }
 
         std::uint32_t image_index = 0;
@@ -2449,6 +2694,7 @@ private:
         }
 
         const std::vector<PendingPageBuild> page_builds = prepare_page_builds();
+        previous_generated_page_count_ = page_builds.size();
         update_gpu_page_table();
         if (render_mode_ != 0 && frame_index_ % 120U == 0) {
             std::uint32_t finest_lod = jord::maximum_lod;
@@ -2474,6 +2720,7 @@ private:
         submit_info.pSignalSemaphores = &render_finished_[image_index];
         require_success(vk_.queue_submit(graphics_queue_, 1, &submit_info, frame_finished_),
                         "Submitting the frame");
+        submitted_diagnostic_frame_ = traversal_diagnostics_enabled_;
 
         auto present_info = make_vulkan_structure<VkPresentInfoKHR>(
             VK_STRUCTURE_TYPE_PRESENT_INFO_KHR);
@@ -2567,6 +2814,10 @@ private:
             && frame_finished_ != VK_NULL_HANDLE) {
             vk_.destroy_fence(device_, frame_finished_, nullptr);
         }
+        if (device_ != VK_NULL_HANDLE && vk_.destroy_query_pool != nullptr
+            && frame_timestamp_queries_ != VK_NULL_HANDLE) {
+            vk_.destroy_query_pool(device_, frame_timestamp_queries_, nullptr);
+        }
         if (device_ != VK_NULL_HANDLE && vk_.destroy_command_pool != nullptr
             && command_pool_ != VK_NULL_HANDLE) {
             vk_.destroy_command_pool(device_, command_pool_, nullptr);
@@ -2597,12 +2848,16 @@ private:
             if (mapped_generation_jobs_ != nullptr) {
                 vk_.unmap_memory(device_, generation_job_memory_);
             }
+            if (mapped_traversal_diagnostics_ != nullptr) {
+                vk_.unmap_memory(device_, traversal_diagnostics_memory_);
+            }
         }
         if (device_ != VK_NULL_HANDLE && vk_.destroy_buffer != nullptr) {
             for (VkBuffer buffer : {page_pool_buffer_,
                                     page_table_buffer_,
                                     refinement_request_buffer_,
-                                    generation_job_buffer_}) {
+                                    generation_job_buffer_,
+                                    traversal_diagnostics_buffer_}) {
                 if (buffer != VK_NULL_HANDLE) {
                     vk_.destroy_buffer(device_, buffer, nullptr);
                 }
@@ -2612,7 +2867,8 @@ private:
             for (VkDeviceMemory memory : {page_pool_memory_,
                                           page_table_memory_,
                                           refinement_request_memory_,
-                                          generation_job_memory_}) {
+                                          generation_job_memory_,
+                                          traversal_diagnostics_memory_}) {
                 if (memory != VK_NULL_HANDLE) {
                     vk_.free_memory(device_, memory, nullptr);
                 }
