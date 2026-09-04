@@ -2,6 +2,7 @@
 #define GLFW_INCLUDE_VULKAN
 #include <GLFW/glfw3.h>
 
+#include "lod_policy.hpp"
 #include "residency.hpp"
 #include "renderer.hpp"
 #include "voxel_hierarchy.hpp"
@@ -2365,7 +2366,8 @@ private:
                 / static_cast<float>(swapchain_extent_.height),
             .vertical_fov_degrees = camera_.vertical_fov_degrees(),
             .framebuffer_height = static_cast<float>(swapchain_extent_.height),
-            .maximum_projected_error_pixels = 0.25F,
+            .maximum_projected_error_pixels = static_cast<float>(
+                jord::lod_maximum_projected_error_pixels),
             .render_mode = render_mode_,
             .page_count = static_cast<std::uint32_t>(gpu_page_keys_.size()),
             .root_count = root_count,

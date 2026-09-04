@@ -30,6 +30,9 @@ int main()
     valid &= expect(near(policy.maximum_projected_error_pixels(), 0.25, 0.0),
                     "The initial perceptual geometric-error limit must be 0.25 pixels");
 
+    valid &= expect(near(pixel_footprint(0.0, 85.0, 720), 1.0 / 16.0, 0.0),
+                    "A primary ray footprint must never be smaller than one voxel");
+
     const double footprint_720 = pixel_footprint(1'000.0, 85.0, 720);
     const double footprint_1440 = pixel_footprint(1'000.0, 85.0, 1'440);
     const double footprint_narrow = pixel_footprint(1'000.0, 50.0, 720);
@@ -44,6 +47,19 @@ int main()
     valid &= expect(near(level_blend(level), level - std::floor(level), 1.0e-12),
                     "Adjacent mip levels must use the fractional continuous-LOD blend");
 
+    const double level_25m = continuous_lod(pixel_footprint(25.0, 85.0, 720), 1.0 / 16.0);
+    const double level_100m = continuous_lod(pixel_footprint(100.0, 85.0, 720), 1.0 / 16.0);
+    const double level_1km = continuous_lod(pixel_footprint(1'000.0, 85.0, 720), 1.0 / 16.0);
+    const double level_5km = continuous_lod(pixel_footprint(5'000.0, 85.0, 720), 1.0 / 16.0);
+    valid &= expect(level_25m < 0.1,
+                    "LOD0/1 transition must begin at approximately 25 metres at 85 degrees and 720p");
+    valid &= expect(std::floor(level_100m) == 2.0,
+                    "A 100-metre ray must select approximately LOD2 at 85 degrees and 720p");
+    valid &= expect(std::floor(level_1km) == 5.0,
+                    "A one-kilometre ray must select approximately LOD5 at 85 degrees and 720p");
+    valid &= expect(std::floor(level_5km) == 7.0,
+                    "A five-kilometre ray must select approximately LOD7 at 85 degrees and 720p");
+
     const LodDecision coarse_ok = policy.choose({
         .node_lod = 8,
         .ray_distance = 4'000.0,
@@ -54,7 +70,7 @@ int main()
         .appearance_variation = false,
         .emissive_importance = 0.0,
         .child_resident = true,
-        .refinement_was_requested = false,
+        .has_resident_child = true,
     });
     valid &= expect(!coarse_ok.force_finer_for_error,
                     "A bounded coarse record below 0.25 pixels may remain resident");
@@ -69,7 +85,7 @@ int main()
         .appearance_variation = false,
         .emissive_importance = 0.0,
         .child_resident = false,
-        .refinement_was_requested = false,
+        .has_resident_child = false,
     };
     const LodDecision refine = policy.choose(large_error);
     valid &= expect(refine.refine && refine.render_resident_parent
@@ -91,13 +107,13 @@ int main()
 
     large_error.emissive_importance = 0.0;
     large_error.geometric_error = 1.0;
-    large_error.refinement_was_requested = true;
-    const LodDecision retained_request = policy.choose(large_error);
-    large_error.refinement_was_requested = false;
-    const LodDecision new_request = policy.choose(large_error);
-    valid &= expect(retained_request.refinement_threshold_pixels
-                        < new_request.refinement_threshold_pixels,
-                    "Refinement requests must use hysteresis without replacing mip blending");
+    large_error.has_resident_child = true;
+    const LodDecision resident_child = policy.choose(large_error);
+    large_error.has_resident_child = false;
+    const LodDecision missing_child = policy.choose(large_error);
+    valid &= expect(resident_child.refinement_threshold_pixels
+                        < missing_child.refinement_threshold_pixels,
+                    "Resident children must retain refinement hysteresis without replacing mip blending");
 
     return valid ? 0 : 1;
 }

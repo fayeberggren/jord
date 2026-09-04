@@ -3,6 +3,30 @@
 
 #include "terrain_constants.glsl"
 
+#define JORD_LOD_SCALAR float
+#define JORD_LOD_UINT uint
+#define JORD_LOD_MAX max
+#define JORD_LOD_MIN min
+#define JORD_LOD_CLAMP clamp
+#define JORD_LOD_TAN tan
+#define JORD_LOD_LOG2 log2
+#define JORD_LOD_FLOOR floor
+#define JORD_LOD_RADIANS radians
+#define JORD_LOD_TO_UINT(value) uint(value)
+#define JORD_LOD_FROM_UINT(value) float(value)
+#include "lod_policy_shared.inc"
+#undef JORD_LOD_FROM_UINT
+#undef JORD_LOD_TO_UINT
+#undef JORD_LOD_RADIANS
+#undef JORD_LOD_FLOOR
+#undef JORD_LOD_LOG2
+#undef JORD_LOD_TAN
+#undef JORD_LOD_CLAMP
+#undef JORD_LOD_MIN
+#undef JORD_LOD_MAX
+#undef JORD_LOD_UINT
+#undef JORD_LOD_SCALAR
+
 layout(location = 0) in vec2 screen_position;
 layout(location = 0) out vec4 fragment_colour;
 
@@ -316,11 +340,12 @@ bool should_refine(PageEntry page, float entry_distance, uint lod_rounding, bool
     if (exact_mode) {
         return (page.data.z & page_flag_uniform) == 0u;
     }
-    float projection_scale = tan(radians(render_parameters.vertical_fov_degrees) * 0.5);
-    float footprint = max(2.0 * max(entry_distance, voxel_edge_length) * projection_scale
-                              / render_parameters.framebuffer_height,
-                          voxel_edge_length);
-    float desired_lod = clamp(log2(footprint / voxel_edge_length), 0.0, 30.0);
+    float footprint = jord_shared_pixel_footprint(
+        max(entry_distance, 0.0),
+        render_parameters.vertical_fov_degrees,
+        render_parameters.framebuffer_height,
+        voxel_edge_length);
+    float desired_lod = jord_shared_continuous_lod(footprint, voxel_edge_length, 30u);
     float projected_error = (page.metrics.x + page.centre_and_curvature_error.w) / footprint;
     bool has_resident_child = false;
     for (uint ordinal = 0u; ordinal < 8u; ++ordinal) {

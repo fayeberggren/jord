@@ -4,6 +4,9 @@
 
 namespace jord {
 
+inline constexpr double lod_maximum_projected_error_pixels = 0.25;
+inline constexpr double lod_resident_child_error_pixels = 0.20;
+
 struct LodSelectionInput {
     std::uint32_t node_lod;
     double ray_distance;
@@ -14,7 +17,7 @@ struct LodSelectionInput {
     bool appearance_variation;
     double emissive_importance;
     bool child_resident;
-    bool refinement_was_requested;
+    bool has_resident_child;
 };
 
 struct LodDecision {
@@ -47,8 +50,7 @@ public:
     [[nodiscard]] LodDecision choose(LodSelectionInput input) const;
 
 private:
-    static constexpr double maximum_error_pixels = 0.25;
-    static constexpr double retained_request_error_pixels = 0.20;
+    static constexpr double maximum_error_pixels = lod_maximum_projected_error_pixels;
 };
 
 }
