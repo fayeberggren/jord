@@ -25,11 +25,6 @@ The swapchain uses FIFO presentation so rendering is paced by the display
 refresh cycle. This prevents the renderer from continuously submitting frames
 that the compositor will never display.
 
-The ray-traced scene keeps the window's aspect ratio but caps its internal
-resolution at 1280x720, then linearly upscales to the swapchain. Window sizes at
-or below that bound render at their native resolution. This bounds fragment
-traversal and LOD feedback cost independently of a high-resolution display.
-
 ## Requirements
 
 - CMake 3.25 or newer
