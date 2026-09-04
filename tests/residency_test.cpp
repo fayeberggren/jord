@@ -199,6 +199,30 @@ int main()
                         && stable_radial_boundary.contains(admission_children[0]),
                     "Equal-distance admission must converge on a stable page set");
 
+    ResidencyCache visible_admission({
+        .physical_page_capacity = 3,
+        .request_capacity = 8,
+        .bytes_per_page = 1,
+    });
+    visible_admission.begin_frame({.voxel_x = 0.0, .voxel_z = 0.0});
+    valid &= expect(visible_admission.publish({
+                        description(admission_root, 1, admission_revisions),
+                        description(admission_children[0],
+                                    1,
+                                    {},
+                                    {.parent = admission_root, .child_ordinal = 0}),
+                        description(admission_children[1],
+                                    1,
+                                    {},
+                                    {.parent = admission_root, .child_ordinal = 1}),
+                    }),
+                    "The visibility-priority fixture must fill to capacity");
+    visible_admission.touch(admission_children[5]);
+    const auto visible_request = visible_admission.admit(far_request);
+    valid &= expect(visible_request.size() == 1
+                        && visible_admission.contains(admission_children[5]),
+                    "A visibly requested child must displace a stale leaf");
+
     radial_admission.begin_frame({.voxel_x = 128.0, .voxel_z = 128.0});
     const auto moved_admission = radial_admission.admit(far_request);
     valid &= expect(moved_admission.size() == 1

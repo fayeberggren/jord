@@ -59,6 +59,7 @@ public:
     [[nodiscard]] bool page_table_is_revision_consistent() const;
 
     void begin_frame(ResidencyFocus focus);
+    void touch(PageKey key);
     void submit_request(PageKey key);
     [[nodiscard]] std::vector<PageKey> take_generation_jobs(
         std::size_t maximum_jobs);
@@ -78,6 +79,8 @@ private:
     ResidencyFocus focus_{};
     std::map<PageKey, ResidentPage> resident_;
     std::set<PageKey> requests_;
+    std::map<PageKey, std::uint64_t> last_touched_frame_;
+    std::uint64_t frame_index_{};
 
     [[nodiscard]] double horizontal_distance_squared(PageKey key) const;
     [[nodiscard]] bool request_precedes(PageKey left, PageKey right) const;

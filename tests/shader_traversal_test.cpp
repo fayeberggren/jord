@@ -82,6 +82,10 @@ int main()
         valid &= expect(hierarchy.find("intersect_parent_octant") != std::string::npos
                             && hierarchy.find("ordinal < 8u") != std::string::npos,
                         "Procedural refinement must test every potentially intersected child octant");
+        valid &= expect(hierarchy.find("page_flag_empty") != std::string::npos
+                            && hierarchy.find("if (!candidate.hit)") != std::string::npos
+                            && hierarchy.find("page_flag_uniform") != std::string::npos,
+                        "Exact empty paths and exact uniform pages must stop hierarchy descent");
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         valid = false;

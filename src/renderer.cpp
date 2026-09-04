@@ -1420,9 +1420,9 @@ private:
                 largest_device_heap = std::max(largest_device_heap, heap.size);
             }
         }
-        constexpr VkDeviceSize maximum_budget = 256U * 1024U * 1024U;
+        constexpr VkDeviceSize maximum_budget = 1024U * 1024U * 1024U;
         const VkDeviceSize target_budget = std::clamp(
-            largest_device_heap / 64U, gpu_page_bytes, maximum_budget);
+            largest_device_heap / 16U, gpu_page_bytes, maximum_budget);
         const VkDeviceSize range_limited_pages =
             physical_device_properties_.limits.maxStorageBufferRange / gpu_page_bytes;
         const VkDeviceSize page_capacity = std::min(
@@ -2019,12 +2019,16 @@ private:
             const std::uint32_t request_mask = request_masks[parent_index];
             request_masks[parent_index] = 0U;
             const jord::PageKey parent = gpu_page_keys_[parent_index];
+            if ((request_mask & (1U << 31U)) != 0U) {
+                residency_->touch(parent);
+            }
             if (parent.lod == 0) {
                 continue;
             }
             const auto children = jord::child_page_keys(parent);
             for (std::size_t ordinal = 0; ordinal < children.size(); ++ordinal) {
                 if ((request_mask & (1U << ordinal)) != 0U) {
+                    residency_->touch(children[ordinal]);
                     residency_->submit_request(children[ordinal]);
                 }
             }
@@ -2130,6 +2134,7 @@ private:
         std::vector<jord::ResidentPageDescription> root_descriptions;
         root_descriptions.reserve(selected_roots.size());
         for (jord::PageKey key : selected_roots) {
+            residency_->touch(key);
             root_descriptions.push_back(page_description(key));
             if (!residency_->contains(key)) {
                 missing_roots.push_back(key);

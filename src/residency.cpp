@@ -89,6 +89,15 @@ void ResidencyCache::begin_frame(ResidencyFocus focus)
     }
     focus_ = focus;
     requests_.clear();
+    ++frame_index_;
+    std::erase_if(last_touched_frame_, [this](const auto& touch) {
+        return !resident_.contains(touch.first);
+    });
+}
+
+void ResidencyCache::touch(PageKey key)
+{
+    last_touched_frame_[key] = frame_index_;
 }
 
 double ResidencyCache::horizontal_distance_squared(PageKey key) const
@@ -224,12 +233,16 @@ bool ResidencyCache::update_residency(std::span<const ResidentPageDescription> p
     }
 
     struct EvictionRank {
+        std::uint64_t last_touched_frame;
         bool root;
         double distance_squared;
         PageKey key;
     };
     const auto eviction_precedes = [](const EvictionRank& left,
                                        const EvictionRank& right) {
+        if (left.last_touched_frame != right.last_touched_frame) {
+            return left.last_touched_frame < right.last_touched_frame;
+        }
         if (left.root != right.root) {
             return !left.root;
         }
@@ -250,7 +263,11 @@ bool ResidencyCache::update_residency(std::span<const ResidentPageDescription> p
             || child_count->second != 0 || protected_pages.contains(key)) {
             return;
         }
+        const auto touch = last_touched_frame_.find(key);
         evictable_leaves.insert({
+            .last_touched_frame = touch == last_touched_frame_.end()
+                ? 0U
+                : touch->second,
             .root = !page->second.description.parent.parent.has_value(),
             .distance_squared = horizontal_distance_squared(key),
             .key = key,

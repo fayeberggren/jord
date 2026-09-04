@@ -109,6 +109,7 @@ const uint cell_flag_exact_uniform = 1u << 1u;
 const uint cell_flag_appearance_variation = 1u << 2u;
 const uint cell_flag_high_contrast = 1u << 3u;
 const uint cell_flag_unbounded_visual_error = 1u << 4u;
+const uint page_feedback_used = 1u << 31u;
 const uint maximum_frontier_size = 64u;
 
 bool diagnostic_sample()
@@ -432,6 +433,11 @@ void request_refinement(uint parent_index, uint child_ordinal)
 {
     record_refinement_request();
     atomicOr(refinement_requests.child_masks[parent_index], 1u << child_ordinal);
+}
+
+void retain_page(uint page_index)
+{
+    atomicOr(refinement_requests.child_masks[page_index], page_feedback_used);
 }
 
 bool intersect_curved_elevation(Ray ray,
@@ -874,8 +880,7 @@ Hit trace_page(PageEntry page, Ray ray)
             result.coverage = coverage * (float(occupancy) / 255.0);
             result.error_radius = filtered.geometric_error
                 + page.metrics.y + page.centre_and_curvature_error.w;
-            result.unsafe_approximation = page.data.y != 0u
-                && (page.data.z & page_flag_unbounded_error) != 0u;
+            result.unsafe_approximation = false;
             result.normal = all(equal(surface_normal, ivec3(0)))
                 ? normalize(-ray.direction)
                 : world_normal(page, surface_normal);
@@ -1139,6 +1144,9 @@ TraversalResult trace_hierarchy(Ray ray, bool exact_mode)
         }
 
         Hit candidate = trace_page(page, ray);
+        if (!candidate.hit) {
+            continue;
+        }
         bool exact_representation = page.data.y == 0u
             || (page.data.z & page_flag_uniform) != 0u
             || (page.data.z & page_flag_curved_top_only) != 0u;
@@ -1146,6 +1154,7 @@ TraversalResult trace_hierarchy(Ray ray, bool exact_mode)
             if (candidate.hit && candidate.distance < result.fine.distance) {
                 result.fine = candidate;
                 result.fine_lineage = inherited_lineage;
+                retain_page(page_index);
             }
             continue;
         }
@@ -1175,6 +1184,7 @@ TraversalResult trace_hierarchy(Ray ray, bool exact_mode)
             if (candidate.distance < result.coarse.distance) {
                 result.coarse = candidate;
                 result.coarse_page = page_index;
+                retain_page(page_index);
             }
         }
 
@@ -1199,25 +1209,17 @@ TraversalResult trace_hierarchy(Ray ray, bool exact_mode)
                 result.fine = candidate;
                 result.fine_lineage = descendant_lineage;
                 result.blend = candidate_blend;
+                retain_page(page_index);
             }
             continue;
         }
 
         record_hierarchy_descent();
 
-        if (!exact_mode && !candidate.hit
-            && (page.data.z & page_flag_unbounded_error) != 0u) {
-            candidate.hit = true;
-            candidate.unsafe_approximation = true;
-            candidate.distance = entry_distance;
-            candidate.coverage = 1.0;
-            candidate.error_radius = page.metrics.x + page.centre_and_curvature_error.w;
-            candidate.normal = normalize(-ray.direction);
-            candidate.colour = vec4(1.0);
-        }
         if (!exact_mode && candidate.hit
             && candidate.distance < result.parent_fallback.distance) {
             result.parent_fallback = candidate;
+            retain_page(page_index);
         }
 
         float maximum_child_distance = result.fine.hit
