@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -74,12 +75,15 @@ struct GpuTraversalDiagnostics {
     std::uint32_t frontier_overflows;
     std::uint32_t traced_rays;
     std::uint32_t finest_reached_lod;
+    std::uint32_t exact_incomplete_pixels;
+    std::uint32_t projected_error_violations;
+    std::uint32_t maximum_projected_error_bits;
 };
 
 static_assert(offsetof(RenderParameters, framebuffer_height) == 32);
 static_assert(offsetof(RenderParameters, planet_radius) == 60);
 static_assert(sizeof(RenderParameters) == 68);
-static_assert(sizeof(GpuTraversalDiagnostics) == 32);
+static_assert(sizeof(GpuTraversalDiagnostics) == 44);
 
 struct GpuPageEntry {
     std::array<float, 4> centre_and_curvature_error;
@@ -273,24 +277,24 @@ void populate_debug_world(jord::World& world)
     for (std::int64_t z = 32; z < 48; ++z) {
         for (std::int64_t x = -8; x < 8; ++x) {
             if (((x + z) & 1) == 0) {
-                world.set_voxel({x, 0, z}, jord::Voxel::solid);
+                world.set_voxel({x, 112, z}, jord::Voxel::solid);
             }
         }
     }
-    for (std::int64_t y = 1; y < 64; ++y) {
+    for (std::int64_t y = 113; y < 177; ++y) {
         world.set_voxel({0, y, 96}, jord::Voxel::solid);
     }
     for (std::int64_t x = -32; x <= 32; ++x) {
-        world.set_voxel({x, 32, 64}, jord::Voxel::solid);
+        world.set_voxel({x, 144, 64}, jord::Voxel::solid);
     }
     for (std::int64_t step = 0; step < 32; ++step) {
         for (std::int64_t y = 0; y <= step / 4; ++y) {
-            world.set_voxel({step - 16, y, step + 80}, jord::Voxel::solid);
+            world.set_voxel({step - 16, 112 + y, step + 80}, jord::Voxel::solid);
         }
     }
     for (std::int64_t z = 80; z < 96; ++z) {
         for (std::int64_t x = 20; x < 36; ++x) {
-            world.set_voxel({x, 16, z}, jord::Voxel::solid);
+            world.set_voxel({x, 128, z}, jord::Voxel::solid);
         }
     }
 }
@@ -458,14 +462,16 @@ public:
 
     void follow_diagnostic_path(std::uint64_t frame, std::uint64_t frame_count)
     {
-        const double progress = static_cast<double>(std::min(frame, frame_count - 1))
-            / static_cast<double>(frame_count - 1);
+        const std::uint64_t motion_frames = std::max<std::uint64_t>(2, frame_count / 3);
+        const double progress = static_cast<double>(std::min(frame, motion_frames - 1))
+            / static_cast<double>(motion_frames - 1);
         position_ = {
-            -128.0 + progress * 256.0,
-            40.0 + std::sin(progress * 2.0 * std::numbers::pi_v<double>) * 8.0,
-            -160.0 + std::sin(progress * 4.0 * std::numbers::pi_v<double>) * 24.0,
+            -32.0 + progress * 32.0,
+            30.0 + std::sin(progress * 2.0 * std::numbers::pi_v<double>) * 2.0,
+            -16.0 + progress * 21.0
+                + std::sin(progress * std::numbers::pi_v<double>) * 2.0,
         };
-        const std::array target{0.0, 2.0, 80.0};
+        const std::array target{0.0, 8.0, 5.0};
         const double target_x = target[0] - position_[0];
         const double target_y = target[1] - position_[1];
         const double target_z = target[2] - position_[2];
@@ -2644,6 +2650,8 @@ private:
             mapped_traversal_diagnostics_);
         const auto audit_8 = audit_surface_pages(8);
         const auto audit_16 = audit_surface_pages(16);
+        const float maximum_projected_error = std::bit_cast<float>(
+            counters.maximum_projected_error_bits);
         std::cerr << "Jord traversal: frame " << frame_index_
                   << ", sampled rays " << counters.traced_rays
                   << ", page intersections " << counters.page_intersections
@@ -2656,6 +2664,11 @@ private:
                   << ", generated pages " << previous_generated_page_count_
                   << ", resident pages " << residency_->resident_count()
                   << ", finest reached LOD " << counters.finest_reached_lod
+                  << ", exact incomplete pixels " << counters.exact_incomplete_pixels
+                  << ", projected error violations "
+                  << counters.projected_error_violations
+                  << ", sampled maximum projected error "
+                  << maximum_projected_error << " px"
                   << ", GPU frame " << gpu_frame_ms << " ms"
                   << ", surface radius 8 " << audit_8.first << '/' << audit_8.second
                   << ", surface radius 16 " << audit_16.first << '/' << audit_16.second

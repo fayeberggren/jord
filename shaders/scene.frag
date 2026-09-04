@@ -72,6 +72,9 @@ layout(set = 0, binding = 4, std430) buffer TraversalDiagnostics {
     uint frontier_overflows;
     uint traced_rays;
     uint finest_reached_lod;
+    uint exact_incomplete_pixels;
+    uint projected_error_violations;
+    uint maximum_projected_error_bits;
 } traversal_diagnostics;
 
 layout(push_constant) uniform RenderParameters {
@@ -172,6 +175,13 @@ void record_reached_lod(uint lod)
 {
     if (diagnostic_sample()) {
         atomicMin(traversal_diagnostics.finest_reached_lod, lod);
+    }
+}
+
+void record_exact_incomplete(bool incomplete)
+{
+    if (render_parameters.diagnostics_enabled != 0u && incomplete) {
+        atomicAdd(traversal_diagnostics.exact_incomplete_pixels, 1u);
     }
 }
 
@@ -1363,6 +1373,27 @@ Hit perceptual_hit(Ray ray)
     return blended;
 }
 
+void record_projected_error(Hit hit)
+{
+    if (render_parameters.diagnostics_enabled == 0u || !hit.hit
+        || hit.incomplete || hit.unsafe_approximation) {
+        return;
+    }
+    float footprint = jord_shared_pixel_footprint(
+        hit.distance,
+        render_parameters.vertical_fov_degrees,
+        render_parameters.framebuffer_height,
+        voxel_edge_length);
+    float projected_error = hit.error_radius / footprint;
+    if (diagnostic_sample()) {
+        atomicMax(traversal_diagnostics.maximum_projected_error_bits,
+                  floatBitsToUint(projected_error));
+    }
+    if (projected_error > render_parameters.maximum_projected_error_pixels) {
+        atomicAdd(traversal_diagnostics.projected_error_violations, 1u);
+    }
+}
+
 ExactReference supersampled_exact_reference(vec2 position)
 {
     vec2 pixel_size = vec2(2.0 / (render_parameters.framebuffer_height
@@ -1395,12 +1426,14 @@ void main()
 
     if (render_parameters.render_mode == 1u) {
         ExactReference exact = supersampled_exact_reference(screen_position);
+        record_exact_incomplete(exact.incomplete);
         fragment_colour = exact.incomplete
             ? mix(exact.colour, vec4(1.0, 0.0, 1.0, 1.0), 0.5)
             : exact.colour;
         return;
     }
     Hit perceptual = perceptual_hit(centre_ray);
+    record_projected_error(perceptual);
     if (render_parameters.render_mode == 2u) {
         fragment_colour = perceptual.hit
             ? vec4(perceptual.normal * 0.5 + 0.5, 1.0)
@@ -1414,6 +1447,7 @@ void main()
     }
     if (render_parameters.render_mode == 4u) {
         ExactReference exact = supersampled_exact_reference(screen_position);
+        record_exact_incomplete(exact.incomplete);
         if (exact.incomplete) {
             fragment_colour = vec4(1.0, 0.0, 1.0, 1.0);
             return;
