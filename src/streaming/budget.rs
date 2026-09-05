@@ -1,0 +1,205 @@
+use std::{collections::VecDeque, time::Duration};
+
+const HISTORY: usize = 120;
+
+#[derive(Clone, Copy)]
+pub(crate) struct FrameCost {
+    /// CPU frame work plus GPU draw time, excluding waits and terrain publication.
+    pub render_ms: f64,
+    /// CPU work to publish the batch and its page table.
+    pub publication_ms: f64,
+    /// GPU generation and all other pre-draw work.
+    pub generation_ms: f64,
+    pub jobs: usize,
+}
+impl FrameCost {
+    fn baseline_ms(&self) -> f64 {
+        self.render_ms
+            + if self.jobs == 0 {
+                self.generation_ms + self.publication_ms
+            } else {
+                0.0
+            }
+    }
+}
+
+pub(crate) struct GenerationBudget {
+    samples: VecDeque<FrameCost>,
+    refresh: Option<Duration>,
+    maximum_jobs: usize,
+}
+
+impl GenerationBudget {
+    pub fn new(maximum_jobs: usize) -> Self {
+        assert!(maximum_jobs > 0);
+        Self {
+            samples: VecDeque::with_capacity(HISTORY),
+            refresh: None,
+            maximum_jobs,
+        }
+    }
+
+    pub fn set_refresh_period(&mut self, refresh: Option<Duration>) {
+        self.refresh = refresh.filter(|period| !period.is_zero());
+    }
+
+    pub fn observe(&mut self, sample: FrameCost) {
+        assert!(
+            [
+                sample.render_ms,
+                sample.publication_ms,
+                sample.generation_ms
+            ]
+            .iter()
+            .all(|value| value.is_finite() && *value >= 0.0)
+        );
+        if self.samples.len() == HISTORY {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(sample);
+    }
+
+    pub fn work_percentiles_ms(&self) -> [f64; 2] {
+        let mut times: Vec<_> = self
+            .samples
+            .iter()
+            .map(|s| s.render_ms + s.generation_ms + s.publication_ms)
+            .collect();
+        if times.is_empty() {
+            return [0.0; 2];
+        }
+        times.sort_unstable_by(f64::total_cmp);
+        [0.95, 0.99].map(|p| times[(times.len() as f64 * p).ceil() as usize - 1])
+    }
+
+    pub fn job_limit(&self) -> usize {
+        if self.samples.is_empty() {
+            return 1;
+        }
+        let mut baseline: Vec<_> = self.samples.iter().map(FrameCost::baseline_ms).collect();
+        baseline.sort_unstable_by(f64::total_cmp);
+        let percentile = |fraction: f64| {
+            baseline[((baseline.len() as f64 * fraction).ceil() as usize).saturating_sub(1)]
+        };
+        let latest = self.samples.back().unwrap();
+        // A single recent spike must reduce the next batch even when it lies
+        // outside p99. p95 catches sustained pressure; p99 protects the tail.
+        let tail = percentile(0.95)
+            .max(percentile(0.99))
+            .max(latest.baseline_ms());
+        let typical = percentile(0.5);
+        let allowance = match self.refresh {
+            Some(period) if typical < period.as_secs_f64() * 1000.0 => {
+                let period_ms = period.as_secs_f64() * 1000.0;
+                // Reserve the measured tail variation, with a 5% minimum margin.
+                (period_ms - tail - (tail - typical).max(period_ms * 0.05)).max(0.0)
+            }
+            // generation / (render + generation) <= 0.2
+            _ => typical * 0.25,
+        };
+        let mut per_job = 0.0f64;
+        let mut publication = 0.0f64;
+        for sample in &self.samples {
+            if sample.jobs > 0 {
+                per_job = per_job.max(sample.generation_ms / sample.jobs as f64);
+                publication = publication.max(sample.publication_ms);
+            }
+        }
+        if per_job == 0.0 {
+            return usize::from(allowance > publication);
+        }
+        ((allowance - publication).max(0.0) / per_job)
+            .floor()
+            .min(self.maximum_jobs as f64) as usize
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn budget(render_ms: f64, generation_ms: f64) -> GenerationBudget {
+        let mut budget = GenerationBudget::new(2048);
+        budget.set_refresh_period(Some(Duration::from_secs_f64(1.0 / 300.0)));
+        for _ in 0..120 {
+            budget.observe(FrameCost {
+                render_ms,
+                generation_ms,
+                publication_ms: 0.1,
+                jobs: 100,
+            });
+        }
+        budget
+    }
+
+    #[test]
+    fn below_refresh_generation_is_at_most_twenty_percent_of_total_work() {
+        let budget = budget(8.0, 1.0);
+        let generation = 0.1 + budget.job_limit() as f64 * 0.01;
+        assert!(generation / (8.0 + generation) <= 0.2);
+        assert_eq!(budget.job_limit(), 190);
+    }
+
+    #[test]
+    fn above_refresh_uses_spare_time_instead_of_a_twenty_percent_cap() {
+        let budget = budget(1.0, 1.0);
+        assert!(budget.job_limit() > 100);
+        assert!(1.0 + 0.1 + budget.job_limit() as f64 * 0.01 < 1000.0 / 300.0);
+    }
+
+    #[test]
+    fn p95_p99_and_single_recent_spikes_stop_growth_then_recover() {
+        for spikes in [1, 2, 8] {
+            let mut budget = budget(1.0, 1.0);
+            for _ in 0..spikes {
+                budget.observe(FrameCost {
+                    render_ms: 4.0,
+                    generation_ms: 0.0,
+                    publication_ms: 0.0,
+                    jobs: 0,
+                });
+            }
+            assert_eq!(budget.job_limit(), 0);
+            for _ in 0..120 {
+                budget.observe(FrameCost {
+                    render_ms: 1.0,
+                    generation_ms: 0.0,
+                    publication_ms: 0.0,
+                    jobs: 0,
+                });
+            }
+            assert!(budget.job_limit() > 0);
+        }
+    }
+
+    #[test]
+    fn unknown_refresh_does_not_assume_there_is_spare_vsync_time() {
+        let mut budget = budget(1.0, 1.0);
+        budget.set_refresh_period(None);
+        assert_eq!(budget.job_limit(), 15);
+    }
+
+    #[test]
+    fn monitor_change_recomputes_headroom() {
+        let mut budget = budget(2.0, 1.0);
+        let fast_display = budget.job_limit();
+        budget.set_refresh_period(Some(Duration::from_secs_f64(1.0 / 165.0)));
+        assert!(budget.job_limit() > fast_display);
+    }
+
+    #[test]
+    fn generation_spike_reduces_the_next_batch_and_is_included_in_tail_measurements() {
+        let mut budget = budget(1.0, 1.0);
+        let before = budget.job_limit();
+        for _ in 0..2 {
+            budget.observe(FrameCost {
+                render_ms: 1.0,
+                generation_ms: 10.0,
+                publication_ms: 0.1,
+                jobs: 100,
+            });
+        }
+        assert!(budget.job_limit() < before / 5);
+        assert_eq!(budget.work_percentiles_ms(), [2.1, 11.1]);
+    }
+}

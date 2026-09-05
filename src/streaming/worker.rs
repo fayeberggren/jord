@@ -6,8 +6,16 @@ use std::{
 };
 
 struct Request {
-    camera: Camera,
+    view: StreamingView,
     feedback: Vec<u32>,
+    maximum_jobs: usize,
+    feedback_is_current: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct StreamingView {
+    pub camera: Camera,
+    pub framebuffer_generation: u64,
 }
 
 /// A table and all builds that make its physical slots valid are published together.
@@ -17,8 +25,8 @@ pub(crate) struct PreparedScene {
     pub builds: PageBuilds,
     pub root_count: usize,
     pub surface_range: [f32; 2],
-    pub camera: Camera,
-    pub pending_requests: usize,
+    pub view: StreamingView,
+    pub settled: bool,
     pub cpu_ms: [f64; 2],
     pub audit: Option<Audit>,
     keys: Vec<PageKey>,
@@ -69,28 +77,34 @@ impl StreamingWorker {
                 while let Ok(request) = input.recv() {
                     let result = (|| {
                         let start = Instant::now();
-                        let builds =
-                            stream.prepare(&request.camera, &request.feedback, diagnostics)?;
+                        let builds = stream.prepare(
+                            &request.view.camera,
+                            &request.feedback,
+                            diagnostics,
+                            request.maximum_jobs,
+                        )?;
                         let prepare_ms = start.elapsed().as_secs_f64() * 1000.0;
                         let start = Instant::now();
-                        let table = stream.page_table(&request.camera);
+                        let table = stream.page_table(&request.view.camera);
                         let table_ms = start.elapsed().as_secs_f64() * 1000.0;
                         Ok(PreparedScene {
                             table,
+                            settled: request.feedback_is_current
+                                && builds.jobs.is_empty()
+                                && stream.residency.request_count() == 0,
                             builds,
                             root_count: stream.roots.len(),
                             surface_range: stream.surface_elevation_range(),
-                            camera: request.camera,
-                            pending_requests: stream.residency.request_count(),
+                            view: request.view,
                             cpu_ms: [prepare_ms, table_ms],
                             keys: stream.gpu_keys.clone(),
                             anchor: HorizontalAnchor {
-                                x: request.camera.position[0],
-                                z: request.camera.position[2],
+                                x: request.view.camera.position[0],
+                                z: request.view.camera.position[2],
                             },
                             audit: diagnostics.then(|| Audit {
-                                surface_8: stream.audit_surface_pages(&request.camera, 8),
-                                surface_16: stream.audit_surface_pages(&request.camera, 16),
+                                surface_8: stream.audit_surface_pages(&request.view.camera, 8),
+                                surface_16: stream.audit_surface_pages(&request.view.camera, 16),
                                 page: stream.audited_page,
                                 world: Arc::clone(&stream.world),
                             }),
@@ -114,7 +128,13 @@ impl StreamingWorker {
         self.pending
     }
 
-    pub fn request(&mut self, camera: Camera, feedback: Vec<u32>) -> Result<()> {
+    pub fn request(
+        &mut self,
+        view: StreamingView,
+        feedback: Vec<u32>,
+        maximum_jobs: usize,
+        feedback_is_current: bool,
+    ) -> Result<()> {
         assert!(
             !self.pending,
             "Only one unpublished terrain batch is allowed"
@@ -122,7 +142,12 @@ impl StreamingWorker {
         self.requests
             .as_ref()
             .expect("Worker is not shut down")
-            .send(Request { camera, feedback })
+            .send(Request {
+                view,
+                feedback,
+                maximum_jobs,
+                feedback_is_current,
+            })
             .map_err(|_| "Terrain worker stopped before receiving feedback")?;
         self.pending = true;
         Ok(())
@@ -156,15 +181,33 @@ mod tests {
     use super::*;
     use crate::gpu_data::bytes;
 
+    fn view(camera: Camera) -> StreamingView {
+        StreamingView {
+            camera,
+            framebuffer_generation: 1,
+        }
+    }
+
+    fn wait(worker: &mut StreamingWorker) -> PreparedScene {
+        let start = Instant::now();
+        loop {
+            if let Some(scene) = worker.poll().unwrap() {
+                return scene;
+            }
+            assert!(start.elapsed().as_secs() < 5, "Worker did not publish");
+            thread::yield_now();
+        }
+    }
+
     #[test]
     fn publication_reanchors_exactly_like_a_synchronous_table() {
         let camera = Camera::new(600.0, 0.0);
         let mut reference = PageStreamer::new(World::default(), 256, 64);
-        reference.prepare(&camera, &[], false).unwrap();
+        reference.prepare(&camera, &[], false, 64).unwrap();
         reference.page_table(&camera);
         let mut worker =
             StreamingWorker::new(PageStreamer::new(World::default(), 256, 64), false).unwrap();
-        worker.request(camera, vec![]).unwrap();
+        worker.request(view(camera), vec![], 64, false).unwrap();
         let mut publication = worker.results.recv().unwrap().unwrap();
         let mut moved = camera;
         moved.position[0] += 123.456;
@@ -185,7 +228,9 @@ mod tests {
     fn dropping_worker_with_an_unconsumed_publication_does_not_block() {
         let mut worker =
             StreamingWorker::new(PageStreamer::new(World::default(), 256, 64), false).unwrap();
-        worker.request(Camera::new(600.0, 0.0), vec![]).unwrap();
+        worker
+            .request(view(Camera::new(600.0, 0.0)), vec![], 64, false)
+            .unwrap();
         drop(worker);
     }
 
@@ -198,18 +243,13 @@ mod tests {
         let mut feedback = Vec::new();
         for generation in 0..20 {
             camera.position[0] += generation as f64;
-            worker.request(camera, feedback.clone()).unwrap();
+            worker
+                .request(view(camera), feedback.clone(), 32, false)
+                .unwrap();
             assert!(worker.is_pending());
-            let builds = reference.prepare(&camera, &feedback, false).unwrap();
+            let builds = reference.prepare(&camera, &feedback, false, 32).unwrap();
             let expected = reference.page_table(&camera);
-            let start = Instant::now();
-            let actual = loop {
-                if let Some(scene) = worker.poll().unwrap() {
-                    break scene;
-                }
-                assert!(start.elapsed().as_secs() < 5, "Worker did not publish");
-                thread::yield_now();
-            };
+            let actual = wait(&mut worker);
             assert!(!worker.is_pending());
             assert_eq!(bytes(&actual.table), bytes(&expected));
             assert_eq!(bytes(&actual.builds.jobs), bytes(&builds.jobs));
@@ -220,5 +260,29 @@ mod tests {
                 .map(|p| (1 << 31) | if p.data[1] > 0 { 255 } else { 0 })
                 .collect();
         }
+    }
+
+    #[test]
+    fn stale_view_feedback_cannot_mark_generation_settled() {
+        let camera = Camera::new(600.0, 0.0);
+        let mut worker =
+            StreamingWorker::new(PageStreamer::new(World::default(), 256, 64), false).unwrap();
+        worker.request(view(camera), vec![], 64, false).unwrap();
+        let first = wait(&mut worker);
+        assert!(!first.settled);
+        let resized = StreamingView {
+            camera,
+            framebuffer_generation: 2,
+        };
+        worker
+            .request(resized, vec![0; first.table.len()], 64, false)
+            .unwrap();
+        let stale = wait(&mut worker);
+        assert!(stale.builds.jobs.is_empty());
+        assert!(!stale.settled);
+        worker
+            .request(resized, vec![0; stale.table.len()], 64, true)
+            .unwrap();
+        assert!(wait(&mut worker).settled);
     }
 }

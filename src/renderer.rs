@@ -3,7 +3,10 @@ use crate::{
     gpu::{Acquire, Diagnostics, Gpu, Result, SurfaceContext},
     gpu_data::RenderParameters,
     lod_policy::MAXIMUM_ERROR_PIXELS,
-    streaming::{PageStreamer, PreparedScene, StreamingWorker, audit_voxels},
+    streaming::{
+        FrameCost, GenerationBudget, PageStreamer, PreparedScene, StreamingView, StreamingWorker,
+        audit_voxels,
+    },
     world::{Voxel, VoxelCoordinate, World},
 };
 use glfw::{Action, Key, WindowEvent};
@@ -333,9 +336,14 @@ fn render(
     )?;
     let mut scene: Option<PreparedScene> = None;
     let mut frame = 0u64;
+    let mut budget = GenerationBudget::new(gpu.job_budget);
+    let mut frame_cpu_ms = 0.0;
+    let mut publication_cpu_ms = 0.0;
+    let mut refresh_period = None;
+    let mut measured_frame = 0;
     let mut submitted = None;
     let mut configured = 0;
-    let mut settled = false;
+    let mut settled = None;
     let mut previous_time = Instant::now();
     let mut generated = 0;
     let mut cpu = [0.0; 2];
@@ -360,16 +368,26 @@ fn render(
             thread::sleep(Duration::from_millis(50));
             continue;
         }
-        if settled
-            && options.frames.is_none()
-            && submitted == Some(camera)
-            && generation == configured
-        {
+        let view = StreamingView {
+            camera,
+            framebuffer_generation: generation,
+        };
+        if settled == Some(view) && options.frames.is_none() && generation == configured {
             thread::sleep(Duration::from_millis(8));
             continue;
         }
         if !gpu.wait(stop)? {
             break;
+        }
+        if frame != measured_frame {
+            let times = gpu.timings()?;
+            budget.observe(FrameCost {
+                render_ms: frame_cpu_ms + (times[0] - times[1]).max(0.0),
+                publication_ms: publication_cpu_ms,
+                generation_ms: times[1],
+                jobs: generated,
+            });
+            measured_frame = frame;
         }
         if options.diagnostics != Diagnostics::Disabled
             && let Some(scene) = scene.as_ref()
@@ -377,11 +395,14 @@ fn render(
             && reported != frame
         {
             report(&gpu, scene, frame, generated, cpu, options.diagnostics)?;
+            report_budget(&budget);
             reported = frame;
         }
         if configured != generation {
             gpu.resize(width, height)?;
             configured = generation;
+            budget.set_refresh_period(None);
+            refresh_period = None;
         }
         let (index, suboptimal) = match gpu.acquire()? {
             Acquire::Timeout => continue,
@@ -391,28 +412,39 @@ fn render(
             }
             Acquire::Image { index, suboptimal } => (index, suboptimal),
         };
+        let current_refresh = gpu.refresh_period()?;
+        if current_refresh != refresh_period {
+            refresh_period = current_refresh;
+            budget.set_refresh_period(current_refresh);
+            if let Some(period) = current_refresh {
+                eprintln!(
+                    "Jord: display refresh {:.3} Hz, generation budget 20% below refresh and measured headroom above",
+                    1.0 / period.as_secs_f64()
+                );
+            }
+        }
+        let frame_start = Instant::now();
+        let maximum_jobs = budget.job_limit();
         let feedback = gpu.feedback(scene.as_ref().map_or(0, |s| s.table.len()));
         let mut published = false;
         if worker.is_pending() {
             if let Some(next) = worker.poll()? {
                 cpu = next.cpu_ms;
-                settled = next.builds.jobs.is_empty()
-                    && next.pending_requests == 0
-                    && next.camera == camera;
+                settled = next.settled.then_some(next.view);
                 scene = Some(next);
                 published = true;
             }
-        } else {
+        } else if maximum_jobs > 0 {
             // Feedback indexes the last completed publication. Do not send it
             // after replacing that table until the replacement has rendered.
-            worker.request(camera, feedback)?;
-            settled = false;
+            worker.request(view, feedback, maximum_jobs, submitted == Some(view))?;
+            settled = None;
         }
         let mut table_changed = published;
         if let Some(scene) = scene.as_mut() {
             table_changed |= scene.reanchor(&camera);
         }
-        submitted = Some(camera);
+        submitted = Some(view);
         generated = scene
             .as_ref()
             .filter(|_| published)
@@ -426,7 +458,14 @@ fn render(
             .as_ref()
             .filter(|_| published)
             .map_or(&[][..], |s| &s.builds.edits);
+        let upload_start = Instant::now();
         gpu.upload(if table_changed { table } else { &[] }, jobs, edits);
+        publication_cpu_ms = if published {
+            upload_start.elapsed().as_secs_f64() * 1000.0
+        } else {
+            0.0
+        };
+        frame_cpu_ms = (frame_start.elapsed().as_secs_f64() * 1000.0 - publication_cpu_ms).max(0.0);
         let range = scene.as_ref().map_or([0.0; 2], |s| s.surface_range);
         frame += 1;
         let parameters = RenderParameters {
@@ -458,8 +497,19 @@ fn render(
         && reported != frame
     {
         report(&gpu, scene, frame, generated, cpu, options.diagnostics)?;
+        report_budget(&budget);
     }
     Ok(())
+}
+
+fn report_budget(budget: &GenerationBudget) {
+    let [p95, p99] = budget.work_percentiles_ms();
+    eprintln!(
+        "Jord budget: next batch limit {} pages, CPU+GPU work p95 {:.3} ms, p99 {:.3} ms (excludes presentation waits and background worker)",
+        budget.job_limit(),
+        p95,
+        p99
+    );
 }
 
 #[cfg(test)]

@@ -7,10 +7,28 @@ use jord::{
 };
 
 #[test]
+fn refinement_respects_the_current_generation_budget() {
+    let camera = Camera::new(600.0, 0.0);
+    let mut stream = PageStreamer::new(World::default(), 4096, 64);
+    stream.prepare(&camera, &[], false, 64).unwrap();
+    for limit in [1, 7, 0, 32, 2] {
+        let table = stream.page_table(&camera);
+        let feedback: Vec<_> = table
+            .iter()
+            .map(|p| (1 << 31) | if p.data[1] > 0 { 255 } else { 0 })
+            .collect();
+        let builds = stream.prepare(&camera, &feedback, false, limit).unwrap();
+        assert!(builds.jobs.len() <= limit);
+        assert_eq!(builds.jobs.is_empty(), limit == 0);
+        assert!(stream.residency.page_table_is_revision_consistent());
+    }
+}
+
+#[test]
 fn default_view_does_not_allocate_an_outer_ring_of_roots() {
     let mut stream = PageStreamer::new(World::default(), 4096, 64);
     let camera = Camera::new(40.0, -15.0f32.to_radians());
-    let builds = stream.prepare(&camera, &[], false).unwrap();
+    let builds = stream.prepare(&camera, &[], false, 64).unwrap();
     eprintln!("Default root pages: {}", stream.roots.len());
     assert_eq!(stream.roots.len(), 8);
     assert_eq!(builds.jobs.len(), stream.roots.len());
@@ -31,7 +49,7 @@ fn selected_roots_cover_visible_points_across_horizons_and_signed_boundaries() {
             let mut stream = PageStreamer::new(World::default(), 4096, 64);
             let mut camera = Camera::new(observer, 0.0);
             camera.position = [x, observer, z];
-            stream.prepare(&camera, &[], false).unwrap();
+            stream.prepare(&camera, &[], false, 64).unwrap();
             let [floor, ceiling] = stream.surface_elevation_range().map(f64::from);
             let radius = stream.coordinates.planet_radius();
             let anchor = HorizontalAnchor { x, z };

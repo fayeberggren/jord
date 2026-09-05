@@ -10,8 +10,10 @@ use crate::{
     world_coordinates::*,
 };
 use std::{collections::BTreeSet, sync::Arc};
+mod budget;
 mod worker;
-pub(crate) use worker::{PreparedScene, StreamingWorker};
+pub(crate) use budget::{FrameCost, GenerationBudget};
+pub(crate) use worker::{PreparedScene, StreamingView, StreamingWorker};
 struct CachedGeometry {
     key: PageKey,
     revision: u64,
@@ -169,6 +171,7 @@ impl PageStreamer {
         camera: &Camera,
         feedback: &[u32],
         diagnostics: bool,
+        maximum_jobs: usize,
     ) -> Result<PageBuilds> {
         self.frame += 1;
         self.residency.begin_frame(ResidencyFocus {
@@ -204,7 +207,9 @@ impl PageStreamer {
             return Err("Page pool cannot retain visible roots".into());
         }
         self.roots = roots;
-        let budget = self.job_budget.saturating_sub(missing.len());
+        let budget = maximum_jobs
+            .min(self.job_budget)
+            .saturating_sub(missing.len());
         let mut admitted = Vec::new();
         while budget > 0 && self.residency.request_count() > 0 && admitted.is_empty() {
             let requests = self.residency.take_generation_jobs(budget);

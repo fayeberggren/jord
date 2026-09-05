@@ -65,7 +65,9 @@ fn generation_feedback_is_identical_when_looking_behind_and_up() {
             started.elapsed().as_secs() < 20,
             "GPU streaming test exceeded its time budget"
         );
-        let builds = stream.prepare(&camera, &feedback, true).unwrap();
+        let builds = stream
+            .prepare(&camera, &feedback, true, gpu.job_budget)
+            .unwrap();
         let table = stream.page_table(&camera);
         let range = stream.surface_elevation_range();
         let index = loop {

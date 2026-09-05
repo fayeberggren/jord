@@ -35,9 +35,20 @@ refresh cycle. Rendering uses the native framebuffer resolution. Once a stationa
 view finishes loading the pages its budget can retain, GPU submissions stop until
 the camera or framebuffer changes. Minimized windows also pause rendering.
 
+Cache admission and page-table construction run on one background worker. The
+renderer keeps drawing the last published terrain until the next table and its
+generation jobs are ready. Frame-critical generation targets at most 20% of total
+work when rendering is below the display refresh rate. Above it, generation uses
+measured spare time, reserving room for p95/p99 variation. Vulkan presentation
+feedback supplies the current display period; if unavailable, the 20% policy
+applies. This is an adaptive estimate, not a hard deadline: initial roots publish
+atomically, and already-submitted GPU work cannot be preempted.
+
 For GPU timing without per-ray counter overhead, run with
 `JORD_TRAVERSAL_DIAGNOSTICS=timing`. Use `JORD_TRAVERSAL_DIAGNOSTICS=1` for
 traversal counters and voxel audits, not for production frame-rate measurements.
+Budget diagnostics report CPU+GPU work percentiles, excluding presentation waits
+and the background worker. They are not displayed-frame latency measurements.
 
 ## Requirements
 
@@ -47,7 +58,7 @@ traversal counters and voxel audits, not for production frame-rate measurements.
 - Linux development files for X11, Wayland, and xkbcommon
 - The `x86_64-pc-windows-gnu` Rust target and a MinGW-w64 x86-64 cross-compiler
   for Windows release builds
-- A Vulkan 1.1 driver with fragment subgroup votes at runtime
+- A Vulkan 1.1 driver with fragment subgroup votes and graphics timestamps at runtime
 
 `Cargo.lock` pins the dependencies. The application and CPU reference tests use
 Rust. Vulkan shaders remain GLSL and compile to embedded SPIR-V during the Cargo

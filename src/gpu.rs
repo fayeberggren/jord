@@ -9,12 +9,14 @@ use std::{
     },
 };
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+mod present_timing;
 
 pub struct SurfaceContext {
     _entry: ash::Entry,
     instance: ash::Instance,
     surface_loader: ash::khr::surface::Instance,
     surface: vk::SurfaceKHR,
+    surface_capabilities2: bool,
 }
 impl SurfaceContext {
     pub fn new(glfw: &glfw::Glfw, window: &glfw::Window) -> Result<Self> {
@@ -28,7 +30,17 @@ impl SurfaceContext {
                 .into_iter()
                 .map(CString::new)
                 .collect::<std::result::Result<_, _>>()?;
-            let names: Vec<_> = extensions.iter().map(|n| n.as_ptr()).collect();
+            let mut names: Vec<_> = extensions.iter().map(|n| n.as_ptr()).collect();
+            let surface_capabilities2 = entry
+                .enumerate_instance_extension_properties(None)?
+                .iter()
+                .any(|e| {
+                    CStr::from_ptr(e.extension_name.as_ptr())
+                        == ash::khr::get_surface_capabilities2::NAME
+                });
+            if surface_capabilities2 {
+                names.push(ash::khr::get_surface_capabilities2::NAME.as_ptr());
+            }
             let app = vk::ApplicationInfo::default()
                 .application_name(c"Jord")
                 .engine_name(c"Jord")
@@ -45,6 +57,7 @@ impl SurfaceContext {
                 instance,
                 surface_loader: loader,
                 surface: vk::SurfaceKHR::null(),
+                surface_capabilities2,
             };
             let mut surface = std::mem::zeroed();
             let result = window.create_window_surface(
@@ -79,6 +92,7 @@ struct DeviceContext {
     graphics_queue: vk::Queue,
     present_queue: vk::Queue,
     timestamp_bits: u32,
+    present_timing: Option<present_timing::PresentTiming>,
     surface: SurfaceContext,
 }
 impl DeviceContext {
@@ -194,22 +208,47 @@ impl DeviceContext {
                         .queue_priorities(&priorities)
                 })
                 .collect();
-            let extensions = [ash::khr::swapchain::NAME.as_ptr()];
+            let available = surface
+                .instance
+                .enumerate_device_extension_properties(physical)?;
+            let mut present_timing = surface.surface_capabilities2
+                && present_timing::EXTENSIONS.iter().all(|name| {
+                    available
+                        .iter()
+                        .any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == *name)
+                });
+            let mut timing_features = present_timing::Features::default();
+            if present_timing {
+                surface.instance.get_physical_device_features2(
+                    physical,
+                    &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut timing_features),
+                );
+                present_timing = timing_features.present_timing != 0;
+            }
+            // Scheduling stays FIFO. Enable feedback, not target presentation times.
+            timing_features = present_timing::Features::default();
+            timing_features.present_timing = u32::from(present_timing);
+            let mut extensions = vec![ash::khr::swapchain::NAME.as_ptr()];
+            if present_timing {
+                extensions.extend(present_timing::EXTENSIONS.iter().map(|name| name.as_ptr()));
+            }
             let features = vk::PhysicalDeviceFeatures::default().fragment_stores_and_atomics(true);
-            let device = surface.instance.create_device(
-                physical,
-                &vk::DeviceCreateInfo::default()
-                    .queue_create_infos(&queues)
-                    .enabled_extension_names(&extensions)
-                    .enabled_features(&features),
-                None,
-            )?;
+            let mut create_info = vk::DeviceCreateInfo::default()
+                .queue_create_infos(&queues)
+                .enabled_extension_names(&extensions)
+                .enabled_features(&features);
+            if present_timing {
+                create_info = create_info.push_next(&mut timing_features);
+            }
+            let device = surface
+                .instance
+                .create_device(physical, &create_info, None)?;
             let memory = surface
                 .instance
                 .get_physical_device_memory_properties(physical);
             let graphics_queue = device.get_device_queue(graphics_family, 0);
             let present_queue = device.get_device_queue(present_family, 0);
-            Ok(Arc::new(Self {
+            let mut context = Self {
                 device,
                 physical,
                 properties,
@@ -219,8 +258,16 @@ impl DeviceContext {
                 graphics_queue,
                 present_queue,
                 timestamp_bits,
+                present_timing: None,
                 surface,
-            }))
+            };
+            if present_timing {
+                context.present_timing = Some(present_timing::PresentTiming::load(
+                    &context.surface.instance,
+                    &context.device,
+                )?);
+            }
+            Ok(Arc::new(context))
         }
     }
 }
@@ -389,6 +436,7 @@ pub struct Gpu {
     available: vk::Semaphore,
     fence: vk::Fence,
     queries: vk::QueryPool,
+    present_time_domain: u64,
     pub extent: vk::Extent2D,
     pub capacity: usize,
     pub job_budget: usize,
@@ -436,6 +484,7 @@ impl Gpu {
             available: vk::Semaphore::null(),
             fence: vk::Fence::null(),
             queries: vk::QueryPool::null(),
+            present_time_domain: 0,
             extent: vk::Extent2D::default(),
             capacity,
             job_budget,
@@ -610,9 +659,9 @@ impl Gpu {
                 &vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED),
                 None,
             )?;
-            if self.diagnostics != Diagnostics::Disabled {
+            {
                 if self.context.timestamp_bits == 0 {
-                    return Err("Graphics queue has no timestamp diagnostics".into());
+                    return Err("Graphics queue has no timestamps for generation budgeting".into());
                 }
                 self.queries = d.create_query_pool(
                     &vk::QueryPoolCreateInfo::default()
@@ -713,6 +762,9 @@ impl Gpu {
                 .composite_alpha(alpha)
                 .present_mode(vk::PresentModeKHR::FIFO)
                 .clipped(true);
+            if c.present_timing.is_some() {
+                info.flags |= present_timing::SWAPCHAIN_FLAG;
+            }
             if families[0] != families[1] {
                 info = info
                     .image_sharing_mode(vk::SharingMode::CONCURRENT)
@@ -721,6 +773,9 @@ impl Gpu {
                 info = info.image_sharing_mode(vk::SharingMode::EXCLUSIVE);
             }
             self.swapchain = self.swap_loader.create_swapchain(&info, None)?;
+            if let Some(timing) = &c.present_timing {
+                self.present_time_domain = timing.time_domain(d.handle(), self.swapchain)?;
+            }
             for image in self.swap_loader.get_swapchain_images(self.swapchain)? {
                 self.views.push(
                     d.create_image_view(
@@ -948,6 +1003,21 @@ impl Gpu {
     }
     pub fn diagnostics(&self) -> Result<(Vec<u32>, [f64; 2])> {
         assert!(!self.in_flight && self.diagnostics != Diagnostics::Disabled);
+        Ok((
+            self.buffers[4].words(DIAGNOSTIC_WORDS + PAGE_BYTES / 4),
+            self.timings()?,
+        ))
+    }
+    pub fn refresh_period(&self) -> Result<Option<std::time::Duration>> {
+        self.context
+            .present_timing
+            .as_ref()
+            .map_or(Ok(None), |timing| {
+                timing.refresh_period(self.context.device.handle(), self.swapchain)
+            })
+    }
+    pub fn timings(&self) -> Result<[f64; 2]> {
+        assert!(!self.in_flight);
         let mut times = [0u64; 3];
         // SAFETY: Fence completion guarantees all three queries have finished.
         unsafe {
@@ -960,13 +1030,10 @@ impl Gpu {
         }
         let mask = u64::MAX >> (64 - self.context.timestamp_bits);
         let scale = self.context.properties.limits.timestamp_period as f64 / 1_000_000.0;
-        Ok((
-            self.buffers[4].words(DIAGNOSTIC_WORDS + PAGE_BYTES / 4),
-            [
-                (times[2].wrapping_sub(times[0]) & mask) as f64 * scale,
-                (times[1].wrapping_sub(times[0]) & mask) as f64 * scale,
-            ],
-        ))
+        Ok([
+            (times[2].wrapping_sub(times[0]) & mask) as f64 * scale,
+            (times[1].wrapping_sub(times[0]) & mask) as f64 * scale,
+        ])
     }
     pub fn submit(
         &mut self,
@@ -983,7 +1050,7 @@ impl Gpu {
             let command = self.command;
             d.reset_command_buffer(command, vk::CommandBufferResetFlags::empty())?;
             d.begin_command_buffer(command, &vk::CommandBufferBeginInfo::default())?;
-            if self.diagnostics != Diagnostics::Disabled {
+            {
                 d.cmd_reset_query_pool(command, self.queries, 0, 3);
                 d.cmd_write_timestamp(
                     command,
@@ -1058,7 +1125,7 @@ impl Gpu {
                 bytes(&[parameters]),
             );
             d.cmd_dispatch(command, parameters.page_count.div_ceil(64), 1, 1);
-            if self.diagnostics != Diagnostics::Disabled {
+            {
                 d.cmd_write_timestamp(
                     command,
                     vk::PipelineStageFlags::COMPUTE_SHADER,
@@ -1124,7 +1191,7 @@ impl Gpu {
                 &[],
                 &[],
             );
-            if self.diagnostics != Diagnostics::Disabled {
+            {
                 d.cmd_write_timestamp(
                     command,
                     vk::PipelineStageFlags::BOTTOM_OF_PIPE,
@@ -1148,13 +1215,24 @@ impl Gpu {
                 self.fence,
             )?;
             self.in_flight = true;
-            match self.swap_loader.queue_present(
-                self.context.present_queue,
-                &vk::PresentInfoKHR::default()
-                    .wait_semaphores(&signal)
-                    .swapchains(&[self.swapchain])
-                    .image_indices(&[index]),
-            ) {
+            let timing = present_timing::PresentInfo::new(self.present_time_domain);
+            let mut timings = present_timing::PresentInfos::new(&timing);
+            let swapchains = [self.swapchain];
+            let indices = [index];
+            let mut present = vk::PresentInfoKHR::default()
+                .wait_semaphores(&signal)
+                .swapchains(&swapchains)
+                .image_indices(&indices);
+            if self.context.present_timing.is_some() {
+                // Request refresh feedback without per-present history or target
+                // times. Mesa's Wayland backend needs a timing request to obtain
+                // wp_presentation feedback when present IDs are not used.
+                present = present.push_next(&mut timings);
+            }
+            match self
+                .swap_loader
+                .queue_present(self.context.present_queue, &present)
+            {
                 Ok(suboptimal) => Ok(suboptimal),
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Ok(true),
                 Err(e) => Err(e.into()),
