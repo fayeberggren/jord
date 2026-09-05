@@ -87,8 +87,11 @@ int main()
 
         const std::string hierarchy = function_body(
             source, "TraversalResult trace_hierarchy(Ray ray, bool exact_mode)");
+        valid &= expect(hierarchy.find("current == root ? invalid_page : page.data.w")
+                            != std::string::npos,
+                        "A selected root must stop ascent even if an older parent remains resident");
         valid &= expect(hierarchy.find("completed_child") != std::string::npos
-                            && hierarchy.find("current = page.data.w") != std::string::npos
+                            && hierarchy.find("invalid_page : page.data.w") != std::string::npos
                             && source.find("frontier_push") == std::string::npos,
                         "Hierarchy traversal must resume through parent links without per-ray queues");
         valid &= expect(hierarchy.find("parent_fallback") == std::string::npos

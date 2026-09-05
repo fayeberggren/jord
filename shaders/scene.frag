@@ -1187,7 +1187,7 @@ TraversalResult trace_hierarchy(Ray ray, bool exact_mode)
                 completed_child = invalid_page;
             } else {
                 completed_child = current;
-                current = page.data.w;
+                current = current == root ? invalid_page : page.data.w;
             }
         }
     }
