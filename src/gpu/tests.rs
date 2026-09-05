@@ -9,6 +9,37 @@ use crate::{
 use std::{sync::atomic::AtomicBool, time::Instant};
 
 #[test]
+fn buffer_placement_matches_gpu_upload_and_cpu_readback_access() {
+    use super::{BufferMemory, buffer_memory_type};
+    use ash::vk::{MemoryPropertyFlags as F, MemoryType};
+    let host = F::HOST_VISIBLE | F::HOST_COHERENT;
+    let types = [
+        F::DEVICE_LOCAL,
+        host,
+        host | F::DEVICE_LOCAL,
+        host | F::HOST_CACHED,
+    ]
+    .map(|property_flags| MemoryType {
+        property_flags,
+        heap_index: 0,
+    });
+    assert_eq!(
+        buffer_memory_type(&types, 15, BufferMemory::Upload),
+        Some(2)
+    );
+    assert_eq!(
+        buffer_memory_type(&types, 15, BufferMemory::Readback),
+        Some(3)
+    );
+    assert_eq!(
+        buffer_memory_type(&types, 15, BufferMemory::Device),
+        Some(0)
+    );
+    assert_eq!(buffer_memory_type(&types, 3, BufferMemory::Upload), Some(1));
+    assert_eq!(buffer_memory_type(&types, 1, BufferMemory::Upload), None);
+}
+
+#[test]
 #[ignore = "opens a Vulkan window; requires an authorized workspace and an external timeout"]
 fn generation_feedback_is_identical_when_looking_behind_and_up() {
     let mut glfw = glfw::init(glfw::fail_on_errors).unwrap();

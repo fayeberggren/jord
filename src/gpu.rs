@@ -239,8 +239,32 @@ struct Buffer {
     size: usize,
     context: Arc<DeviceContext>,
 }
+#[derive(Clone, Copy)]
+enum BufferMemory {
+    Device,
+    Upload,
+    Readback,
+}
+fn buffer_memory_type(types: &[vk::MemoryType], allowed: u32, usage: BufferMemory) -> Option<u32> {
+    let required = match usage {
+        BufferMemory::Device => vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        BufferMemory::Upload | BufferMemory::Readback => {
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT
+        }
+    };
+    let preferred = match usage {
+        BufferMemory::Device | BufferMemory::Upload => vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        BufferMemory::Readback => vk::MemoryPropertyFlags::HOST_CACHED,
+    };
+    types
+        .iter()
+        .enumerate()
+        .filter(|(i, t)| allowed & (1 << i) != 0 && t.property_flags.contains(required))
+        .min_by_key(|(i, t)| (!t.property_flags.contains(preferred), *i))
+        .map(|(i, _)| i as u32)
+}
 impl Buffer {
-    fn new(context: Arc<DeviceContext>, size: usize, host: bool) -> Result<Self> {
+    fn new(context: Arc<DeviceContext>, size: usize, usage: BufferMemory) -> Result<Self> {
         // SAFETY: Allocation, binding, and mapping use queried memory requirements.
         // This owner cleans up every successfully created handle on failure.
         unsafe {
@@ -260,19 +284,13 @@ impl Buffer {
             };
             let d = &buffer.context.device;
             let requirements = d.get_buffer_memory_requirements(handle);
-            let flags = if host {
-                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT
-            } else {
-                vk::MemoryPropertyFlags::DEVICE_LOCAL
-            };
-            let memory_type = (0..buffer.context.memory.memory_type_count)
-                .find(|i| {
-                    requirements.memory_type_bits & (1 << i) != 0
-                        && buffer.context.memory.memory_types[*i as usize]
-                            .property_flags
-                            .contains(flags)
-                })
-                .ok_or("No suitable Vulkan memory type")?;
+            let memory_type = buffer_memory_type(
+                &buffer.context.memory.memory_types
+                    [..buffer.context.memory.memory_type_count as usize],
+                requirements.memory_type_bits,
+                usage,
+            )
+            .ok_or("No suitable Vulkan memory type")?;
             buffer.memory = d.allocate_memory(
                 &vk::MemoryAllocateInfo::default()
                     .allocation_size(requirements.size)
@@ -280,7 +298,7 @@ impl Buffer {
                 None,
             )?;
             d.bind_buffer_memory(handle, buffer.memory, 0)?;
-            if host {
+            if !matches!(usage, BufferMemory::Device) {
                 buffer.mapped = d
                     .map_memory(buffer.memory, 0, size as u64, vk::MemoryMapFlags::empty())?
                     .cast();
@@ -422,15 +440,15 @@ impl Gpu {
         Ok(gpu)
     }
     fn initialize(&mut self) -> Result<()> {
-        for (size, host) in [
-            (self.capacity * PAGE_BYTES, false),
-            (self.capacity * 144, true),
-            (self.capacity * 4, true),
-            (JOB_CAPACITY * 64 + EDIT_CAPACITY * 32, true),
-            (DIAGNOSTIC_WORDS * 4 + PAGE_BYTES, true),
+        for (size, usage) in [
+            (self.capacity * PAGE_BYTES, BufferMemory::Device),
+            (self.capacity * 144, BufferMemory::Upload),
+            (self.capacity * 4, BufferMemory::Readback),
+            (JOB_CAPACITY * 64 + EDIT_CAPACITY * 32, BufferMemory::Upload),
+            (DIAGNOSTIC_WORDS * 4 + PAGE_BYTES, BufferMemory::Readback),
         ] {
             self.buffers
-                .push(Buffer::new(self.context.clone(), size, host)?);
+                .push(Buffer::new(self.context.clone(), size, usage)?);
         }
         // SAFETY: All handles belong to the same device and remain owned by Gpu.
         unsafe {
