@@ -16,7 +16,6 @@ struct LodSelectionInput {
     double curvature_error;
     bool appearance_variation;
     double emissive_importance;
-    bool child_resident;
     bool has_resident_child;
 };
 
@@ -30,7 +29,7 @@ struct LodDecision {
     bool force_finer_for_error;
     bool force_finer_for_appearance;
     bool refine;
-    bool render_resident_parent;
+    bool render_page;
 };
 
 [[nodiscard]] double pixel_footprint(double ray_distance,

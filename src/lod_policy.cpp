@@ -137,7 +137,7 @@ LodDecision LodPolicy::choose(LodSelectionInput input) const
         .force_finer_for_error = force_error,
         .force_finer_for_appearance = force_appearance,
         .refine = refine,
-        .render_resident_parent = refine && !input.child_resident,
+        .render_page = !refine,
     };
 }
 

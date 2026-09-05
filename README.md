@@ -15,8 +15,9 @@ pool and reduces resident children into filtered parent pages. Fragment rays
 trace the page data while applying Earth curvature at render time.
 
 Normal rendering chooses LOD from the ray's pixel footprint and a 0.25-pixel
-error limit. It blends adjacent levels and renders a resident parent while a
-missing child sets a deduplicated GPU request bit. Eligible pages are generated
+error limit. It blends adjacent eligible levels. A missing child sets a
+deduplicated GPU request bit; unavailable detail is not replaced with an
+out-of-budget parent surface. Eligible pages are generated
 nearest-first by horizontal distance from the player, giving streaming a stable
 circular frontier. The internal exact mode descends mixed nodes to LOD0 and
 remains available as a reference path.
@@ -96,10 +97,11 @@ stair-step, and overhang scene used for live LOD inspection.
 
 Set `JORD_TRAVERSAL_DIAGNOSTICS=1` to print sampled adaptive-traversal counters
 every 60 frames. The shader samples one pixel in each 8x8 block. Each line
-reports page intersections, DDA cell steps, hierarchy descents, parent
-fallbacks, refinement requests, frontier overflows, generated and resident
+reports page intersections, DDA cell steps, hierarchy descents,
+refinement requests, frontier overflows, generated and resident
 page counts, the finest reached LOD, exact-reference incomplete pixels,
-projected-error violations and a sampled maximum, GPU frame time, and LOD0
+projected-error violations and a sampled maximum, hit-to-heightfield residual
+violations and a sampled maximum, GPU frame time, and LOD0
 surface-page residency within 8-page and 16-page radii. The refinement feedback
 uses one fixed bit per child, so its overflow count is always zero.
 

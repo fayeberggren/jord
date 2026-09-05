@@ -67,7 +67,6 @@ layout(set = 0, binding = 4, std430) buffer TraversalDiagnostics {
     uint page_intersections;
     uint dda_cell_steps;
     uint hierarchy_descents;
-    uint parent_fallbacks;
     uint refinement_requests;
     uint frontier_overflows;
     uint traced_rays;
@@ -146,13 +145,6 @@ void record_hierarchy_descent()
     }
 }
 
-void record_parent_fallback()
-{
-    if (diagnostic_sample()) {
-        atomicAdd(traversal_diagnostics.parent_fallbacks, 1u);
-    }
-}
-
 void record_refinement_request()
 {
     if (diagnostic_sample()) {
@@ -214,13 +206,10 @@ struct Hit {
 struct TraversalResult {
     Hit fine;
     Hit coarse;
-    Hit parent_fallback;
     float blend;
     uint fine_lineage;
     uint coarse_page;
     bool fine_complete;
-    bool parent_fallback_used;
-    bool refinement_requested;
 };
 
 struct ExactReference {
@@ -1187,7 +1176,7 @@ TraversalResult trace_hierarchy(Ray ray, bool exact_mode)
     record_traced_ray();
     Hit empty = empty_hit(0u);
     TraversalResult result = TraversalResult(
-        empty, empty, empty, 0.0, invalid_page, invalid_page, true, false, false);
+        empty, empty, 0.0, invalid_page, invalid_page, true);
     uint frontier_nodes[maximum_frontier_size];
     float frontier_entries[maximum_frontier_size];
     uint frontier_size = 0u;
@@ -1213,14 +1202,6 @@ TraversalResult trace_hierarchy(Ray ray, bool exact_mode)
             record_frontier_overflow();
             frontier_overflow = true;
             nearest_missing_entry = min(nearest_missing_entry, entry);
-            if (!exact_mode) {
-                Hit root_fallback = trace_page(page, ray);
-                root_fallback.page_index = root;
-                if (root_fallback.hit && !root_fallback.unsafe_approximation
-                    && root_fallback.distance < result.parent_fallback.distance) {
-                    result.parent_fallback = root_fallback;
-                }
-            }
         }
     }
 
@@ -1326,12 +1307,6 @@ TraversalResult trace_hierarchy(Ray ray, bool exact_mode)
 
         record_hierarchy_descent();
 
-        if (!exact_mode && candidate.hit && !candidate.unsafe_approximation
-            && candidate.distance < result.parent_fallback.distance) {
-            result.parent_fallback = candidate;
-            retain_page(page_index);
-        }
-
         float maximum_child_distance = result.fine.hit
             ? result.fine.distance + result.fine.error_radius
             : maximum_float;
@@ -1354,7 +1329,6 @@ TraversalResult trace_hierarchy(Ray ray, bool exact_mode)
             if (child == invalid_page) {
                 nearest_missing_entry = min(nearest_missing_entry, parent_child_entry);
                 request_refinement(page_index, ordinal);
-                result.refinement_requested = true;
                 continue;
             }
             PageEntry child_page = page_table.pages[child];
@@ -1428,12 +1402,6 @@ Hit perceptual_hit(Ray ray)
 {
     TraversalResult traversal = trace_hierarchy(ray, false);
     if (!traversal.fine_complete) {
-        traversal.parent_fallback_used = traversal.parent_fallback.hit;
-        if (traversal.parent_fallback.hit) {
-            record_parent_fallback();
-            traversal.parent_fallback.incomplete = true;
-            return traversal.parent_fallback;
-        }
         return traversal.fine;
     }
     if (!traversal.fine.hit || !traversal.coarse.hit

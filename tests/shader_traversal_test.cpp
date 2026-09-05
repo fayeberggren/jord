@@ -76,12 +76,9 @@ int main()
         valid &= expect(hierarchy.find("frontier_push") != std::string::npos
                             && hierarchy.find("frontier_pop") != std::string::npos,
                         "Hierarchy traversal must use its bounded near-to-far frontier");
-        valid &= expect(hierarchy.find("parent_fallback") != std::string::npos
+        valid &= expect(hierarchy.find("parent_fallback") == std::string::npos
                             && hierarchy.find("request_refinement") != std::string::npos,
-                        "Missing fine pages must request refinement while retaining a parent fallback");
-        valid &= expect(hierarchy.find("!candidate.unsafe_approximation")
-                                != std::string::npos,
-                        "Uncertainty-only page proxies must not replace a drawable parent fallback");
+                        "Missing fine pages must request refinement without fabricated parent surfaces");
         valid &= expect(hierarchy.find("intersect_parent_octant") != std::string::npos
                             && hierarchy.find("ordinal < 8u") != std::string::npos,
                         "Procedural refinement must test every potentially intersected child octant");

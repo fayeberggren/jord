@@ -78,7 +78,6 @@ int main()
         .curvature_error = 0.1,
         .appearance_variation = false,
         .emissive_importance = 0.0,
-        .child_resident = true,
         .has_resident_child = true,
     });
     valid &= expect(!coarse_ok.force_finer_for_error,
@@ -93,13 +92,12 @@ int main()
         .curvature_error = 1.0,
         .appearance_variation = false,
         .emissive_importance = 0.0,
-        .child_resident = false,
         .has_resident_child = false,
     };
     const LodDecision refine = policy.choose(large_error);
-    valid &= expect(refine.refine && refine.render_resident_parent
+    valid &= expect(refine.refine && !refine.render_page
                         && refine.force_finer_for_error,
-                    "Missing fine data must request refinement while rendering its parent");
+                    "Missing fine data must request refinement without drawing an out-of-budget parent");
 
     large_error.appearance_variation = true;
     large_error.geometric_error = 0.0;

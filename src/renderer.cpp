@@ -70,7 +70,6 @@ struct GpuTraversalDiagnostics {
     std::uint32_t page_intersections;
     std::uint32_t dda_cell_steps;
     std::uint32_t hierarchy_descents;
-    std::uint32_t parent_fallbacks;
     std::uint32_t refinement_requests;
     std::uint32_t frontier_overflows;
     std::uint32_t traced_rays;
@@ -85,7 +84,7 @@ struct GpuTraversalDiagnostics {
 static_assert(offsetof(RenderParameters, framebuffer_height) == 32);
 static_assert(offsetof(RenderParameters, planet_radius) == 60);
 static_assert(sizeof(RenderParameters) == 68);
-static_assert(sizeof(GpuTraversalDiagnostics) == 52);
+static_assert(sizeof(GpuTraversalDiagnostics) == 48);
 
 struct GpuPageEntry {
     std::array<float, 4> centre_and_curvature_error;
@@ -2662,7 +2661,6 @@ private:
                   << ", page intersections " << counters.page_intersections
                   << ", DDA steps " << counters.dda_cell_steps
                   << ", descents " << counters.hierarchy_descents
-                  << ", parent fallbacks " << counters.parent_fallbacks
                   << ", refinement requests " << counters.refinement_requests
                   << ", frontier overflows " << counters.frontier_overflows
                   << ", feedback overflow 0"
