@@ -75,6 +75,8 @@ layout(set = 0, binding = 4, std430) buffer TraversalDiagnostics {
     uint exact_incomplete_pixels;
     uint projected_error_violations;
     uint maximum_projected_error_bits;
+    uint surface_residual_violations;
+    uint maximum_surface_residual_bits;
 } traversal_diagnostics;
 
 layout(push_constant) uniform RenderParameters {
@@ -206,6 +208,7 @@ struct Hit {
     vec3 normal;
     vec4 colour;
     uint lod;
+    uint page_index;
 };
 
 struct TraversalResult {
@@ -238,7 +241,8 @@ Hit empty_hit(uint lod)
                0.0,
                vec3(0.0),
                vec4(0.0),
-               lod);
+               lod,
+               invalid_page);
 }
 
 bool intersect_axis(float origin,
@@ -568,6 +572,11 @@ void set_refinement_surface_proxy(PageEntry page, float distance, inout Hit resu
     result.colour = vec4(1.0);
 }
 
+float surface_intersection_tolerance(float distance)
+{
+    return max(0.001, distance * 1.0e-6);
+}
+
 void trace_coarse_fixed_point(PageEntry page, Ray ray, inout Hit result)
 {
     float page_width = page.logical_bounds.z;
@@ -628,7 +637,9 @@ void trace_coarse_fixed_point(PageEntry page, Ray ray, inout Hit result)
     result.error_radius = page.metrics.x
         + page.centre_and_curvature_error.w
         + abs(elevation - terrain_elevation);
-    result.unsafe_approximation = !owns_approximation;
+    result.unsafe_approximation = !owns_approximation
+        || abs(curved_elevation(position) - terrain_elevation)
+            > surface_intersection_tolerance(distance);
     result.normal = normalize(
         page.y_axis_and_half_extent.xyz
         - page.x_axis_and_half_extent.xyz * gradient.x
@@ -732,7 +743,11 @@ void trace_coarse_curved_terrain(PageEntry page, Ray ray, inout Hit result)
         }
 
         float below_distance = distance;
-        for (uint iteration = 0u; iteration < 8u; ++iteration) {
+        for (uint iteration = 0u; iteration < 24u; ++iteration) {
+            if (below_distance - above_distance
+                <= surface_intersection_tolerance(below_distance)) {
+                break;
+            }
             float midpoint = (above_distance + below_distance) * 0.5;
             vec3 midpoint_position = ray.origin + ray.direction * midpoint;
             float midpoint_horizontal = length(midpoint_position.xz);
@@ -779,7 +794,8 @@ void trace_coarse_curved_terrain(PageEntry page, Ray ray, inout Hit result)
         result.distance = distance;
         result.coverage = coverage;
         result.error_radius = page.metrics.x + page.centre_and_curvature_error.w;
-        result.unsafe_approximation = false;
+        result.unsafe_approximation = abs(curved_elevation(position) - terrain_elevation)
+            > surface_intersection_tolerance(distance);
         result.normal = normalize(
             page.y_axis_and_half_extent.xyz
             - page.x_axis_and_half_extent.xyz * gradient.x
@@ -1187,18 +1203,8 @@ TraversalResult trace_hierarchy(Ray ray, bool exact_mode)
             nearest_missing_entry = min(nearest_missing_entry, entry);
             if (!exact_mode) {
                 Hit root_fallback = trace_page(page, ray);
-                if (!root_fallback.hit
-                    && (page.data.z & page_flag_unbounded_error) != 0u) {
-                    root_fallback.hit = true;
-                    root_fallback.unsafe_approximation = true;
-                    root_fallback.distance = entry;
-                    root_fallback.coverage = 1.0;
-                    root_fallback.error_radius = page.metrics.x
-                        + page.centre_and_curvature_error.w;
-                    root_fallback.normal = normalize(-ray.direction);
-                    root_fallback.colour = vec4(1.0);
-                }
-                if (root_fallback.hit
+                root_fallback.page_index = root;
+                if (root_fallback.hit && !root_fallback.unsafe_approximation
                     && root_fallback.distance < result.parent_fallback.distance) {
                     result.parent_fallback = root_fallback;
                 }
@@ -1235,6 +1241,7 @@ TraversalResult trace_hierarchy(Ray ray, bool exact_mode)
         }
 
         Hit candidate = trace_page(page, ray);
+        candidate.page_index = page_index;
         if (!candidate.hit) {
             continue;
         }
@@ -1474,6 +1481,34 @@ void record_projected_error(Hit hit)
     }
 }
 
+void record_surface_residual(Ray ray, Hit hit)
+{
+    if (!diagnostic_sample() || !hit.hit || hit.lod == 0u
+        || hit.page_index == invalid_page) {
+        return;
+    }
+    PageEntry page = page_table.pages[hit.page_index];
+    if ((page.data.z & page_flag_procedural_heightfield) == 0u
+        || (page.data.z & (page_flag_uniform | page_flag_unbounded_error)) != 0u) {
+        return;
+    }
+    vec3 position = ray.origin + ray.direction * hit.distance;
+    float horizontal = length(position.xz);
+    float theta = atan(horizontal, position.y + render_parameters.planet_radius);
+    vec2 logical_horizontal = horizontal > 0.0
+        ? position.xz * (render_parameters.planet_radius * theta / horizontal)
+        : vec2(0.0);
+    float height;
+    float coverage;
+    vec2 gradient;
+    coarse_surface_sample(page, logical_horizontal, height, coverage, gradient);
+    float residual = abs(curved_elevation(position) - height);
+    atomicMax(traversal_diagnostics.maximum_surface_residual_bits, floatBitsToUint(residual));
+    if (residual > surface_intersection_tolerance(hit.distance)) {
+        atomicAdd(traversal_diagnostics.surface_residual_violations, 1u);
+    }
+}
+
 ExactReference supersampled_exact_reference(vec2 position)
 {
     vec2 pixel_size = vec2(2.0 / (render_parameters.framebuffer_height
@@ -1513,6 +1548,7 @@ void main()
         return;
     }
     Hit perceptual = perceptual_hit(centre_ray);
+    record_surface_residual(centre_ray, perceptual);
     record_projected_error(perceptual);
     if (render_parameters.render_mode == 2u) {
         fragment_colour = perceptual.hit

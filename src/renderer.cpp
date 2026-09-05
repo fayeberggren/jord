@@ -78,12 +78,14 @@ struct GpuTraversalDiagnostics {
     std::uint32_t exact_incomplete_pixels;
     std::uint32_t projected_error_violations;
     std::uint32_t maximum_projected_error_bits;
+    std::uint32_t surface_residual_violations;
+    std::uint32_t maximum_surface_residual_bits;
 };
 
 static_assert(offsetof(RenderParameters, framebuffer_height) == 32);
 static_assert(offsetof(RenderParameters, planet_radius) == 60);
 static_assert(sizeof(RenderParameters) == 68);
-static_assert(sizeof(GpuTraversalDiagnostics) == 44);
+static_assert(sizeof(GpuTraversalDiagnostics) == 52);
 
 struct GpuPageEntry {
     std::array<float, 4> centre_and_curvature_error;
@@ -2672,6 +2674,9 @@ private:
                   << counters.projected_error_violations
                   << ", sampled maximum projected error "
                   << maximum_projected_error << " px"
+                  << ", surface residual violations " << counters.surface_residual_violations
+                  << ", maximum surface residual "
+                  << std::bit_cast<float>(counters.maximum_surface_residual_bits) << " m"
                   << ", GPU frame " << gpu_frame_ms << " ms"
                   << ", surface radius 8 " << audit_8.first << '/' << audit_8.second
                   << ", surface radius 16 " << audit_16.first << '/' << audit_16.second
