@@ -167,29 +167,31 @@ std::vector<PageKey> ResidencyCache::take_generation_jobs(std::size_t maximum_jo
     return ordered;
 }
 
+bool ResidencyCache::page_is_revision_consistent(
+    const ResidentPage& page, const std::map<PageKey, ResidentPage>& pages)
+{
+    if (!page.description.parent.parent.has_value()) {
+        return true;
+    }
+    const auto parent = pages.find(*page.description.parent.parent);
+    if (parent == pages.end()) {
+        return false;
+    }
+    const std::size_t ordinal = page.description.parent.child_ordinal;
+    if (ordinal >= parent->second.description.child_revisions.size()
+        || parent->second.description.key.lod == 0) {
+        return false;
+    }
+    const auto expected_keys = child_page_keys(parent->second.description.key);
+    return expected_keys[ordinal] == page.description.key
+        && parent->second.description.child_revisions[ordinal] == page.description.revision;
+}
+
 bool ResidencyCache::revisions_are_consistent(const std::map<PageKey, ResidentPage>& pages)
 {
-    for (const auto& [key, page] : pages) {
-        if (!page.description.parent.parent.has_value()) {
-            continue;
-        }
-        const auto parent = pages.find(*page.description.parent.parent);
-        if (parent == pages.end()) {
-            return false;
-        }
-        const std::size_t ordinal = page.description.parent.child_ordinal;
-        if (ordinal >= parent->second.description.child_revisions.size()
-            || parent->second.description.key.lod == 0) {
-            return false;
-        }
-        const auto expected_keys = child_page_keys(parent->second.description.key);
-        if (expected_keys[ordinal] != key
-            || parent->second.description.child_revisions[ordinal]
-                != page.description.revision) {
-            return false;
-        }
-    }
-    return true;
+    return std::ranges::all_of(pages, [&](const auto& entry) {
+        return page_is_revision_consistent(entry.second, pages);
+    });
 }
 
 bool ResidencyCache::update_residency(std::span<const ResidentPageDescription> pages,
@@ -230,103 +232,120 @@ bool ResidencyCache::update_residency(std::span<const ResidentPageDescription> p
         }
     }
 
-    std::map<PageKey, std::size_t> resident_child_counts;
-    for (const auto& [key, page] : proposed) {
-        static_cast<void>(page);
-        resident_child_counts.emplace(key, 0);
-    }
-    for (const auto& [key, page] : proposed) {
-        static_cast<void>(key);
-        if (!page.description.parent.parent.has_value()) {
-            continue;
+    if (proposed.size() > config_.physical_page_capacity) {
+        std::map<PageKey, std::size_t> resident_child_counts;
+        for (const auto& [key, page] : proposed) {
+            static_cast<void>(page);
+            resident_child_counts.emplace(key, 0);
         }
-        const auto parent = resident_child_counts.find(*page.description.parent.parent);
-        if (parent != resident_child_counts.end()) {
-            ++parent->second;
+        for (const auto& [key, page] : proposed) {
+            static_cast<void>(key);
+            if (!page.description.parent.parent.has_value()) {
+                continue;
+            }
+            const auto parent = resident_child_counts.find(*page.description.parent.parent);
+            if (parent != resident_child_counts.end()) {
+                ++parent->second;
+            }
         }
-    }
 
-    struct EvictionRank {
-        std::uint64_t last_touched_frame;
-        bool root;
-        double distance_squared;
-        PageKey key;
-    };
-    const auto eviction_precedes = [](const EvictionRank& left,
-                                       const EvictionRank& right) {
-        if (left.root != right.root) {
-            return !left.root;
+        struct EvictionRank {
+            std::uint64_t last_touched_frame;
+            bool root;
+            double distance_squared;
+            PageKey key;
+        };
+        const auto eviction_precedes = [](const EvictionRank& left,
+                                           const EvictionRank& right) {
+            if (left.root != right.root) {
+                return !left.root;
+            }
+            if (left.distance_squared != right.distance_squared) {
+                return left.distance_squared > right.distance_squared;
+            }
+            if (left.key.lod != right.key.lod) {
+                return left.key.lod > right.key.lod;
+            }
+            if (left.last_touched_frame != right.last_touched_frame) {
+                return left.last_touched_frame < right.last_touched_frame;
+            }
+            return left.key > right.key;
+        };
+        std::set<EvictionRank, decltype(eviction_precedes)> evictable_leaves(
+            eviction_precedes);
+        const auto add_evictable_leaf = [&](PageKey key) {
+            const auto page = proposed.find(key);
+            const auto child_count = resident_child_counts.find(key);
+            if (page == proposed.end() || child_count == resident_child_counts.end()
+                || child_count->second != 0 || protected_pages.contains(key)) {
+                return;
+            }
+            const auto touch = last_touched_frame_.find(key);
+            evictable_leaves.insert({
+                .last_touched_frame = touch == last_touched_frame_.end()
+                    ? 0U
+                    : touch->second,
+                .root = !page->second.description.parent.parent.has_value(),
+                .distance_squared = horizontal_distance_squared(key),
+                .key = key,
+            });
+        };
+        for (const auto& [key, page] : proposed) {
+            static_cast<void>(page);
+            add_evictable_leaf(key);
         }
-        if (left.distance_squared != right.distance_squared) {
-            return left.distance_squared > right.distance_squared;
-        }
-        if (left.key.lod != right.key.lod) {
-            return left.key.lod > right.key.lod;
-        }
-        if (left.last_touched_frame != right.last_touched_frame) {
-            return left.last_touched_frame < right.last_touched_frame;
-        }
-        return left.key > right.key;
-    };
-    std::set<EvictionRank, decltype(eviction_precedes)> evictable_leaves(
-        eviction_precedes);
-    const auto add_evictable_leaf = [&](PageKey key) {
-        const auto page = proposed.find(key);
-        const auto child_count = resident_child_counts.find(key);
-        if (page == proposed.end() || child_count == resident_child_counts.end()
-            || child_count->second != 0 || protected_pages.contains(key)) {
-            return;
-        }
-        const auto touch = last_touched_frame_.find(key);
-        evictable_leaves.insert({
-            .last_touched_frame = touch == last_touched_frame_.end()
-                ? 0U
-                : touch->second,
-            .root = !page->second.description.parent.parent.has_value(),
-            .distance_squared = horizontal_distance_squared(key),
-            .key = key,
-        });
-    };
-    for (const auto& [key, page] : proposed) {
-        static_cast<void>(page);
-        add_evictable_leaf(key);
-    }
 
-    while (proposed.size() > config_.physical_page_capacity) {
-        if (evictable_leaves.empty()) {
-            return false;
-        }
-        const PageKey eviction_key = evictable_leaves.begin()->key;
-        evictable_leaves.erase(evictable_leaves.begin());
-        const auto eviction = proposed.find(eviction_key);
-        if (eviction == proposed.end()) {
-            return false;
-        }
-        const std::optional<PageKey> parent_key = eviction->second.description.parent.parent;
-        proposed.erase(eviction);
-        resident_child_counts.erase(eviction_key);
+        while (proposed.size() > config_.physical_page_capacity) {
+            if (evictable_leaves.empty()) {
+                return false;
+            }
+            const PageKey eviction_key = evictable_leaves.begin()->key;
+            evictable_leaves.erase(evictable_leaves.begin());
+            const auto eviction = proposed.find(eviction_key);
+            if (eviction == proposed.end()) {
+                return false;
+            }
+            const std::optional<PageKey> parent_key = eviction->second.description.parent.parent;
+            proposed.erase(eviction);
+            resident_child_counts.erase(eviction_key);
 
-        if (parent_key.has_value()) {
-            const auto parent_child_count = resident_child_counts.find(*parent_key);
-            if (parent_child_count != resident_child_counts.end()
-                && parent_child_count->second > 0) {
-                --parent_child_count->second;
-                if (parent_child_count->second == 0) {
-                    add_evictable_leaf(*parent_key);
+            if (parent_key.has_value()) {
+                const auto parent_child_count = resident_child_counts.find(*parent_key);
+                if (parent_child_count != resident_child_counts.end()
+                    && parent_child_count->second > 0) {
+                    --parent_child_count->second;
+                    if (parent_child_count->second == 0) {
+                        add_evictable_leaf(*parent_key);
+                    }
                 }
             }
         }
     }
 
-    if (!revisions_are_consistent(proposed)) {
-        return false;
+    // Existing links were validated at publication. Only changed pages and their
+    // immediate children can have acquired an incompatible parent revision.
+    for (const auto& description : pages) {
+        const auto changed = proposed.find(description.key);
+        if (changed == proposed.end()) {
+            continue;
+        }
+        if (!page_is_revision_consistent(changed->second, proposed)) {
+            return false;
+        }
+        if (description.key.lod > 0) {
+            for (const PageKey child_key : child_page_keys(description.key)) {
+                const auto child = proposed.find(child_key);
+                if (child != proposed.end() && !page_is_revision_consistent(child->second, proposed)) {
+                    return false;
+                }
+            }
+        }
     }
 
     std::vector<bool> used_slots(config_.physical_page_capacity, false);
-    for (auto& [key, page] : proposed) {
-        const auto existing = resident_.find(key);
-        if (existing != resident_.end()) {
-            page.physical_slot = existing->second.physical_slot;
+    for (const auto& [key, page] : proposed) {
+        static_cast<void>(key);
+        if (page.physical_slot < config_.physical_page_capacity) {
             used_slots[page.physical_slot] = true;
         }
     }

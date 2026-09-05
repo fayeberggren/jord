@@ -330,5 +330,40 @@ int main()
     valid &= expect(replacement_time < std::chrono::seconds(1),
                     "A full-cache replacement batch must not rescan the complete cache per page");
 
+    ResidencyCache mutation_cache({96, 96, 1});
+    std::array<std::uint64_t, 8> expected_revisions{};
+    expected_revisions.fill(1);
+    std::vector<ResidentPageDescription> catalogue{
+        description({3, 0, 0, 0}, 1, expected_revisions)};
+    for (std::size_t index = 0; index < catalogue.size(); ++index) {
+        const PageKey parent = catalogue[index].key;
+        if (parent.lod == 0) continue;
+        const auto children = child_page_keys(parent);
+        for (std::uint8_t ordinal = 0; ordinal < 8; ++ordinal) {
+            catalogue.push_back(description(children[ordinal], 1, expected_revisions,
+                {.parent = parent, .child_ordinal = ordinal}));
+        }
+    }
+    valid &= expect(mutation_cache.publish(std::span(catalogue).first(73)),
+                    "The mutation fixture must publish its connected internal tree");
+    std::uint32_t random = 0x4923a71U;
+    for (std::size_t iteration = 0; iteration < 512; ++iteration) {
+        random = random * 1664525U + 1013904223U;
+        mutation_cache.begin_frame({double(random & 127U), double((random >> 8U) & 127U)});
+        auto candidate = catalogue[random % catalogue.size()];
+        if ((random & 8U) != 0) {
+            candidate.revision = 2;
+            candidate.child_revisions.fill(2);
+        }
+        if ((random & 1U) != 0) {
+            static_cast<void>(mutation_cache.publish({candidate}));
+        } else {
+            static_cast<void>(mutation_cache.admit(std::span(&candidate, 1)));
+        }
+        valid &= expect(mutation_cache.page_table_is_revision_consistent()
+                            && mutation_cache.resident_count() <= 96,
+                        "Incremental validation must preserve every parent link through mixed updates and evictions");
+    }
+
     return valid ? 0 : 1;
 }

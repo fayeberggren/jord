@@ -89,6 +89,8 @@ private:
     [[nodiscard]] double horizontal_distance_squared(PageKey key) const;
     [[nodiscard]] bool request_precedes(PageKey left, PageKey right) const;
     [[nodiscard]] static PageKey parent_key(PageKey child);
+    [[nodiscard]] static bool page_is_revision_consistent(
+        const ResidentPage& page, const std::map<PageKey, ResidentPage>& pages);
     [[nodiscard]] static bool revisions_are_consistent(
         const std::map<PageKey, ResidentPage>& pages);
     bool update_residency(std::span<const ResidentPageDescription> pages,
