@@ -217,3 +217,55 @@ fn full_cache_batches_and_incremental_link_validation() {
         assert_eq!(slots.len(), table.len());
     }
 }
+
+#[test]
+#[ignore = "bounded full-size cache timing; run with --release --ignored --nocapture"]
+fn rejected_full_cache_batches_leave_residency_unchanged() {
+    let mut c = cache(101800, 65536);
+    let mut initial = Vec::new();
+    for x in 0..10400 {
+        let parent = key(1, x, 0, 0);
+        initial.push(description(parent, 1, [1; 8], None));
+        for (i, child) in child_page_keys(parent).into_iter().enumerate() {
+            initial.push(description(child, 1, [0; 8], Some((parent, i as u8))));
+        }
+    }
+    for x in (200000..208192).chain(-8..0) {
+        initial.push(description(key(1, x, 0, 0), 1, [1; 8], None));
+    }
+    assert_eq!(initial.len(), 101800);
+    assert!(c.publish(&initial));
+    // Match streaming's batches of missing children with resident parents.
+    // All requested children are farther away than the retained fine leaves.
+    let before: Vec<_> = c
+        .page_table()
+        .iter()
+        .map(|p| (p.key, p.physical_slot))
+        .collect();
+    let start = Instant::now();
+    for batch in 0..32 {
+        let requests: Vec<_> = (0..256)
+            .flat_map(|i| {
+                let parent = key(1, 200000 + batch * 256 + i, 0, 0);
+                child_page_keys(parent)
+                    .into_iter()
+                    .enumerate()
+                    .map(move |(i, child)| description(child, 1, [0; 8], Some((parent, i as u8))))
+            })
+            .collect();
+        assert!(c.admit(&requests).is_empty());
+    }
+    let elapsed = start.elapsed();
+    eprintln!("32 rejected 2048-page batches at 101800 residents: {elapsed:?}");
+    assert_eq!(
+        before,
+        c.page_table()
+            .iter()
+            .map(|p| (p.key, p.physical_slot))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "Rejected batches rebuilt the full cache: {elapsed:?}"
+    );
+}

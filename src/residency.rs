@@ -76,6 +76,7 @@ pub struct ResidencyCache {
     ordered_requests: Vec<PageKey>,
     next_request: usize,
     last_touched: BTreeMap<PageKey, u64>,
+    worst_leaf: Option<EvictionRank>,
     frame: u64,
 }
 impl ResidencyCache {
@@ -97,6 +98,7 @@ impl ResidencyCache {
             ordered_requests: Vec::new(),
             next_request: 0,
             last_touched: BTreeMap::new(),
+            worst_leaf: None,
             frame: 0,
         }
     }
@@ -132,6 +134,7 @@ impl ResidencyCache {
     pub fn begin_frame(&mut self, focus: ResidencyFocus) {
         assert!(focus.voxel_x.is_finite() && focus.voxel_z.is_finite());
         self.focus = focus;
+        self.worst_leaf = None;
         self.requests.clear();
         self.ordered_requests.clear();
         self.next_request = 0;
@@ -142,6 +145,7 @@ impl ResidencyCache {
     pub fn touch(&mut self, key: PageKey) {
         if self.contains(key) {
             self.last_touched.insert(key, self.frame);
+            self.worst_leaf = None;
         }
     }
     fn distance(&self, key: PageKey) -> f64 {
@@ -222,13 +226,46 @@ impl ResidencyCache {
             .values()
             .all(|p| Self::link_valid(p, &self.resident))
     }
-    fn eviction_rank(&self, key: PageKey, page: &ResidentPage) -> EvictionRank {
+    fn eviction_rank(&self, description: &ResidentPageDescription) -> EvictionRank {
+        let key = description.key;
         EvictionRank {
             key,
-            root: page.description.parent.parent.is_none(),
+            root: description.parent.parent.is_none(),
             distance: self.distance(key),
             last_touched: *self.last_touched.get(&key).unwrap_or(&0),
         }
+    }
+    fn rejects_entire_batch(&mut self, pages: &[ResidentPageDescription]) -> bool {
+        if self.resident.len() != self.capacity()
+            || pages
+                .iter()
+                .any(|d| self.contains(d.key) || d.parent.parent.is_some_and(|p| !self.contains(p)))
+        {
+            return false;
+        }
+        let worst = match self.worst_leaf {
+            Some(rank) => rank,
+            None => {
+                let parents: BTreeSet<_> = self
+                    .resident
+                    .values()
+                    .filter_map(|p| p.description.parent.parent)
+                    .collect();
+                let rank = self
+                    .resident
+                    .iter()
+                    .filter(|(key, _)| !parents.contains(key))
+                    .map(|(_, p)| self.eviction_rank(&p.description))
+                    .min()
+                    .expect("A nonempty resident hierarchy has a leaf");
+                self.worst_leaf = Some(rank);
+                rank
+            }
+        };
+        // Each incoming page is a leaf whose parent is already resident. If
+        // all rank below every old leaf, eviction removes only incoming pages.
+        // New children can protect old leaves, which only tightens this bound.
+        pages.iter().all(|d| self.eviction_rank(d) < worst)
     }
     fn update(&mut self, pages: &[ResidentPageDescription], require_all: bool) -> bool {
         if pages.iter().all(|d| {
@@ -265,7 +302,7 @@ impl ResidencyCache {
             let mut leaves: BTreeSet<_> = proposed
                 .iter()
                 .filter(|(k, _)| counts[k] == 0 && !protected.contains(k))
-                .map(|(k, p)| self.eviction_rank(*k, p))
+                .map(|(_, p)| self.eviction_rank(&p.description))
                 .collect();
             while proposed.len() > self.config.physical_page_capacity {
                 let Some(eviction) = leaves.pop_first() else {
@@ -280,7 +317,7 @@ impl ResidencyCache {
                 {
                     *n -= 1;
                     if *n == 0 && !protected.contains(&parent) {
-                        leaves.insert(self.eviction_rank(parent, &proposed[&parent]));
+                        leaves.insert(self.eviction_rank(&proposed[&parent].description));
                     }
                 }
             }
@@ -323,13 +360,14 @@ impl ResidencyCache {
             used[next] = true;
         }
         self.resident = proposed;
+        self.worst_leaf = None;
         true
     }
     pub fn publish(&mut self, pages: &[ResidentPageDescription]) -> bool {
         self.update(pages, true)
     }
     pub fn admit(&mut self, pages: &[ResidentPageDescription]) -> Vec<PageKey> {
-        if !self.update(pages, false) {
+        if pages.is_empty() || self.rejects_entire_batch(pages) || !self.update(pages, false) {
             return Vec::new();
         }
         pages
@@ -364,5 +402,111 @@ impl ResidencyCache {
             }
         }
         table
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admission_bound_matches_full_transactions() {
+        let mut catalogue = vec![ResidentPageDescription {
+            key: PageKey {
+                lod: 3,
+                x: 0,
+                y: 0,
+                z: 0,
+            },
+            revision: 1,
+            child_revisions: [1; 8],
+            parent: ParentLink::default(),
+        }];
+        let mut index = 0;
+        while index < catalogue.len() {
+            let parent = catalogue[index].key;
+            if parent.lod > 0 {
+                for (i, key) in child_page_keys(parent).into_iter().enumerate() {
+                    catalogue.push(ResidentPageDescription {
+                        key,
+                        revision: 1,
+                        child_revisions: [1; 8],
+                        parent: ParentLink {
+                            parent: Some(parent),
+                            child_ordinal: i as u8,
+                        },
+                    });
+                }
+            }
+            index += 1;
+        }
+        let config = ResidencyConfig {
+            physical_page_capacity: 96,
+            request_capacity: 96,
+            bytes_per_page: 1,
+        };
+        let (mut bounded, mut reference) =
+            (ResidencyCache::new(config), ResidencyCache::new(config));
+        for cache in [&mut bounded, &mut reference] {
+            assert!(cache.publish(&catalogue[..96]));
+        }
+        let mut random = 0x4923a71u32;
+        let mut rejected = 0;
+        for step in 0..2048 {
+            let mut next = || {
+                random = random.wrapping_mul(1664525).wrapping_add(1013904223);
+                random as usize
+            };
+            if step % 64 == 0 {
+                let focus = ResidencyFocus {
+                    voxel_x: (next() & 127) as f64,
+                    voxel_z: (next() & 127) as f64,
+                };
+                bounded.begin_frame(focus);
+                reference.begin_frame(focus);
+            }
+            let touched = catalogue[next() % catalogue.len()].key;
+            bounded.touch(touched);
+            reference.touch(touched);
+            let pages: Vec<_> = (0..1 + next() % 8)
+                .map(|_| {
+                    let mut d = catalogue[next() % catalogue.len()];
+                    if next() & 31 == 0 {
+                        d.revision = 2;
+                    }
+                    d
+                })
+                .collect();
+            if step % 5 == 0 {
+                assert_eq!(bounded.publish(&pages), reference.publish(&pages));
+            } else {
+                rejected += usize::from(bounded.rejects_entire_batch(&pages));
+                let expected: Vec<_> = if reference.update(&pages, false) {
+                    pages
+                        .iter()
+                        .filter(|d| reference.contains(d.key))
+                        .map(|d| d.key)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                assert_eq!(bounded.admit(&pages), expected);
+            }
+            let snapshot = |c: &ResidencyCache| {
+                c.resident
+                    .iter()
+                    .map(|(key, p)| (*key, p.description, p.physical_slot))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                snapshot(&bounded),
+                snapshot(&reference),
+                "transaction {step}"
+            );
+        }
+        assert!(
+            rejected > 0,
+            "Exercise the bound, not only the full transaction path"
+        );
     }
 }
