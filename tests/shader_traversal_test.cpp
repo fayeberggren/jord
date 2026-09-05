@@ -63,6 +63,9 @@ int main()
     bool valid = expect(input.good() || input.eof(),
                         "The production scene shader must be readable by its contract test");
     try {
+        valid &= expect(source.find("layout(constant_id = 0)") != std::string::npos
+                            && source.find("render_parameters.render_mode") == std::string::npos,
+                        "The selected render path must be fixed before GPU pipeline compilation");
         valid &= expect(build_source.find("write_reduced_height_grid") == std::string::npos
                             && build_source.find("reduced_height_code") == std::string::npos,
                         "Loading children must not replace an existing parent's height samples");

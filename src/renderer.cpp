@@ -57,13 +57,11 @@ struct RenderParameters {
     float vertical_fov_degrees;
     float framebuffer_height;
     float maximum_projected_error_pixels;
-    std::uint32_t render_mode;
     std::uint32_t page_count;
     std::uint32_t root_count;
     std::uint32_t frame_index;
     std::uint32_t page_capacity;
     float planet_radius;
-    std::uint32_t diagnostics_enabled;
     float minimum_surface_elevation;
     float maximum_surface_elevation;
 };
@@ -83,8 +81,8 @@ struct GpuTraversalDiagnostics {
 };
 
 static_assert(offsetof(RenderParameters, framebuffer_height) == 32);
-static_assert(offsetof(RenderParameters, planet_radius) == 60);
-static_assert(sizeof(RenderParameters) == 76);
+static_assert(offsetof(RenderParameters, planet_radius) == 56);
+static_assert(sizeof(RenderParameters) == 68);
 static_assert(sizeof(GpuTraversalDiagnostics) == 44);
 
 struct GpuPageEntry {
@@ -1679,6 +1677,19 @@ private:
         fragment_stage.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
         fragment_stage.module = fragment_shader;
         fragment_stage.pName = "main";
+        const std::array<std::uint32_t, 2> specialization_values{
+            render_mode_, static_cast<std::uint32_t>(traversal_diagnostics_enabled_)};
+        const std::array<VkSpecializationMapEntry, 2> specialization_entries{
+            VkSpecializationMapEntry{0, 0, sizeof(std::uint32_t)},
+            VkSpecializationMapEntry{1, sizeof(std::uint32_t), sizeof(std::uint32_t)},
+        };
+        const VkSpecializationInfo specialization{
+            .mapEntryCount = static_cast<std::uint32_t>(specialization_entries.size()),
+            .pMapEntries = specialization_entries.data(),
+            .dataSize = sizeof(specialization_values),
+            .pData = specialization_values.data(),
+        };
+        fragment_stage.pSpecializationInfo = &specialization;
         const std::array shader_stages{vertex_stage, fragment_stage};
 
         auto vertex_input = make_vulkan_structure<VkPipelineVertexInputStateCreateInfo>(
@@ -2445,13 +2456,11 @@ private:
             .framebuffer_height = static_cast<float>(swapchain_extent_.height),
             .maximum_projected_error_pixels = static_cast<float>(
                 jord::lod_maximum_projected_error_pixels),
-            .render_mode = render_mode_,
             .page_count = static_cast<std::uint32_t>(gpu_page_keys_.size()),
             .root_count = root_count,
             .frame_index = static_cast<std::uint32_t>(frame_index_),
             .page_capacity = static_cast<std::uint32_t>(physical_page_capacity_),
             .planet_radius = static_cast<float>(coordinates_.planet_radius()),
-            .diagnostics_enabled = static_cast<std::uint32_t>(traversal_diagnostics_enabled_),
             .minimum_surface_elevation = surface_range[0],
             .maximum_surface_elevation = surface_range[1],
         };

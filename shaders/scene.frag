@@ -78,16 +78,17 @@ layout(push_constant) uniform RenderParameters {
     float vertical_fov_degrees;
     float framebuffer_height;
     float maximum_projected_error_pixels;
-    uint render_mode;
     uint page_count;
     uint root_count;
     uint frame_index;
     uint page_capacity;
     float planet_radius;
-    uint diagnostics_enabled;
     float minimum_surface_elevation;
     float maximum_surface_elevation;
 } render_parameters;
+
+layout(constant_id = 0) const uint selected_render_mode = 0u;
+layout(constant_id = 1) const uint diagnostics_enabled = 0u;
 
 const float voxel_edge_length = 1.0 / 16.0;
 const float maximum_float = 3.402823466e+38;
@@ -105,7 +106,7 @@ const uint page_feedback_used = 1u << 31u;
 
 bool diagnostic_sample()
 {
-    return render_parameters.diagnostics_enabled != 0u
+    return diagnostics_enabled != 0u
         && (uint(gl_FragCoord.x) & 7u) == 0u
         && (uint(gl_FragCoord.y) & 7u) == 0u;
 }
@@ -154,7 +155,7 @@ void record_reached_lod(uint lod)
 
 void record_exact_incomplete(bool incomplete)
 {
-    if (render_parameters.diagnostics_enabled != 0u && incomplete) {
+    if (diagnostics_enabled != 0u && incomplete) {
         atomicAdd(traversal_diagnostics.exact_incomplete_pixels, 1u);
     }
 }
@@ -1319,7 +1320,7 @@ Hit perceptual_hit(Ray ray)
 
 void record_projected_error(Hit hit)
 {
-    if (render_parameters.diagnostics_enabled == 0u || !hit.hit
+    if (diagnostics_enabled == 0u || !hit.hit
         || hit.incomplete || hit.unsafe_approximation) {
         return;
     }
@@ -1396,7 +1397,7 @@ void main()
 {
     Ray centre_ray = make_ray(screen_position);
 
-    if (render_parameters.render_mode == 1u) {
+    if (selected_render_mode == 1u) {
         ExactReference exact = supersampled_exact_reference(screen_position);
         record_exact_incomplete(exact.incomplete);
         fragment_colour = exact.incomplete
@@ -1407,18 +1408,18 @@ void main()
     Hit perceptual = perceptual_hit(centre_ray);
     record_surface_residual(centre_ray, perceptual);
     record_projected_error(perceptual);
-    if (render_parameters.render_mode == 2u) {
+    if (selected_render_mode == 2u) {
         fragment_colour = perceptual.hit
             ? vec4(perceptual.normal * 0.5 + 0.5, 1.0)
             : vec4(0.0, 0.0, 0.0, 1.0);
         return;
     }
-    if (render_parameters.render_mode == 3u) {
+    if (selected_render_mode == 3u) {
         float depth = perceptual.hit ? 1.0 / (1.0 + perceptual.distance * 0.01) : 0.0;
         fragment_colour = vec4(vec3(depth), 1.0);
         return;
     }
-    if (render_parameters.render_mode == 4u) {
+    if (selected_render_mode == 4u) {
         ExactReference exact = supersampled_exact_reference(screen_position);
         record_exact_incomplete(exact.incomplete);
         if (exact.incomplete) {
