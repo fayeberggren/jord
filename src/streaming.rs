@@ -316,7 +316,7 @@ impl PageStreamer {
                 error,
                 omitted,
                 terrain::terrain_lod_surface_uncertainty_metres(source.key.lod),
-                0.0,
+                f32::from_bits(source.key.child_ordinal() as u32),
             ],
             logical_bounds: [0.0; 4],
             data: [

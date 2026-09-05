@@ -7,7 +7,7 @@ pub const JOB_CAPACITY: usize = layout::PAGE_GENERATION_JOB_CAPACITY;
 pub const EDIT_CAPACITY: usize = 8192;
 pub const HEIGHT_GRID_EDGE: usize = layout::HEIGHT_GRID_EDGE;
 pub const HEIGHT_GRID_SAMPLES: usize = layout::HEIGHT_GRID_SAMPLE_COUNT;
-pub const DIAGNOSTIC_WORDS: usize = 11;
+pub const DIAGNOSTIC_WORDS: usize = 12;
 
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
@@ -34,6 +34,7 @@ pub struct GpuPageEntry {
     pub x_axis_and_half_extent: [f32; 4],
     pub y_axis_and_half_extent: [f32; 4],
     pub z_axis_and_half_extent: [f32; 4],
+    /// Error metrics in xyz; w stores the parent octant as integer bits.
     pub metrics: [f32; 4],
     pub logical_bounds: [f32; 4],
     pub data: [u32; 4],

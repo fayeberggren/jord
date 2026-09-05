@@ -1,5 +1,4 @@
 use crate::{
-    camera::Camera,
     gpu::{Acquire, Gpu, SurfaceContext},
     gpu_data::RenderParameters,
     lod_policy::MAXIMUM_ERROR_PIXELS,
@@ -54,12 +53,14 @@ fn generation_feedback_is_identical_when_looking_behind_and_up() {
         super::Diagnostics::Traversal,
     )
     .unwrap();
-    let mut stream = PageStreamer::new(World::default(), gpu.capacity, gpu.job_budget);
-    let camera = Camera::new(40.0, -15.0f32.to_radians());
+    let world = World::default();
+    let camera = crate::renderer::initial_camera(&world, None, -15.0f32.to_radians());
+    let mut stream = PageStreamer::new(world, gpu.capacity, gpu.job_budget);
     let stop = AtomicBool::new(false);
     let started = Instant::now();
     let mut feedback = Vec::new();
     let mut checked = 0;
+    let mut last_parameters = None;
     for frame in 0..72 {
         assert!(
             started.elapsed().as_secs() < 20,
@@ -105,6 +106,12 @@ fn generation_feedback_is_identical_when_looking_behind_and_up() {
         };
         gpu.submit(index, builds.jobs.len(), parameters).unwrap();
         gpu.wait(&stop).unwrap();
+        last_parameters = Some(parameters);
+        assert_eq!(
+            gpu.diagnostics().unwrap().0[11],
+            0,
+            "Cached traversal differs from the uncached reference at frame {frame}"
+        );
         feedback = gpu.feedback(table.len());
         parameters.camera_yaw_radians = std::f32::consts::PI;
         parameters.camera_pitch_radians = 1.5;
@@ -125,6 +132,46 @@ fn generation_feedback_is_identical_when_looking_behind_and_up() {
         "Terrain around the player was not generated"
     );
     assert!(checked > 100_000);
+    let parameters = last_parameters.unwrap();
+    // Identical data, camera, framebuffer, and generation-free frames. Repeating
+    // the order reduces bias from GPU clocks and shader-cache warmup.
+    for mode in [0, 5, 5, 0, 6] {
+        gpu.mode = mode;
+        gpu.diagnostics = super::Diagnostics::Timing;
+        // SAFETY: The preceding frame is complete and the test owns this pipeline.
+        unsafe {
+            gpu.context.device.destroy_pipeline(gpu.graphics, None);
+        }
+        gpu.graphics = ash::vk::Pipeline::null();
+        gpu.create_graphics_pipeline().unwrap();
+        let mut measured = Vec::new();
+        for _ in 0..4 {
+            glfw.poll_events();
+            assert!(!window.should_close());
+            let Acquire::Image { index, .. } = gpu.acquire().unwrap() else {
+                panic!("Framebuffer changed during the controlled renderer comparison");
+            };
+            gpu.upload(&[], &[], &[]);
+            gpu.submit(index, 0, parameters).unwrap();
+            gpu.wait(&stop).unwrap();
+            measured.push(gpu.timings().unwrap()[0]);
+            if mode == 6 {
+                assert_eq!(
+                    gpu.diagnostics().unwrap().0[11],
+                    0,
+                    "Full-pixel cached traversal differs from the uncached reference"
+                );
+            }
+        }
+        measured.sort_by(f64::total_cmp);
+        eprintln!(
+            "GPU page search: mode {mode}, median {:.3} ms, {} resident pages, native {}x{}",
+            (measured[1] + measured[2]) * 0.5,
+            parameters.page_count,
+            gpu.extent.width,
+            gpu.extent.height
+        );
+    }
     eprintln!(
         "GPU streaming: {checked} page masks matched across opposite views; surrounding pages {}/{}; native {}x{}; {:.3} s",
         coverage.0,

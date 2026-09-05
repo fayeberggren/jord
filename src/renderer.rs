@@ -267,6 +267,7 @@ fn report(
         .audit
         .as_ref()
         .expect("Traversal diagnostics requested");
+    eprintln!("Jord page search: {} reference mismatches", c[11]);
     let a = audit.surface_8;
     let b = audit.surface_16;
     eprintln!(
@@ -301,7 +302,7 @@ fn report(
     }
     Ok(())
 }
-fn initial_camera(world: &World, height: Option<f64>, pitch: f32) -> Camera {
+pub(crate) fn initial_camera(world: &World, height: Option<f64>, pitch: f32) -> Camera {
     use crate::{
         terrain::{split_coordinate, terrain_height_voxels},
         world_coordinates::VOXEL_EDGE_LENGTH,

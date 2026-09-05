@@ -7,6 +7,40 @@ use jord::{
 };
 
 #[test]
+fn uploaded_parent_ordinals_match_links_after_refinement_and_reanchoring() {
+    let mut stream = PageStreamer::new(World::default(), 512, 64);
+    let mut camera = Camera::new(600.0, 0.0);
+    let mut feedback = Vec::new();
+    let mut checked = 0;
+    for frame in 0..12 {
+        camera.position[0] = -96.25 + frame as f64 * 0.125;
+        stream.prepare(&camera, &feedback, false, 64).unwrap();
+        let table = stream.page_table(&camera);
+        for (parent_index, parent) in table.iter().enumerate() {
+            for (ordinal, child_index) in parent
+                .child_indices_0_to_3
+                .iter()
+                .chain(&parent.child_indices_4_to_7)
+                .enumerate()
+            {
+                if *child_index == u32::MAX {
+                    continue;
+                }
+                let child = &table[*child_index as usize];
+                assert_eq!(child.data[3] as usize, parent_index);
+                assert_eq!(child.metrics[3].to_bits() as usize, ordinal);
+                checked += 1;
+            }
+        }
+        feedback = table
+            .iter()
+            .map(|p| (1 << 31) | if p.data[1] > 0 { 255 } else { 0 })
+            .collect();
+    }
+    assert!(checked > 100);
+}
+
+#[test]
 fn refinement_respects_the_current_generation_budget() {
     let camera = Camera::new(600.0, 0.0);
     let mut stream = PageStreamer::new(World::default(), 4096, 64);

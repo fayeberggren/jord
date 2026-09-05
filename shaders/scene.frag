@@ -21,6 +21,7 @@ layout(set = 0, binding = 4, std430) buffer TraversalDiagnostics {
     uint maximum_projected_error_bits;
     uint surface_residual_violations;
     uint maximum_surface_residual_bits;
+    uint page_search_mismatches;
 } traversal_diagnostics;
 
 layout(constant_id = 0) const uint selected_render_mode = 0u;
@@ -940,7 +941,7 @@ void page_lod_decision(PageEntry page,
             || unsafe);
 }
 
-TraversalResult trace_hierarchy(Ray ray, bool exact_mode)
+TraversalResult trace_hierarchy_impl(Ray ray, bool exact_mode, bool cached_parent_ordinal)
 {
     record_traced_ray();
     Hit empty = empty_hit(0u);
@@ -1019,6 +1020,8 @@ TraversalResult trace_hierarchy(Ray ray, bool exact_mode)
                         record_hierarchy_descent();
                     }
                 }
+            } else if (cached_parent_ordinal) {
+                next_child = (completed_child ^ near_mask) + 1u;
             } else {
                 for (uint position = 0u; position < 8u; ++position) {
                     if (child_index(page, position ^ near_mask) == completed_child) {
@@ -1054,7 +1057,7 @@ TraversalResult trace_hierarchy(Ray ray, bool exact_mode)
                 current = next;
                 completed_child = invalid_page;
             } else {
-                completed_child = current;
+                completed_child = cached_parent_ordinal ? floatBitsToUint(page.metrics.w) : current;
                 current = current == root ? invalid_page : page.data.w;
             }
         }
@@ -1073,6 +1076,12 @@ TraversalResult trace_hierarchy(Ray ray, bool exact_mode)
         }
     }
     return result;
+}
+
+TraversalResult trace_hierarchy(Ray ray, bool exact_mode)
+{
+    // Mode 5 is the uncached timing reference used only by the GPU regression.
+    return trace_hierarchy_impl(ray, exact_mode, selected_render_mode != 5u);
 }
 
 bool curved_sphere_interval(Ray ray, float elevation, out float entry, out float exit)
@@ -1152,9 +1161,8 @@ vec4 shade(Hit hit)
     return vec4(hit.colour.rgb * brightness, 1.0);
 }
 
-Hit perceptual_hit(Ray ray)
+Hit blend_loaded_lods(TraversalResult traversal)
 {
-    TraversalResult traversal = trace_hierarchy(ray, false);
     if (!traversal.fine_complete) {
         return traversal.fine;
     }
@@ -1192,6 +1200,24 @@ Hit perceptual_hit(Ray ray)
     blended.colour = mix(traversal.fine.colour, traversal.coarse.colour, blend);
     blended.lod = blend < 0.5 ? traversal.fine.lod : traversal.coarse.lod;
     return blended;
+}
+
+Hit perceptual_hit(Ray ray)
+{
+    Hit result = blend_loaded_lods(trace_hierarchy(ray, false));
+    // Mode 6 compares every pixel during the GPU regression without changing
+    // the displayed view. Production diagnostics compare their usual samples.
+    if (selected_render_mode == 6u || diagnostic_sample()) {
+        Hit reference = blend_loaded_lods(trace_hierarchy_impl(ray, false, false));
+        if (result.hit != reference.hit || result.incomplete != reference.incomplete
+            || (result.hit && (result.distance != reference.distance
+                || result.coverage != reference.coverage
+                || any(notEqual(result.normal, reference.normal))
+                || any(notEqual(result.colour, reference.colour))))) {
+            atomicAdd(traversal_diagnostics.page_search_mismatches, 1u);
+        }
+    }
+    return result;
 }
 
 void record_projected_error(Hit hit)

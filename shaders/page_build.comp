@@ -27,7 +27,7 @@ layout(push_constant) uniform BatchParameters {
     uvec4 batch;
 } parameters;
 layout(set = 0, binding = 4, std430) buffer PageAudit {
-    uint traversal_counters[11];
+    uint traversal_counters[12];
     uint words[];
 } page_audit;
 const uint mode_generate = 0u;
