@@ -199,6 +199,18 @@ bool ResidencyCache::update_residency(std::span<const ResidentPageDescription> p
     if (pages.empty()) {
         return true;
     }
+    const bool unchanged = std::ranges::all_of(pages, [this](const auto& description) {
+        const auto existing = resident_.find(description.key);
+        return existing != resident_.end() && existing->second.description == description;
+    });
+    if (unchanged) {
+        if (admitted != nullptr) {
+            for (const auto& description : pages) {
+                admitted->push_back(description.key);
+            }
+        }
+        return true;
+    }
 
     std::map<PageKey, ResidentPage> proposed = resident_;
     std::set<PageKey> protected_pages;

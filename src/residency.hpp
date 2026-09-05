@@ -28,6 +28,8 @@ struct ResidencyFocus {
 struct ParentLink {
     std::optional<PageKey> parent;
     std::uint8_t child_ordinal{};
+
+    bool operator==(const ParentLink&) const = default;
 };
 
 struct ResidentPageDescription {
@@ -35,6 +37,8 @@ struct ResidentPageDescription {
     std::uint64_t revision;
     std::array<std::uint64_t, 8> child_revisions{};
     ParentLink parent;
+
+    bool operator==(const ResidentPageDescription&) const = default;
 };
 
 struct PageTableEntry {
