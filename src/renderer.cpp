@@ -2501,6 +2501,21 @@ private:
                                &render_parameters);
         vk_.cmd_draw(command_buffer_, 3, 1, 0, 0);
         vk_.cmd_end_render_pass(command_buffer_);
+        VkMemoryBarrier readback_barrier{};
+        readback_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        readback_barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        readback_barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vk_.cmd_pipeline_barrier(command_buffer_,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                                     | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                 VK_PIPELINE_STAGE_HOST_BIT,
+                                 0,
+                                 1,
+                                 &readback_barrier,
+                                 0,
+                                 nullptr,
+                                 0,
+                                 nullptr);
         if (traversal_diagnostics_enabled_) {
             vk_.cmd_write_timestamp(command_buffer_,
                                     VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
