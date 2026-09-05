@@ -54,6 +54,8 @@ int main()
         split_coordinate(12'345), split_coordinate(-67'890), terrain.world_seed());
     valid &= expect(std::bit_cast<std::uint32_t>(known_height) == 0x42c93a6bU,
                     "The fixed terrain seed and coordinate must retain its known height");
+    valid &= expect(terrain.generated_voxel_at({265, 48, -38}) == Voxel::air,
+                    "Noise rounding must not fill the near-threshold voxel found by the GPU audit");
     const std::array varied_heights{
         terrain_height_voxels(split_coordinate(-3001), split_coordinate(-2759), terrain.world_seed()),
         terrain_height_voxels(split_coordinate(137), split_coordinate(911), terrain.world_seed()),

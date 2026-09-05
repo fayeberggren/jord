@@ -58,14 +58,14 @@ add_custom_command(
     OUTPUT "${fragment_shader}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${generated_shader_dir}"
     COMMAND "${GLSLC}" -O -I "${generated_shader_dir}" -I "${CMAKE_CURRENT_SOURCE_DIR}/src" -mfmt=c "${CMAKE_CURRENT_SOURCE_DIR}/shaders/scene.frag" -o "${fragment_shader}"
-    DEPENDS shaders/scene.frag src/lod_policy_shared.inc "${generated_shader_dir}/terrain_constants.glsl"
+    DEPENDS shaders/scene.frag src/lod_policy_shared.inc src/page_layout_shared.inc "${generated_shader_dir}/terrain_constants.glsl"
     VERBATIM
 )
 add_custom_command(
     OUTPUT "${page_build_shader}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${generated_shader_dir}"
-    COMMAND "${GLSLC}" -O -I "${generated_shader_dir}" -mfmt=c "${CMAKE_CURRENT_SOURCE_DIR}/shaders/page_build.comp" -o "${page_build_shader}"
-    DEPENDS shaders/page_build.comp "${generated_shader_dir}/terrain_constants.glsl"
+    COMMAND "${GLSLC}" -O -I "${generated_shader_dir}" -I "${CMAKE_CURRENT_SOURCE_DIR}/src" -mfmt=c "${CMAKE_CURRENT_SOURCE_DIR}/shaders/page_build.comp" -o "${page_build_shader}"
+    DEPENDS shaders/page_build.comp src/page_layout_shared.inc "${generated_shader_dir}/terrain_constants.glsl"
     VERBATIM
 )
 add_custom_target(jord_shaders DEPENDS

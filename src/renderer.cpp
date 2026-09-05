@@ -104,9 +104,6 @@ struct GpuGenerationJob {
     std::array<std::uint32_t, 4> origin_xz;
     std::array<std::uint32_t, 4> origin_y_revision;
     std::array<std::uint32_t, 4> edits;
-    std::array<std::uint32_t, 4> child_slots_0_to_3;
-    std::array<std::uint32_t, 4> child_slots_4_to_7;
-    std::array<float, 4> metrics;
 };
 
 struct GpuSparseEdit {
@@ -124,7 +121,7 @@ struct PendingPageBuild {
 };
 
 static_assert(sizeof(GpuPageEntry) == 144);
-static_assert(sizeof(GpuGenerationJob) == 112);
+static_assert(sizeof(GpuGenerationJob) == 64);
 static_assert(sizeof(GpuSparseEdit) == 32);
 static_assert(sizeof(GpuBatchParameters) == 16);
 static_assert(sizeof(jord::FilteredCell) == 16);
@@ -136,19 +133,18 @@ constexpr std::uint32_t gpu_page_flag_uniform = 1U << 2U;
 constexpr std::uint32_t gpu_page_flag_unbounded_error = 1U << 3U;
 constexpr std::uint32_t gpu_page_flag_curved_top_only = 1U << 4U;
 constexpr std::uint32_t gpu_page_flag_procedural_heightfield = 1U << 5U;
-constexpr std::uint32_t build_mode_generate = 0;
-constexpr std::uint32_t build_mode_reduce = 1;
 constexpr std::uint32_t generator_empty = 0;
 constexpr std::uint32_t generator_procedural = 1;
 constexpr std::size_t maximum_generation_job_records = 128;
 constexpr std::size_t maximum_sparse_edit_records = 8'192;
-constexpr std::size_t terrain_height_grid_edge = jord::render_brick_edge + 1U;
-constexpr std::size_t terrain_height_grid_sample_count =
-    terrain_height_grid_edge * terrain_height_grid_edge;
-// The page pool stores all bricks first, followed by one 17x17 boundary grid per slot.
-constexpr std::size_t gpu_page_record_count =
-    jord::render_brick_cell_count + terrain_height_grid_sample_count;
-constexpr VkDeviceSize gpu_page_bytes = sizeof(jord::FilteredCell) * gpu_page_record_count;
+namespace page_layout {
+#define JORD_PAGE_UINT std::uint32_t
+#include "page_layout_shared.inc"
+#undef JORD_PAGE_UINT
+}
+constexpr VkDeviceSize gpu_page_bytes = sizeof(std::uint32_t) * page_layout::page_word_count;
+static_assert(page_layout::brick_edge == jord::render_brick_edge);
+static_assert(gpu_page_bytes == 2624);
 constexpr std::uint64_t event_dispatch_interval_ns = 50'000'000;
 constexpr double event_dispatch_interval_seconds = 0.05;
 
@@ -775,6 +771,7 @@ private:
     VkBuffer traversal_diagnostics_buffer_{};
     VkDeviceMemory traversal_diagnostics_memory_{};
     void* mapped_traversal_diagnostics_{};
+    std::optional<jord::PageKey> audited_page_;
     VkDescriptorSetLayout page_descriptor_set_layout_{};
     VkDescriptorPool page_descriptor_pool_{};
     VkDescriptorSet page_descriptor_set_{};
@@ -1498,7 +1495,8 @@ private:
             maximum_generation_job_records * sizeof(GpuGenerationJob);
         const VkDeviceSize generation_queue_size = generation_job_size
             + maximum_sparse_edit_records * sizeof(GpuSparseEdit);
-        constexpr VkDeviceSize traversal_diagnostics_size = sizeof(GpuTraversalDiagnostics);
+        constexpr VkDeviceSize traversal_diagnostics_size = sizeof(GpuTraversalDiagnostics)
+            + gpu_page_bytes;
         create_storage_buffer(page_pool_size,
                               VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
                               page_pool_buffer_,
@@ -1543,7 +1541,7 @@ private:
         bindings[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
         bindings[2].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
         bindings[3].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-        bindings[4].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        bindings[4].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
 
         auto layout_info = make_vulkan_structure<VkDescriptorSetLayoutCreateInfo>(
             VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO);
@@ -2063,8 +2061,6 @@ private:
         std::vector<GpuSparseEdit>& edit_records)
     {
         PendingPageBuild build{.key = key, .job = {}};
-        build.job.child_slots_0_to_3.fill(invalid_gpu_page);
-        build.job.child_slots_4_to_7.fill(invalid_gpu_page);
         const auto output_slot = residency_->physical_slot(key);
         if (!output_slot.has_value()) {
             throw std::logic_error("A GPU page build has no physical allocation");
@@ -2076,7 +2072,7 @@ private:
         const auto origin_z = split_words(bounds.minimum.z);
         const auto revision = split_unsigned_words(world_.revision());
         build.job.dispatch = {
-            build_mode_generate,
+            0U,
             static_cast<std::uint32_t>(*output_slot),
             key.lod,
             world_.terrain_generation() == jord::TerrainGeneration::procedural
@@ -2088,39 +2084,6 @@ private:
             origin_y[0], origin_y[1], revision[0], revision[1]};
         build.job.edits[0] = static_cast<std::uint32_t>(edit_records.size());
         build.job.edits[2] = world_.world_seed();
-        build.job.metrics[0] = static_cast<float>(
-            static_cast<double>(jord::cell_edge_voxels(key.lod))
-            * coordinates_.voxel_edge_length());
-        build.job.metrics[1] = jord::terrain_lod_omitted_error_metres(key.lod);
-
-        if (key.lod > 0) {
-            const auto children = jord::child_page_keys(key);
-            bool all_children_resident = true;
-            for (std::size_t ordinal = 0; ordinal < children.size(); ++ordinal) {
-                const auto slot = residency_->physical_slot(children[ordinal]);
-                if (!slot.has_value()) {
-                    all_children_resident = false;
-                    break;
-                }
-                if (ordinal < 4) {
-                    build.job.child_slots_0_to_3[ordinal] =
-                        static_cast<std::uint32_t>(*slot);
-                } else {
-                    build.job.child_slots_4_to_7[ordinal - 4] =
-                        static_cast<std::uint32_t>(*slot);
-                }
-            }
-            if (all_children_resident) {
-                build.job.dispatch[0] = build_mode_reduce;
-                build.job.metrics[0] = static_cast<float>(
-                    static_cast<double>(jord::cell_edge_voxels(key.lod - 1))
-                    * coordinates_.voxel_edge_length());
-                return build;
-            }
-            build.job.child_slots_0_to_3.fill(invalid_gpu_page);
-            build.job.child_slots_4_to_7.fill(invalid_gpu_page);
-        }
-
         for (const auto& [position, voxel] : world_.edits()) {
             if (!coordinate_affects_page(position, bounds)) {
                 continue;
@@ -2200,35 +2163,14 @@ private:
             builds.push_back(make_page_build(key, edit_records));
         }
 
-        std::set<jord::PageKey> rebuilt_parents;
-        for (jord::PageKey child : requested_keys) {
-            const jord::ParentLink parent = parent_link_for(child);
-            if (!parent.parent.has_value() || !residency_->contains(*parent.parent)
-                || rebuilt_parents.contains(*parent.parent)) {
-                continue;
-            }
-            bool all_children_resident = true;
-            for (jord::PageKey sibling : jord::child_page_keys(*parent.parent)) {
-                all_children_resident &= residency_->contains(sibling);
-            }
-            if (all_children_resident && builds.size() < maximum_page_jobs_per_frame_) {
-                PendingPageBuild parent_build = make_page_build(*parent.parent, edit_records);
-                if (parent_build.job.dispatch[0] == build_mode_reduce) {
-                    builds.push_back(parent_build);
-                    rebuilt_parents.insert(*parent.parent);
-                }
-            }
-        }
-
-        std::ranges::stable_sort(builds, [](const PendingPageBuild& left,
-                                            const PendingPageBuild& right) {
-            if (left.job.dispatch[0] != right.job.dispatch[0]) {
-                return left.job.dispatch[0] < right.job.dispatch[0];
-            }
-            return left.key.lod < right.key.lod;
-        });
         auto* gpu_jobs = static_cast<GpuGenerationJob*>(mapped_generation_jobs_);
+        audited_page_.reset();
         for (std::size_t index = 0; index < builds.size(); ++index) {
+            if (traversal_diagnostics_enabled_ && frame_index_ % 60U == 0U
+                && builds[index].key.lod == 0U && !audited_page_.has_value()) {
+                audited_page_ = builds[index].key;
+                builds[index].job.edits[3] = 1U;
+            }
             gpu_jobs[index] = builds[index].job;
         }
         auto* gpu_edits = reinterpret_cast<GpuSparseEdit*>(
@@ -2405,51 +2347,19 @@ private:
                                      &page_descriptor_set_,
                                      0,
                                      nullptr);
-        std::size_t first_job = 0;
-        while (first_job < builds.size()) {
-            std::size_t stage_end = first_job + 1;
-            while (stage_end < builds.size()
-                   && builds[stage_end].job.dispatch[0]
-                       == builds[first_job].job.dispatch[0]
-                   && (builds[first_job].job.dispatch[0] == build_mode_generate
-                       || builds[stage_end].key.lod == builds[first_job].key.lod)) {
-                ++stage_end;
-            }
-            const GpuBatchParameters batch{
-                .batch = {static_cast<std::uint32_t>(first_job),
-                          static_cast<std::uint32_t>(physical_page_capacity_),
-                          0U,
-                          0U},
-            };
-            vk_.cmd_push_constants(command_buffer_,
-                                   compute_pipeline_layout_,
-                                   VK_SHADER_STAGE_COMPUTE_BIT,
-                                   0,
-                                   sizeof(batch),
-                                   &batch);
-            vk_.cmd_dispatch(command_buffer_,
-                             2,
-                             2,
-                             static_cast<std::uint32_t>(stage_end - first_job));
-            first_job = stage_end;
-            if (first_job == builds.size()) {
-                break;
-            }
-            VkMemoryBarrier page_barrier{};
-            page_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-            page_barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-            page_barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-            vk_.cmd_pipeline_barrier(command_buffer_,
-                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                     0,
-                                     1,
-                                     &page_barrier,
-                                     0,
-                                     nullptr,
-                                     0,
-                                     nullptr);
-        }
+        const GpuBatchParameters batch{
+            .batch = {0U, static_cast<std::uint32_t>(physical_page_capacity_), 0U, 0U},
+        };
+        vk_.cmd_push_constants(command_buffer_,
+                               compute_pipeline_layout_,
+                               VK_SHADER_STAGE_COMPUTE_BIT,
+                               0,
+                               sizeof(batch),
+                               &batch);
+        vk_.cmd_dispatch(command_buffer_,
+                         page_layout::height_bounds_edge,
+                         page_layout::height_bounds_edge,
+                         static_cast<std::uint32_t>(builds.size()));
 
         VkMemoryBarrier render_barrier{};
         render_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
@@ -2698,6 +2608,38 @@ private:
                   << ", surface radius 8 " << audit_8.first << '/' << audit_8.second
                   << ", surface radius 16 " << audit_16.first << '/' << audit_16.second
                   << ", pixel sample stride 8\n";
+        if (audited_page_.has_value()) {
+            const auto* words = reinterpret_cast<const std::uint32_t*>(
+                static_cast<const GpuTraversalDiagnostics*>(mapped_traversal_diagnostics_) + 1);
+            const auto origin = jord::page_bounds(*audited_page_).minimum;
+            std::size_t mismatches = 0;
+            for (std::uint32_t z = 0; z < page_layout::height_grid_edge; ++z) {
+                for (std::uint32_t x = 0; x < page_layout::height_grid_edge; ++x) {
+                    const auto mask = words[page_layout::height_grid_sample_count
+                        + x + z * page_layout::height_grid_edge];
+                    for (std::uint32_t y = 0; y < page_layout::height_grid_edge; ++y) {
+                        const jord::VoxelCoordinate position{
+                            origin.x + x - 1, origin.y + y - 1, origin.z + z - 1};
+                        const bool expected = world_.voxel_at(position) == jord::Voxel::solid;
+                        if (expected != ((mask & (1U << y)) != 0U)) {
+                            if (mismatches < 8U) {
+                                std::cerr << "Jord page mismatch: " << position.x << ','
+                                          << position.y << ',' << position.z
+                                          << ", GPU height "
+                                          << std::bit_cast<float>(words[x + z * page_layout::height_grid_edge])
+                                          << ", CPU height " << jord::terrain_height_voxels(
+                                              jord::split_coordinate(position.x),
+                                              jord::split_coordinate(position.z), world_.world_seed())
+                                          << ", expected solid " << expected << '\n';
+                            }
+                            ++mismatches;
+                        }
+                    }
+                }
+            }
+            std::cerr << "Jord page audit: " << mismatches
+                      << " voxel mismatches across 5832 interior and border cells\n";
+        }
     }
 
     void reset_traversal_diagnostics()

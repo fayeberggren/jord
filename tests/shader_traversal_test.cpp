@@ -66,6 +66,10 @@ int main()
         valid &= expect(build_source.find("write_reduced_height_grid") == std::string::npos
                             && build_source.find("reduced_height_code") == std::string::npos,
                         "Loading children must not replace an existing parent's height samples");
+        valid &= expect(build_source.find("precise float result") != std::string::npos
+                            && build_source.find("terrain_lerp") != std::string::npos
+                            && build_source.find("page_audit.words") != std::string::npos,
+                        "Packed terrain must retain canonical arithmetic and the CPU/GPU voxel audit");
         const std::string perceptual = function_body(source, "Hit perceptual_hit(Ray ray)");
         valid &= expect(count_occurrences(perceptual, "trace_hierarchy(") == 1,
                         "Normal perceptual rendering must invoke one shared hierarchy traversal");

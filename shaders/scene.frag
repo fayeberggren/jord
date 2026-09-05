@@ -32,13 +32,6 @@
 layout(location = 0) in vec2 screen_position;
 layout(location = 0) out vec4 fragment_colour;
 
-struct FilteredCell {
-    uint premultiplied_rgba;
-    float geometric_error;
-    uint packed_face_coverage;
-    uint metadata;
-};
-
 struct PageEntry {
     vec4 centre_and_curvature_error;
     vec4 x_axis_and_half_extent;
@@ -52,7 +45,7 @@ struct PageEntry {
 };
 
 layout(set = 0, binding = 0, std430) readonly buffer PagePool {
-    FilteredCell cells[];
+    uint words[];
 } page_pool;
 
 layout(set = 0, binding = 1, std430) readonly buffer PageTable {
@@ -98,10 +91,9 @@ layout(push_constant) uniform RenderParameters {
 
 const float voxel_edge_length = 1.0 / 16.0;
 const float maximum_float = 3.402823466e+38;
-const uint brick_edge = 16u;
-const uint brick_cell_count = 16u * 16u * 16u;
-const uint height_grid_edge = brick_edge + 1u;
-const uint height_grid_sample_count = height_grid_edge * height_grid_edge;
+#define JORD_PAGE_UINT uint
+#include "page_layout_shared.inc"
+#undef JORD_PAGE_UINT
 const uint invalid_page = 0xffffffffu;
 const uint page_flag_root = 1u << 0u;
 const uint page_flag_empty = 1u << 1u;
@@ -109,11 +101,6 @@ const uint page_flag_uniform = 1u << 2u;
 const uint page_flag_unbounded_error = 1u << 3u;
 const uint page_flag_curved_top_only = 1u << 4u;
 const uint page_flag_procedural_heightfield = 1u << 5u;
-const uint cell_flag_exact_empty = 1u << 0u;
-const uint cell_flag_exact_uniform = 1u << 1u;
-const uint cell_flag_appearance_variation = 1u << 2u;
-const uint cell_flag_high_contrast = 1u << 3u;
-const uint cell_flag_unbounded_visual_error = 1u << 4u;
 const uint page_feedback_used = 1u << 31u;
 
 bool diagnostic_sample()
@@ -322,29 +309,23 @@ uint child_index(PageEntry page, uint ordinal)
                         : page.child_indices_4_to_7[ordinal - 4u];
 }
 
-uint cell_index(ivec3 cell)
+bool solid_voxel(PageEntry page, ivec3 cell)
 {
-    return uint(cell.x + cell.y * int(brick_edge)
-                + cell.z * int(brick_edge * brick_edge));
+    uvec3 bordered = uvec3(cell + ivec3(1));
+    uint column = bordered.x + bordered.z * height_grid_edge;
+    uint mask = page_pool.words[page.data.x * page_word_count
+        + height_grid_sample_count + column];
+    return (mask & (1u << bordered.y)) != 0u;
 }
 
-uint face_for_normal(ivec3 normal)
-{
-    if (normal.x < 0) return 0u;
-    if (normal.x > 0) return 1u;
-    if (normal.y < 0) return 2u;
-    if (normal.y > 0) return 3u;
-    if (normal.z < 0) return 4u;
-    return 5u;
-}
 
-float cell_face_coverage(FilteredCell cell, ivec3 normal)
+
+float cell_face_coverage(PageEntry page, ivec3 cell, ivec3 normal)
 {
-    if (all(equal(normal, ivec3(0)))) {
-        return float(cell.metadata & 0xffu) / 255.0;
+    if (!solid_voxel(page, cell)) {
+        return 0.0;
     }
-    uint face = face_for_normal(normal);
-    return float((cell.packed_face_coverage >> (face * 4u)) & 0xfu) / 15.0;
+    return all(equal(normal, ivec3(0))) || !solid_voxel(page, cell + normal) ? 1.0 : 0.0;
 }
 
 float decoded_surface_height(uint encoded_height)
@@ -354,11 +335,10 @@ float decoded_surface_height(uint encoded_height)
 
 float page_height_sample(PageEntry page, ivec2 grid_position)
 {
-    uint cell_region_size = render_parameters.page_capacity * brick_cell_count;
-    uint sample_index = uint(grid_position.x) + uint(grid_position.y) * height_grid_edge;
-    return decoded_surface_height(page_pool.cells[
-        cell_region_size + page.data.x * height_grid_sample_count
-            + sample_index].premultiplied_rgba);
+    uint sample_index = uint(grid_position.x + 1)
+        + uint(grid_position.y + 1) * height_grid_edge;
+    return decoded_surface_height(
+        page_pool.words[page.data.x * page_word_count + sample_index]);
 }
 
 bool coarse_surface_sample(PageEntry page,
@@ -420,18 +400,16 @@ void page_surface_bounds(PageEntry page, uint quadrants, inout vec3 lower, inout
         || (page.data.z & page_flag_unbounded_error) != 0u) {
         return;
     }
-    uint base = render_parameters.page_capacity * brick_cell_count
-        + page.data.x * height_grid_sample_count;
+    uint base = page.data.x * page_word_count + height_bounds_offset;
     float minimum_height = maximum_float;
     float maximum_height = -maximum_float;
     for (uint quadrant = 0u; quadrant < 4u; ++quadrant) {
-        if ((quadrants & (1u << quadrant)) == 0u) {
-            continue;
+        if ((quadrants & (1u << quadrant)) != 0u) {
+            minimum_height = min(minimum_height,
+                uintBitsToFloat(page_pool.words[base + quadrant * 2u]));
+            maximum_height = max(maximum_height,
+                uintBitsToFloat(page_pool.words[base + quadrant * 2u + 1u]));
         }
-        uint offset = (quadrant & 1u) * 8u + (quadrant >> 1u) * 8u * height_grid_edge;
-        FilteredCell bounds = page_pool.cells[base + offset];
-        minimum_height = min(minimum_height, uintBitsToFloat(bounds.packed_face_coverage));
-        maximum_height = max(maximum_height, uintBitsToFloat(bounds.metadata));
     }
     float centre_elevation = page.logical_bounds.w - page.logical_bounds.z * 0.5;
     lower.y = max(lower.y, minimum_height - page.metrics.z - centre_elevation);
@@ -597,26 +575,18 @@ void trace_curved_top(PageEntry page, Ray ray, inout Hit result)
     ivec3 cell = ivec3(floor(cell_position.x * float(brick_edge)),
                        int(brick_edge) - 1,
                        floor(cell_position.y * float(brick_edge)));
-    FilteredCell filtered = page_pool.cells[
-        page.data.x * brick_cell_count + cell_index(cell)];
-    ivec3 local_normal = ivec3(0, 1, 0);
-    float coverage = cell_face_coverage(filtered, local_normal);
-    uint occupancy = filtered.metadata & 0xffu;
-    if (coverage == 0.0 || occupancy == 0u) {
+    float coverage = cell_face_coverage(page, cell, ivec3(0, 1, 0));
+    if (coverage == 0.0) {
         return;
-    }
-    vec4 colour = unpackUnorm4x8(filtered.premultiplied_rgba);
-    if (filtered.premultiplied_rgba == 0u) {
-        colour = vec4(1.0);
     }
     result.hit = true;
     result.distance = distance;
-    result.coverage = coverage * (float(occupancy) / 255.0);
+    result.coverage = coverage;
     result.error_radius = 0.0;
     result.unsafe_approximation = false;
     result.normal = normalize(vec3(
         position.x, position.y + render_parameters.planet_radius, position.z));
-    result.colour = colour * result.coverage;
+    result.colour = vec4(1.0);
 }
 
 void set_refinement_surface_proxy(PageEntry page, float distance, inout Hit result)
@@ -917,26 +887,19 @@ Hit trace_uniform_page(PageEntry page, Ray ray)
             (position + half_extent) / (2.0 * half_extent), vec3(0.0), vec3(0.999999));
         ivec3 cell_position = ivec3(floor(normalized_position * float(brick_edge)));
         cell_position[axis] = side < 0.0 ? 0 : int(brick_edge) - 1;
-        FilteredCell cell = page_pool.cells[
-            page.data.x * brick_cell_count + cell_index(cell_position)];
         ivec3 local_normal = ivec3(0);
         local_normal[axis] = side < 0.0 ? -1 : 1;
-        float coverage = cell_face_coverage(cell, local_normal);
-        uint occupancy = cell.metadata & 0xffu;
-        if (coverage == 0.0 || occupancy == 0u) {
+        float coverage = cell_face_coverage(page, cell_position, local_normal);
+        if (coverage == 0.0) {
             continue;
-        }
-        vec4 colour = unpackUnorm4x8(cell.premultiplied_rgba);
-        if (cell.premultiplied_rgba == 0u) {
-            colour = vec4(1.0);
         }
         result.hit = true;
         result.distance = candidate_distance;
-        result.coverage = coverage * (float(occupancy) / 255.0);
+        result.coverage = coverage;
         result.error_radius = 0.0;
         result.unsafe_approximation = false;
         result.normal = world_normal(page, local_normal);
-        result.colour = colour * result.coverage;
+        result.colour = vec4(1.0);
     }
     return result;
 }
@@ -1013,60 +976,17 @@ Hit trace_page(PageEntry page, Ray ray)
 
     for (uint visited = 0u; visited < brick_edge * 3u; ++visited) {
         record_dda_cell_step();
-        FilteredCell filtered = page_pool.cells[
-            page.data.x * brick_cell_count + cell_index(cell)];
-        uint occupancy = filtered.metadata & 0xffu;
-        uint filtered_flags = (filtered.metadata >> 16u) & 0xffu;
-        uint emissive_importance = (filtered.metadata >> 8u) & 0xffu;
-        float coverage = cell_face_coverage(filtered, surface_normal);
-        bool unsafe_filtered_cell = page.data.y != 0u
-            && ((filtered_flags
-                 & (cell_flag_appearance_variation
-                    | cell_flag_high_contrast
-                    | cell_flag_unbounded_visual_error)) != 0u
-                || emissive_importance != 0u);
-        bool starts_inside_uncertain_cell = all(equal(surface_normal, ivec3(0)))
-            && (filtered_flags & (cell_flag_exact_empty | cell_flag_exact_uniform)) == 0u;
-        bool curved_top_face = page.data.y != 0u
-            && (page.data.z & page_flag_procedural_heightfield) != 0u
-            && (page.data.z & page_flag_unbounded_error) == 0u
-            && surface_normal.y > 0;
-        if (unsafe_filtered_cell && entry < result.distance) {
-            vec4 colour = unpackUnorm4x8(filtered.premultiplied_rgba);
-            if (filtered.premultiplied_rgba == 0u) {
-                colour = vec4(1.0);
-            }
+        float coverage = cell_face_coverage(page, cell, surface_normal);
+        if (coverage > 0.0 && entry < result.distance) {
             result.hit = true;
             result.distance = entry;
-            result.coverage = max(
-                coverage * (float(occupancy) / 255.0), 1.0 / 255.0);
-            result.error_radius = filtered.geometric_error
-                + page.metrics.y + page.centre_and_curvature_error.w;
-            result.unsafe_approximation = true;
+            result.coverage = coverage;
+            result.error_radius = page.metrics.x + page.centre_and_curvature_error.w;
+            result.unsafe_approximation = page.data.y != 0u;
             result.normal = all(equal(surface_normal, ivec3(0)))
                 ? normalize(-ray.direction)
                 : world_normal(page, surface_normal);
-            result.colour = colour * result.coverage;
-            return result;
-        }
-        if (!curved_top_face && !starts_inside_uncertain_cell
-            && occupancy != 0u && coverage > 0.0
-            && entry < result.distance) {
-            vec4 colour = unpackUnorm4x8(filtered.premultiplied_rgba);
-            if (filtered.premultiplied_rgba == 0u) {
-                colour = vec4(1.0);
-            }
-            colour *= coverage * (float(occupancy) / 255.0);
-            result.hit = true;
-            result.distance = entry;
-            result.coverage = coverage * (float(occupancy) / 255.0);
-            result.error_radius = filtered.geometric_error
-                + page.metrics.y + page.centre_and_curvature_error.w;
-            result.unsafe_approximation = false;
-            result.normal = all(equal(surface_normal, ivec3(0)))
-                ? normalize(-ray.direction)
-                : world_normal(page, surface_normal);
-            result.colour = colour;
+            result.colour = vec4(1.0);
             return result;
         }
 

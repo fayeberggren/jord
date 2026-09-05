@@ -9,10 +9,11 @@ contain 64x64x64 voxels. Logical regions contain 8x8x8 chunks. The curvature
 mapping uses an Earth mean radius of 6,371,000 metres.
 
 `World` keeps sparse edits and a scalar terrain reference for queries. The
-renderer streams 16x16x16 pages through a bounded Vulkan page pool; a batched
-compute shader generates the domain-warped ridged heightfield directly in that
-pool and reduces resident children into filtered parent pages. Fragment rays
-trace the page data while applying Earth curvature at render time.
+renderer streams 16x16x16 pages through a bounded Vulkan page pool. A batched
+compute shader stores full-precision terrain heights and packed solid/air
+columns, including a one-voxel border for exposed-face tests. Each page costs
+2,624 bytes. Loading children does not change an existing parent's heightfield.
+Fragment rays trace the loaded page data while applying Earth curvature.
 
 Normal rendering chooses LOD from the ray's pixel footprint and a 0.25-pixel
 error limit. It blends adjacent eligible levels. A missing child sets a
@@ -104,6 +105,8 @@ projected-error violations and a sampled maximum, hit-to-heightfield residual
 violations and a sampled maximum, GPU frame time, and LOD0
 surface-page residency within 8-page and 16-page radii. The refinement feedback
 uses one fixed bit per child, so its overflow count is always zero.
+When a diagnostic frame generates an exact page, it also compares all 5,832
+interior and border voxels in its GPU column masks with the CPU world reference.
 
 Set `JORD_DIAGNOSTIC_CAMERA_FRAMES` to run the same camera path and exit after
 the specified number of frames. This option also enables traversal diagnostics.
