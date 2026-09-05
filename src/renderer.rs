@@ -3,7 +3,7 @@ use crate::{
     gpu::{Acquire, Diagnostics, Gpu, Result, SurfaceContext},
     gpu_data::RenderParameters,
     lod_policy::MAXIMUM_ERROR_PIXELS,
-    streaming::PageStreamer,
+    streaming::{PageStreamer, PreparedScene, StreamingWorker, audit_voxels},
     world::{Voxel, VoxelCoordinate, World},
 };
 use glfw::{Action, Key, WindowEvent};
@@ -237,8 +237,8 @@ pub fn run() -> Result<()> {
 }
 fn report(
     gpu: &Gpu,
-    stream: &PageStreamer,
-    camera: &Camera,
+    scene: &PreparedScene,
+    frame: u64,
     generated: usize,
     cpu: [f64; 2],
     mode: Diagnostics,
@@ -247,9 +247,9 @@ fn report(
     if mode == Diagnostics::Timing {
         eprintln!(
             "Jord timing: frame {}, generated pages {}, resident pages {}, GPU frame {} ms, GPU generation {} ms, CPU streaming {} ms, CPU table {} ms, native {}x{}",
-            stream.frame,
+            frame,
             generated,
-            stream.residency.resident_count(),
+            scene.table.len(),
             times[0],
             times[1],
             cpu[0],
@@ -259,18 +259,22 @@ fn report(
         );
         return Ok(());
     }
-    let a = stream.audit_surface_pages(camera, 8);
-    let b = stream.audit_surface_pages(camera, 16);
+    let audit = scene
+        .audit
+        .as_ref()
+        .expect("Traversal diagnostics requested");
+    let a = audit.surface_8;
+    let b = audit.surface_16;
     eprintln!(
         "Jord traversal: frame {}, sampled rays {}, page intersections {}, DDA steps {}, descents {}, refinement requests {}, feedback overflow 0, generated pages {}, resident pages {}, finest reached LOD {}, exact incomplete pixels {}, projected error violations {}, sampled maximum projected error {} px, surface residual violations {}, maximum surface residual {} m, GPU frame {} ms, GPU generation {} ms, CPU streaming {} ms, CPU table {} ms, surface radius 8 {}/{}, surface radius 16 {}/{}, pixel sample stride 8",
-        stream.frame,
+        frame,
         c[4],
         c[0],
         c[1],
         c[2],
         c[3],
         generated,
-        stream.residency.resident_count(),
+        scene.table.len(),
         c[5],
         c[6],
         c[7],
@@ -286,7 +290,7 @@ fn report(
         b.0,
         b.1
     );
-    if let Some(mismatches) = stream.audit_voxels(&c) {
+    if let Some(mismatches) = audit_voxels(&audit.world, audit.page, &c) {
         eprintln!(
             "Jord page audit: {mismatches} voxel mismatches across 5832 interior and border cells"
         );
@@ -322,8 +326,13 @@ fn render(
     if options.stress {
         populate_stress(&mut world);
     }
-    let mut stream = PageStreamer::new(world, gpu.capacity, gpu.job_budget);
-    let mut camera = initial_camera(&stream.world, options.height, options.pitch);
+    let mut camera = initial_camera(&world, options.height, options.pitch);
+    let mut worker = StreamingWorker::new(
+        PageStreamer::new(world, gpu.capacity, gpu.job_budget),
+        options.diagnostics == Diagnostics::Traversal,
+    )?;
+    let mut scene: Option<PreparedScene> = None;
+    let mut frame = 0u64;
     let mut submitted = None;
     let mut configured = 0;
     let mut settled = false;
@@ -337,7 +346,7 @@ fn render(
             let elapsed = previous_time.elapsed().as_secs_f32().min(0.1);
             previous_time = Instant::now();
             if let Some(frames) = options.frames {
-                camera.follow_diagnostic_path(stream.frame, frames);
+                camera.follow_diagnostic_path(frame, frames);
                 state.look.clear();
             } else {
                 for look in state.look.drain(..) {
@@ -363,19 +372,12 @@ fn render(
             break;
         }
         if options.diagnostics != Diagnostics::Disabled
-            && let Some(submitted_camera) = submitted
-            && stream.frame.is_multiple_of(60)
-            && reported != stream.frame
+            && let Some(scene) = scene.as_ref()
+            && frame.is_multiple_of(60)
+            && reported != frame
         {
-            report(
-                &gpu,
-                &stream,
-                &submitted_camera,
-                generated,
-                cpu,
-                options.diagnostics,
-            )?;
-            reported = stream.frame;
+            report(&gpu, scene, frame, generated, cpu, options.diagnostics)?;
+            reported = frame;
         }
         if configured != generation {
             gpu.resize(width, height)?;
@@ -389,24 +391,44 @@ fn render(
             }
             Acquire::Image { index, suboptimal } => (index, suboptimal),
         };
-        let start = Instant::now();
-        let feedback = gpu.feedback(stream.gpu_keys.len());
-        let builds = stream.prepare(
-            &camera,
-            &feedback,
-            options.diagnostics == Diagnostics::Traversal,
-        )?;
-        cpu[0] = start.elapsed().as_secs_f64() * 1000.0;
-        let start = Instant::now();
-        let table = stream.page_table(&camera);
-        cpu[1] = start.elapsed().as_secs_f64() * 1000.0;
-        settled = builds.jobs.is_empty()
-            && stream.residency.request_count() == 0
-            && submitted == Some(camera);
+        let feedback = gpu.feedback(scene.as_ref().map_or(0, |s| s.table.len()));
+        let mut published = false;
+        if worker.is_pending() {
+            if let Some(next) = worker.poll()? {
+                cpu = next.cpu_ms;
+                settled = next.builds.jobs.is_empty()
+                    && next.pending_requests == 0
+                    && next.camera == camera;
+                scene = Some(next);
+                published = true;
+            }
+        } else {
+            // Feedback indexes the last completed publication. Do not send it
+            // after replacing that table until the replacement has rendered.
+            worker.request(camera, feedback)?;
+            settled = false;
+        }
+        let mut table_changed = published;
+        if let Some(scene) = scene.as_mut() {
+            table_changed |= scene.reanchor(&camera);
+        }
         submitted = Some(camera);
-        generated = builds.jobs.len();
-        gpu.upload(&table, &builds.jobs, &builds.edits);
-        let range = stream.surface_elevation_range();
+        generated = scene
+            .as_ref()
+            .filter(|_| published)
+            .map_or(0, |s| s.builds.jobs.len());
+        let table = scene.as_ref().map_or(&[][..], |s| &s.table);
+        let jobs = scene
+            .as_ref()
+            .filter(|_| published)
+            .map_or(&[][..], |s| &s.builds.jobs);
+        let edits = scene
+            .as_ref()
+            .filter(|_| published)
+            .map_or(&[][..], |s| &s.builds.edits);
+        gpu.upload(if table_changed { table } else { &[] }, jobs, edits);
+        let range = scene.as_ref().map_or([0.0; 2], |s| s.surface_range);
+        frame += 1;
         let parameters = RenderParameters {
             camera_position: [0.0, camera.position[1] as f32, 0.0, 0.0],
             camera_yaw_radians: camera.yaw,
@@ -416,33 +438,26 @@ fn render(
             framebuffer_height: gpu.extent.height as f32,
             maximum_projected_error_pixels: MAXIMUM_ERROR_PIXELS as f32,
             page_count: table.len() as u32,
-            root_count: stream.roots.len() as u32,
-            frame_index: stream.frame as u32,
+            root_count: scene.as_ref().map_or(0, |s| s.root_count) as u32,
+            frame_index: frame as u32,
             page_capacity: gpu.capacity as u32,
-            planet_radius: stream.coordinates.planet_radius() as f32,
+            planet_radius: crate::world_coordinates::EARTH_MEAN_RADIUS as f32,
             minimum_surface_elevation: range[0],
             maximum_surface_elevation: range[1],
         };
-        if gpu.submit(index, builds.jobs.len(), parameters)? || suboptimal {
+        if gpu.submit(index, generated, parameters)? || suboptimal {
             configured = 0;
         }
-        if options.frames.is_some_and(|n| stream.frame >= n) {
+        if options.frames.is_some_and(|n| frame >= n) {
             break;
         }
     }
     gpu.wait_idle()?;
     if options.diagnostics != Diagnostics::Disabled
-        && let Some(submitted_camera) = submitted
-        && reported != stream.frame
+        && let Some(scene) = scene.as_ref()
+        && reported != frame
     {
-        report(
-            &gpu,
-            &stream,
-            &submitted_camera,
-            generated,
-            cpu,
-            options.diagnostics,
-        )?;
+        report(&gpu, scene, frame, generated, cpu, options.diagnostics)?;
     }
     Ok(())
 }

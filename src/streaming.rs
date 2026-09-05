@@ -9,14 +9,16 @@ use crate::{
     world::*,
     world_coordinates::*,
 };
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
+mod worker;
+pub(crate) use worker::{PreparedScene, StreamingWorker};
 struct CachedGeometry {
     key: PageKey,
     revision: u64,
     entry: GpuPageEntry,
 }
 pub struct PageStreamer {
-    pub world: World,
+    pub world: Arc<World>,
     pub coordinates: WorldCoordinateSystem,
     pub residency: ResidencyCache,
     pub roots: Vec<PageKey>,
@@ -40,7 +42,7 @@ fn affects(p: VoxelCoordinate, b: VoxelBounds) -> bool {
 impl PageStreamer {
     pub fn new(world: World, capacity: usize, job_budget: usize) -> Self {
         Self {
-            world,
+            world: Arc::new(world),
             coordinates: WorldCoordinateSystem::default(),
             residency: ResidencyCache::new(ResidencyConfig {
                 physical_page_capacity: capacity,
@@ -280,9 +282,6 @@ impl PageStreamer {
         Ok(PageBuilds { jobs, edits })
     }
     fn geometry(&self, source: &PageTableEntry, anchor: HorizontalAnchor) -> GpuPageEntry {
-        let logical = logical_bounds_in_metres(source.key);
-        let b = self.coordinates.orient_brick(anchor, logical);
-        let vec4 = |v: Vec3d, w: f64| [v.x as f32, v.y as f32, v.z as f32, w as f32];
         let bounds = page_bounds(source.key);
         let edited = self.world.edits().keys().any(|p| affects(*p, bounds));
         let procedural = self.world.terrain_generation() == TerrainGeneration::Procedural;
@@ -303,23 +302,18 @@ impl PageStreamer {
             | (u32::from(uniform) << 2)
             | (u32::from(edited) << 3)
             | (u32::from(procedural) << 5);
-        GpuPageEntry {
-            centre_and_curvature_error: vec4(b.frame.centre, b.curvature_error),
-            x_axis_and_half_extent: vec4(b.frame.x_axis, b.half_extent.x),
-            y_axis_and_half_extent: vec4(b.frame.y_axis, b.half_extent.y),
-            z_axis_and_half_extent: vec4(b.frame.z_axis, b.half_extent.z),
+        let mut entry = GpuPageEntry {
+            centre_and_curvature_error: [0.0; 4],
+            x_axis_and_half_extent: [0.0; 4],
+            y_axis_and_half_extent: [0.0; 4],
+            z_axis_and_half_extent: [0.0; 4],
             metrics: [
                 error,
                 omitted,
                 terrain::terrain_lod_surface_uncertainty_metres(source.key.lod),
                 0.0,
             ],
-            logical_bounds: [
-                (logical.minimum.x - anchor.x) as f32,
-                (logical.minimum.z - anchor.z) as f32,
-                (logical.maximum.x - logical.minimum.x) as f32,
-                logical.maximum.y as f32,
-            ],
+            logical_bounds: [0.0; 4],
             data: [
                 source.physical_slot as u32,
                 source.key.lod,
@@ -328,7 +322,9 @@ impl PageStreamer {
             ],
             child_indices_0_to_3: [INVALID_PAGE; 4],
             child_indices_4_to_7: [INVALID_PAGE; 4],
-        }
+        };
+        reanchor_page(&mut entry, source.key, &self.coordinates, anchor);
+        entry
     }
     pub fn page_table(&mut self, camera: &Camera) -> Vec<GpuPageEntry> {
         let root_set: BTreeSet<_> = self.roots.iter().copied().collect();
@@ -416,27 +412,49 @@ impl PageStreamer {
         }
         (resident, (radius * radius * 4) as usize)
     }
-    pub fn audit_voxels(&self, words: &[u32]) -> Option<usize> {
-        let origin = page_bounds(self.audited_page?).minimum;
-        let mut mismatches = 0;
-        for z in 0..HEIGHT_GRID_EDGE {
-            for x in 0..HEIGHT_GRID_EDGE {
-                let mask = words[DIAGNOSTIC_WORDS + HEIGHT_GRID_SAMPLES + x + z * HEIGHT_GRID_EDGE];
-                for y in 0..HEIGHT_GRID_EDGE {
-                    let p = VoxelCoordinate {
-                        x: origin.x + x as i64 - 1,
-                        y: origin.y + y as i64 - 1,
-                        z: origin.z + z as i64 - 1,
-                    };
-                    if (self.world.voxel_at(p) == Voxel::Solid) != (mask & (1 << y) != 0) {
-                        mismatches += 1;
-                        if mismatches <= 8 {
-                            eprintln!("Jord page mismatch: {},{},{}", p.x, p.y, p.z);
-                        }
+}
+
+pub(crate) fn audit_voxels(world: &World, page: Option<PageKey>, words: &[u32]) -> Option<usize> {
+    let origin = page_bounds(page?).minimum;
+    let mut mismatches = 0;
+    for z in 0..HEIGHT_GRID_EDGE {
+        for x in 0..HEIGHT_GRID_EDGE {
+            let mask = words[DIAGNOSTIC_WORDS + HEIGHT_GRID_SAMPLES + x + z * HEIGHT_GRID_EDGE];
+            for y in 0..HEIGHT_GRID_EDGE {
+                let p = VoxelCoordinate {
+                    x: origin.x + x as i64 - 1,
+                    y: origin.y + y as i64 - 1,
+                    z: origin.z + z as i64 - 1,
+                };
+                if (world.voxel_at(p) == Voxel::Solid) != (mask & (1 << y) != 0) {
+                    mismatches += 1;
+                    if mismatches <= 8 {
+                        eprintln!("Jord page mismatch: {},{},{}", p.x, p.y, p.z);
                     }
                 }
             }
         }
-        Some(mismatches)
     }
+    Some(mismatches)
+}
+
+fn reanchor_page(
+    entry: &mut GpuPageEntry,
+    key: PageKey,
+    coordinates: &WorldCoordinateSystem,
+    anchor: HorizontalAnchor,
+) {
+    let logical = logical_bounds_in_metres(key);
+    let b = coordinates.orient_brick(anchor, logical);
+    let vec4 = |v: Vec3d, w: f64| [v.x as f32, v.y as f32, v.z as f32, w as f32];
+    entry.centre_and_curvature_error = vec4(b.frame.centre, b.curvature_error);
+    entry.x_axis_and_half_extent = vec4(b.frame.x_axis, b.half_extent.x);
+    entry.y_axis_and_half_extent = vec4(b.frame.y_axis, b.half_extent.y);
+    entry.z_axis_and_half_extent = vec4(b.frame.z_axis, b.half_extent.z);
+    entry.logical_bounds = [
+        (logical.minimum.x - anchor.x) as f32,
+        (logical.minimum.z - anchor.z) as f32,
+        (logical.maximum.x - logical.minimum.x) as f32,
+        logical.maximum.y as f32,
+    ];
 }
