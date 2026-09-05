@@ -564,6 +564,7 @@ struct VulkanFunctions {
     PFN_vkEnumeratePhysicalDevices enumerate_physical_devices{};
     PFN_vkGetPhysicalDeviceFeatures get_physical_device_features{};
     PFN_vkGetPhysicalDeviceProperties get_physical_device_properties{};
+    PFN_vkGetPhysicalDeviceProperties2 get_physical_device_properties_2{};
     PFN_vkGetPhysicalDeviceMemoryProperties get_physical_device_memory_properties{};
     PFN_vkGetPhysicalDeviceQueueFamilyProperties get_queue_family_properties{};
     PFN_vkGetPhysicalDeviceSurfaceSupportKHR get_surface_support{};
@@ -782,6 +783,8 @@ private:
     std::vector<VkSemaphore> render_finished_;
     VkFence frame_finished_{};
     VkQueryPool frame_timestamp_queries_{};
+    double previous_cpu_stream_ms_{};
+    double previous_cpu_table_ms_{};
 
     static void glfw_error_callback(int, const char* description)
     {
@@ -941,7 +944,7 @@ private:
         application_info.applicationVersion = VK_MAKE_API_VERSION(0, 0, 1, 0);
         application_info.pEngineName = "Jord";
         application_info.engineVersion = VK_MAKE_API_VERSION(0, 0, 1, 0);
-        application_info.apiVersion = VK_API_VERSION_1_0;
+        application_info.apiVersion = VK_API_VERSION_1_1;
 
         auto create_info = make_vulkan_structure<VkInstanceCreateInfo>(
             VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO);
@@ -960,6 +963,7 @@ private:
         vk_.enumerate_physical_devices = load_instance_function<PFN_vkEnumeratePhysicalDevices>(instance_, "vkEnumeratePhysicalDevices");
         vk_.get_physical_device_features = load_instance_function<PFN_vkGetPhysicalDeviceFeatures>(instance_, "vkGetPhysicalDeviceFeatures");
         vk_.get_physical_device_properties = load_instance_function<PFN_vkGetPhysicalDeviceProperties>(instance_, "vkGetPhysicalDeviceProperties");
+        vk_.get_physical_device_properties_2 = load_instance_function<PFN_vkGetPhysicalDeviceProperties2>(instance_, "vkGetPhysicalDeviceProperties2");
         vk_.get_physical_device_memory_properties = load_instance_function<PFN_vkGetPhysicalDeviceMemoryProperties>(instance_, "vkGetPhysicalDeviceMemoryProperties");
         vk_.get_queue_family_properties = load_instance_function<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(instance_, "vkGetPhysicalDeviceQueueFamilyProperties");
         vk_.get_surface_support = load_instance_function<PFN_vkGetPhysicalDeviceSurfaceSupportKHR>(instance_, "vkGetPhysicalDeviceSurfaceSupportKHR");
@@ -1085,6 +1089,19 @@ private:
             if (features.fragmentStoresAndAtomics != VK_TRUE) {
                 continue;
             }
+            auto subgroups = make_vulkan_structure<VkPhysicalDeviceSubgroupProperties>(
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES);
+            auto properties_2 = make_vulkan_structure<VkPhysicalDeviceProperties2>(
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2);
+            properties_2.pNext = &subgroups;
+            vk_.get_physical_device_properties_2(candidate, &properties_2);
+            constexpr VkSubgroupFeatureFlags required_operations = VK_SUBGROUP_FEATURE_BASIC_BIT
+                | VK_SUBGROUP_FEATURE_VOTE_BIT;
+            if (properties_2.properties.apiVersion < VK_API_VERSION_1_1
+                || (subgroups.supportedStages & VK_SHADER_STAGE_FRAGMENT_BIT) == 0
+                || (subgroups.supportedOperations & required_operations) != required_operations) {
+                continue;
+            }
 
             SwapchainSupport swapchain_support = query_swapchain_support(candidate);
             if (swapchain_support.formats.empty() || swapchain_support.present_modes.empty()) {
@@ -1117,7 +1134,7 @@ private:
 
         if (physical_device_ == VK_NULL_HANDLE) {
             throw std::runtime_error(
-                "No Vulkan device supports drawing, page generation, request atomics, and presentation");
+                "No Vulkan 1.1 device supports drawing, page generation, fragment subgroup votes, and presentation");
         }
 
         graphics_family_ = *best_families.graphics;
@@ -1823,7 +1840,7 @@ private:
             auto query_info = make_vulkan_structure<VkQueryPoolCreateInfo>(
                 VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO);
             query_info.queryType = VK_QUERY_TYPE_TIMESTAMP;
-            query_info.queryCount = 2;
+            query_info.queryCount = 3;
             require_success(vk_.create_query_pool(
                                 device_, &query_info, nullptr, &frame_timestamp_queries_),
                             "Creating traversal timestamp queries");
@@ -2399,7 +2416,7 @@ private:
         require_success(vk_.begin_command_buffer(command_buffer_, &begin_info),
                         "Beginning the command buffer");
         if (traversal_diagnostics_enabled_) {
-            vk_.cmd_reset_query_pool(command_buffer_, frame_timestamp_queries_, 0, 2);
+            vk_.cmd_reset_query_pool(command_buffer_, frame_timestamp_queries_, 0, 3);
             vk_.cmd_write_timestamp(command_buffer_,
                                     VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                                     frame_timestamp_queries_,
@@ -2407,6 +2424,10 @@ private:
         }
 
         record_page_builds(page_builds);
+        if (traversal_diagnostics_enabled_) {
+            vk_.cmd_write_timestamp(command_buffer_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                    frame_timestamp_queries_, 1);
+        }
 
         VkClearValue clear_value{};
         clear_value.color.float32[3] = 1.0F;
@@ -2476,7 +2497,7 @@ private:
             vk_.cmd_write_timestamp(command_buffer_,
                                     VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
                                     frame_timestamp_queries_,
-                                    1);
+                                    2);
         }
 
         require_success(vk_.end_command_buffer(command_buffer_), "Recording the command buffer");
@@ -2572,19 +2593,21 @@ private:
             || (!force && frame_index_ % 60U != 0U)) {
             return;
         }
-        std::array<std::uint64_t, 2> timestamps{};
+        std::array<std::uint64_t, 3> timestamps{};
         require_success(vk_.get_query_pool_results(device_,
                                                    frame_timestamp_queries_,
                                                    0,
-                                                   2,
+                                                   3,
                                                    sizeof(timestamps),
                                                    timestamps.data(),
                                                    sizeof(std::uint64_t),
                                                    VK_QUERY_RESULT_64_BIT),
                         "Reading traversal timestamp queries");
-        std::uint64_t timestamp_delta = timestamps[1] - timestamps[0];
+        std::uint64_t timestamp_delta = timestamps[2] - timestamps[0];
+        std::uint64_t generation_delta = timestamps[1] - timestamps[0];
         if (timestamp_valid_bits_ < 64) {
             timestamp_delta &= (std::uint64_t{1} << timestamp_valid_bits_) - 1U;
+            generation_delta &= (std::uint64_t{1} << timestamp_valid_bits_) - 1U;
         }
         const double gpu_frame_ms = static_cast<double>(timestamp_delta)
             * static_cast<double>(physical_device_properties_.limits.timestampPeriod)
@@ -2614,6 +2637,10 @@ private:
                   << ", maximum surface residual "
                   << std::bit_cast<float>(counters.maximum_surface_residual_bits) << " m"
                   << ", GPU frame " << gpu_frame_ms << " ms"
+                  << ", GPU generation " << static_cast<double>(generation_delta)
+                      * physical_device_properties_.limits.timestampPeriod / 1'000'000.0 << " ms"
+                  << ", CPU streaming " << previous_cpu_stream_ms_ << " ms"
+                  << ", CPU table " << previous_cpu_table_ms_ << " ms"
                   << ", surface radius 8 " << audit_8.first << '/' << audit_8.second
                   << ", surface radius 16 " << audit_16.first << '/' << audit_16.second
                   << ", pixel sample stride 8\n";
@@ -2687,12 +2714,18 @@ private:
             require_success(acquire_result, "Acquiring a swapchain image");
         }
 
+        const auto stream_start = std::chrono::steady_clock::now();
         const std::vector<PendingPageBuild> page_builds = prepare_page_builds();
+        const auto table_start = std::chrono::steady_clock::now();
+        previous_cpu_stream_ms_ = std::chrono::duration<double, std::milli>(
+            table_start - stream_start).count();
         scene_settled_ = page_builds.empty() && residency_->request_count() == 0U
             && submitted_camera_ == camera_;
         submitted_camera_ = camera_;
         previous_generated_page_count_ = page_builds.size();
         update_gpu_page_table();
+        previous_cpu_table_ms_ = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - table_start).count();
         if (render_mode_ != 0 && frame_index_ % 120U == 0) {
             std::uint32_t finest_lod = jord::maximum_lod;
             for (const jord::PageKey& key : gpu_page_keys_) {

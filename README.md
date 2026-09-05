@@ -35,7 +35,7 @@ that the compositor will never display.
 - `glslc`
 - Linux development files for X11, Wayland, and xkbcommon
 - A MinGW-w64 x86-64 cross-compiler for Windows release builds
-- A Vulkan-capable graphics driver at runtime
+- A Vulkan 1.1 driver with fragment subgroup votes at runtime
 
 The build downloads pinned GLFW and Vulkan-Headers sources. GLFW, the shaders,
 the C++ runtime, and the compiler runtime are part of the executable. Vulkan is
@@ -102,7 +102,8 @@ reports page intersections, DDA cell steps, hierarchy descents,
 refinement requests, generated and resident
 page counts, the finest reached LOD, exact-reference incomplete pixels,
 projected-error violations and a sampled maximum, hit-to-heightfield residual
-violations and a sampled maximum, GPU frame time, and LOD0
+violations and a sampled maximum, GPU frame and generation time, CPU streaming
+and page-table time, and LOD0
 surface-page residency within 8-page and 16-page radii. The refinement feedback
 uses one fixed bit per child, so its overflow count is always zero.
 When a diagnostic frame generates an exact page, it also compares all 5,832

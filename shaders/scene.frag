@@ -1,5 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_vote : require
 
 #include "terrain_constants.glsl"
 
@@ -484,12 +486,18 @@ bool intersect_parent_octant(PageEntry page,
 void request_refinement(uint parent_index, uint child_ordinal)
 {
     record_refinement_request();
-    atomicOr(refinement_requests.child_masks[parent_index], 1u << child_ordinal);
+    if (gl_HelperInvocation) return;
+    if (!subgroupAllEqual(parent_index) || !subgroupAllEqual(child_ordinal) || subgroupElect()) {
+        atomicOr(refinement_requests.child_masks[parent_index], 1u << child_ordinal);
+    }
 }
 
 void retain_page(uint page_index)
 {
-    atomicOr(refinement_requests.child_masks[page_index], page_feedback_used);
+    if (gl_HelperInvocation) return;
+    if (!subgroupAllEqual(page_index) || subgroupElect()) {
+        atomicOr(refinement_requests.child_masks[page_index], page_feedback_used);
+    }
 }
 
 bool intersect_curved_elevation_from_either_side(
