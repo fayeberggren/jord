@@ -35,6 +35,10 @@ refresh cycle. Rendering uses the native framebuffer resolution. Once a stationa
 view finishes loading the pages its budget can retain, GPU submissions stop until
 the camera or framebuffer changes. Minimized windows also pause rendering.
 
+For GPU timing without per-ray counter overhead, run with
+`JORD_TRAVERSAL_DIAGNOSTICS=timing`. Use `JORD_TRAVERSAL_DIAGNOSTICS=1` for
+traversal counters and voxel audits, not for production frame-rate measurements.
+
 ## Requirements
 
 - Rust 1.88 or newer and Cargo

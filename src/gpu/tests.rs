@@ -48,7 +48,12 @@ fn generation_feedback_is_identical_when_looking_behind_and_up() {
     let (mut window, _) = glfw
         .create_window(1280, 720, "Jord", glfw::WindowMode::Windowed)
         .unwrap();
-    let mut gpu = Gpu::new(SurfaceContext::new(&glfw, &window).unwrap(), 0, true).unwrap();
+    let mut gpu = Gpu::new(
+        SurfaceContext::new(&glfw, &window).unwrap(),
+        0,
+        super::Diagnostics::Traversal,
+    )
+    .unwrap();
     let mut stream = PageStreamer::new(World::default(), gpu.capacity, gpu.job_budget);
     let camera = Camera::new(40.0, -15.0f32.to_radians());
     let stop = AtomicBool::new(false);

@@ -360,6 +360,13 @@ impl Drop for Shader {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Diagnostics {
+    Disabled,
+    Timing,
+    Traversal,
+}
+
 pub struct Gpu {
     buffers: Vec<Buffer>,
     context: Arc<DeviceContext>,
@@ -386,11 +393,11 @@ pub struct Gpu {
     pub capacity: usize,
     pub job_budget: usize,
     mode: u32,
-    diagnostics: bool,
+    diagnostics: Diagnostics,
     in_flight: bool,
 }
 impl Gpu {
-    pub fn new(surface: SurfaceContext, mode: u32, diagnostics: bool) -> Result<Self> {
+    pub fn new(surface: SurfaceContext, mode: u32, diagnostics: Diagnostics) -> Result<Self> {
         let context = DeviceContext::new(surface)?;
         let swap_loader =
             ash::khr::swapchain::Device::new(&context.surface.instance, &context.device);
@@ -603,7 +610,7 @@ impl Gpu {
                 &vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED),
                 None,
             )?;
-            if self.diagnostics {
+            if self.diagnostics != Diagnostics::Disabled {
                 if self.context.timestamp_bits == 0 {
                     return Err("Graphics queue has no timestamp diagnostics".into());
                 }
@@ -792,7 +799,10 @@ impl Gpu {
             self.context.clone(),
             include_bytes!(concat!(env!("OUT_DIR"), "/scene.frag.spv")),
         )?;
-        let values = [self.mode, u32::from(self.diagnostics)];
+        let values = [
+            self.mode,
+            u32::from(self.diagnostics == Diagnostics::Traversal),
+        ];
         let entries = [
             vk::SpecializationMapEntry {
                 constant_id: 0,
@@ -937,7 +947,7 @@ impl Gpu {
         self.buffers[4].write(0, &counters);
     }
     pub fn diagnostics(&self) -> Result<(Vec<u32>, [f64; 2])> {
-        assert!(!self.in_flight && self.diagnostics);
+        assert!(!self.in_flight && self.diagnostics != Diagnostics::Disabled);
         let mut times = [0u64; 3];
         // SAFETY: Fence completion guarantees all three queries have finished.
         unsafe {
@@ -973,7 +983,7 @@ impl Gpu {
             let command = self.command;
             d.reset_command_buffer(command, vk::CommandBufferResetFlags::empty())?;
             d.begin_command_buffer(command, &vk::CommandBufferBeginInfo::default())?;
-            if self.diagnostics {
+            if self.diagnostics != Diagnostics::Disabled {
                 d.cmd_reset_query_pool(command, self.queries, 0, 3);
                 d.cmd_write_timestamp(
                     command,
@@ -1048,7 +1058,7 @@ impl Gpu {
                 bytes(&[parameters]),
             );
             d.cmd_dispatch(command, parameters.page_count.div_ceil(64), 1, 1);
-            if self.diagnostics {
+            if self.diagnostics != Diagnostics::Disabled {
                 d.cmd_write_timestamp(
                     command,
                     vk::PipelineStageFlags::COMPUTE_SHADER,
@@ -1114,7 +1124,7 @@ impl Gpu {
                 &[],
                 &[],
             );
-            if self.diagnostics {
+            if self.diagnostics != Diagnostics::Disabled {
                 d.cmd_write_timestamp(
                     command,
                     vk::PipelineStageFlags::BOTTOM_OF_PIPE,

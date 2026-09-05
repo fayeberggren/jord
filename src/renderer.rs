@@ -1,6 +1,6 @@
 use crate::{
     camera::{Camera, Movement},
-    gpu::{Acquire, Gpu, Result, SurfaceContext},
+    gpu::{Acquire, Diagnostics, Gpu, Result, SurfaceContext},
     gpu_data::RenderParameters,
     lod_policy::MAXIMUM_ERROR_PIXELS,
     streaming::PageStreamer,
@@ -20,7 +20,7 @@ struct Options {
     mode: u32,
     height: Option<f64>,
     pitch: f32,
-    diagnostics: bool,
+    diagnostics: Diagnostics,
     frames: Option<u64>,
     stress: bool,
 }
@@ -51,9 +51,10 @@ impl Options {
             return Err("JORD_RENDER_DEBUG_CAMERA_PITCH must be between -89 and 89".into());
         }
         let diagnostics = match std::env::var("JORD_TRAVERSAL_DIAGNOSTICS").as_deref() {
-            Err(std::env::VarError::NotPresent) | Ok("0") => false,
-            Ok("1") => true,
-            _ => return Err("JORD_TRAVERSAL_DIAGNOSTICS must be 0 or 1".into()),
+            Err(std::env::VarError::NotPresent) | Ok("0") => Diagnostics::Disabled,
+            Ok("1") => Diagnostics::Traversal,
+            Ok("timing") => Diagnostics::Timing,
+            _ => return Err("JORD_TRAVERSAL_DIAGNOSTICS must be 0, 1, or timing".into()),
         };
         let frames = match std::env::var("JORD_DIAGNOSTIC_CAMERA_FRAMES") {
             Ok(v) => {
@@ -75,7 +76,11 @@ impl Options {
             mode,
             height,
             pitch: pitch.to_radians() as f32,
-            diagnostics: diagnostics || frames.is_some(),
+            diagnostics: if frames.is_some() && diagnostics == Diagnostics::Disabled {
+                Diagnostics::Traversal
+            } else {
+                diagnostics
+            },
             frames,
             stress,
         })
@@ -236,8 +241,24 @@ fn report(
     camera: &Camera,
     generated: usize,
     cpu: [f64; 2],
+    mode: Diagnostics,
 ) -> Result<()> {
     let (c, times) = gpu.diagnostics()?;
+    if mode == Diagnostics::Timing {
+        eprintln!(
+            "Jord timing: frame {}, generated pages {}, resident pages {}, GPU frame {} ms, GPU generation {} ms, CPU streaming {} ms, CPU table {} ms, native {}x{}",
+            stream.frame,
+            generated,
+            stream.residency.resident_count(),
+            times[0],
+            times[1],
+            cpu[0],
+            cpu[1],
+            gpu.extent.width,
+            gpu.extent.height
+        );
+        return Ok(());
+    }
     let a = stream.audit_surface_pages(camera, 8);
     let b = stream.audit_surface_pages(camera, 16);
     eprintln!(
@@ -341,12 +362,19 @@ fn render(
         if !gpu.wait(stop)? {
             break;
         }
-        if options.diagnostics
+        if options.diagnostics != Diagnostics::Disabled
             && let Some(submitted_camera) = submitted
             && stream.frame.is_multiple_of(60)
             && reported != stream.frame
         {
-            report(&gpu, &stream, &submitted_camera, generated, cpu)?;
+            report(
+                &gpu,
+                &stream,
+                &submitted_camera,
+                generated,
+                cpu,
+                options.diagnostics,
+            )?;
             reported = stream.frame;
         }
         if configured != generation {
@@ -363,7 +391,11 @@ fn render(
         };
         let start = Instant::now();
         let feedback = gpu.feedback(stream.gpu_keys.len());
-        let builds = stream.prepare(&camera, &feedback, options.diagnostics)?;
+        let builds = stream.prepare(
+            &camera,
+            &feedback,
+            options.diagnostics == Diagnostics::Traversal,
+        )?;
         cpu[0] = start.elapsed().as_secs_f64() * 1000.0;
         let start = Instant::now();
         let table = stream.page_table(&camera);
@@ -399,11 +431,18 @@ fn render(
         }
     }
     gpu.wait_idle()?;
-    if options.diagnostics
+    if options.diagnostics != Diagnostics::Disabled
         && let Some(submitted_camera) = submitted
         && reported != stream.frame
     {
-        report(&gpu, &stream, &submitted_camera, generated, cpu)?;
+        report(
+            &gpu,
+            &stream,
+            &submitted_camera,
+            generated,
+            cpu,
+            options.diagnostics,
+        )?;
     }
     Ok(())
 }
