@@ -55,10 +55,17 @@ int main()
     std::ostringstream contents;
     contents << input.rdbuf();
     const std::string source = contents.str();
+    std::ifstream build_input(JORD_PAGE_BUILD_SHADER);
+    std::ostringstream build_contents;
+    build_contents << build_input.rdbuf();
+    const std::string build_source = build_contents.str();
 
     bool valid = expect(input.good() || input.eof(),
                         "The production scene shader must be readable by its contract test");
     try {
+        valid &= expect(build_source.find("write_reduced_height_grid") == std::string::npos
+                            && build_source.find("reduced_height_code") == std::string::npos,
+                        "Loading children must not replace an existing parent's height samples");
         const std::string perceptual = function_body(source, "Hit perceptual_hit(Ray ray)");
         valid &= expect(count_occurrences(perceptual, "trace_hierarchy(") == 1,
                         "Normal perceptual rendering must invoke one shared hierarchy traversal");

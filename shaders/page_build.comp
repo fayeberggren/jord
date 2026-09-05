@@ -753,11 +753,6 @@ void store_height_code(uint physical_slot, uvec2 position, uint code)
     page_pool.cells[height_grid_record_index(physical_slot, position)] = record;
 }
 
-uint load_height_code(uint physical_slot, uvec2 position)
-{
-    return page_pool.cells[
-        height_grid_record_index(physical_slot, position)].premultiplied_rgba;
-}
 
 void write_generated_height_grid(GenerationJob job, uvec2 local_xz)
 {
@@ -786,31 +781,7 @@ void write_generated_height_grid(GenerationJob job, uvec2 local_xz)
     }
 }
 
-uint reduced_height_code(GenerationJob job, uvec2 parent_grid_position)
-{
-    uvec2 child_grid_position = parent_grid_position * 2u;
-    uvec2 page_offset = uvec2(greaterThan(child_grid_position, uvec2(brick_edge)));
-    uvec2 local_position = child_grid_position - page_offset * brick_edge;
-    uint ordinal = page_offset.x | (page_offset.y << 2u);
-    return load_height_code(child_slot(job, ordinal), local_position);
-}
 
-void write_reduced_height_grid(GenerationJob job, uvec2 local_xz)
-{
-    store_height_code(job.dispatch.y, local_xz, reduced_height_code(job, local_xz));
-    if (local_xz.x == brick_edge - 1u) {
-        uvec2 position = local_xz + uvec2(1u, 0u);
-        store_height_code(job.dispatch.y, position, reduced_height_code(job, position));
-    }
-    if (local_xz.y == brick_edge - 1u) {
-        uvec2 position = local_xz + uvec2(0u, 1u);
-        store_height_code(job.dispatch.y, position, reduced_height_code(job, position));
-    }
-    if (all(equal(local_xz, uvec2(brick_edge - 1u)))) {
-        uvec2 position = local_xz + uvec2(1u);
-        store_height_code(job.dispatch.y, position, reduced_height_code(job, position));
-    }
-}
 
 void write_height_bounds(GenerationJob job)
 {
@@ -821,13 +792,7 @@ void write_height_bounds(GenerationJob job)
     float maximum_height = -3.402823466e+38;
     for (uint z = 0u; z <= 8u; ++z) {
         for (uint x = 0u; x <= 8u; ++x) {
-            float height;
-            if (job.dispatch.x == mode_reduce) {
-                uint code = reduced_height_code(job, gl_WorkGroupID.xy * 8u + uvec2(x, z));
-                height = uintBitsToFloat(code);
-            } else {
-                height = height_tiles[tile_index(uvec2(x, z) + uvec2(1u))];
-            }
+            float height = height_tiles[tile_index(uvec2(x, z) + uvec2(1u))];
             minimum_height = min(minimum_height, height);
             maximum_height = max(maximum_height, height);
         }
@@ -863,12 +828,10 @@ void main()
         }
         page_pool.cells[job.dispatch.y * brick_cell_count + cell_index(position)] = result;
     }
-    if (job.dispatch.x == mode_reduce) {
-        write_reduced_height_grid(job, local_xz);
-    } else {
+    if (job.dispatch.x == mode_generate) {
         write_generated_height_grid(job, local_xz);
+        memoryBarrierBuffer();
+        barrier();
+        write_height_bounds(job);
     }
-    memoryBarrierBuffer();
-    barrier();
-    write_height_bounds(job);
 }

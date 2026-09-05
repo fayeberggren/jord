@@ -150,6 +150,7 @@ if(BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
     )
     target_compile_definitions(jord_shader_traversal_test PRIVATE
         JORD_SCENE_SHADER="${CMAKE_CURRENT_SOURCE_DIR}/shaders/scene.frag"
+        JORD_PAGE_BUILD_SHADER="${CMAKE_CURRENT_SOURCE_DIR}/shaders/page_build.comp"
     )
     add_test(NAME shader_traversal COMMAND jord_shader_traversal_test)
 endif()
