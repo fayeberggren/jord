@@ -675,6 +675,7 @@ void trace_coarse_curved_terrain(PageEntry page, Ray ray, inout Hit result)
     float previous_possible_minimum = 0.0;
     float previous_possible_maximum = 0.0;
     float above_distance = interval_entry;
+    float above_residual = 0.0;
     float nearest_residual = maximum_float;
     float nearest_residual_distance = interval_entry;
     for (uint step_index = 0u; step_index <= interval_steps; ++step_index) {
@@ -736,6 +737,7 @@ void trace_coarse_curved_terrain(PageEntry page, Ray ray, inout Hit result)
         if (residual >= 0.0) {
             have_above_sample = true;
             above_distance = distance;
+            above_residual = residual;
             continue;
         }
         if (!have_above_sample) {
@@ -743,12 +745,14 @@ void trace_coarse_curved_terrain(PageEntry page, Ray ray, inout Hit result)
         }
 
         float below_distance = distance;
+        float below_residual = residual;
         for (uint iteration = 0u; iteration < 24u; ++iteration) {
             if (below_distance - above_distance
                 <= surface_intersection_tolerance(below_distance)) {
                 break;
             }
-            float midpoint = (above_distance + below_distance) * 0.5;
+            float midpoint = mix(above_distance, below_distance,
+                clamp(above_residual / (above_residual - below_residual), 0.05, 0.95));
             vec3 midpoint_position = ray.origin + ray.direction * midpoint;
             float midpoint_horizontal = length(midpoint_position.xz);
             float midpoint_theta = atan(
@@ -761,10 +765,18 @@ void trace_coarse_curved_terrain(PageEntry page, Ray ray, inout Hit result)
             float midpoint_elevation = curved_elevation(midpoint_position);
             coarse_surface_sample(
                 page, midpoint_logical, terrain_elevation, coverage, gradient);
-            if (midpoint_elevation >= terrain_elevation) {
+            float midpoint_residual = midpoint_elevation - terrain_elevation;
+            if (abs(midpoint_residual) <= surface_intersection_tolerance(midpoint)) {
                 above_distance = midpoint;
+                below_distance = midpoint;
+                break;
+            }
+            if (midpoint_residual >= 0.0) {
+                above_distance = midpoint;
+                above_residual = midpoint_residual;
             } else {
                 below_distance = midpoint;
+                below_residual = midpoint_residual;
             }
         }
 
