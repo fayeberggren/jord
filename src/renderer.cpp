@@ -64,6 +64,8 @@ struct RenderParameters {
     std::uint32_t page_capacity;
     float planet_radius;
     std::uint32_t diagnostics_enabled;
+    float minimum_surface_elevation;
+    float maximum_surface_elevation;
 };
 
 struct GpuTraversalDiagnostics {
@@ -71,7 +73,6 @@ struct GpuTraversalDiagnostics {
     std::uint32_t dda_cell_steps;
     std::uint32_t hierarchy_descents;
     std::uint32_t refinement_requests;
-    std::uint32_t frontier_overflows;
     std::uint32_t traced_rays;
     std::uint32_t finest_reached_lod;
     std::uint32_t exact_incomplete_pixels;
@@ -83,8 +84,8 @@ struct GpuTraversalDiagnostics {
 
 static_assert(offsetof(RenderParameters, framebuffer_height) == 32);
 static_assert(offsetof(RenderParameters, planet_radius) == 60);
-static_assert(sizeof(RenderParameters) == 68);
-static_assert(sizeof(GpuTraversalDiagnostics) == 48);
+static_assert(sizeof(RenderParameters) == 76);
+static_assert(sizeof(GpuTraversalDiagnostics) == 44);
 
 struct GpuPageEntry {
     std::array<float, 4> centre_and_curvature_error;
@@ -1886,6 +1887,21 @@ private:
         return maximum_height;
     }
 
+    [[nodiscard]] std::array<float, 2> surface_elevation_range() const
+    {
+        auto [minimum, maximum] = generated_surface_height_range();
+        const double edge = coordinates_.voxel_edge_length();
+        for (const auto& [position, voxel] : world_.edits()) {
+            static_cast<void>(voxel);
+            minimum = std::min(minimum, (static_cast<double>(position.y) - 1.0) * edge);
+            maximum = std::max(maximum, (static_cast<double>(position.y) + 2.0) * edge);
+        }
+        if (world_.terrain_generation() != jord::TerrainGeneration::procedural) {
+            minimum = -coordinates_.planet_radius();
+        }
+        return {static_cast<float>(minimum - edge), static_cast<float>(maximum + edge)};
+    }
+
     [[nodiscard]] std::vector<jord::PageKey> select_visible_roots() const
     {
         const auto& camera_position = camera_.position();
@@ -2334,7 +2350,9 @@ private:
                 static_cast<std::uint32_t>(source.physical_slot),
                 source.key.lod,
                 flags,
-                static_cast<std::uint32_t>(source.revision),
+                source.parent_slot.has_value()
+                    ? indices.at(*parent_link_for(source.key).parent)
+                    : invalid_gpu_page,
             };
             if (source.key.lod > 0) {
                 const auto children = jord::child_page_keys(source.key);
@@ -2505,6 +2523,7 @@ private:
             [&](const jord::PageTableEntry& entry) {
                 return std::ranges::find(visible_roots_, entry.key) != visible_roots_.end();
             }));
+        const auto surface_range = surface_elevation_range();
         const RenderParameters render_parameters{
             .camera_position = {
                 0.0F, static_cast<float>(camera_position[1]), 0.0F, 0.0F},
@@ -2522,8 +2541,9 @@ private:
             .frame_index = static_cast<std::uint32_t>(frame_index_),
             .page_capacity = static_cast<std::uint32_t>(physical_page_capacity_),
             .planet_radius = static_cast<float>(coordinates_.planet_radius()),
-            .diagnostics_enabled = static_cast<std::uint32_t>(
-                traversal_diagnostics_enabled_),
+            .diagnostics_enabled = static_cast<std::uint32_t>(traversal_diagnostics_enabled_),
+            .minimum_surface_elevation = surface_range[0],
+            .maximum_surface_elevation = surface_range[1],
         };
         vk_.cmd_push_constants(command_buffer_,
                                pipeline_layout_,
@@ -2662,7 +2682,6 @@ private:
                   << ", DDA steps " << counters.dda_cell_steps
                   << ", descents " << counters.hierarchy_descents
                   << ", refinement requests " << counters.refinement_requests
-                  << ", frontier overflows " << counters.frontier_overflows
                   << ", feedback overflow 0"
                   << ", generated pages " << previous_generated_page_count_
                   << ", resident pages " << residency_->resident_count()

@@ -68,7 +68,6 @@ layout(set = 0, binding = 4, std430) buffer TraversalDiagnostics {
     uint dda_cell_steps;
     uint hierarchy_descents;
     uint refinement_requests;
-    uint frontier_overflows;
     uint traced_rays;
     uint finest_reached_lod;
     uint exact_incomplete_pixels;
@@ -93,6 +92,8 @@ layout(push_constant) uniform RenderParameters {
     uint page_capacity;
     float planet_radius;
     uint diagnostics_enabled;
+    float minimum_surface_elevation;
+    float maximum_surface_elevation;
 } render_parameters;
 
 const float voxel_edge_length = 1.0 / 16.0;
@@ -114,8 +115,6 @@ const uint cell_flag_appearance_variation = 1u << 2u;
 const uint cell_flag_high_contrast = 1u << 3u;
 const uint cell_flag_unbounded_visual_error = 1u << 4u;
 const uint page_feedback_used = 1u << 31u;
-const uint maximum_frontier_size = 48u;
-const uint frontier_field_mask = 0xffffu;
 
 bool diagnostic_sample()
 {
@@ -152,13 +151,6 @@ void record_refinement_request()
     }
 }
 
-void record_frontier_overflow()
-{
-    if (diagnostic_sample()) {
-        atomicAdd(traversal_diagnostics.frontier_overflows, 1u);
-    }
-}
-
 void record_traced_ray()
 {
     if (diagnostic_sample()) {
@@ -183,6 +175,9 @@ void record_exact_incomplete(bool incomplete)
 struct Ray {
     vec3 origin;
     vec3 direction;
+    float minimum_distance;
+    float maximum_distance;
+    vec2 logical_interval;
 };
 
 struct LocalRay {
@@ -206,7 +201,6 @@ struct Hit {
 struct TraversalResult {
     Hit fine;
     Hit coarse;
-    float blend;
     uint fine_lineage;
     uint coarse_page;
     bool fine_complete;
@@ -398,6 +392,31 @@ bool coarse_surface_sample(PageEntry page,
     return true;
 }
 
+bool logical_horizontal_overlap(vec2 lower, vec2 upper, Ray ray)
+{
+    if (ray.origin.y <= -render_parameters.planet_radius) {
+        return true;
+    }
+    float entry = ray.logical_interval.x;
+    float exit = ray.logical_interval.y;
+    lower -= vec2(voxel_edge_length);
+    upper += vec2(voxel_edge_length);
+    for (uint axis = 0u; axis < 2u; ++axis) {
+        float direction = ray.direction.xz[axis];
+        if (abs(direction) < 1.0e-8) {
+            if (lower[axis] > 0.0 || upper[axis] < 0.0) {
+                return false;
+            }
+        } else {
+            float first = lower[axis] / direction;
+            float second = upper[axis] / direction;
+            entry = max(entry, min(first, second));
+            exit = min(exit, max(first, second));
+        }
+    }
+    return entry <= exit;
+}
+
 void page_surface_bounds(PageEntry page, uint quadrants, inout vec3 lower, inout vec3 upper)
 {
     if ((page.data.z & page_flag_procedural_heightfield) == 0u
@@ -429,6 +448,10 @@ bool intersect_page_interval(PageEntry page,
                              out float exit)
 {
     record_page_intersection();
+    if (!logical_horizontal_overlap(page.logical_bounds.xy,
+                                    page.logical_bounds.xy + vec2(page.logical_bounds.z), ray)) {
+        return false;
+    }
     LocalRay local = local_ray(page, ray);
     vec3 lower = -page_half_extent(page);
     vec3 upper = page_half_extent(page);
@@ -438,8 +461,12 @@ bool intersect_page_interval(PageEntry page,
     }
     vec3 margin = vec3(page.centre_and_curvature_error.w);
     ivec3 normal;
-    return intersect_box(local, lower - margin, upper + margin, entry, exit, normal)
-        && entry <= maximum_distance;
+    if (!intersect_box(local, lower - margin, upper + margin, entry, exit, normal)) {
+        return false;
+    }
+    entry = max(entry, ray.minimum_distance);
+    exit = min(exit, ray.maximum_distance);
+    return entry <= exit && entry <= maximum_distance;
 }
 
 bool intersect_parent_octant(PageEntry page,
@@ -449,6 +476,13 @@ bool intersect_parent_octant(PageEntry page,
                              float margin,
                              out float entry)
 {
+    vec2 logical_lower = page.logical_bounds.xy
+        + vec2(float(ordinal & 1u), float((ordinal & 4u) >> 2u))
+            * page.logical_bounds.z * 0.5;
+    if (!logical_horizontal_overlap(logical_lower,
+                                    logical_lower + vec2(page.logical_bounds.z * 0.5), ray)) {
+        return false;
+    }
     LocalRay local = local_ray(page, ray);
     vec3 half_extent = page_half_extent(page);
     vec3 lower = -half_extent;
@@ -463,8 +497,12 @@ bool intersect_parent_octant(PageEntry page,
     }
     float exit;
     ivec3 normal;
-    return intersect_box(local, lower - vec3(margin), upper + vec3(margin), entry, exit, normal)
-        && entry <= maximum_distance;
+    if (!intersect_box(local, lower - vec3(margin), upper + vec3(margin), entry, exit, normal)) {
+        return false;
+    }
+    entry = max(entry, ray.minimum_distance);
+    exit = min(exit, ray.maximum_distance);
+    return entry <= exit && entry <= maximum_distance;
 }
 
 void request_refinement(uint parent_index, uint child_ordinal)
@@ -1061,103 +1099,6 @@ Hit trace_page(PageEntry page, Ray ray)
     return result;
 }
 
-bool frontier_precedes(float left_entry,
-                       uint left_page,
-                       float right_entry,
-                       uint right_page)
-{
-    return left_entry < right_entry
-        || (left_entry == right_entry && left_page < right_page);
-}
-
-void frontier_swap(uint left,
-                   uint right,
-                   inout uint nodes[maximum_frontier_size],
-                   inout float entries[maximum_frontier_size])
-{
-    uint node = nodes[left];
-    float entry = entries[left];
-    nodes[left] = nodes[right];
-    entries[left] = entries[right];
-    nodes[right] = node;
-    entries[right] = entry;
-}
-
-bool frontier_push(uint page,
-                   float entry,
-                   uint lineage,
-                   inout uint size,
-                   inout uint nodes[maximum_frontier_size],
-                   inout float entries[maximum_frontier_size])
-{
-    if (size == maximum_frontier_size) {
-        return false;
-    }
-    uint position = size++;
-    uint packed_lineage = lineage == invalid_page ? frontier_field_mask : lineage;
-    nodes[position] = page | (packed_lineage << 16u);
-    entries[position] = entry;
-    while (position != 0u) {
-        uint parent = (position - 1u) / 2u;
-        if (!frontier_precedes(entries[position],
-                               nodes[position] & frontier_field_mask,
-                               entries[parent],
-                               nodes[parent] & frontier_field_mask)) {
-            break;
-        }
-        frontier_swap(position, parent, nodes, entries);
-        position = parent;
-    }
-    return true;
-}
-
-bool frontier_pop(inout uint size,
-                  inout uint nodes[maximum_frontier_size],
-                  inout float entries[maximum_frontier_size],
-                  out uint page,
-                  out float entry,
-                  out uint lineage)
-{
-    if (size == 0u) {
-        return false;
-    }
-    uint node = nodes[0];
-    page = node & frontier_field_mask;
-    entry = entries[0];
-    uint packed_lineage = node >> 16u;
-    lineage = packed_lineage == frontier_field_mask ? invalid_page : packed_lineage;
-    --size;
-    if (size == 0u) {
-        return true;
-    }
-    nodes[0] = nodes[size];
-    entries[0] = entries[size];
-    uint position = 0u;
-    for (;;) {
-        uint left = position * 2u + 1u;
-        if (left >= size) {
-            break;
-        }
-        uint right = left + 1u;
-        uint nearer = left;
-        if (right < size
-            && frontier_precedes(entries[right],
-                                 nodes[right] & frontier_field_mask,
-                                 entries[left],
-                                 nodes[left] & frontier_field_mask)) {
-            nearer = right;
-        }
-        if (!frontier_precedes(entries[nearer],
-                               nodes[nearer] & frontier_field_mask,
-                               entries[position],
-                               nodes[position] & frontier_field_mask)) {
-            break;
-        }
-        frontier_swap(position, nearer, nodes, entries);
-        position = nearer;
-    }
-    return true;
-}
 
 void page_lod_decision(PageEntry page,
                        Hit candidate,
@@ -1210,193 +1151,154 @@ TraversalResult trace_hierarchy(Ray ray, bool exact_mode)
     record_traced_ray();
     Hit empty = empty_hit(0u);
     TraversalResult result = TraversalResult(
-        empty, empty, 0.0, invalid_page, invalid_page, true);
-    uint frontier_nodes[maximum_frontier_size];
-    float frontier_entries[maximum_frontier_size];
-    uint frontier_size = 0u;
-    bool frontier_overflow = false;
+        empty, empty, invalid_page, invalid_page, true);
+    if (ray.maximum_distance < ray.minimum_distance) {
+        return result;
+    }
     float nearest_missing_entry = maximum_float;
-
     for (uint root = 0u; root < render_parameters.root_count; ++root) {
-        PageEntry page = page_table.pages[root];
-        if ((page.data.z & page_flag_empty) != 0u) {
+        if ((page_table.pages[root].data.z & page_flag_empty) != 0u) {
             continue;
         }
-        float entry;
-        float exit;
-        if (!intersect_page_interval(page, ray, maximum_float, entry, exit)) {
-            continue;
-        }
-        if (!frontier_push(root,
-                           entry,
-                           invalid_page,
-                           frontier_size,
-                           frontier_nodes,
-                           frontier_entries)) {
-            record_frontier_overflow();
-            frontier_overflow = true;
-            nearest_missing_entry = min(nearest_missing_entry, entry);
+        uint current = root;
+        uint completed_child = invalid_page;
+        while (current != invalid_page) {
+            PageEntry page = page_table.pages[current];
+            LocalRay local = local_ray(page, ray);
+            uint near_mask = (local.direction.x < 0.0 ? 1u : 0u)
+                | (local.direction.y < 0.0 ? 2u : 0u)
+                | (local.direction.z < 0.0 ? 4u : 0u);
+            uint next_child = 0u;
+            bool refine = true;
+            if (completed_child == invalid_page) {
+                record_reached_lod(page.data.y);
+                float entry;
+                float exit;
+                if (!intersect_page_interval(page, ray,
+                        result.fine.distance + result.fine.error_radius, entry, exit)) {
+                    refine = false;
+                } else {
+                    bool exact_representation = page.data.y == 0u
+                        || (page.data.z & (page_flag_uniform | page_flag_curved_top_only)) != 0u;
+                    float footprint = jord_shared_pixel_footprint(
+                        entry, render_parameters.vertical_fov_degrees,
+                        render_parameters.framebuffer_height, voxel_edge_length);
+                    uint coarser = jord_shared_coarser_lod(
+                        jord_shared_continuous_lod(footprint, voxel_edge_length, 30u), 30u);
+                    bool requires_descendants = !exact_representation
+                        && (exact_mode || page.data.y > coarser
+                            || (page.data.z & page_flag_unbounded_error) != 0u
+                            || page.metrics.x + page.centre_and_curvature_error.w
+                                > footprint * render_parameters.maximum_projected_error_pixels);
+                    if (!requires_descendants) {
+                        Hit candidate = trace_page(page, ray);
+                        candidate.page_index = current;
+                        if (!candidate.hit) {
+                            refine = false;
+                        } else {
+                            float continuous_level;
+                            uint finer_level;
+                            uint coarser_level;
+                            float blend;
+                            bool bounded;
+                            page_lod_decision(page, candidate, entry, continuous_level,
+                                              finer_level, coarser_level, blend, bounded, refine);
+                            if (exact_mode) {
+                                refine = !exact_representation;
+                            }
+                            if (!exact_mode && bounded && page.data.y == coarser_level
+                                && candidate.distance < result.coarse.distance) {
+                                result.coarse = candidate;
+                                result.coarse_page = current;
+                                retain_page(current);
+                            }
+                            if (!refine
+                                && (candidate.distance < result.fine.distance
+                                    || (candidate.distance == result.fine.distance
+                                        && current < result.fine.page_index))) {
+                                result.fine = candidate;
+                                retain_page(current);
+                            }
+                        }
+                    }
+                    if (refine) {
+                        record_hierarchy_descent();
+                    }
+                }
+            } else {
+                for (uint position = 0u; position < 8u; ++position) {
+                    if (child_index(page, position ^ near_mask) == completed_child) {
+                        next_child = position + 1u;
+                        break;
+                    }
+                }
+            }
+
+            uint next = invalid_page;
+            if (refine) {
+                for (uint position = next_child; position < 8u; ++position) {
+                    uint ordinal = position ^ near_mask;
+                    float entry;
+                    if (!intersect_parent_octant(page, ray, ordinal,
+                                                 result.fine.distance + result.fine.error_radius,
+                                                 page.centre_and_curvature_error.w, entry)) {
+                        continue;
+                    }
+                    uint child = child_index(page, ordinal);
+                    if (child == invalid_page) {
+                        nearest_missing_entry = min(nearest_missing_entry, entry);
+                        request_refinement(current, ordinal);
+                        continue;
+                    }
+                    if ((page_table.pages[child].data.z & page_flag_empty) == 0u) {
+                        next = child;
+                        break;
+                    }
+                }
+            }
+            if (next != invalid_page) {
+                current = next;
+                completed_child = invalid_page;
+            } else {
+                completed_child = current;
+                current = page.data.w;
+            }
         }
     }
-
-    for (uint visited = 0u;
-         visited < render_parameters.page_count && frontier_size != 0u;
-         ++visited) {
-        if (result.fine.hit) {
-            float final_distance = result.fine.distance + result.fine.error_radius;
-            if (frontier_entries[0] > final_distance
-                && nearest_missing_entry > final_distance) {
+    result.fine_complete = nearest_missing_entry == maximum_float
+        || (result.fine.hit
+            && result.fine.distance + result.fine.error_radius < nearest_missing_entry);
+    result.fine.incomplete = !result.fine_complete;
+    if (result.fine.hit && result.coarse_page != invalid_page) {
+        for (uint ancestor = result.fine.page_index; ancestor != invalid_page;
+             ancestor = page_table.pages[ancestor].data.w) {
+            if (ancestor == result.coarse_page) {
+                result.fine_lineage = ancestor;
                 break;
             }
         }
-
-        uint page_index;
-        float entry_distance;
-        uint inherited_lineage;
-        if (!frontier_pop(frontier_size,
-                          frontier_nodes,
-                          frontier_entries,
-                          page_index,
-                          entry_distance,
-                          inherited_lineage)) {
-            break;
-        }
-        PageEntry page = page_table.pages[page_index];
-        record_reached_lod(page.data.y);
-        if ((page.data.z & page_flag_empty) != 0u) {
-            continue;
-        }
-
-        Hit candidate = trace_page(page, ray);
-        candidate.page_index = page_index;
-        if (!candidate.hit) {
-            continue;
-        }
-        bool exact_representation = page.data.y == 0u
-            || (page.data.z & page_flag_uniform) != 0u
-            || (page.data.z & page_flag_curved_top_only) != 0u;
-        if (exact_mode && exact_representation) {
-            if (candidate.hit && candidate.distance < result.fine.distance) {
-                result.fine = candidate;
-                result.fine_lineage = inherited_lineage;
-                retain_page(page_index);
-            }
-            continue;
-        }
-
-        float continuous_level;
-        uint finer_level;
-        uint coarser_level;
-        float candidate_blend;
-        bool bounded_candidate;
-        bool refine;
-        page_lod_decision(page,
-                          candidate,
-                          entry_distance,
-                          continuous_level,
-                          finer_level,
-                          coarser_level,
-                          candidate_blend,
-                          bounded_candidate,
-                          refine);
-        if (exact_mode) {
-            refine = page.data.y != 0u;
-        }
-
-        uint descendant_lineage = inherited_lineage;
-        if (!exact_mode && bounded_candidate && page.data.y == coarser_level) {
-            descendant_lineage = page_index;
-            if (candidate.distance < result.coarse.distance) {
-                result.coarse = candidate;
-                result.coarse_page = page_index;
-                retain_page(page_index);
-            }
-        }
-
-        bool competing_surface = result.fine.hit && candidate.hit
-            && descendant_lineage != result.fine_lineage
-            && jord_shared_surface_intervals_overlap(
-                result.fine.distance,
-                result.fine.error_radius,
-                candidate.distance,
-                candidate.error_radius);
-        if (!exact_mode && competing_surface && page.data.y != 0u) {
-            refine = true;
-        }
-        bool pending_first_occluder = candidate.hit && frontier_size != 0u
-            && frontier_entries[0] <= candidate.distance + candidate.error_radius;
-        if (!exact_mode && pending_first_occluder && page.data.y != 0u) {
-            refine = true;
-        }
-
-        if (!refine) {
-            if (candidate.hit && candidate.distance < result.fine.distance) {
-                result.fine = candidate;
-                result.fine_lineage = descendant_lineage;
-                result.blend = candidate_blend;
-                retain_page(page_index);
-            }
-            continue;
-        }
-
-        record_hierarchy_descent();
-
-        float maximum_child_distance = result.fine.hit
-            ? result.fine.distance + result.fine.error_radius
-            : maximum_float;
-        if (candidate.hit) {
-            maximum_child_distance = min(
-                maximum_child_distance,
-                candidate.distance + max(candidate.error_radius, page.logical_bounds.z));
-        }
-        for (uint ordinal = 0u; ordinal < 8u; ++ordinal) {
-            float parent_child_entry;
-            if (!intersect_parent_octant(page,
-                                         ray,
-                                         ordinal,
-                                         maximum_child_distance,
-                                         page.centre_and_curvature_error.w,
-                                         parent_child_entry)) {
-                continue;
-            }
-            uint child = child_index(page, ordinal);
-            if (child == invalid_page) {
-                nearest_missing_entry = min(nearest_missing_entry, parent_child_entry);
-                request_refinement(page_index, ordinal);
-                continue;
-            }
-            PageEntry child_page = page_table.pages[child];
-            if ((child_page.data.z & page_flag_empty) != 0u) {
-                continue;
-            }
-            float child_entry;
-            float child_exit;
-            if (!intersect_page_interval(
-                    child_page, ray, maximum_child_distance, child_entry, child_exit)) {
-                continue;
-            }
-            if (!frontier_push(child,
-                               child_entry,
-                               descendant_lineage,
-                               frontier_size,
-                               frontier_nodes,
-                               frontier_entries)) {
-                record_frontier_overflow();
-                frontier_overflow = true;
-                nearest_missing_entry = min(nearest_missing_entry, child_entry);
-            }
-        }
     }
-
-    float fine_final_distance = result.fine.hit
-        ? result.fine.distance + result.fine.error_radius
-        : maximum_float;
-    result.fine_complete = !frontier_overflow
-        && (nearest_missing_entry == maximum_float
-            || (result.fine.hit && fine_final_distance < nearest_missing_entry));
-    result.fine.incomplete = !result.fine_complete;
     return result;
 }
+
+bool curved_sphere_interval(Ray ray, float elevation, out float entry, out float exit)
+{
+    float radius = render_parameters.planet_radius;
+    float half_b = dot(ray.origin, ray.direction) + radius * ray.direction.y;
+    float constant = dot(ray.origin, ray.origin)
+        + 2.0 * radius * (ray.origin.y - elevation) - elevation * elevation;
+    float discriminant = half_b * half_b - constant;
+    if (discriminant < 0.0) {
+        return false;
+    }
+    float root = sqrt(discriminant);
+    float first = -half_b - (half_b >= 0.0 ? root : -root);
+    float second = abs(first) > 1.0e-8 ? constant / first : -half_b;
+    entry = max(0.0, min(first, second));
+    exit = max(first, second);
+    return entry <= exit;
+}
+
 
 Ray make_ray(vec2 position)
 {
@@ -1412,12 +1314,36 @@ Ray make_ray(vec2 position)
     );
     vec3 camera_down = cross(camera_right, camera_forward);
     float projection_scale = tan(radians(render_parameters.vertical_fov_degrees) * 0.5);
-    return Ray(
+    Ray ray = Ray(
         render_parameters.camera_position.xyz,
         normalize(camera_forward
                   + position.x * render_parameters.aspect_ratio * projection_scale * camera_right
-                  + position.y * projection_scale * camera_down)
+                  + position.y * projection_scale * camera_down),
+        0.0, maximum_float, vec2(0.0, maximum_float)
     );
+    float entry;
+    float exit;
+    if (!curved_sphere_interval(ray, render_parameters.maximum_surface_elevation, entry, exit)) {
+        ray.maximum_distance = -1.0;
+        return ray;
+    }
+    ray.minimum_distance = entry;
+    ray.maximum_distance = exit;
+    float minimum_elevation = render_parameters.minimum_surface_elevation;
+    if (minimum_elevation > -render_parameters.planet_radius
+        && ray.origin.y >= minimum_elevation
+        && curved_sphere_interval(ray, minimum_elevation, entry, exit)) {
+        ray.maximum_distance = min(ray.maximum_distance, entry);
+    }
+    float horizontal_speed = length(ray.direction.xz);
+    if (horizontal_speed > 1.0e-8) {
+        float radius = render_parameters.planet_radius;
+        vec2 distances = vec2(ray.minimum_distance, ray.maximum_distance);
+        ray.logical_interval = radius / horizontal_speed
+            * atan(horizontal_speed * distances,
+                   vec2(radius + ray.origin.y) + ray.direction.y * distances);
+    }
+    return ray;
 }
 
 vec4 shade(Hit hit)

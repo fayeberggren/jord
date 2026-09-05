@@ -98,7 +98,7 @@ stair-step, and overhang scene used for live LOD inspection.
 Set `JORD_TRAVERSAL_DIAGNOSTICS=1` to print sampled adaptive-traversal counters
 every 60 frames. The shader samples one pixel in each 8x8 block. Each line
 reports page intersections, DDA cell steps, hierarchy descents,
-refinement requests, frontier overflows, generated and resident
+refinement requests, generated and resident
 page counts, the finest reached LOD, exact-reference incomplete pixels,
 projected-error violations and a sampled maximum, hit-to-heightfield residual
 violations and a sampled maximum, GPU frame time, and LOD0

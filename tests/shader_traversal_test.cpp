@@ -73,14 +73,15 @@ int main()
 
         const std::string hierarchy = function_body(
             source, "TraversalResult trace_hierarchy(Ray ray, bool exact_mode)");
-        valid &= expect(hierarchy.find("frontier_push") != std::string::npos
-                            && hierarchy.find("frontier_pop") != std::string::npos,
-                        "Hierarchy traversal must use its bounded near-to-far frontier");
+        valid &= expect(hierarchy.find("completed_child") != std::string::npos
+                            && hierarchy.find("current = page.data.w") != std::string::npos
+                            && source.find("frontier_push") == std::string::npos,
+                        "Hierarchy traversal must resume through parent links without per-ray queues");
         valid &= expect(hierarchy.find("parent_fallback") == std::string::npos
                             && hierarchy.find("request_refinement") != std::string::npos,
                         "Missing fine pages must request refinement without fabricated parent surfaces");
         valid &= expect(hierarchy.find("intersect_parent_octant") != std::string::npos
-                            && hierarchy.find("ordinal < 8u") != std::string::npos,
+                            && hierarchy.find("position < 8u") != std::string::npos,
                         "Procedural refinement must test every potentially intersected child octant");
         valid &= expect(hierarchy.find("page_flag_empty") != std::string::npos
                             && hierarchy.find("if (!candidate.hit)") != std::string::npos
