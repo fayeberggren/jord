@@ -124,7 +124,7 @@ LodDecision LodPolicy::choose(LodSelectionInput input) const
     const bool force_error = projected_error > threshold;
     const bool force_appearance = input.appearance_variation
         || input.emissive_importance > 0.0;
-    const bool footprint_requires_finer = input.node_lod > coarser_level;
+    const bool footprint_requires_finer = input.node_lod > finer_level;
     const bool refine = input.node_lod > 0
         && (footprint_requires_finer || force_error || force_appearance);
     return {

@@ -82,6 +82,8 @@ int main()
     });
     valid &= expect(!coarse_ok.force_finer_for_error,
                     "A bounded coarse record below 0.25 pixels may remain resident");
+    valid &= expect(coarse_ok.refine && !coarse_ok.render_page,
+                    "The coarse blend level must still descend to the fine footprint level");
 
     LodSelectionInput large_error{
         .node_lod = 8,
