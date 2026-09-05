@@ -104,6 +104,21 @@ int main()
     valid &= expect(radial_jobs.size() == 2 && radial_jobs[0].x == 2,
                     "Generation must expand by horizontal distance from the player");
 
+    ResidencyCache batched_requests({8, 8, 1});
+    batched_requests.begin_frame({0, 0});
+    for (int x = 1; x <= 6; ++x) {
+        batched_requests.submit_request({0, x, 0, 0});
+    }
+    const auto first_batch = batched_requests.take_generation_jobs(2);
+    batched_requests.submit_request({0, 0, 0, 0});
+    const auto next_batch = batched_requests.take_generation_jobs(2);
+    const auto last_batch = batched_requests.take_generation_jobs(8);
+    valid &= expect(first_batch[0].x == 1 && first_batch[1].x == 2
+                        && next_batch[0].x == 0 && next_batch[1].x == 3
+                        && last_batch.size() == 3 && last_batch[0].x == 4
+                        && batched_requests.request_count() == 0,
+                    "Batch selection must preserve distance order after new requests arrive");
+
     ResidencyCache revisions({
         .physical_page_capacity = 4,
         .request_capacity = 4,

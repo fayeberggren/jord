@@ -89,6 +89,8 @@ void ResidencyCache::begin_frame(ResidencyFocus focus)
     }
     focus_ = focus;
     requests_.clear();
+    ordered_requests_.clear();
+    next_request_ = 0;
     ++frame_index_;
     std::erase_if(last_touched_frame_, [this](const auto& touch) {
         return !resident_.contains(touch.first);
@@ -137,6 +139,8 @@ void ResidencyCache::submit_request(PageKey key)
     if (requests_.contains(key)) {
         return;
     }
+    ordered_requests_.clear();
+    next_request_ = 0;
     if (requests_.size() < config_.request_capacity) {
         requests_.insert(key);
         return;
@@ -154,13 +158,30 @@ void ResidencyCache::submit_request(PageKey key)
 
 std::vector<PageKey> ResidencyCache::take_generation_jobs(std::size_t maximum_jobs)
 {
-    std::vector<PageKey> ordered(requests_.begin(), requests_.end());
-    std::ranges::sort(ordered, [this](PageKey left, PageKey right) {
-        return request_precedes(left, right);
-    });
-    if (ordered.size() > maximum_jobs) {
-        ordered.resize(maximum_jobs);
+    if (ordered_requests_.empty()) {
+        struct RankedRequest {
+            double distance;
+            PageKey key;
+        };
+        std::vector<RankedRequest> ranked;
+        ranked.reserve(requests_.size());
+        for (const auto key : requests_) {
+            ranked.push_back({horizontal_distance_squared(key), key});
+        }
+        std::ranges::sort(ranked, [](const auto& left, const auto& right) {
+            return left.distance != right.distance
+                ? left.distance < right.distance : left.key < right.key;
+        });
+        ordered_requests_.reserve(ranked.size());
+        for (const auto& request : ranked) {
+            ordered_requests_.push_back(request.key);
+        }
+        next_request_ = 0;
     }
+    const auto count = std::min(maximum_jobs, ordered_requests_.size() - next_request_);
+    const auto begin = ordered_requests_.begin() + next_request_;
+    std::vector<PageKey> ordered(begin, begin + count);
+    next_request_ += count;
     for (PageKey job : ordered) {
         requests_.erase(job);
     }

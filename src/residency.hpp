@@ -83,6 +83,8 @@ private:
     ResidencyFocus focus_{};
     std::map<PageKey, ResidentPage> resident_;
     std::set<PageKey> requests_;
+    std::vector<PageKey> ordered_requests_;
+    std::size_t next_request_{};
     std::map<PageKey, std::uint64_t> last_touched_frame_;
     std::uint64_t frame_index_{};
 
