@@ -18,7 +18,7 @@ use std::{
 
 struct Options {
     mode: u32,
-    height: f64,
+    height: Option<f64>,
     pitch: f32,
     diagnostics: bool,
     frames: Option<u64>,
@@ -35,11 +35,11 @@ impl Options {
             _ => return Err("JORD_RENDER_DEBUG must be exact, normal, depth, or compare".into()),
         };
         let height = match std::env::var("JORD_RENDER_DEBUG_CAMERA_HEIGHT") {
-            Ok(v) => v.parse::<f64>()?,
-            Err(std::env::VarError::NotPresent) => 40.0,
+            Ok(v) => Some(v.parse::<f64>()?),
+            Err(std::env::VarError::NotPresent) => None,
             Err(e) => return Err(e.into()),
         };
-        if !height.is_finite() {
+        if height.is_some_and(|h| !h.is_finite()) {
             return Err("JORD_RENDER_DEBUG_CAMERA_HEIGHT must be finite".into());
         }
         let pitch = match std::env::var("JORD_RENDER_DEBUG_CAMERA_PITCH") {
@@ -272,6 +272,24 @@ fn report(
     }
     Ok(())
 }
+fn initial_camera(world: &World, height: Option<f64>, pitch: f32) -> Camera {
+    use crate::{
+        terrain::{split_coordinate, terrain_height_voxels},
+        world_coordinates::VOXEL_EDGE_LENGTH,
+    };
+    let mut camera = Camera::new(height.unwrap_or(40.0), pitch);
+    if height.is_none() {
+        let x = (camera.position[0] / VOXEL_EDGE_LENGTH).floor() as i64;
+        let z = (camera.position[2] / VOXEL_EDGE_LENGTH).floor() as i64;
+        let ground =
+            terrain_height_voxels(split_coordinate(x), split_coordinate(z), world.world_seed())
+                as f64
+                * VOXEL_EDGE_LENGTH;
+        camera.position[1] = camera.position[1].max(ground + 2.0);
+    }
+    camera
+}
+
 fn render(
     surface: SurfaceContext,
     options: Options,
@@ -284,7 +302,7 @@ fn render(
         populate_stress(&mut world);
     }
     let mut stream = PageStreamer::new(world, gpu.capacity, gpu.job_budget);
-    let mut camera = Camera::new(options.height, options.pitch);
+    let mut camera = initial_camera(&stream.world, options.height, options.pitch);
     let mut submitted = None;
     let mut configured = 0;
     let mut settled = false;
@@ -388,4 +406,24 @@ fn render(
         report(&gpu, &stream, &submitted_camera, generated, cpu)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn default_spawn_clears_scaled_terrain_but_explicit_height_is_preserved() {
+        let world = World::default();
+        let camera = initial_camera(&world, None, 0.0);
+        let p = camera.position.map(|v| (v * 16.0).floor() as i64);
+        assert_eq!(
+            world.voxel_at(VoxelCoordinate {
+                x: p[0],
+                y: p[1],
+                z: p[2]
+            }),
+            Voxel::Air
+        );
+        assert_eq!(initial_camera(&world, Some(40.0), 0.0).position[1], 40.0);
+    }
 }

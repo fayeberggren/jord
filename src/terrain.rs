@@ -104,28 +104,28 @@ fn noise2(x: SplitCoordinate, z: SplitCoordinate, dx: f32, dz: f32, shift: u32, 
 }
 pub fn terrain_height_voxels(x: SplitCoordinate, z: SplitCoordinate, seed: u32) -> f32 {
     let wx =
-        WARP_AMPLITUDE_VOXELS * noise2(x, z, 0.0, 0.0, WAVELENGTH_128M_SHIFT, seed ^ WARP_SEED_X);
+        WARP_AMPLITUDE_VOXELS * noise2(x, z, 0.0, 0.0, WAVELENGTH_2048M_SHIFT, seed ^ WARP_SEED_X);
     let wz =
-        WARP_AMPLITUDE_VOXELS * noise2(x, z, 0.0, 0.0, WAVELENGTH_128M_SHIFT, seed ^ WARP_SEED_Z);
-    let broad = 0.70 * noise2(x, z, wx, wz, WAVELENGTH_128M_SHIFT, seed ^ BROAD_SEED_0)
-        + 0.30 * noise2(x, z, wx, wz, WAVELENGTH_64M_SHIFT, seed ^ BROAD_SEED_1);
-    let ridge = 1.0 - noise2(x, z, wx, wz, WAVELENGTH_32M_SHIFT, seed ^ RIDGE_SEED).abs();
+        WARP_AMPLITUDE_VOXELS * noise2(x, z, 0.0, 0.0, WAVELENGTH_2048M_SHIFT, seed ^ WARP_SEED_Z);
+    let broad = 0.70 * noise2(x, z, wx, wz, WAVELENGTH_2048M_SHIFT, seed ^ BROAD_SEED_0)
+        + 0.30 * noise2(x, z, wx, wz, WAVELENGTH_1024M_SHIFT, seed ^ BROAD_SEED_1);
+    let ridge = 1.0 - noise2(x, z, wx, wz, WAVELENGTH_512M_SHIFT, seed ^ RIDGE_SEED).abs();
     let mask = ((broad + 0.25) / (0.55 + 0.25)).clamp(0.0, 1.0);
     let mask = mask * mask * (3.0 - 2.0 * mask);
-    let detail = noise2(x, z, wx, wz, WAVELENGTH_8M_SHIFT, seed ^ DETAIL_SEED);
+    let detail = noise2(x, z, wx, wz, WAVELENGTH_128M_SHIFT, seed ^ DETAIL_SEED);
     BASE_HEIGHT_VOXELS
         + broad * BROAD_AMPLITUDE_VOXELS
         + ridge * ridge * mask * RIDGE_AMPLITUDE_VOXELS
         + detail * DETAIL_AMPLITUDE_VOXELS
 }
 pub fn terrain_lod_omitted_error_metres(lod: u32) -> f32 {
-    if lod <= WAVELENGTH_8M_SHIFT {
+    if lod <= WAVELENGTH_128M_SHIFT {
         0.0
-    } else if lod <= WAVELENGTH_32M_SHIFT {
+    } else if lod <= WAVELENGTH_512M_SHIFT {
         DETAIL_AMPLITUDE_VOXELS / 16.0
-    } else if lod <= WAVELENGTH_64M_SHIFT {
+    } else if lod <= WAVELENGTH_1024M_SHIFT {
         (RIDGE_AMPLITUDE_VOXELS + DETAIL_AMPLITUDE_VOXELS) / 16.0
-    } else if lod <= WAVELENGTH_128M_SHIFT {
+    } else if lod <= WAVELENGTH_2048M_SHIFT {
         (0.30 * BROAD_AMPLITUDE_VOXELS + RIDGE_AMPLITUDE_VOXELS + DETAIL_AMPLITUDE_VOXELS) / 16.0
     } else {
         (MAXIMUM_HEIGHT_VOXELS - BASE_HEIGHT_VOXELS).max(BASE_HEIGHT_VOXELS - MINIMUM_HEIGHT_VOXELS)
@@ -133,7 +133,7 @@ pub fn terrain_lod_omitted_error_metres(lod: u32) -> f32 {
     }
 }
 pub fn terrain_lod_surface_uncertainty_metres(lod: u32) -> f32 {
-    let interpolation = if lod <= WAVELENGTH_128M_SHIFT {
+    let interpolation = if lod <= WAVELENGTH_2048M_SHIFT {
         ((2.0f32).powi(lod as i32) / 16.0 * (3.0f32).sqrt())
             .min((MAXIMUM_HEIGHT_VOXELS - MINIMUM_HEIGHT_VOXELS) / 16.0)
     } else {

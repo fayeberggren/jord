@@ -8,6 +8,11 @@ One world unit is one metre, and each voxel is 1/16 metre. Logical chunks
 contain 64x64x64 voxels. Logical regions contain 8x8x8 chunks. The curvature
 mapping uses an Earth mean radius of 6,371,000 metres.
 
+Terrain features use wavelengths of 128, 512, 1,024, and 2,048 metres,
+with a conservative height range of -244 to 532 metres. Terrain generation
+is scaled 16x horizontally and vertically from the original profile; voxel,
+chunk, and region sizes are unchanged.
+
 `World` keeps sparse edits and a scalar terrain reference for queries. The
 renderer streams 16x16x16 pages through a bounded Vulkan page pool. A batched
 compute shader stores full-precision terrain heights and packed solid/air

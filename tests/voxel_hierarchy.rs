@@ -1,4 +1,8 @@
-use jord::{terrain::constants::DEFAULT_WORLD_SEED, voxel_hierarchy::*, world::*};
+use jord::{
+    terrain::constants::{DEFAULT_WORLD_SEED, MAXIMUM_HEIGHT_VOXELS, MINIMUM_HEIGHT_VOXELS},
+    voxel_hierarchy::*,
+    world::*,
+};
 fn empty() -> World {
     World::new(TerrainGeneration::Empty, DEFAULT_WORLD_SEED)
 }
@@ -14,11 +18,11 @@ fn index(x: usize, y: usize, z: usize) -> usize {
 #[test]
 fn exact_classification_and_adjacent_edits() {
     let mut world = World::default();
-    let uniform = key(0, 0, -64, 0);
+    let uniform = key(0, 0, MINIMUM_HEIGHT_VOXELS as i64 / 16 - 2, 0);
     let b = page_bounds(uniform);
     assert!(matches!(
         WorldGenerator::new(&world)
-            .exact_node(key(0, 0, 64, 0))
+            .exact_node(key(0, 0, MAXIMUM_HEIGHT_VOXELS as i64 / 16 + 2, 0))
             .payload,
         HierarchyPayload::Empty
     ));
@@ -45,6 +49,8 @@ fn exact_classification_and_adjacent_edits() {
         panic!("Missing dense leaf");
     };
     assert_eq!(dense[index(2, 14, 3)], Voxel::Air);
+    // A sparse edit makes this node mixed regardless of the terrain profile.
+    world.set_voxel(pos(1, 1, 1), Voxel::Air);
     let HierarchyPayload::Mixed(children) = WorldGenerator::new(&world)
         .exact_node(key(1, 0, 0, 0))
         .payload
