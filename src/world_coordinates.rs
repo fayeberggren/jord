@@ -140,27 +140,36 @@ impl WorldCoordinateSystem {
         }
     }
     pub fn horizon_angle(&self, h: f64) -> f64 {
-        if h <= 0.0 {
-            0.0
-        } else {
-            (self.radius / (self.radius + h)).acos()
-        }
+        self.visible_surface_radius(0.0, h, 0.0) / self.radius
     }
-    pub fn visible_surface_radius(&self, observer: f64, surface: f64) -> f64 {
-        self.radius * (self.horizon_angle(observer) + self.horizon_angle(surface))
+    pub fn visible_surface_radius(&self, observer: f64, surface: f64, solid_floor: f64) -> f64 {
+        if solid_floor <= -self.radius || observer < solid_floor {
+            return std::f64::consts::PI * self.radius;
+        }
+        let angle = |height: f64| {
+            let altitude = (height - solid_floor).max(0.0);
+            // Tangent length avoids acos cancellation close to the ground.
+            (altitude * (2.0 * (self.radius + solid_floor) + altitude))
+                .sqrt()
+                .atan2(self.radius + solid_floor)
+        };
+        self.radius * (angle(observer) + angle(surface))
     }
     pub fn might_be_visible(
         &self,
         a: HorizontalAnchor,
         h: f64,
         b: LogicalBounds,
-        margin: f64,
+        surface_elevations: [f64; 2],
     ) -> bool {
-        if h < 0.0 || b.maximum.y < 0.0 {
+        let [floor, ceiling] = surface_elevations;
+        if floor <= -self.radius || h < floor {
             return true;
         }
         let dx = a.x - a.x.clamp(b.minimum.x, b.maximum.x);
         let dz = a.z - a.z.clamp(b.minimum.z, b.maximum.z);
-        dx.hypot(dz) <= self.visible_surface_radius(h, b.maximum.y) + self.radius * margin.max(0.0)
+        let visible = self.visible_surface_radius(h, b.maximum.y.min(ceiling), floor);
+        let rounding = 8.0 * f64::EPSILON * a.x.abs().max(a.z.abs()).max(visible);
+        dx.hypot(dz) <= visible + VOXEL_EDGE_LENGTH + rounding
     }
 }

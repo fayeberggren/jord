@@ -66,15 +66,6 @@ impl PageStreamer {
             [0.0, 0.0]
         }
     }
-    fn maximum_render_height(&self) -> f64 {
-        self.world
-            .edits()
-            .iter()
-            .filter(|(_, v)| **v == Voxel::Solid)
-            .fold(self.generated_height_range()[1], |h, (p, _)| {
-                h.max((p.y as f64 + 1.0) * VOXEL_EDGE_LENGTH)
-            })
-    }
     pub fn surface_elevation_range(&self) -> [f32; 2] {
         let [mut min, mut max] = self.generated_height_range();
         for p in self.world.edits().keys() {
@@ -96,9 +87,10 @@ impl PageStreamer {
         };
         let h = camera.position[1];
         let [min, max] = self.generated_height_range();
+        let elevations = self.surface_elevation_range().map(f64::from);
         let visible = self
             .coordinates
-            .visible_surface_radius(h, self.maximum_render_height());
+            .visible_surface_radius(h, elevations[1], elevations[0]);
         let budget = 64
             .min(self.residency.capacity() / 4)
             .min(self.job_budget)
@@ -114,19 +106,19 @@ impl PageStreamer {
             lod += 1;
         }
         let width = 2.0f64.powi(lod as i32);
-        let radius = visible.max(width * 0.5);
+        let rounding = 8.0 * f64::EPSILON * a.x.abs().max(a.z.abs()).max(visible);
+        let radius = visible + VOXEL_EDGE_LENGTH + rounding;
         let axis = |p: f64| (p / width).floor() as i64;
-        let margin = (2.0f64).sqrt() * width / self.coordinates.planet_radius();
         let mut roots = BTreeSet::new();
-        for z in axis(a.z - radius - width)..=axis(a.z + radius + width) {
-            for x in axis(a.x - radius - width)..=axis(a.x + radius + width) {
+        for z in axis(a.z - radius)..=axis(a.z + radius) {
+            for x in axis(a.x - radius)..=axis(a.x + radius) {
                 for y in axis(min)..=axis(max) {
                     let key = PageKey { lod, x, y, z };
                     if self.coordinates.might_be_visible(
                         a,
                         h,
                         logical_bounds_in_metres(key),
-                        margin,
+                        elevations,
                     ) {
                         roots.insert(key);
                     }
@@ -142,7 +134,7 @@ impl PageStreamer {
             };
             if self
                 .coordinates
-                .might_be_visible(a, h, logical_bounds_in_metres(key), margin)
+                .might_be_visible(a, h, logical_bounds_in_metres(key), elevations)
             {
                 roots.insert(key);
             }

@@ -1,0 +1,85 @@
+use jord::{
+    camera::Camera,
+    streaming::PageStreamer,
+    voxel_traversal::logical_bounds_in_metres,
+    world::World,
+    world_coordinates::{HorizontalAnchor, Vec3d},
+};
+
+#[test]
+fn default_view_does_not_allocate_an_outer_ring_of_roots() {
+    let mut stream = PageStreamer::new(World::default(), 4096, 64);
+    let camera = Camera::new(40.0, -15.0f32.to_radians());
+    let builds = stream.prepare(&camera, &[], false).unwrap();
+    eprintln!("Default root pages: {}", stream.roots.len());
+    assert_eq!(stream.roots.len(), 8);
+    assert_eq!(builds.jobs.len(), stream.roots.len());
+}
+
+#[test]
+fn selected_roots_cover_visible_points_across_horizons_and_signed_boundaries() {
+    let mut checked = 0;
+    for [x, z] in [
+        [96.0, -160.0],
+        [0.0, 0.0],
+        [-0.0625, 0.0625],
+        [131072.0, -131072.0],
+        [-131072.0625, 131071.9375],
+        [9e12, -7e12],
+    ] {
+        for observer in [-15.0, -2.0, 0.0, 1.7, 40.0, 1000.0, 10000.0] {
+            let mut stream = PageStreamer::new(World::default(), 4096, 64);
+            let mut camera = Camera::new(observer, 0.0);
+            camera.position = [x, observer, z];
+            stream.prepare(&camera, &[], false).unwrap();
+            let [floor, ceiling] = stream.surface_elevation_range().map(f64::from);
+            let radius = stream.coordinates.planet_radius();
+            let anchor = HorizontalAnchor { x, z };
+            let bounds: Vec<_> = stream
+                .roots
+                .iter()
+                .copied()
+                .map(logical_bounds_in_metres)
+                .collect();
+            assert!(bounds.len() <= 64);
+            for surface in [floor + 0.0625, -2.0, 0.0, ceiling - 0.0625] {
+                // Independent tangent-sphere reference, not the production selector.
+                let horizon = radius
+                    * (((radius + floor) / (radius + observer)).acos()
+                        + ((radius + floor) / (radius + surface)).acos());
+                for fraction in [0.0, 0.5, 0.999999, 1.0] {
+                    for bearing in 0..64 {
+                        let angle = bearing as f64 * std::f64::consts::TAU / 64.0;
+                        let p = Vec3d::new(
+                            x + angle.cos() * horizon * fraction,
+                            surface,
+                            z + angle.sin() * horizon * fraction,
+                        );
+                        // Confirm that the straight sight line does not enter the
+                        // solid inner sphere, including a tangential horizon ray.
+                        let origin = Vec3d::new(0.0, radius + observer, 0.0);
+                        let target =
+                            stream.coordinates.map(anchor, p) + Vec3d::new(0.0, radius, 0.0);
+                        let delta = target - origin;
+                        let t = (-origin.dot(delta) / delta.dot(delta)).clamp(0.0, 1.0);
+                        if t.is_finite() {
+                            assert!((origin + delta * t).length() >= radius + floor - 0.01);
+                        }
+                        assert!(
+                            bounds.iter().any(|b| p.x >= b.minimum.x
+                                && p.x < b.maximum.x
+                                && p.y >= b.minimum.y
+                                && p.y < b.maximum.y
+                                && p.z >= b.minimum.z
+                                && p.z < b.maximum.z),
+                            "Visible point {p:?} missing at camera {:?}",
+                            camera.position
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(checked, 43008);
+}

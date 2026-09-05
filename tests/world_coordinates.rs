@@ -35,7 +35,7 @@ fn camera_relative_sphere_and_horizon() {
     near(c.horizon_angle(1.7) * c.planet_radius(), 4654.18, 0.1);
     assert!(c.horizon_angle(1000.0) > c.horizon_angle(1.7));
     near(
-        c.visible_surface_radius(-2.0, 1000.0),
+        c.visible_surface_radius(0.0, 1000.0, 0.0),
         c.horizon_angle(1000.0) * c.planet_radius(),
         1e-9,
     );
@@ -43,8 +43,8 @@ fn camera_relative_sphere_and_horizon() {
         minimum: Vec3d::new(5000.0, -10.0, -1.0),
         maximum: Vec3d::new(5002.0, 0.0, 1.0),
     };
-    assert!(!c.might_be_visible(a, 1.7, b, 0.0));
-    assert!(c.might_be_visible(a, -2.0, b, 0.0));
+    assert!(!c.might_be_visible(a, 1.7, b, [0.0, 0.0]));
+    assert!(c.might_be_visible(a, -2.0, b, [0.0, 0.0]));
     assert!(c.might_be_visible(
         a,
         1.7,
@@ -52,8 +52,29 @@ fn camera_relative_sphere_and_horizon() {
             maximum: Vec3d::new(5002.0, 1000.0, 1.0),
             ..b
         },
-        0.0
+        [0.0, 1000.0]
     ));
+}
+
+#[test]
+fn horizon_uses_solid_floor_and_surface_height_instead_of_page_height() {
+    let c = WorldCoordinateSystem::default();
+    let a = HorizontalAnchor::default();
+    let b = LogicalBounds {
+        minimum: Vec3d::new(10000.0, -131072.0, -1.0),
+        maximum: Vec3d::new(10001.0, 0.0, 1.0),
+    };
+    // A valley below reference elevation does not contain a solid sphere at y=0.
+    assert!(c.might_be_visible(a, -2.0, b, [-16.0, 34.0]));
+    assert!(c.visible_surface_radius(-2.0, 0.0, -16.0) > 20000.0);
+    let distant = LogicalBounds {
+        minimum: Vec3d::new(100000.0, 0.0, -1.0),
+        maximum: Vec3d::new(231072.0, 131072.0, 1.0),
+    };
+    assert!(!c.might_be_visible(a, 40.0, distant, [-16.0, 34.0]));
+    assert!(c.might_be_visible(a, 40.0, distant, [-16.0, 1000.0]));
+    assert!(c.might_be_visible(a, 40.0, distant, [-c.planet_radius(), 34.0]));
+    assert!(c.might_be_visible(a, -20.0, distant, [-16.0, 34.0]));
 }
 #[test]
 fn curved_parent_contains_all_children() {
