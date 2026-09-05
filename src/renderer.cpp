@@ -2210,13 +2210,22 @@ private:
     void update_gpu_page_table()
     {
         std::vector<jord::PageTableEntry> table = residency_->page_table();
-        std::ranges::stable_sort(table, [&](const jord::PageTableEntry& left,
-                                            const jord::PageTableEntry& right) {
-            const bool left_root = std::ranges::find(visible_roots_, left.key)
-                != visible_roots_.end();
-            const bool right_root = std::ranges::find(visible_roots_, right.key)
-                != visible_roots_.end();
-            return left_root && !right_root;
+        const auto& camera_position = camera_.position();
+        std::map<jord::PageKey, double> root_distances;
+        for (const auto key : visible_roots_) {
+            const auto bounds = logical_bounds_in_metres(key);
+            const double dx = camera_position[0]
+                - std::clamp(camera_position[0], bounds.minimum.x, bounds.maximum.x);
+            const double dy = camera_position[1]
+                - std::clamp(camera_position[1], bounds.minimum.y, bounds.maximum.y);
+            const double dz = camera_position[2]
+                - std::clamp(camera_position[2], bounds.minimum.z, bounds.maximum.z);
+            root_distances.emplace(key, dx * dx + dy * dy + dz * dz);
+        }
+        const auto roots_end = std::stable_partition(table.begin(), table.end(),
+            [&](const auto& entry) { return root_distances.contains(entry.key); });
+        std::stable_sort(table.begin(), roots_end, [&](const auto& left, const auto& right) {
+            return root_distances.at(left.key) < root_distances.at(right.key);
         });
         std::map<jord::PageKey, std::uint32_t> indices;
         gpu_page_keys_.clear();
@@ -2227,7 +2236,6 @@ private:
         }
 
         auto* destination = static_cast<GpuPageEntry*>(mapped_page_table_);
-        const auto& camera_position = camera_.position();
         const jord::HorizontalAnchor anchor{
             .x = camera_position[0],
             .z = camera_position[2],
