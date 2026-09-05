@@ -816,6 +816,33 @@ void write_reduced_height_grid(GenerationJob job, uvec2 local_xz)
     }
 }
 
+void write_height_bounds(GenerationJob job)
+{
+    if (any(notEqual(gl_LocalInvocationID.xy, uvec2(0u)))) {
+        return;
+    }
+    float minimum_height = 3.402823466e+38;
+    float maximum_height = -3.402823466e+38;
+    for (uint z = 0u; z <= 8u; ++z) {
+        for (uint x = 0u; x <= 8u; ++x) {
+            float height;
+            if (job.dispatch.x == mode_reduce) {
+                uint code = reduced_height_code(job, gl_WorkGroupID.xy * 8u + uvec2(x, z));
+                height = mix(terrain_minimum_height_voxels, terrain_maximum_height_voxels,
+                             float(code & 0xffu) / 255.0);
+            } else {
+                height = height_tiles[tile_index(uvec2(x, z) + uvec2(1u))];
+            }
+            minimum_height = min(minimum_height, height);
+            maximum_height = max(maximum_height, height);
+        }
+    }
+    uint index = height_grid_record_index(job.dispatch.y, gl_WorkGroupID.xy * 8u);
+    // Each 8x8 tile owns bounds in the unused fields of its first height record.
+    page_pool.cells[index].packed_face_coverage = floatBitsToUint(minimum_height / 16.0);
+    page_pool.cells[index].metadata = floatBitsToUint(maximum_height / 16.0);
+}
+
 void main()
 {
     uint job_index = parameters.batch.x + gl_WorkGroupID.z;
@@ -846,4 +873,7 @@ void main()
     } else {
         write_generated_height_grid(job, local_xz);
     }
+    memoryBarrierBuffer();
+    barrier();
+    write_height_bounds(job);
 }

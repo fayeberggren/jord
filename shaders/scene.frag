@@ -398,6 +398,30 @@ bool coarse_surface_sample(PageEntry page,
     return true;
 }
 
+void page_surface_bounds(PageEntry page, uint quadrants, inout vec3 lower, inout vec3 upper)
+{
+    if ((page.data.z & page_flag_procedural_heightfield) == 0u
+        || (page.data.z & page_flag_unbounded_error) != 0u) {
+        return;
+    }
+    uint base = render_parameters.page_capacity * brick_cell_count
+        + page.data.x * height_grid_sample_count;
+    float minimum_height = maximum_float;
+    float maximum_height = -maximum_float;
+    for (uint quadrant = 0u; quadrant < 4u; ++quadrant) {
+        if ((quadrants & (1u << quadrant)) == 0u) {
+            continue;
+        }
+        uint offset = (quadrant & 1u) * 8u + (quadrant >> 1u) * 8u * height_grid_edge;
+        FilteredCell bounds = page_pool.cells[base + offset];
+        minimum_height = min(minimum_height, uintBitsToFloat(bounds.packed_face_coverage));
+        maximum_height = max(maximum_height, uintBitsToFloat(bounds.metadata));
+    }
+    float centre_elevation = page.logical_bounds.w - page.logical_bounds.z * 0.5;
+    lower.y = max(lower.y, minimum_height - page.metrics.z - centre_elevation);
+    upper.y = min(upper.y, maximum_height + page.metrics.z - centre_elevation);
+}
+
 bool intersect_page_interval(PageEntry page,
                              Ray ray,
                              float maximum_distance,
@@ -406,10 +430,15 @@ bool intersect_page_interval(PageEntry page,
 {
     record_page_intersection();
     LocalRay local = local_ray(page, ray);
-    vec3 half_extent = page_half_extent(page)
-        + vec3(page.centre_and_curvature_error.w);
+    vec3 lower = -page_half_extent(page);
+    vec3 upper = page_half_extent(page);
+    page_surface_bounds(page, 0xfu, lower, upper);
+    if (lower.y > upper.y) {
+        return false;
+    }
+    vec3 margin = vec3(page.centre_and_curvature_error.w);
     ivec3 normal;
-    return intersect_box(local, -half_extent, half_extent, entry, exit, normal)
+    return intersect_box(local, lower - margin, upper + margin, entry, exit, normal)
         && entry <= maximum_distance;
 }
 
@@ -427,6 +456,11 @@ bool intersect_parent_octant(PageEntry page,
     if ((ordinal & 2u) != 0u) lower.y = 0.0;
     if ((ordinal & 4u) != 0u) lower.z = 0.0;
     vec3 upper = lower + half_extent;
+    uint horizontal_quadrant = (ordinal & 1u) | ((ordinal & 4u) >> 1u);
+    page_surface_bounds(page, 1u << horizontal_quadrant, lower, upper);
+    if (lower.y > upper.y) {
+        return false;
+    }
     float exit;
     ivec3 normal;
     return intersect_box(local, lower - vec3(margin), upper + vec3(margin), entry, exit, normal)
