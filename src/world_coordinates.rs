@@ -1,0 +1,166 @@
+use std::ops::{Add, Mul, Sub};
+pub const VOXEL_EDGE_LENGTH: f64 = 1.0 / 16.0;
+pub const EARTH_MEAN_RADIUS: f64 = 6_371_000.0;
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Vec3d {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+impl Vec3d {
+    pub fn new(x: f64, y: f64, z: f64) -> Self {
+        Self { x, y, z }
+    }
+    pub fn length(self) -> f64 {
+        (self.x * self.x + self.y * self.y + self.z * self.z).sqrt()
+    }
+    pub fn dot(self, other: Self) -> f64 {
+        self.x * other.x + self.y * other.y + self.z * other.z
+    }
+}
+impl Add for Vec3d {
+    type Output = Self;
+    fn add(self, b: Self) -> Self {
+        Self::new(self.x + b.x, self.y + b.y, self.z + b.z)
+    }
+}
+impl Sub for Vec3d {
+    type Output = Self;
+    fn sub(self, b: Self) -> Self {
+        Self::new(self.x - b.x, self.y - b.y, self.z - b.z)
+    }
+}
+impl Mul<f64> for Vec3d {
+    type Output = Self;
+    fn mul(self, b: f64) -> Self {
+        Self::new(self.x * b, self.y * b, self.z * b)
+    }
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HorizontalAnchor {
+    pub x: f64,
+    pub z: f64,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct LogicalBounds {
+    pub minimum: Vec3d,
+    pub maximum: Vec3d,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct CurvedBounds {
+    pub minimum: Vec3d,
+    pub maximum: Vec3d,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct TangentFrame {
+    pub centre: Vec3d,
+    pub x_axis: Vec3d,
+    pub y_axis: Vec3d,
+    pub z_axis: Vec3d,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct OrientedBrick {
+    pub frame: TangentFrame,
+    pub half_extent: Vec3d,
+    pub curvature_error: f64,
+}
+pub struct WorldCoordinateSystem {
+    radius: f64,
+}
+impl Default for WorldCoordinateSystem {
+    fn default() -> Self {
+        Self::new(EARTH_MEAN_RADIUS)
+    }
+}
+impl WorldCoordinateSystem {
+    pub fn new(radius: f64) -> Self {
+        assert!(radius.is_finite() && radius > 0.0);
+        Self { radius }
+    }
+    pub fn planet_radius(&self) -> f64 {
+        self.radius
+    }
+    pub fn voxel_edge_length(&self) -> f64 {
+        VOXEL_EDGE_LENGTH
+    }
+    pub fn map(&self, a: HorizontalAnchor, p: Vec3d) -> Vec3d {
+        let (x, z) = (p.x - a.x, p.z - a.z);
+        let distance = x.hypot(z);
+        if distance == 0.0 {
+            return Vec3d::new(0.0, p.y, 0.0);
+        }
+        let theta = distance / self.radius;
+        let horizontal = (self.radius + p.y) * theta.sin();
+        Vec3d::new(
+            x / distance * horizontal,
+            -2.0 * self.radius * (theta * 0.5).sin().powi(2) + p.y * theta.cos(),
+            z / distance * horizontal,
+        )
+    }
+    pub fn tangent_frame(&self, a: HorizontalAnchor, p: Vec3d) -> TangentFrame {
+        let (x, z) = (p.x - a.x, p.z - a.z);
+        let d = x.hypot(z);
+        if d == 0.0 {
+            return TangentFrame {
+                centre: self.map(a, p),
+                x_axis: Vec3d::new(1.0, 0.0, 0.0),
+                y_axis: Vec3d::new(0.0, 1.0, 0.0),
+                z_axis: Vec3d::new(0.0, 0.0, 1.0),
+            };
+        }
+        let (x, z) = (x / d, z / d);
+        let (s, c) = (d / self.radius).sin_cos();
+        let radial = Vec3d::new(x * c, -s, z * c);
+        let circum = Vec3d::new(-z, 0.0, x);
+        TangentFrame {
+            centre: self.map(a, p),
+            x_axis: radial * x - circum * z,
+            y_axis: Vec3d::new(x * s, c, z * s),
+            z_axis: radial * z + circum * x,
+        }
+    }
+    pub fn orient_brick(&self, a: HorizontalAnchor, b: LogicalBounds) -> OrientedBrick {
+        let half = (b.maximum - b.minimum) * 0.5;
+        let h = half.x.hypot(half.z);
+        OrientedBrick {
+            frame: self.tangent_frame(a, (b.minimum + b.maximum) * 0.5),
+            half_extent: half,
+            curvature_error: 2.0 * self.radius * (h / (2.0 * self.radius)).sin().powi(2)
+                + half.y.abs() * (h / self.radius).sin(),
+        }
+    }
+    pub fn conservative_bounds(&self, a: HorizontalAnchor, b: LogicalBounds) -> CurvedBounds {
+        let r =
+            ((b.maximum - b.minimum) * 0.5).length() * (1.0 + b.maximum.y.max(0.0) / self.radius);
+        let c = self.map(a, (b.minimum + b.maximum) * 0.5);
+        let e = Vec3d::new(r, r, r);
+        CurvedBounds {
+            minimum: c - e,
+            maximum: c + e,
+        }
+    }
+    pub fn horizon_angle(&self, h: f64) -> f64 {
+        if h <= 0.0 {
+            0.0
+        } else {
+            (self.radius / (self.radius + h)).acos()
+        }
+    }
+    pub fn visible_surface_radius(&self, observer: f64, surface: f64) -> f64 {
+        self.radius * (self.horizon_angle(observer) + self.horizon_angle(surface))
+    }
+    pub fn might_be_visible(
+        &self,
+        a: HorizontalAnchor,
+        h: f64,
+        b: LogicalBounds,
+        margin: f64,
+    ) -> bool {
+        if h < 0.0 || b.maximum.y < 0.0 {
+            return true;
+        }
+        let dx = a.x - a.x.clamp(b.minimum.x, b.maximum.x);
+        let dz = a.z - a.z.clamp(b.minimum.z, b.maximum.z);
+        dx.hypot(dz) <= self.visible_surface_radius(h, b.maximum.y) + self.radius * margin.max(0.0)
+    }
+}

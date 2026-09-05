@@ -5,16 +5,6 @@ set -eu
 repo_dir="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 cd -- "$repo_dir"
 
-build_jobs=1
-if command -v nproc >/dev/null 2>&1; then
-    build_jobs="$(nproc)"
-fi
-
-build() {
-    cmake --preset "$1"
-    cmake --build --preset "$1" --parallel "$build_jobs"
-}
-
 usage() {
     printf 'usage: %s [release|test|run|install|update]\n' "${0##*/}" >&2
 }
@@ -26,24 +16,24 @@ fi
 
 case "${1-}" in
     ''|release)
-        build release
-        build windows-release
+        cargo build --locked --release --jobs 4
+        cargo build --locked --release --jobs 4 --target x86_64-pc-windows-gnu
         ;;
     test)
-        build debug
-        exec ctest --test-dir "$repo_dir/build/debug" --output-on-failure
+        exec cargo test --locked --jobs 4
         ;;
     run)
-        build release
-        exec "$repo_dir/build/release/jord"
+        cargo build --locked --release --jobs 4
+        exec "$repo_dir/target/release/jord"
         ;;
     install)
         if [ "$(id -u)" -eq 0 ]; then
             printf 'error: install is per-user; run sh build.sh install without sudo\n' >&2
             exit 1
         fi
-        build release
-        cmake --install "$repo_dir/build/release" --prefix "$HOME/.local"
+        cargo build --locked --release --jobs 4
+        install -Dm755 target/release/jord "$HOME/.local/bin/jord"
+        install -Dm644 jord.desktop "$HOME/.local/share/applications/jord.desktop"
         ;;
     update)
         if ! git diff --quiet || ! git diff --cached --quiet; then

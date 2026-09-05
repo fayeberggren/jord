@@ -1,6 +1,6 @@
 # Jord
 
-Jord is a C++23 Vulkan voxel game project. Its logical world is an unbounded
+Jord is a Rust Vulkan voxel game project. Its logical world uses a signed 64-bit
 Cartesian voxel grid. A camera-relative spherical mapping gives the rendered
 world Earth-like curvature without adding a seam, pole, or world edge.
 
@@ -24,22 +24,24 @@ circular frontier. The internal exact mode descends mixed nodes to LOD0 and
 remains available as a reference path.
 
 The swapchain uses FIFO presentation so rendering is paced by the display
-refresh cycle. This prevents the renderer from continuously submitting frames
-that the compositor will never display.
+refresh cycle. Rendering uses the native framebuffer resolution. Once a stationary
+view finishes loading the pages its budget can retain, GPU submissions stop until
+the camera or framebuffer changes. Minimized windows also pause rendering.
 
 ## Requirements
 
-- CMake 3.25 or newer
-- Ninja
-- A C and C++ toolchain with C++23 support
+- Rust 1.88 or newer and Cargo
+- CMake and a C compiler for the bundled GLFW dependency
 - `glslc`
 - Linux development files for X11, Wayland, and xkbcommon
-- A MinGW-w64 x86-64 cross-compiler for Windows release builds
+- The `x86_64-pc-windows-gnu` Rust target and a MinGW-w64 x86-64 cross-compiler
+  for Windows release builds
 - A Vulkan 1.1 driver with fragment subgroup votes at runtime
 
-The build downloads pinned GLFW and Vulkan-Headers sources. GLFW, the shaders,
-the C++ runtime, and the compiler runtime are part of the executable. Vulkan is
-loaded from the graphics driver when Jord starts.
+`Cargo.lock` pins the dependencies. The application and CPU reference tests use
+Rust. Vulkan shaders remain GLSL and compile to embedded SPIR-V during the Cargo
+build. GLFW is built from its bundled C source. Vulkan is loaded from the graphics
+driver when Jord starts. No C++ application or wrapper remains.
 
 ## Build both release executables
 
@@ -49,22 +51,29 @@ Run the release helper on Linux:
 ./build.sh release
 ```
 
-The command writes the Linux executable to `build/release/jord` and the Windows
-executable to `build/windows-release/jord.exe`.
+The command writes the Linux executable to `target/release/jord` and the Windows
+executable to `target/x86_64-pc-windows-gnu/release/jord.exe`.
 
 ## Build or run only the Linux executable
 
-Use the presets directly for a Debug build:
+Use Cargo for a Debug build:
 
 ```sh
-cmake --preset debug
-cmake --build --preset debug
-./build/debug/jord
+cargo build --locked
+./target/debug/jord
 ```
 
 `./build.sh test`, `./build.sh run`, and `./build.sh install` build only the
 Linux executable. The install command copies that executable and
 `jord.desktop` under `$HOME/.local`.
+
+Use `cargo build --locked --release` to build only the native release executable.
+Old binaries under `build/` are not updated by the Rust build.
+
+Run `cargo clippy --all-targets -- -D warnings` for the Rust lint checks.
+Run window-opening tests in a private Fæheimr agent realm. Jord requires an
+explicitly authorized accelerated Vulkan realm; the default safe realm has no
+GPU access. Keep GPU checks bounded and stop the realm after each check.
 
 ## Inspect render data
 
@@ -82,7 +91,7 @@ Set `JORD_RENDER_DEBUG_CAMERA_HEIGHT` to a height in metres to inspect horizon
 behavior at altitude. For example:
 
 ```sh
-JORD_RENDER_DEBUG=depth JORD_RENDER_DEBUG_CAMERA_HEIGHT=1000 ./build/debug/jord
+JORD_RENDER_DEBUG=depth JORD_RENDER_DEBUG_CAMERA_HEIGHT=1000 ./target/debug/jord
 ```
 
 `JORD_RENDER_DEBUG_CAMERA_PITCH` sets the initial pitch between -89 and 89
@@ -90,7 +99,7 @@ degrees. Negative values look down. This command points the exact reference at
 nearby ground; magenta remains visible while required LOD0 pages are missing:
 
 ```sh
-JORD_RENDER_DEBUG=exact JORD_RENDER_DEBUG_CAMERA_PITCH=-89 ./build/debug/jord
+JORD_RENDER_DEBUG=exact JORD_RENDER_DEBUG_CAMERA_PITCH=-89 ./target/debug/jord
 ```
 
 Set `JORD_RENDER_DEBUG_SCENE=stress` to add the checkerboard, pole, wire,
@@ -118,5 +127,5 @@ from the release executable:
 
 ```sh
 JORD_RENDER_DEBUG=compare JORD_RENDER_DEBUG_SCENE=stress \
-JORD_DIAGNOSTIC_CAMERA_FRAMES=1200 ./build/release/jord
+JORD_DIAGNOSTIC_CAMERA_FRAMES=1200 ./target/release/jord
 ```

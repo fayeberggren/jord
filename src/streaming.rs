@@ -1,0 +1,450 @@
+use crate::{
+    camera::Camera,
+    gpu::Result,
+    gpu_data::*,
+    residency::*,
+    terrain::{self, constants::*},
+    voxel_hierarchy::*,
+    voxel_traversal::logical_bounds_in_metres,
+    world::*,
+    world_coordinates::*,
+};
+use std::collections::BTreeSet;
+struct CachedGeometry {
+    key: PageKey,
+    revision: u64,
+    entry: GpuPageEntry,
+}
+pub struct PageStreamer {
+    pub world: World,
+    pub coordinates: WorldCoordinateSystem,
+    pub residency: ResidencyCache,
+    pub roots: Vec<PageKey>,
+    pub gpu_keys: Vec<PageKey>,
+    pub frame: u64,
+    pub audited_page: Option<PageKey>,
+    job_budget: usize,
+    geometry: Vec<Option<CachedGeometry>>,
+    geometry_anchor: Option<HorizontalAnchor>,
+}
+pub struct PageBuilds {
+    pub jobs: Vec<GpuGenerationJob>,
+    pub edits: Vec<GpuSparseEdit>,
+}
+fn split(value: i64) -> [u32; 2] {
+    [value as u32, ((value as u64) >> 32) as u32]
+}
+fn affects(p: VoxelCoordinate, b: VoxelBounds) -> bool {
+    b.expanded().contains(p)
+}
+impl PageStreamer {
+    pub fn new(world: World, capacity: usize, job_budget: usize) -> Self {
+        Self {
+            world,
+            coordinates: WorldCoordinateSystem::default(),
+            residency: ResidencyCache::new(ResidencyConfig {
+                physical_page_capacity: capacity,
+                request_capacity: capacity * 8,
+                bytes_per_page: PAGE_BYTES,
+            }),
+            roots: Vec::new(),
+            gpu_keys: Vec::new(),
+            frame: 0,
+            audited_page: None,
+            job_budget,
+            geometry: (0..capacity).map(|_| None).collect(),
+            geometry_anchor: None,
+        }
+    }
+    fn generated_height_range(&self) -> [f64; 2] {
+        if self.world.terrain_generation() == TerrainGeneration::Procedural {
+            [
+                MINIMUM_HEIGHT_VOXELS as f64 * VOXEL_EDGE_LENGTH,
+                MAXIMUM_HEIGHT_VOXELS as f64 * VOXEL_EDGE_LENGTH,
+            ]
+        } else {
+            [0.0, 0.0]
+        }
+    }
+    fn maximum_render_height(&self) -> f64 {
+        self.world
+            .edits()
+            .iter()
+            .filter(|(_, v)| **v == Voxel::Solid)
+            .fold(self.generated_height_range()[1], |h, (p, _)| {
+                h.max((p.y as f64 + 1.0) * VOXEL_EDGE_LENGTH)
+            })
+    }
+    pub fn surface_elevation_range(&self) -> [f32; 2] {
+        let [mut min, mut max] = self.generated_height_range();
+        for p in self.world.edits().keys() {
+            min = min.min((p.y as f64 - 1.0) * VOXEL_EDGE_LENGTH);
+            max = max.max((p.y as f64 + 2.0) * VOXEL_EDGE_LENGTH);
+        }
+        if self.world.terrain_generation() != TerrainGeneration::Procedural {
+            min = -self.coordinates.planet_radius();
+        }
+        [
+            (min - VOXEL_EDGE_LENGTH) as f32,
+            (max + VOXEL_EDGE_LENGTH) as f32,
+        ]
+    }
+    fn select_roots(&self, camera: &Camera) -> Vec<PageKey> {
+        let a = HorizontalAnchor {
+            x: camera.position[0],
+            z: camera.position[2],
+        };
+        let h = camera.position[1];
+        let [min, max] = self.generated_height_range();
+        let visible = self
+            .coordinates
+            .visible_surface_radius(h, self.maximum_render_height());
+        let budget = 64
+            .min(self.residency.capacity() / 4)
+            .min(self.job_budget)
+            .max(1);
+        let mut lod = 0;
+        while lod < MAXIMUM_LOD {
+            let width = 2.0f64.powi(lod as i32);
+            let across = (2.0 * visible / width).ceil() + 3.0;
+            let vertical = ((max - min) / width).ceil() + 2.0;
+            if across * across * vertical <= budget as f64 {
+                break;
+            }
+            lod += 1;
+        }
+        let width = 2.0f64.powi(lod as i32);
+        let radius = visible.max(width * 0.5);
+        let axis = |p: f64| (p / width).floor() as i64;
+        let margin = (2.0f64).sqrt() * width / self.coordinates.planet_radius();
+        let mut roots = BTreeSet::new();
+        for z in axis(a.z - radius - width)..=axis(a.z + radius + width) {
+            for x in axis(a.x - radius - width)..=axis(a.x + radius + width) {
+                for y in axis(min)..=axis(max) {
+                    let key = PageKey { lod, x, y, z };
+                    if self.coordinates.might_be_visible(
+                        a,
+                        h,
+                        logical_bounds_in_metres(key),
+                        margin,
+                    ) {
+                        roots.insert(key);
+                    }
+                }
+            }
+        }
+        for p in self.world.edits().keys() {
+            let key = PageKey {
+                lod,
+                x: axis(p.x as f64 * VOXEL_EDGE_LENGTH),
+                y: axis(p.y as f64 * VOXEL_EDGE_LENGTH),
+                z: axis(p.z as f64 * VOXEL_EDGE_LENGTH),
+            };
+            if self
+                .coordinates
+                .might_be_visible(a, h, logical_bounds_in_metres(key), margin)
+            {
+                roots.insert(key);
+            }
+        }
+        if roots.is_empty() {
+            roots.insert(PageKey {
+                lod,
+                x: axis(a.x),
+                y: axis((min + max) * 0.5),
+                z: axis(a.z),
+            });
+        }
+        roots.into_iter().collect()
+    }
+    fn description(&self, key: PageKey, parent: ParentLink) -> ResidentPageDescription {
+        let generator = WorldGenerator::new(&self.world);
+        ResidentPageDescription {
+            key,
+            revision: generator.revision_for(page_bounds(key)),
+            child_revisions: if key.lod > 0 {
+                child_page_keys(key).map(|c| generator.revision_for(page_bounds(c)))
+            } else {
+                [0; 8]
+            },
+            parent,
+        }
+    }
+    pub fn prepare(
+        &mut self,
+        camera: &Camera,
+        feedback: &[u32],
+        diagnostics: bool,
+    ) -> Result<PageBuilds> {
+        self.frame += 1;
+        self.residency.begin_frame(ResidencyFocus {
+            voxel_x: camera.position[0] / VOXEL_EDGE_LENGTH,
+            voxel_z: camera.position[2] / VOXEL_EDGE_LENGTH,
+        });
+        assert_eq!(feedback.len(), self.gpu_keys.len());
+        for (parent, mask) in self.gpu_keys.iter().copied().zip(feedback.iter().copied()) {
+            if mask & (1 << 31) != 0 {
+                self.residency.touch(parent);
+            }
+            if parent.lod == 0 || mask & 255 == 0 {
+                continue;
+            }
+            for (i, child) in child_page_keys(parent).into_iter().enumerate() {
+                if mask & (1 << i) != 0 {
+                    self.residency.touch(child);
+                    self.residency.submit_request(child);
+                }
+            }
+        }
+        let roots = self.select_roots(camera);
+        let mut missing = Vec::new();
+        let mut descriptions = Vec::with_capacity(roots.len());
+        for key in &roots {
+            self.residency.touch(*key);
+            descriptions.push(self.description(*key, ParentLink::default()));
+            if !self.residency.contains(*key) {
+                missing.push(*key);
+            }
+        }
+        if !self.residency.publish(&descriptions) {
+            return Err("Page pool cannot retain visible roots".into());
+        }
+        self.roots = roots;
+        let budget = self.job_budget.saturating_sub(missing.len());
+        let mut admitted = Vec::new();
+        while budget > 0 && self.residency.request_count() > 0 && admitted.is_empty() {
+            let requests = self.residency.take_generation_jobs(budget);
+            let descriptions: Vec<_> = requests
+                .into_iter()
+                .filter(|k| !self.residency.contains(*k) && self.residency.contains(k.parent()))
+                .map(|k| {
+                    self.description(
+                        k,
+                        ParentLink {
+                            parent: Some(k.parent()),
+                            child_ordinal: k.child_ordinal() as u8,
+                        },
+                    )
+                })
+                .collect();
+            admitted = self.residency.admit(&descriptions);
+        }
+        missing.extend(admitted);
+        self.audited_page = None;
+        let mut jobs = Vec::with_capacity(missing.len());
+        let mut edits = Vec::new();
+        for key in missing {
+            let slot = self
+                .residency
+                .physical_slot(key)
+                .ok_or("Page build has no physical slot")?;
+            let bounds = page_bounds(key);
+            let x = split(bounds.minimum.x);
+            let y = split(bounds.minimum.y);
+            let z = split(bounds.minimum.z);
+            let revision = self.world.revision();
+            let first = edits.len();
+            for (p, v) in self
+                .world
+                .edits()
+                .iter()
+                .filter(|(p, _)| affects(**p, bounds))
+            {
+                if edits.len() >= EDIT_CAPACITY {
+                    return Err("Sparse edit queue is full".into());
+                }
+                let x = split(p.x);
+                let y = split(p.y);
+                let z = split(p.z);
+                edits.push(GpuSparseEdit {
+                    x_y: [x[0], x[1], y[0], y[1]],
+                    z_value: [z[0], z[1], *v as u32, 0],
+                });
+            }
+            let audit = diagnostics
+                && self.frame.is_multiple_of(60)
+                && key.lod == 0
+                && self.audited_page.is_none();
+            if audit {
+                self.audited_page = Some(key);
+            }
+            jobs.push(GpuGenerationJob {
+                dispatch: [
+                    0,
+                    slot as u32,
+                    key.lod,
+                    u32::from(self.world.terrain_generation() == TerrainGeneration::Procedural),
+                ],
+                origin_xz: [x[0], x[1], z[0], z[1]],
+                origin_y_revision: [y[0], y[1], revision as u32, (revision >> 32) as u32],
+                edits: [
+                    first as u32,
+                    (edits.len() - first) as u32,
+                    self.world.world_seed(),
+                    u32::from(audit),
+                ],
+            });
+        }
+        Ok(PageBuilds { jobs, edits })
+    }
+    fn geometry(&self, source: &PageTableEntry, anchor: HorizontalAnchor) -> GpuPageEntry {
+        let logical = logical_bounds_in_metres(source.key);
+        let b = self.coordinates.orient_brick(anchor, logical);
+        let vec4 = |v: Vec3d, w: f64| [v.x as f32, v.y as f32, v.z as f32, w as f32];
+        let bounds = page_bounds(source.key);
+        let edited = self.world.edits().keys().any(|p| affects(*p, bounds));
+        let procedural = self.world.terrain_generation() == TerrainGeneration::Procedural;
+        let uniform = procedural
+            && bounds.maximum.y - 1 <= (MINIMUM_HEIGHT_VOXELS - 0.5).floor() as i64
+            && !edited;
+        let empty = (!procedural
+            || bounds.minimum.y > (MAXIMUM_HEIGHT_VOXELS - 0.5).floor() as i64)
+            && !edited;
+        let edge = (cell_edge_voxels(source.key.lod) as f64 * VOXEL_EDGE_LENGTH) as f32;
+        let omitted = terrain::terrain_lod_omitted_error_metres(source.key.lod);
+        let error = if source.key.lod == 0 || empty || uniform {
+            0.0
+        } else {
+            omitted + edge * (3.0f32).sqrt()
+        };
+        let flags = (u32::from(empty) << 1)
+            | (u32::from(uniform) << 2)
+            | (u32::from(edited) << 3)
+            | (u32::from(procedural) << 5);
+        GpuPageEntry {
+            centre_and_curvature_error: vec4(b.frame.centre, b.curvature_error),
+            x_axis_and_half_extent: vec4(b.frame.x_axis, b.half_extent.x),
+            y_axis_and_half_extent: vec4(b.frame.y_axis, b.half_extent.y),
+            z_axis_and_half_extent: vec4(b.frame.z_axis, b.half_extent.z),
+            metrics: [
+                error,
+                omitted,
+                terrain::terrain_lod_surface_uncertainty_metres(source.key.lod),
+                0.0,
+            ],
+            logical_bounds: [
+                (logical.minimum.x - anchor.x) as f32,
+                (logical.minimum.z - anchor.z) as f32,
+                (logical.maximum.x - logical.minimum.x) as f32,
+                logical.maximum.y as f32,
+            ],
+            data: [
+                source.physical_slot as u32,
+                source.key.lod,
+                flags,
+                INVALID_PAGE,
+            ],
+            child_indices_0_to_3: [INVALID_PAGE; 4],
+            child_indices_4_to_7: [INVALID_PAGE; 4],
+        }
+    }
+    pub fn page_table(&mut self, camera: &Camera) -> Vec<GpuPageEntry> {
+        let root_set: BTreeSet<_> = self.roots.iter().copied().collect();
+        let (mut table, rest): (Vec<_>, Vec<_>) = self
+            .residency
+            .page_table()
+            .into_iter()
+            .partition(|p| root_set.contains(&p.key));
+        let distance = |key| {
+            let b = logical_bounds_in_metres(key);
+            let p = camera.position;
+            (p[0] - p[0].clamp(b.minimum.x, b.maximum.x)).powi(2)
+                + (p[1] - p[1].clamp(b.minimum.y, b.maximum.y)).powi(2)
+                + (p[2] - p[2].clamp(b.minimum.z, b.maximum.z)).powi(2)
+        };
+        table.sort_by(|a, b| distance(a.key).total_cmp(&distance(b.key)));
+        table.extend(rest);
+        let mut indices = vec![INVALID_PAGE; self.residency.capacity()];
+        self.gpu_keys.clear();
+        for (i, p) in table.iter().enumerate() {
+            indices[p.physical_slot] = i as u32;
+            self.gpu_keys.push(p.key);
+        }
+        let anchor = HorizontalAnchor {
+            x: camera.position[0],
+            z: camera.position[2],
+        };
+        if self.geometry_anchor != Some(anchor) {
+            self.geometry.iter_mut().for_each(|p| *p = None);
+            self.geometry_anchor = Some(anchor);
+        }
+        let mut output = Vec::with_capacity(table.len());
+        for (i, source) in table.iter().enumerate() {
+            let slot = source.physical_slot;
+            if self.geometry[slot]
+                .as_ref()
+                .is_none_or(|g| g.key != source.key || g.revision != source.revision)
+            {
+                self.geometry[slot] = Some(CachedGeometry {
+                    key: source.key,
+                    revision: source.revision,
+                    entry: self.geometry(source, anchor),
+                });
+            }
+            let mut entry = self.geometry[slot].as_ref().unwrap().entry;
+            if i < self.roots.len() {
+                entry.data[2] |= 1;
+            }
+            entry.data[3] = source.parent_slot.map_or(INVALID_PAGE, |s| indices[s]);
+            for (ordinal, slot) in source.child_slots.iter().enumerate() {
+                let index = slot.map_or(INVALID_PAGE, |s| indices[s]);
+                if ordinal < 4 {
+                    entry.child_indices_0_to_3[ordinal] = index;
+                } else {
+                    entry.child_indices_4_to_7[ordinal - 4] = index;
+                }
+            }
+            output.push(entry);
+        }
+        output
+    }
+    pub fn audit_surface_pages(&self, camera: &Camera, radius: i64) -> (usize, usize) {
+        if self.world.terrain_generation() != TerrainGeneration::Procedural {
+            return (0, 0);
+        }
+        let px = (camera.position[0] / VOXEL_EDGE_LENGTH).floor() as i64;
+        let pz = (camera.position[2] / VOXEL_EDGE_LENGTH).floor() as i64;
+        let mut resident = 0;
+        for z in -radius..radius {
+            for x in -radius..radius {
+                let x = px.div_euclid(16) + x;
+                let z = pz.div_euclid(16) + z;
+                let height = terrain::terrain_height_voxels(
+                    terrain::split_coordinate(x * 16 + 8),
+                    terrain::split_coordinate(z * 16 + 8),
+                    self.world.world_seed(),
+                );
+                resident += usize::from(self.residency.contains(PageKey {
+                    lod: 0,
+                    x,
+                    y: ((height - 0.5).floor() as i64).div_euclid(16),
+                    z,
+                }));
+            }
+        }
+        (resident, (radius * radius * 4) as usize)
+    }
+    pub fn audit_voxels(&self, words: &[u32]) -> Option<usize> {
+        let origin = page_bounds(self.audited_page?).minimum;
+        let mut mismatches = 0;
+        for z in 0..HEIGHT_GRID_EDGE {
+            for x in 0..HEIGHT_GRID_EDGE {
+                let mask = words[DIAGNOSTIC_WORDS + HEIGHT_GRID_SAMPLES + x + z * HEIGHT_GRID_EDGE];
+                for y in 0..HEIGHT_GRID_EDGE {
+                    let p = VoxelCoordinate {
+                        x: origin.x + x as i64 - 1,
+                        y: origin.y + y as i64 - 1,
+                        z: origin.z + z as i64 - 1,
+                    };
+                    if (self.world.voxel_at(p) == Voxel::Solid) != (mask & (1 << y) != 0) {
+                        mismatches += 1;
+                        if mismatches <= 8 {
+                            eprintln!("Jord page mismatch: {},{},{}", p.x, p.y, p.z);
+                        }
+                    }
+                }
+            }
+        }
+        Some(mismatches)
+    }
+}

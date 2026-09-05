@@ -1,0 +1,391 @@
+use crate::{
+    camera::{Camera, Movement},
+    gpu::{Acquire, Gpu, Result, SurfaceContext},
+    gpu_data::RenderParameters,
+    lod_policy::MAXIMUM_ERROR_PIXELS,
+    streaming::PageStreamer,
+    world::{Voxel, VoxelCoordinate, World},
+};
+use glfw::{Action, Key, WindowEvent};
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+struct Options {
+    mode: u32,
+    height: f64,
+    pitch: f32,
+    diagnostics: bool,
+    frames: Option<u64>,
+    stress: bool,
+}
+impl Options {
+    fn read() -> Result<Self> {
+        let mode = match std::env::var("JORD_RENDER_DEBUG").as_deref() {
+            Err(std::env::VarError::NotPresent) => 0,
+            Ok("exact") => 1,
+            Ok("normal") => 2,
+            Ok("depth") => 3,
+            Ok("compare") => 4,
+            _ => return Err("JORD_RENDER_DEBUG must be exact, normal, depth, or compare".into()),
+        };
+        let height = match std::env::var("JORD_RENDER_DEBUG_CAMERA_HEIGHT") {
+            Ok(v) => v.parse::<f64>()?,
+            Err(std::env::VarError::NotPresent) => 40.0,
+            Err(e) => return Err(e.into()),
+        };
+        if !height.is_finite() {
+            return Err("JORD_RENDER_DEBUG_CAMERA_HEIGHT must be finite".into());
+        }
+        let pitch = match std::env::var("JORD_RENDER_DEBUG_CAMERA_PITCH") {
+            Ok(v) => v.parse::<f64>()?,
+            Err(std::env::VarError::NotPresent) => -15.0,
+            Err(e) => return Err(e.into()),
+        };
+        if !pitch.is_finite() || !(-89.0..=89.0).contains(&pitch) {
+            return Err("JORD_RENDER_DEBUG_CAMERA_PITCH must be between -89 and 89".into());
+        }
+        let diagnostics = match std::env::var("JORD_TRAVERSAL_DIAGNOSTICS").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("0") => false,
+            Ok("1") => true,
+            _ => return Err("JORD_TRAVERSAL_DIAGNOSTICS must be 0 or 1".into()),
+        };
+        let frames = match std::env::var("JORD_DIAGNOSTIC_CAMERA_FRAMES") {
+            Ok(v) => {
+                let n = v.parse::<u64>()?;
+                if n < 2 {
+                    return Err("JORD_DIAGNOSTIC_CAMERA_FRAMES must be at least 2".into());
+                }
+                Some(n)
+            }
+            Err(std::env::VarError::NotPresent) => None,
+            Err(e) => return Err(e.into()),
+        };
+        let stress = match std::env::var("JORD_RENDER_DEBUG_SCENE").as_deref() {
+            Err(std::env::VarError::NotPresent) => false,
+            Ok("stress") => true,
+            _ => return Err("JORD_RENDER_DEBUG_SCENE must be stress".into()),
+        };
+        Ok(Self {
+            mode,
+            height,
+            pitch: pitch.to_radians() as f32,
+            diagnostics: diagnostics || frames.is_some(),
+            frames,
+            stress,
+        })
+    }
+}
+fn populate_stress(world: &mut World) {
+    let mut set = |x, y, z| {
+        world.set_voxel(VoxelCoordinate { x, y, z }, Voxel::Solid);
+    };
+    for z in 32..48 {
+        for x in -8..8 {
+            if (x + z) & 1 == 0 {
+                set(x, 112, z);
+            }
+        }
+    }
+    for y in 113..177 {
+        set(0, y, 96);
+    }
+    for x in -32..=32 {
+        set(x, 144, 64);
+    }
+    for step in 0..32 {
+        for y in 0..=step / 4 {
+            set(step - 16, 112 + y, step + 80);
+        }
+    }
+    for z in 80..96 {
+        for x in 20..36 {
+            set(x, 128, z);
+        }
+    }
+}
+#[derive(Default)]
+struct Input {
+    keys: [bool; 8],
+    look: Vec<[f32; 2]>,
+    width: u32,
+    height: u32,
+    generation: u64,
+}
+impl Input {
+    fn key(&mut self, key: Key, pressed: bool) {
+        let index = match key {
+            Key::A => 0,
+            Key::D => 1,
+            Key::Space => 2,
+            Key::LeftShift => 3,
+            Key::RightShift => 4,
+            Key::W => 5,
+            Key::S => 6,
+            Key::R => 7,
+            _ => return,
+        };
+        self.keys[index] = pressed;
+    }
+    fn movement(&self) -> Movement {
+        Movement {
+            rightward: i32::from(self.keys[1]) as f32 - i32::from(self.keys[0]) as f32,
+            upward: i32::from(self.keys[2]) as f32 - i32::from(self.keys[3] || self.keys[4]) as f32,
+            forward: i32::from(self.keys[5]) as f32 - i32::from(self.keys[6]) as f32,
+            sprinting: self.keys[7],
+        }
+    }
+}
+pub fn run() -> Result<()> {
+    let options = Options::read()?;
+    // SAFETY: GLFW initialization and all window/input functions run exclusively
+    // on the main thread. The hint is set before initialization.
+    unsafe {
+        glfw::ffi::glfwInitHint(
+            glfw::ffi::GLFW_WAYLAND_LIBDECOR,
+            glfw::ffi::GLFW_WAYLAND_DISABLE_LIBDECOR,
+        );
+    }
+    let mut glfw = glfw::init(|_, message| eprintln!("GLFW: {message}"))?;
+    glfw.window_hint(glfw::WindowHint::ClientApi(glfw::ClientApiHint::NoApi));
+    glfw.window_hint(glfw::WindowHint::Decorated(false));
+    glfw.window_hint(glfw::WindowHint::Resizable(true));
+    let (mut window, events) = glfw
+        .create_window(1280, 720, "Jord", glfw::WindowMode::Windowed)
+        .ok_or("Cannot create Jord window")?;
+    window.set_key_polling(true);
+    window.set_cursor_pos_polling(true);
+    window.set_framebuffer_size_polling(true);
+    window.set_focus_polling(true);
+    let (width, height) = window.get_framebuffer_size();
+    let input = Arc::new(Mutex::new(Input {
+        width: width.max(0) as u32,
+        height: height.max(0) as u32,
+        generation: 1,
+        ..Default::default()
+    }));
+    let stop = Arc::new(AtomicBool::new(false));
+    let surface = SurfaceContext::new(&glfw, &window)?;
+    let mut captured = true;
+    let mut previous = window.get_cursor_pos();
+    window.set_cursor_mode(glfw::CursorMode::Disabled);
+    if glfw.supports_raw_motion() {
+        window.set_raw_mouse_motion(true);
+    }
+    let thread_input = input.clone();
+    let thread_stop = stop.clone();
+    let rendering = thread::spawn(move || render(surface, options, &thread_input, &thread_stop));
+    while !rendering.is_finished() {
+        if window.should_close() {
+            stop.store(true, Ordering::Relaxed);
+        }
+        glfw.wait_events_timeout(0.05);
+        for (_, event) in glfw::flush_messages(&events) {
+            match event {
+                WindowEvent::FramebufferSize(w, h) => {
+                    let mut state = input.lock().unwrap();
+                    state.width = w.max(0) as u32;
+                    state.height = h.max(0) as u32;
+                    state.generation += 1;
+                }
+                WindowEvent::Key(key, _, action, _) => {
+                    if key == Key::Escape && action == Action::Press {
+                        captured = !captured;
+                        input.lock().unwrap().look.clear();
+                        previous = window.get_cursor_pos();
+                        window.set_cursor_mode(if captured {
+                            glfw::CursorMode::Disabled
+                        } else {
+                            glfw::CursorMode::Normal
+                        });
+                        if glfw.supports_raw_motion() {
+                            window.set_raw_mouse_motion(captured);
+                        }
+                    }
+                    if action != Action::Repeat {
+                        input.lock().unwrap().key(key, action == Action::Press);
+                    }
+                }
+                WindowEvent::CursorPos(x, y) if captured => {
+                    input
+                        .lock()
+                        .unwrap()
+                        .look
+                        .push([(x - previous.0) as f32, (previous.1 - y) as f32]);
+                    previous = (x, y);
+                }
+                WindowEvent::Focus(false) => {
+                    let mut state = input.lock().unwrap();
+                    state.keys = [false; 8];
+                    state.look.clear();
+                }
+                _ => {}
+            }
+        }
+    }
+    rendering.join().map_err(|_| "Rendering thread panicked")?
+}
+fn report(
+    gpu: &Gpu,
+    stream: &PageStreamer,
+    camera: &Camera,
+    generated: usize,
+    cpu: [f64; 2],
+) -> Result<()> {
+    let (c, times) = gpu.diagnostics()?;
+    let a = stream.audit_surface_pages(camera, 8);
+    let b = stream.audit_surface_pages(camera, 16);
+    eprintln!(
+        "Jord traversal: frame {}, sampled rays {}, page intersections {}, DDA steps {}, descents {}, refinement requests {}, feedback overflow 0, generated pages {}, resident pages {}, finest reached LOD {}, exact incomplete pixels {}, projected error violations {}, sampled maximum projected error {} px, surface residual violations {}, maximum surface residual {} m, GPU frame {} ms, GPU generation {} ms, CPU streaming {} ms, CPU table {} ms, surface radius 8 {}/{}, surface radius 16 {}/{}, pixel sample stride 8",
+        stream.frame,
+        c[4],
+        c[0],
+        c[1],
+        c[2],
+        c[3],
+        generated,
+        stream.residency.resident_count(),
+        c[5],
+        c[6],
+        c[7],
+        f32::from_bits(c[8]),
+        c[9],
+        f32::from_bits(c[10]),
+        times[0],
+        times[1],
+        cpu[0],
+        cpu[1],
+        a.0,
+        a.1,
+        b.0,
+        b.1
+    );
+    if let Some(mismatches) = stream.audit_voxels(&c) {
+        eprintln!(
+            "Jord page audit: {mismatches} voxel mismatches across 5832 interior and border cells"
+        );
+    }
+    Ok(())
+}
+fn render(
+    surface: SurfaceContext,
+    options: Options,
+    input: &Mutex<Input>,
+    stop: &AtomicBool,
+) -> Result<()> {
+    let mut gpu = Gpu::new(surface, options.mode, options.diagnostics)?;
+    let mut world = World::default();
+    if options.stress {
+        populate_stress(&mut world);
+    }
+    let mut stream = PageStreamer::new(world, gpu.capacity, gpu.job_budget);
+    let mut camera = Camera::new(options.height, options.pitch);
+    let mut submitted = None;
+    let mut configured = 0;
+    let mut settled = false;
+    let mut previous_time = Instant::now();
+    let mut generated = 0;
+    let mut cpu = [0.0; 2];
+    let mut reported = 0;
+    while !stop.load(Ordering::Relaxed) {
+        let (width, height, generation) = {
+            let mut state = input.lock().unwrap();
+            let elapsed = previous_time.elapsed().as_secs_f32().min(0.1);
+            previous_time = Instant::now();
+            if let Some(frames) = options.frames {
+                camera.follow_diagnostic_path(stream.frame, frames);
+                state.look.clear();
+            } else {
+                for look in state.look.drain(..) {
+                    camera.look(look[0], look[1]);
+                }
+                camera.update(state.movement(), elapsed);
+            }
+            (state.width, state.height, state.generation)
+        };
+        if width == 0 || height == 0 {
+            thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+        if settled
+            && options.frames.is_none()
+            && submitted == Some(camera)
+            && generation == configured
+        {
+            thread::sleep(Duration::from_millis(8));
+            continue;
+        }
+        if !gpu.wait(stop)? {
+            break;
+        }
+        if options.diagnostics
+            && let Some(submitted_camera) = submitted
+            && stream.frame.is_multiple_of(60)
+            && reported != stream.frame
+        {
+            report(&gpu, &stream, &submitted_camera, generated, cpu)?;
+            reported = stream.frame;
+        }
+        if configured != generation {
+            gpu.resize(width, height)?;
+            configured = generation;
+        }
+        let (index, suboptimal) = match gpu.acquire()? {
+            Acquire::Timeout => continue,
+            Acquire::Resize => {
+                configured = 0;
+                continue;
+            }
+            Acquire::Image { index, suboptimal } => (index, suboptimal),
+        };
+        let start = Instant::now();
+        let feedback = gpu.feedback(stream.gpu_keys.len());
+        let builds = stream.prepare(&camera, &feedback, options.diagnostics)?;
+        cpu[0] = start.elapsed().as_secs_f64() * 1000.0;
+        let start = Instant::now();
+        let table = stream.page_table(&camera);
+        cpu[1] = start.elapsed().as_secs_f64() * 1000.0;
+        settled = builds.jobs.is_empty()
+            && stream.residency.request_count() == 0
+            && submitted == Some(camera);
+        submitted = Some(camera);
+        generated = builds.jobs.len();
+        gpu.upload(&table, &builds.jobs, &builds.edits);
+        let range = stream.surface_elevation_range();
+        let parameters = RenderParameters {
+            camera_position: [0.0, camera.position[1] as f32, 0.0, 0.0],
+            camera_yaw_radians: camera.yaw,
+            camera_pitch_radians: camera.pitch,
+            aspect_ratio: gpu.extent.width as f32 / gpu.extent.height as f32,
+            vertical_fov_degrees: camera.fov,
+            framebuffer_height: gpu.extent.height as f32,
+            maximum_projected_error_pixels: MAXIMUM_ERROR_PIXELS as f32,
+            page_count: table.len() as u32,
+            root_count: stream.roots.len() as u32,
+            frame_index: stream.frame as u32,
+            page_capacity: gpu.capacity as u32,
+            planet_radius: stream.coordinates.planet_radius() as f32,
+            minimum_surface_elevation: range[0],
+            maximum_surface_elevation: range[1],
+        };
+        if gpu.submit(index, builds.jobs.len(), parameters)? || suboptimal {
+            configured = 0;
+        }
+        if options.frames.is_some_and(|n| stream.frame >= n) {
+            break;
+        }
+    }
+    gpu.wait_idle()?;
+    if options.diagnostics
+        && let Some(submitted_camera) = submitted
+        && reported != stream.frame
+    {
+        report(&gpu, &stream, &submitted_camera, generated, cpu)?;
+    }
+    Ok(())
+}

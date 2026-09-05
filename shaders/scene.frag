@@ -5,31 +5,7 @@
 
 #include "terrain_constants.glsl"
 
-#define JORD_LOD_SCALAR float
-#define JORD_LOD_UINT uint
-#define JORD_LOD_MAX max
-#define JORD_LOD_MIN min
-#define JORD_LOD_CLAMP clamp
-#define JORD_LOD_TAN tan
-#define JORD_LOD_LOG2 log2
-#define JORD_LOD_FLOOR floor
-#define JORD_LOD_ABS abs
-#define JORD_LOD_RADIANS radians
-#define JORD_LOD_TO_UINT(value) uint(value)
-#define JORD_LOD_FROM_UINT(value) float(value)
-#include "lod_policy_shared.inc"
-#undef JORD_LOD_FROM_UINT
-#undef JORD_LOD_TO_UINT
-#undef JORD_LOD_RADIANS
-#undef JORD_LOD_ABS
-#undef JORD_LOD_FLOOR
-#undef JORD_LOD_LOG2
-#undef JORD_LOD_TAN
-#undef JORD_LOD_CLAMP
-#undef JORD_LOD_MIN
-#undef JORD_LOD_MAX
-#undef JORD_LOD_UINT
-#undef JORD_LOD_SCALAR
+#include "lod_policy.glsl"
 
 layout(location = 0) in vec2 screen_position;
 layout(location = 0) out vec4 fragment_colour;
@@ -94,9 +70,7 @@ layout(constant_id = 1) const uint diagnostics_enabled = 0u;
 
 const float voxel_edge_length = 1.0 / 16.0;
 const float maximum_float = 3.402823466e+38;
-#define JORD_PAGE_UINT uint
-#include "page_layout_shared.inc"
-#undef JORD_PAGE_UINT
+#include "page_layout.glsl"
 const uint invalid_page = 0xffffffffu;
 const uint page_flag_root = 1u << 0u;
 const uint page_flag_empty = 1u << 1u;
