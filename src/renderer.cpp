@@ -133,7 +133,6 @@ constexpr std::uint32_t gpu_page_flag_curved_top_only = 1U << 4U;
 constexpr std::uint32_t gpu_page_flag_procedural_heightfield = 1U << 5U;
 constexpr std::uint32_t generator_empty = 0;
 constexpr std::uint32_t generator_procedural = 1;
-constexpr std::size_t maximum_generation_job_records = 128;
 constexpr std::size_t maximum_sparse_edit_records = 8'192;
 namespace page_layout {
 #define JORD_PAGE_UINT std::uint32_t
@@ -141,6 +140,7 @@ namespace page_layout {
 #undef JORD_PAGE_UINT
 }
 constexpr VkDeviceSize gpu_page_bytes = sizeof(std::uint32_t) * page_layout::page_word_count;
+constexpr std::size_t maximum_generation_job_records = page_layout::page_generation_job_capacity;
 static_assert(page_layout::brick_edge == jord::render_brick_edge);
 static_assert(gpu_page_bytes == 2624);
 constexpr std::uint64_t event_dispatch_interval_ns = 50'000'000;
@@ -2160,7 +2160,7 @@ private:
         visible_roots_ = selected_roots;
 
         const std::size_t request_budget = maximum_page_jobs_per_frame_ > missing_roots.size()
-            ? (maximum_page_jobs_per_frame_ - missing_roots.size()) / 2U
+            ? maximum_page_jobs_per_frame_ - missing_roots.size()
             : 0U;
         std::vector<jord::PageKey> requested_keys;
         while (request_budget != 0U && residency_->request_count() != 0U

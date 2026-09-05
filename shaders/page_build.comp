@@ -22,7 +22,7 @@ layout(set = 0, binding = 0, std430) buffer PagePool {
     uint words[];
 } page_pool;
 layout(set = 0, binding = 3, std430) readonly buffer GenerationQueue {
-    GenerationJob jobs[128];
+    GenerationJob jobs[page_generation_job_capacity];
     SparseEdit records[];
 } generation_queue;
 layout(push_constant) uniform BatchParameters {
