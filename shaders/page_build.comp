@@ -201,11 +201,7 @@ float quintic(float value)
 
 uint encode_surface_height(float height)
 {
-    float span = terrain_maximum_height_voxels - terrain_minimum_height_voxels;
-    return uint(clamp(floor(
-        (height - terrain_minimum_height_voxels) * 255.0 / span + 0.5),
-        0.0,
-        255.0));
+    return floatBitsToUint(height);
 }
 
 void noise_axis(uvec2 coordinate,
@@ -828,8 +824,7 @@ void write_height_bounds(GenerationJob job)
             float height;
             if (job.dispatch.x == mode_reduce) {
                 uint code = reduced_height_code(job, gl_WorkGroupID.xy * 8u + uvec2(x, z));
-                height = mix(terrain_minimum_height_voxels, terrain_maximum_height_voxels,
-                             float(code & 0xffu) / 255.0);
+                height = uintBitsToFloat(code);
             } else {
                 height = height_tiles[tile_index(uvec2(x, z) + uvec2(1u))];
             }

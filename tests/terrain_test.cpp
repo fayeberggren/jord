@@ -121,19 +121,15 @@ int main()
                     "Both words of coordinates beyond float precision must remain distinct and deterministic");
 
     const TerrainHeightEnvelope envelope = terrain_height_envelope_voxels();
-    const float height_quantization_step = (envelope.maximum - envelope.minimum)
-        / (16.0F * 255.0F);
     const std::uint32_t coarsest_sampled_lod = terrain_constants::wavelength_128m_shift;
     valid &= expect(
         terrain_lod_surface_uncertainty_metres(coarsest_sampled_lod)
-            > terrain_lod_omitted_error_metres(coarsest_sampled_lod)
-                + height_quantization_step,
+            > terrain_lod_omitted_error_metres(coarsest_sampled_lod),
         "Sampled terrain LODs must include interpolation uncertainty");
     valid &= expect(
         terrain_lod_surface_uncertainty_metres(coarsest_sampled_lod + 1U)
-            == terrain_lod_omitted_error_metres(coarsest_sampled_lod + 1U)
-                + height_quantization_step,
-        "Constant coarse terrain needs only omitted-detail and quantization uncertainty");
+            == terrain_lod_omitted_error_metres(coarsest_sampled_lod + 1U),
+        "Float height records must not add an eight-bit quantization error");
     for (std::int64_t z = -16'384; z <= 16'384; z += 509) {
         for (std::int64_t x = -16'384; x <= 16'384; x += 521) {
             const float height = terrain_height_voxels(

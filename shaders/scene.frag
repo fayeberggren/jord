@@ -349,10 +349,7 @@ float cell_face_coverage(FilteredCell cell, ivec3 normal)
 
 float decoded_surface_height(uint encoded_height)
 {
-    float encoded = float(encoded_height & 0xffu) / 255.0;
-    return mix(terrain_minimum_height_voxels,
-               terrain_maximum_height_voxels,
-               encoded) * voxel_edge_length;
+    return uintBitsToFloat(encoded_height) * voxel_edge_length;
 }
 
 float page_height_sample(PageEntry page, ivec2 grid_position)
