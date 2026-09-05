@@ -1,0 +1,83 @@
+struct PageEntry {
+    vec4 centre_and_curvature_error;
+    vec4 x_axis_and_half_extent;
+    vec4 y_axis_and_half_extent;
+    vec4 z_axis_and_half_extent;
+    vec4 metrics;
+    vec4 logical_bounds;
+    uvec4 data;
+    uvec4 child_indices_0_to_3;
+    uvec4 child_indices_4_to_7;
+};
+
+layout(set = 0, binding = 0, std430) readonly buffer PagePool {
+    uint words[];
+} page_pool;
+
+layout(set = 0, binding = 1, std430) readonly buffer PageTable {
+    PageEntry pages[];
+} page_table;
+
+layout(push_constant) uniform RenderParameters {
+    vec4 camera_position;
+    float camera_yaw_radians;
+    float camera_pitch_radians;
+    float aspect_ratio;
+    float vertical_fov_degrees;
+    float framebuffer_height;
+    float maximum_projected_error_pixels;
+    uint page_count;
+    uint root_count;
+    uint frame_index;
+    uint page_capacity;
+    float planet_radius;
+    float minimum_surface_elevation;
+    float maximum_surface_elevation;
+} render_parameters;
+
+const float voxel_edge_length = 1.0 / 16.0;
+const float maximum_float = 3.402823466e+38;
+#include "page_layout.glsl"
+const uint invalid_page = 0xffffffffu;
+const uint page_flag_root = 1u << 0u;
+const uint page_flag_empty = 1u << 1u;
+const uint page_flag_uniform = 1u << 2u;
+const uint page_flag_unbounded_error = 1u << 3u;
+const uint page_flag_curved_top_only = 1u << 4u;
+const uint page_flag_procedural_heightfield = 1u << 5u;
+const uint page_feedback_used = 1u << 31u;
+
+vec3 page_half_extent(PageEntry page)
+{
+    return vec3(page.x_axis_and_half_extent.w,
+                page.y_axis_and_half_extent.w,
+                page.z_axis_and_half_extent.w);
+}
+
+uint child_index(PageEntry page, uint ordinal)
+{
+    return ordinal < 4u ? page.child_indices_0_to_3[ordinal]
+                        : page.child_indices_4_to_7[ordinal - 4u];
+}
+
+void page_surface_bounds(PageEntry page, uint quadrants, inout vec3 lower, inout vec3 upper)
+{
+    if ((page.data.z & page_flag_procedural_heightfield) == 0u
+        || (page.data.z & page_flag_unbounded_error) != 0u) {
+        return;
+    }
+    uint base = page.data.x * page_word_count + height_bounds_offset;
+    float minimum_height = maximum_float;
+    float maximum_height = -maximum_float;
+    for (uint quadrant = 0u; quadrant < 4u; ++quadrant) {
+        if ((quadrants & (1u << quadrant)) != 0u) {
+            minimum_height = min(minimum_height,
+                uintBitsToFloat(page_pool.words[base + quadrant * 2u]));
+            maximum_height = max(maximum_height,
+                uintBitsToFloat(page_pool.words[base + quadrant * 2u + 1u]));
+        }
+    }
+    float centre_elevation = page.logical_bounds.w - page.logical_bounds.z * 0.5;
+    lower.y = max(lower.y, minimum_height - page.metrics.z - centre_elevation);
+    upper.y = min(upper.y, maximum_height + page.metrics.z - centre_elevation);
+}

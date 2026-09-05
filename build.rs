@@ -51,7 +51,12 @@ fn main() {
         .collect();
     fs::write(out.join("page_layout.rs"), rust).unwrap();
     fs::write(out.join("page_layout.glsl"), glsl).unwrap();
-    for name in ["scene.vert", "scene.frag", "page_build.comp"] {
+    for name in [
+        "scene.vert",
+        "scene.frag",
+        "page_build.comp",
+        "page_requests.comp",
+    ] {
         let source = format!("shaders/{name}");
         let status = Command::new(env::var_os("GLSLC").unwrap_or_else(|| "glslc".into()))
             .args(["-O", "--target-env=vulkan1.1", "-I", "shaders", "-I"])
@@ -64,7 +69,11 @@ fn main() {
         assert!(status.success(), "Failed to compile {source}");
         println!("cargo:rerun-if-changed={source}");
     }
-    for source in ["terrain.constants", "shaders/lod_policy.glsl"] {
+    for source in [
+        "terrain.constants",
+        "shaders/lod_policy.glsl",
+        "shaders/page_scene.glsl",
+    ] {
         println!("cargo:rerun-if-changed={source}");
     }
     println!("cargo:rerun-if-env-changed=GLSLC");

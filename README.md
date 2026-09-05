@@ -16,11 +16,13 @@ columns, including a one-voxel border for exposed-face tests. Each page costs
 Fragment rays trace the loaded page data while applying Earth curvature.
 
 Normal rendering chooses LOD from the ray's pixel footprint and a 0.25-pixel
-error limit. It blends adjacent eligible levels. A missing child sets a
-deduplicated GPU request bit; unavailable detail is not replaced with an
-out-of-budget parent surface. Eligible pages are generated
-nearest-first by horizontal distance from the player, giving streaming a stable
-circular frontier. The internal exact mode descends mixed nodes to LOD0 and
+error limit. It blends adjacent eligible levels. A separate compute pass requests
+terrain in every direction around the player, using distance, terrain bounds,
+and LOD requirements rather than visible rays. Generation runs nearest-first by
+horizontal distance within the page-pool and per-frame generation budgets.
+Turning does not change this generation frontier. Fragment rays only trace
+loaded terrain; unavailable detail is not replaced with an out-of-budget parent
+surface. The internal exact mode descends mixed nodes to LOD0 and
 remains available as a reference path.
 
 The swapchain uses FIFO presentation so rendering is paced by the display

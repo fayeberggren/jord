@@ -1,38 +1,13 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-#extension GL_KHR_shader_subgroup_basic : require
-#extension GL_KHR_shader_subgroup_vote : require
 
 #include "terrain_constants.glsl"
 
 #include "lod_policy.glsl"
+#include "page_scene.glsl"
 
 layout(location = 0) in vec2 screen_position;
 layout(location = 0) out vec4 fragment_colour;
-
-struct PageEntry {
-    vec4 centre_and_curvature_error;
-    vec4 x_axis_and_half_extent;
-    vec4 y_axis_and_half_extent;
-    vec4 z_axis_and_half_extent;
-    vec4 metrics;
-    vec4 logical_bounds;
-    uvec4 data;
-    uvec4 child_indices_0_to_3;
-    uvec4 child_indices_4_to_7;
-};
-
-layout(set = 0, binding = 0, std430) readonly buffer PagePool {
-    uint words[];
-} page_pool;
-
-layout(set = 0, binding = 1, std430) readonly buffer PageTable {
-    PageEntry pages[];
-} page_table;
-
-layout(set = 0, binding = 2, std430) buffer RefinementRequests {
-    uint child_masks[];
-} refinement_requests;
 
 layout(set = 0, binding = 4, std430) buffer TraversalDiagnostics {
     uint page_intersections;
@@ -48,37 +23,8 @@ layout(set = 0, binding = 4, std430) buffer TraversalDiagnostics {
     uint maximum_surface_residual_bits;
 } traversal_diagnostics;
 
-layout(push_constant) uniform RenderParameters {
-    vec4 camera_position;
-    float camera_yaw_radians;
-    float camera_pitch_radians;
-    float aspect_ratio;
-    float vertical_fov_degrees;
-    float framebuffer_height;
-    float maximum_projected_error_pixels;
-    uint page_count;
-    uint root_count;
-    uint frame_index;
-    uint page_capacity;
-    float planet_radius;
-    float minimum_surface_elevation;
-    float maximum_surface_elevation;
-} render_parameters;
-
 layout(constant_id = 0) const uint selected_render_mode = 0u;
 layout(constant_id = 1) const uint diagnostics_enabled = 0u;
-
-const float voxel_edge_length = 1.0 / 16.0;
-const float maximum_float = 3.402823466e+38;
-#include "page_layout.glsl"
-const uint invalid_page = 0xffffffffu;
-const uint page_flag_root = 1u << 0u;
-const uint page_flag_empty = 1u << 1u;
-const uint page_flag_uniform = 1u << 2u;
-const uint page_flag_unbounded_error = 1u << 3u;
-const uint page_flag_curved_top_only = 1u << 4u;
-const uint page_flag_procedural_heightfield = 1u << 5u;
-const uint page_feedback_used = 1u << 31u;
 
 bool diagnostic_sample()
 {
@@ -266,24 +212,11 @@ LocalRay local_ray(PageEntry page, Ray ray)
     return local;
 }
 
-vec3 page_half_extent(PageEntry page)
-{
-    return vec3(page.x_axis_and_half_extent.w,
-                page.y_axis_and_half_extent.w,
-                page.z_axis_and_half_extent.w);
-}
-
 vec3 world_normal(PageEntry page, ivec3 local_normal)
 {
     return normalize(page.x_axis_and_half_extent.xyz * float(local_normal.x)
                      + page.y_axis_and_half_extent.xyz * float(local_normal.y)
                      + page.z_axis_and_half_extent.xyz * float(local_normal.z));
-}
-
-uint child_index(PageEntry page, uint ordinal)
-{
-    return ordinal < 4u ? page.child_indices_0_to_3[ordinal]
-                        : page.child_indices_4_to_7[ordinal - 4u];
 }
 
 bool solid_voxel(PageEntry page, ivec3 cell)
@@ -371,28 +304,6 @@ bool logical_horizontal_overlap(vec2 lower, vec2 upper, Ray ray)
     return entry <= exit;
 }
 
-void page_surface_bounds(PageEntry page, uint quadrants, inout vec3 lower, inout vec3 upper)
-{
-    if ((page.data.z & page_flag_procedural_heightfield) == 0u
-        || (page.data.z & page_flag_unbounded_error) != 0u) {
-        return;
-    }
-    uint base = page.data.x * page_word_count + height_bounds_offset;
-    float minimum_height = maximum_float;
-    float maximum_height = -maximum_float;
-    for (uint quadrant = 0u; quadrant < 4u; ++quadrant) {
-        if ((quadrants & (1u << quadrant)) != 0u) {
-            minimum_height = min(minimum_height,
-                uintBitsToFloat(page_pool.words[base + quadrant * 2u]));
-            maximum_height = max(maximum_height,
-                uintBitsToFloat(page_pool.words[base + quadrant * 2u + 1u]));
-        }
-    }
-    float centre_elevation = page.logical_bounds.w - page.logical_bounds.z * 0.5;
-    lower.y = max(lower.y, minimum_height - page.metrics.z - centre_elevation);
-    upper.y = min(upper.y, maximum_height + page.metrics.z - centre_elevation);
-}
-
 bool intersect_page_interval(PageEntry page,
                              Ray ray,
                              float maximum_distance,
@@ -455,23 +366,6 @@ bool intersect_parent_octant(PageEntry page,
     entry = max(entry, ray.minimum_distance);
     exit = min(exit, ray.maximum_distance);
     return entry <= exit && entry <= maximum_distance;
-}
-
-void request_refinement(uint parent_index, uint child_ordinal)
-{
-    record_refinement_request();
-    if (gl_HelperInvocation) return;
-    if (!subgroupAllEqual(parent_index) || !subgroupAllEqual(child_ordinal) || subgroupElect()) {
-        atomicOr(refinement_requests.child_masks[parent_index], 1u << child_ordinal);
-    }
-}
-
-void retain_page(uint page_index)
-{
-    if (gl_HelperInvocation) return;
-    if (!subgroupAllEqual(page_index) || subgroupElect()) {
-        atomicOr(refinement_requests.child_masks[page_index], page_feedback_used);
-    }
 }
 
 bool intersect_curved_elevation_from_either_side(
@@ -1110,14 +1004,14 @@ TraversalResult trace_hierarchy(Ray ray, bool exact_mode)
                                 && candidate.distance < result.coarse.distance) {
                                 result.coarse = candidate;
                                 result.coarse_page = current;
-                                retain_page(current);
+
                             }
                             if (!refine
                                 && (candidate.distance < result.fine.distance
                                     || (candidate.distance == result.fine.distance
                                         && current < result.fine.page_index))) {
                                 result.fine = candidate;
-                                retain_page(current);
+
                             }
                         }
                     }
@@ -1147,7 +1041,7 @@ TraversalResult trace_hierarchy(Ray ray, bool exact_mode)
                     uint child = child_index(page, ordinal);
                     if (child == invalid_page) {
                         nearest_missing_entry = min(nearest_missing_entry, entry);
-                        request_refinement(current, ordinal);
+                        record_refinement_request();
                         continue;
                     }
                     if ((page_table.pages[child].data.z & page_flag_empty) == 0u) {

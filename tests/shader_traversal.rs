@@ -1,5 +1,12 @@
 const SCENE: &str = include_str!("../shaders/scene.frag");
 const BUILD: &str = include_str!("../shaders/page_build.comp");
+#[test]
+fn rendering_does_not_control_terrain_generation() {
+    assert!(
+        !SCENE.contains("refinement_requests.child_masks"),
+        "Visible fragments must not request or retain terrain pages"
+    );
+}
 fn body<'a>(source: &'a str, signature: &str) -> &'a str {
     let signature = source
         .find(signature)
@@ -43,7 +50,7 @@ fn production_shader_traversal_contract() {
     for term in [
         "current == root ? invalid_page : page.data.w",
         "completed_child",
-        "request_refinement",
+        "record_refinement_request",
         "intersect_parent_octant",
         "position < 8u",
         "page_flag_empty",

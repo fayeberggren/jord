@@ -352,8 +352,9 @@ pub struct Gpu {
     finished: Vec<vk::Semaphore>,
     render_pass: vk::RenderPass,
     graphics: vk::Pipeline,
-    graphics_layout: vk::PipelineLayout,
+    scene_layout: vk::PipelineLayout,
     compute: vk::Pipeline,
+    requests: vk::Pipeline,
     compute_layout: vk::PipelineLayout,
     descriptor_layout: vk::DescriptorSetLayout,
     descriptor_pool: vk::DescriptorPool,
@@ -398,8 +399,9 @@ impl Gpu {
             finished: Vec::new(),
             render_pass: vk::RenderPass::null(),
             graphics: vk::Pipeline::null(),
-            graphics_layout: vk::PipelineLayout::null(),
+            scene_layout: vk::PipelineLayout::null(),
             compute: vk::Pipeline::null(),
+            requests: vk::Pipeline::null(),
             compute_layout: vk::PipelineLayout::null(),
             descriptor_layout: vk::DescriptorSetLayout::null(),
             descriptor_pool: vk::DescriptorPool::null(),
@@ -435,8 +437,8 @@ impl Gpu {
             let d = &self.context.device;
             let stages = [
                 vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE,
-                vk::ShaderStageFlags::FRAGMENT,
-                vk::ShaderStageFlags::FRAGMENT,
+                vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE,
+                vk::ShaderStageFlags::COMPUTE,
                 vk::ShaderStageFlags::COMPUTE,
                 vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE,
             ];
@@ -500,11 +502,11 @@ impl Gpu {
                     }]),
                 None,
             )?;
-            self.graphics_layout = d.create_pipeline_layout(
+            self.scene_layout = d.create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default()
                     .set_layouts(&[self.descriptor_layout])
                     .push_constant_ranges(&[vk::PushConstantRange {
-                        stage_flags: vk::ShaderStageFlags::FRAGMENT,
+                        stage_flags: vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE,
                         offset: 0,
                         size: 68,
                     }]),
@@ -523,6 +525,39 @@ impl Gpu {
                 &[vk::ComputePipelineCreateInfo::default()
                     .stage(stage)
                     .layout(self.compute_layout)],
+                None,
+            ) {
+                Ok(p) => p[0],
+                Err((pipelines, e)) => {
+                    for p in pipelines {
+                        d.destroy_pipeline(p, None);
+                    }
+                    return Err(e.into());
+                }
+            };
+            let shader = Shader::new(
+                self.context.clone(),
+                include_bytes!(concat!(env!("OUT_DIR"), "/page_requests.comp.spv")),
+            )?;
+            let values = [self.mode];
+            let entries = [vk::SpecializationMapEntry {
+                constant_id: 0,
+                offset: 0,
+                size: 4,
+            }];
+            let specialization = vk::SpecializationInfo::default()
+                .map_entries(&entries)
+                .data(bytes(&values));
+            let stage = vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::COMPUTE)
+                .module(shader.handle)
+                .name(c"main")
+                .specialization_info(&specialization);
+            self.requests = match d.create_compute_pipelines(
+                vk::PipelineCache::null(),
+                &[vk::ComputePipelineCreateInfo::default()
+                    .stage(stage)
+                    .layout(self.scene_layout)],
                 None,
             ) {
                 Ok(p) => p[0],
@@ -793,7 +828,7 @@ impl Gpu {
             .multisample_state(&multisample)
             .color_blend_state(&blend)
             .dynamic_state(&dynamic)
-            .layout(self.graphics_layout)
+            .layout(self.scene_layout)
             .render_pass(self.render_pass);
         // SAFETY: All referenced descriptors, shaders, and pipeline state live
         // through creation. Failed partial pipelines are destroyed explicitly.
@@ -970,13 +1005,31 @@ impl Gpu {
                 d.cmd_pipeline_barrier(
                     command,
                     vk::PipelineStageFlags::COMPUTE_SHADER,
-                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER
+                        | vk::PipelineStageFlags::FRAGMENT_SHADER,
                     vk::DependencyFlags::empty(),
                     &barrier,
                     &[],
                     &[],
                 );
             }
+            d.cmd_bind_pipeline(command, vk::PipelineBindPoint::COMPUTE, self.requests);
+            d.cmd_bind_descriptor_sets(
+                command,
+                vk::PipelineBindPoint::COMPUTE,
+                self.scene_layout,
+                0,
+                &[self.descriptor_set],
+                &[],
+            );
+            d.cmd_push_constants(
+                command,
+                self.scene_layout,
+                vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE,
+                0,
+                bytes(&[parameters]),
+            );
+            d.cmd_dispatch(command, parameters.page_count.div_ceil(64), 1, 1);
             if self.diagnostics {
                 d.cmd_write_timestamp(
                     command,
@@ -1004,7 +1057,7 @@ impl Gpu {
             d.cmd_bind_descriptor_sets(
                 command,
                 vk::PipelineBindPoint::GRAPHICS,
-                self.graphics_layout,
+                self.scene_layout,
                 0,
                 &[self.descriptor_set],
                 &[],
@@ -1024,8 +1077,8 @@ impl Gpu {
             d.cmd_set_scissor(command, 0, &[area]);
             d.cmd_push_constants(
                 command,
-                self.graphics_layout,
-                vk::ShaderStageFlags::FRAGMENT,
+                self.scene_layout,
+                vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE,
                 0,
                 bytes(&[parameters]),
             );
@@ -1099,10 +1152,14 @@ impl Drop for Gpu {
             d.destroy_query_pool(self.queries, None);
             d.destroy_command_pool(self.command_pool, None);
             d.destroy_pipeline(self.compute, None);
+            d.destroy_pipeline(self.requests, None);
             d.destroy_pipeline_layout(self.compute_layout, None);
-            d.destroy_pipeline_layout(self.graphics_layout, None);
+            d.destroy_pipeline_layout(self.scene_layout, None);
             d.destroy_descriptor_pool(self.descriptor_pool, None);
             d.destroy_descriptor_set_layout(self.descriptor_layout, None);
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
