@@ -417,6 +417,8 @@ private:
 
 class Camera {
 public:
+    bool operator==(const Camera&) const = default;
+
     Camera(double initial_height, float initial_pitch)
         : position_{96.0, initial_height, -160.0}
         , pitch_radians_(initial_pitch)
@@ -730,6 +732,8 @@ private:
     std::size_t maximum_page_jobs_per_frame_{};
     std::size_t previous_generated_page_count_{};
     bool submitted_diagnostic_frame_{};
+    std::optional<Camera> submitted_camera_;
+    bool scene_settled_{};
 
     VulkanFunctions vk_;
     VkInstance instance_{};
@@ -889,6 +893,13 @@ private:
         previous_frame_time_ = std::chrono::steady_clock::now();
         while (!stop_rendering_.load(std::memory_order_relaxed)) {
             update_camera();
+            if (scene_settled_ && !diagnostic_camera_frames_.has_value()
+                && submitted_camera_ == camera_
+                && framebuffer_state_.snapshot().generation
+                    == configured_framebuffer_generation_) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(8));
+                continue;
+            }
             if (!draw_frame()) {
                 break;
             }
@@ -2143,21 +2154,24 @@ private:
         const std::size_t request_budget = maximum_page_jobs_per_frame_ > missing_roots.size()
             ? (maximum_page_jobs_per_frame_ - missing_roots.size()) / 2U
             : 0U;
-        const auto generation_requests = residency_->take_generation_jobs(request_budget);
-        std::vector<jord::ResidentPageDescription> requested_descriptions;
-        requested_descriptions.reserve(generation_requests.size());
-        for (jord::PageKey key : generation_requests) {
-            if (residency_->contains(key)) {
-                continue;
+        std::vector<jord::PageKey> requested_keys;
+        while (request_budget != 0U && residency_->request_count() != 0U
+               && requested_keys.empty()) {
+            const auto generation_requests = residency_->take_generation_jobs(request_budget);
+            std::vector<jord::ResidentPageDescription> requested_descriptions;
+            requested_descriptions.reserve(generation_requests.size());
+            for (jord::PageKey key : generation_requests) {
+                if (residency_->contains(key)) {
+                    continue;
+                }
+                const jord::ParentLink parent = parent_link_for(key);
+                if (!parent.parent.has_value() || !residency_->contains(*parent.parent)) {
+                    continue;
+                }
+                requested_descriptions.push_back(page_description(key, parent));
             }
-            const jord::ParentLink parent = parent_link_for(key);
-            if (!parent.parent.has_value() || !residency_->contains(*parent.parent)) {
-                continue;
-            }
-            requested_descriptions.push_back(page_description(key, parent));
+            requested_keys = residency_->admit(requested_descriptions);
         }
-        const std::vector<jord::PageKey> requested_keys =
-            residency_->admit(requested_descriptions);
 
         std::vector<PendingPageBuild> builds;
         builds.reserve(missing_roots.size() + requested_keys.size());
@@ -2701,6 +2715,9 @@ private:
         }
 
         const std::vector<PendingPageBuild> page_builds = prepare_page_builds();
+        scene_settled_ = page_builds.empty() && residency_->request_count() == 0U
+            && submitted_camera_ == camera_;
+        submitted_camera_ = camera_;
         previous_generated_page_count_ = page_builds.size();
         update_gpu_page_table();
         if (render_mode_ != 0 && frame_index_ % 120U == 0) {
@@ -2762,6 +2779,7 @@ private:
         }
 
         require_success(vk_.device_wait_idle(device_), "Waiting to rebuild the swapchain");
+        scene_settled_ = false;
         clean_up_swapchain();
         create_swapchain_resources();
         create_render_finished_semaphores();
