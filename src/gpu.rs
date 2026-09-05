@@ -666,7 +666,7 @@ impl Gpu {
                 self.queries = d.create_query_pool(
                     &vk::QueryPoolCreateInfo::default()
                         .query_type(vk::QueryType::TIMESTAMP)
-                        .query_count(3),
+                        .query_count(4),
                     None,
                 )?;
             }
@@ -1001,7 +1001,7 @@ impl Gpu {
         counters[5] = 30;
         self.buffers[4].write(0, &counters);
     }
-    pub fn diagnostics(&self) -> Result<(Vec<u32>, [f64; 2])> {
+    pub fn diagnostics(&self) -> Result<(Vec<u32>, [f64; 3])> {
         assert!(!self.in_flight && self.diagnostics != Diagnostics::Disabled);
         Ok((
             self.buffers[4].words(DIAGNOSTIC_WORDS + PAGE_BYTES / 4),
@@ -1016,10 +1016,11 @@ impl Gpu {
                 timing.refresh_period(self.context.device.handle(), self.swapchain)
             })
     }
-    pub fn timings(&self) -> Result<[f64; 2]> {
+    /// Total GPU work, all pre-draw work, and page generation, in milliseconds.
+    pub fn timings(&self) -> Result<[f64; 3]> {
         assert!(!self.in_flight);
-        let mut times = [0u64; 3];
-        // SAFETY: Fence completion guarantees all three queries have finished.
+        let mut times = [0u64; 4];
+        // SAFETY: Fence completion guarantees all four queries have finished.
         unsafe {
             self.context.device.get_query_pool_results(
                 self.queries,
@@ -1031,6 +1032,7 @@ impl Gpu {
         let mask = u64::MAX >> (64 - self.context.timestamp_bits);
         let scale = self.context.properties.limits.timestamp_period as f64 / 1_000_000.0;
         Ok([
+            (times[3].wrapping_sub(times[0]) & mask) as f64 * scale,
             (times[2].wrapping_sub(times[0]) & mask) as f64 * scale,
             (times[1].wrapping_sub(times[0]) & mask) as f64 * scale,
         ])
@@ -1051,7 +1053,7 @@ impl Gpu {
             d.reset_command_buffer(command, vk::CommandBufferResetFlags::empty())?;
             d.begin_command_buffer(command, &vk::CommandBufferBeginInfo::default())?;
             {
-                d.cmd_reset_query_pool(command, self.queries, 0, 3);
+                d.cmd_reset_query_pool(command, self.queries, 0, 4);
                 d.cmd_write_timestamp(
                     command,
                     vk::PipelineStageFlags::TOP_OF_PIPE,
@@ -1108,6 +1110,12 @@ impl Gpu {
                     &[],
                 );
             }
+            d.cmd_write_timestamp(
+                command,
+                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                self.queries,
+                1,
+            );
             d.cmd_bind_pipeline(command, vk::PipelineBindPoint::COMPUTE, self.requests);
             d.cmd_bind_descriptor_sets(
                 command,
@@ -1128,9 +1136,9 @@ impl Gpu {
             {
                 d.cmd_write_timestamp(
                     command,
-                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
                     self.queries,
-                    1,
+                    2,
                 );
             }
             let area = vk::Rect2D {
@@ -1196,7 +1204,7 @@ impl Gpu {
                     command,
                     vk::PipelineStageFlags::BOTTOM_OF_PIPE,
                     self.queries,
-                    2,
+                    3,
                 );
             }
             d.end_command_buffer(command)?;

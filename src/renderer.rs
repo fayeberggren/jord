@@ -249,12 +249,13 @@ fn report(
     let (c, times) = gpu.diagnostics()?;
     if mode == Diagnostics::Timing {
         eprintln!(
-            "Jord timing: frame {}, generated pages {}, resident pages {}, GPU frame {} ms, GPU generation {} ms, CPU streaming {} ms, CPU table {} ms, native {}x{}",
+            "Jord timing: frame {}, generated pages {}, resident pages {}, GPU frame {} ms, GPU generation {} ms, GPU maintenance {} ms, CPU streaming {} ms, CPU table {} ms, native {}x{}",
             frame,
             generated,
             scene.table.len(),
             times[0],
-            times[1],
+            times[2],
+            (times[1] - times[2]).max(0.0),
             cpu[0],
             cpu[1],
             gpu.extent.width,
@@ -285,7 +286,7 @@ fn report(
         c[9],
         f32::from_bits(c[10]),
         times[0],
-        times[1],
+        times[2],
         cpu[0],
         cpu[1],
         a.0,
@@ -383,8 +384,8 @@ fn render(
             let times = gpu.timings()?;
             budget.observe(FrameCost {
                 render_ms: frame_cpu_ms + (times[0] - times[1]).max(0.0),
-                publication_ms: publication_cpu_ms,
-                generation_ms: times[1],
+                publication_ms: publication_cpu_ms + (times[1] - times[2]).max(0.0),
+                generation_ms: times[2],
                 jobs: generated,
             });
             measured_frame = frame;

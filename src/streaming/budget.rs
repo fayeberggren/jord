@@ -1,14 +1,15 @@
 use std::{collections::VecDeque, time::Duration};
 
 const HISTORY: usize = 120;
+const BASELINE_HISTORY: usize = 16;
 
 #[derive(Clone, Copy)]
 pub(crate) struct FrameCost {
     /// CPU frame work plus GPU draw time, excluding waits and terrain publication.
     pub render_ms: f64,
-    /// CPU work to publish the batch and its page table.
+    /// CPU publication plus GPU requests and acceleration-structure maintenance.
     pub publication_ms: f64,
-    /// GPU generation and all other pre-draw work.
+    /// GPU page generation only, excluding fixed publication costs.
     pub generation_ms: f64,
     pub jobs: usize,
 }
@@ -87,7 +88,15 @@ impl GenerationBudget {
         let tail = percentile(0.95)
             .max(percentile(0.99))
             .max(latest.baseline_ms());
-        let typical = percentile(0.5);
+        let mut recent: Vec<_> = self
+            .samples
+            .iter()
+            .rev()
+            .take(BASELINE_HISTORY)
+            .map(FrameCost::baseline_ms)
+            .collect();
+        recent.sort_unstable_by(f64::total_cmp);
+        let typical = recent[(recent.len() - 1) / 2];
         let allowance = match self.refresh {
             Some(period) if typical < period.as_secs_f64() * 1000.0 => {
                 let period_ms = period.as_secs_f64() * 1000.0;
@@ -185,6 +194,32 @@ mod tests {
         let fast_display = budget.job_limit();
         budget.set_refresh_period(Some(Duration::from_secs_f64(1.0 / 165.0)));
         assert!(budget.job_limit() > fast_display);
+    }
+
+    #[test]
+    fn sustained_slow_rendering_switches_to_twenty_percent_without_waiting_for_old_history() {
+        let mut budget = budget(1.0, 1.0);
+        for _ in 0..16 {
+            budget.observe(FrameCost {
+                render_ms: 8.0,
+                generation_ms: 0.0,
+                publication_ms: 0.0,
+                jobs: 0,
+            });
+        }
+        assert_eq!(budget.job_limit(), 190);
+    }
+
+    #[test]
+    fn fixed_publication_cost_is_paid_once_not_per_generated_page() {
+        let mut budget = budget(8.0, 1.0);
+        budget.observe(FrameCost {
+            render_ms: 8.0,
+            generation_ms: 0.01,
+            publication_ms: 1.0,
+            jobs: 1,
+        });
+        assert_eq!(budget.job_limit(), 100);
     }
 
     #[test]
