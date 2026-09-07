@@ -220,6 +220,40 @@ fn full_cache_batches_and_incremental_link_validation() {
 
 #[test]
 #[ignore = "bounded full-size cache timing; run with --release --ignored --nocapture"]
+fn growing_cache_publication_cost() {
+    let mut c = cache(101800, 65536);
+    let initial: Vec<_> = (0..98000)
+        .map(|x| description(key(MAXIMUM_LOD, x, 0, 0), 1, [0; 8], None))
+        .collect();
+    assert!(c.publish(&initial));
+    let mut times = Vec::new();
+    for batch in 0..32 {
+        let additions: Vec<_> = (0..64)
+            .map(|i| {
+                description(
+                    key(MAXIMUM_LOD, 98000 + batch * 64 + i, 0, 0),
+                    1,
+                    [0; 8],
+                    None,
+                )
+            })
+            .collect();
+        let start = Instant::now();
+        assert_eq!(c.admit(&additions).len(), additions.len());
+        times.push(start.elapsed().as_secs_f64() * 1000.0);
+    }
+    times.sort_by(f64::total_cmp);
+    eprintln!(
+        "Growing residency: 64-page batches into 98000-page cache, median {:.3} ms, p95 {:.3} ms",
+        (times[15] + times[16]) * 0.5,
+        times[30]
+    );
+    assert_eq!(c.resident_count(), 100048);
+    assert!(c.page_table_is_revision_consistent());
+}
+
+#[test]
+#[ignore = "bounded full-size cache timing; run with --release --ignored --nocapture"]
 fn rejected_full_cache_batches_leave_residency_unchanged() {
     let mut c = cache(101800, 65536);
     let mut initial = Vec::new();

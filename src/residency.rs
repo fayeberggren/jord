@@ -275,6 +275,43 @@ impl ResidencyCache {
         }) {
             return true;
         }
+        if pages.len() <= self.capacity() - self.resident.len()
+            && pages.iter().all(|d| !self.contains(d.key))
+        {
+            return self.insert_new_pages(pages);
+        }
+        self.replace_pages(pages, require_all)
+    }
+    fn insert_new_pages(&mut self, pages: &[ResidentPageDescription]) -> bool {
+        // Eviction only runs above capacity and stops at capacity. Until then,
+        // occupied slots are dense, so new pages can use the next unused slots.
+        let first_slot = self.resident.len();
+        debug_assert!(self.resident.values().all(|p| p.physical_slot < first_slot));
+        let additions: BTreeMap<_, _> = pages.iter().map(|d| (d.key, *d)).collect();
+        for (offset, (key, description)) in additions.iter().enumerate() {
+            self.resident.insert(
+                *key,
+                ResidentPage {
+                    description: *description,
+                    physical_slot: first_slot + offset,
+                },
+            );
+        }
+        // Validate the whole batch after insertion, including parents supplied
+        // in this batch. No reader can observe it through this exclusive borrow.
+        if additions
+            .keys()
+            .any(|key| !Self::link_valid(&self.resident[key], &self.resident))
+        {
+            for key in additions.keys() {
+                self.resident.remove(key);
+            }
+            return false;
+        }
+        self.worst_leaf = None;
+        true
+    }
+    fn replace_pages(&mut self, pages: &[ResidentPageDescription], require_all: bool) -> bool {
         let mut proposed = self.resident.clone();
         let protected: BTreeSet<_> = if require_all {
             pages.iter().map(|p| p.key).collect()
@@ -408,6 +445,94 @@ impl ResidencyCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn insertion_matches_replacement_transactions_and_preserves_dense_slots() {
+        let config = ResidencyConfig {
+            physical_page_capacity: 64,
+            request_capacity: 64,
+            bytes_per_page: 1,
+        };
+        let (mut incremental, mut reference) =
+            (ResidencyCache::new(config), ResidencyCache::new(config));
+        let root = PageKey {
+            lod: 2,
+            x: -1,
+            y: 0,
+            z: -1,
+        };
+        let describe = |key, parent| ResidentPageDescription {
+            key,
+            revision: 1,
+            child_revisions: [1; 8],
+            parent,
+        };
+        let parent = describe(root, ParentLink::default());
+        let children = child_page_keys(root).map(|key| {
+            describe(
+                key,
+                ParentLink {
+                    parent: Some(root),
+                    child_ordinal: key.child_ordinal() as u8,
+                },
+            )
+        });
+        let mut invalid = children[1];
+        invalid.revision = 2;
+        let mut wrong_ordinal = children[1];
+        wrong_ordinal.parent.child_ordinal = 7;
+        let mut batches = vec![
+            vec![children[0]], // Absent parent: roll back every insertion.
+            vec![parent, children[0], invalid],
+            vec![children[0], parent, parent], // Duplicates and child before parent.
+            vec![children[1], wrong_ordinal],  // Last duplicate wins, then fails validation.
+            vec![wrong_ordinal, children[1]],
+            children[2..].to_vec(),
+        ];
+        for child in children {
+            batches.push(
+                child_page_keys(child.key)
+                    .map(|key| {
+                        describe(
+                            key,
+                            ParentLink {
+                                parent: Some(child.key),
+                                child_ordinal: key.child_ordinal() as u8,
+                            },
+                        )
+                    })
+                    .to_vec(),
+            );
+        }
+        for (step, batch) in batches.iter().enumerate() {
+            let require_all = step % 2 == 0;
+            assert_eq!(
+                incremental.update(batch, require_all),
+                reference.replace_pages(batch, require_all),
+                "transaction {step}"
+            );
+            let snapshot = |cache: &ResidencyCache| {
+                cache
+                    .resident
+                    .iter()
+                    .map(|(key, page)| (*key, page.description, page.physical_slot))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                snapshot(&incremental),
+                snapshot(&reference),
+                "transaction {step}"
+            );
+            let slots: BTreeSet<_> = incremental
+                .resident
+                .values()
+                .map(|p| p.physical_slot)
+                .collect();
+            assert_eq!(slots, (0..incremental.resident_count()).collect());
+            assert!(incremental.page_table_is_revision_consistent());
+        }
+        assert_eq!(incremental.resident_count(), config.physical_page_capacity);
+    }
 
     #[test]
     fn admission_bound_matches_full_transactions() {
