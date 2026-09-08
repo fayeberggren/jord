@@ -26,6 +26,36 @@ fn cache(capacity: usize, requests: usize) -> ResidencyCache {
         bytes_per_page: 1,
     })
 }
+
+#[test]
+#[ignore = "bounded full-size cache timing; run with --release --ignored --nocapture"]
+fn resident_frame_maintenance_cost() {
+    let pages: Vec<_> = (0..201_148)
+        .map(|x| description(key(0, x, 0, 0), 1, [0; 8], None))
+        .collect();
+    let mut c = cache(pages.len(), pages.len());
+    assert!(c.publish(&pages));
+    let mut begin = Vec::new();
+    let mut touch = Vec::new();
+    for _ in 0..12 {
+        let started = Instant::now();
+        c.begin_frame(ResidencyFocus::default());
+        begin.push(started.elapsed().as_secs_f64() * 1000.0);
+        let started = Instant::now();
+        for page in &pages {
+            c.touch(page.key);
+        }
+        touch.push(started.elapsed().as_secs_f64() * 1000.0);
+    }
+    begin.sort_by(f64::total_cmp);
+    touch.sort_by(f64::total_cmp);
+    eprintln!(
+        "Resident frame maintenance: begin median {:.3} ms, touch median {:.3} ms, {} pages",
+        (begin[5] + begin[6]) * 0.5,
+        (touch[5] + touch[6]) * 0.5,
+        pages.len()
+    );
+}
 #[test]
 fn publication_links_slots_and_atomic_revision_changes() {
     let mut c = cache(3, 2);

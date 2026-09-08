@@ -76,6 +76,7 @@ pub struct ResidencyCache {
     ordered_requests: Vec<PageKey>,
     next_request: usize,
     last_touched: BTreeMap<PageKey, u64>,
+    pending_touch_cleanup: Vec<PageKey>,
     worst_leaf: Option<EvictionRank>,
     frame: u64,
 }
@@ -98,6 +99,7 @@ impl ResidencyCache {
             ordered_requests: Vec::new(),
             next_request: 0,
             last_touched: BTreeMap::new(),
+            pending_touch_cleanup: Vec::new(),
             worst_leaf: None,
             frame: 0,
         }
@@ -139,8 +141,13 @@ impl ResidencyCache {
         self.ordered_requests.clear();
         self.next_request = 0;
         self.frame += 1;
-        self.last_touched
-            .retain(|k, _| self.resident.contains_key(k));
+        // Only evicted keys can have stale timestamps. Defer removal until
+        // this frame boundary so eviction/reinsertion within a frame retains age.
+        for key in self.pending_touch_cleanup.drain(..) {
+            if !self.resident.contains_key(&key) {
+                self.last_touched.remove(&key);
+            }
+        }
     }
     pub fn touch(&mut self, key: PageKey) {
         if self.contains(key) {
@@ -313,6 +320,7 @@ impl ResidencyCache {
     }
     fn replace_pages(&mut self, pages: &[ResidentPageDescription], require_all: bool) -> bool {
         let mut proposed = self.resident.clone();
+        let mut removed_keys = Vec::new();
         let protected: BTreeSet<_> = if require_all {
             pages.iter().map(|p| p.key).collect()
         } else {
@@ -348,6 +356,7 @@ impl ResidencyCache {
                 let removed = proposed
                     .remove(&eviction.key)
                     .expect("Eviction candidate must be resident");
+                removed_keys.push(eviction.key);
                 counts.remove(&eviction.key);
                 if let Some(parent) = removed.description.parent.parent
                     && let Some(n) = counts.get_mut(&parent)
@@ -397,6 +406,7 @@ impl ResidencyCache {
             used[next] = true;
         }
         self.resident = proposed;
+        self.pending_touch_cleanup.extend(removed_keys);
         self.worst_leaf = None;
         true
     }
@@ -445,6 +455,49 @@ impl ResidencyCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn touch_cleanup_preserves_same_frame_reinsertion_and_failed_transactions() {
+        let mut cache = ResidencyCache::new(ResidencyConfig {
+            physical_page_capacity: 1,
+            request_capacity: 1,
+            bytes_per_page: 1,
+        });
+        let page = |x| ResidentPageDescription {
+            key: PageKey {
+                lod: 0,
+                x,
+                y: 0,
+                z: 0,
+            },
+            revision: 1,
+            child_revisions: [0; 8],
+            parent: ParentLink::default(),
+        };
+        let (a, b) = (page(0), page(1));
+        cache.begin_frame(ResidencyFocus::default());
+        assert!(cache.publish(&[a]));
+        cache.touch(a.key);
+        assert!(cache.publish(&[b]));
+        assert!(cache.publish(&[a]));
+        cache.begin_frame(ResidencyFocus::default());
+        assert_eq!(cache.last_touched.get(&a.key), Some(&1));
+
+        let mut invalid = b;
+        invalid.parent.parent = Some(b.key.parent());
+        assert!(!cache.publish(&[invalid]));
+        cache.begin_frame(ResidencyFocus::default());
+        assert_eq!(cache.last_touched.get(&a.key), Some(&1));
+
+        assert!(cache.publish(&[b]));
+        cache.begin_frame(ResidencyFocus::default());
+        assert!(!cache.last_touched.contains_key(&a.key));
+        assert!(cache.publish(&[a]));
+        assert!(!cache.last_touched.contains_key(&a.key));
+        cache.touch(a.key);
+        cache.begin_frame(ResidencyFocus::default());
+        assert_eq!(cache.last_touched.get(&a.key), Some(&4));
+    }
 
     #[test]
     fn insertion_matches_replacement_transactions_and_preserves_dense_slots() {
