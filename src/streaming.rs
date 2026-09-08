@@ -297,18 +297,26 @@ impl PageStreamer {
         } else {
             omitted + edge * (3.0f32).sqrt()
         };
-        let mut entry = GpuPageEntry {
-            centre_and_curvature_error: [0.0; 4],
-            x_axis_and_half_extent: [0.0; 4],
-            y_axis_and_half_extent: [0.0; 4],
-            z_axis_and_half_extent: [0.0; 4],
+        let logical = logical_bounds_in_metres(source.key);
+        let b = self.coordinates.orient_brick(anchor, logical);
+        let vec4 = |v: Vec3d, w: f64| [v.x as f32, v.y as f32, v.z as f32, w as f32];
+        GpuPageEntry {
+            centre_and_curvature_error: vec4(b.frame.centre, b.curvature_error),
+            x_axis_and_half_extent: vec4(b.frame.x_axis, b.half_extent.x),
+            y_axis_and_half_extent: vec4(b.frame.y_axis, b.half_extent.y),
+            z_axis_and_half_extent: vec4(b.frame.z_axis, b.half_extent.z),
             metrics: [
                 error,
                 omitted,
                 terrain::terrain_lod_surface_uncertainty_metres(source.key.lod),
                 f32::from_bits(source.key.child_ordinal() as u32),
             ],
-            logical_bounds: [0.0; 4],
+            logical_bounds: [
+                (logical.minimum.x - anchor.x) as f32,
+                (logical.minimum.z - anchor.z) as f32,
+                (logical.maximum.x - logical.minimum.x) as f32,
+                logical.maximum.y as f32,
+            ],
             data: [
                 source.physical_slot as u32,
                 source.key.lod,
@@ -317,9 +325,7 @@ impl PageStreamer {
             ],
             child_indices_0_to_3: [INVALID_PAGE; 4],
             child_indices_4_to_7: [INVALID_PAGE; 4],
-        };
-        reanchor_page(&mut entry, source.key, &self.coordinates, anchor);
-        entry
+        }
     }
     fn page_flags(&self, key: PageKey, edited: bool) -> u32 {
         let bounds = page_bounds(key);
@@ -470,18 +476,16 @@ fn reanchor_page(
     anchor: HorizontalAnchor,
 ) {
     let logical = logical_bounds_in_metres(key);
-    let b = coordinates.orient_brick(anchor, logical);
-    let vec4 = |v: Vec3d, w: f64| [v.x as f32, v.y as f32, v.z as f32, w as f32];
-    entry.centre_and_curvature_error = vec4(b.frame.centre, b.curvature_error);
-    entry.x_axis_and_half_extent = vec4(b.frame.x_axis, b.half_extent.x);
-    entry.y_axis_and_half_extent = vec4(b.frame.y_axis, b.half_extent.y);
-    entry.z_axis_and_half_extent = vec4(b.frame.z_axis, b.half_extent.z);
-    entry.logical_bounds = [
-        (logical.minimum.x - anchor.x) as f32,
-        (logical.minimum.z - anchor.z) as f32,
-        (logical.maximum.x - logical.minimum.x) as f32,
-        logical.maximum.y as f32,
-    ];
+    let frame = coordinates.tangent_frame(anchor, (logical.minimum + logical.maximum) * 0.5);
+    let vec3 = |v: Vec3d| [v.x as f32, v.y as f32, v.z as f32];
+    // Page bounds and planet radius stay fixed for a publication. Its initialized
+    // extents, curvature error, width, and top elevation do not depend on anchor.
+    entry.centre_and_curvature_error[..3].copy_from_slice(&vec3(frame.centre));
+    entry.x_axis_and_half_extent[..3].copy_from_slice(&vec3(frame.x_axis));
+    entry.y_axis_and_half_extent[..3].copy_from_slice(&vec3(frame.y_axis));
+    entry.z_axis_and_half_extent[..3].copy_from_slice(&vec3(frame.z_axis));
+    entry.logical_bounds[0] = (logical.minimum.x - anchor.x) as f32;
+    entry.logical_bounds[1] = (logical.minimum.z - anchor.z) as f32;
 }
 
 #[cfg(test)]

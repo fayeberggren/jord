@@ -209,19 +209,106 @@ mod tests {
             StreamingWorker::new(PageStreamer::new(World::default(), 256, 64), false).unwrap();
         worker.request(view(camera), vec![], 64, false).unwrap();
         let mut publication = worker.results.recv().unwrap().unwrap();
+        let bounds = logical_bounds_in_metres(publication.keys[0]);
+        let centre = (bounds.minimum + bounds.maximum) * 0.5;
         let mut moved = camera;
-        moved.position[0] += 123.456;
-        moved.position[2] -= 78.901;
-        assert!(publication.reanchor(&moved));
-        let expected = reference.page_table(&moved);
-        // The worker's root order is fixed at preparation time. Compare by key.
-        for (i, key) in publication.keys.iter().enumerate() {
-            let j = reference.gpu_keys.iter().position(|k| k == key).unwrap();
-            let mut actual = publication.table[i];
-            actual.data[3] = expected[j].data[3];
-            assert_eq!(bytes(&[actual]), bytes(&[expected[j]]));
+        for [x, z] in [
+            [camera.position[0] + 123.456, camera.position[2] - 78.901],
+            [centre.x, centre.z],
+            [centre.x, centre.z + 1.0],
+            [centre.x + 1.0, centre.z],
+            [-0.0625, 0.0625],
+            [1e12, -1e12],
+            [-1e12, 1e12],
+            [0.0, 0.0],
+        ] {
+            moved.position[0] = x;
+            moved.position[2] = z;
+            assert!(publication.reanchor(&moved));
+            let expected = reference.page_table(&moved);
+            // The worker's root order is fixed at preparation time. Compare by key.
+            for (i, key) in publication.keys.iter().enumerate() {
+                let j = reference.gpu_keys.iter().position(|k| k == key).unwrap();
+                let mut actual = publication.table[i];
+                actual.data[3] = expected[j].data[3];
+                assert_eq!(bytes(&[actual]), bytes(&[expected[j]]));
+            }
+            assert!(!publication.reanchor(&moved));
         }
-        assert!(!publication.reanchor(&moved));
+    }
+
+    #[test]
+    #[ignore = "bounded full-size reanchoring timing; run with --release --ignored --nocapture"]
+    fn loaded_publication_reanchoring_cost() {
+        let count = 201_148;
+        let root = PageKey {
+            lod: 6,
+            x: -1,
+            y: 0,
+            z: -1,
+        };
+        let mut pages = vec![ResidentPageDescription {
+            key: root,
+            revision: 1,
+            child_revisions: [1; 8],
+            parent: ParentLink::default(),
+        }];
+        let mut next_parent = 0;
+        while pages.len() < count {
+            let parent = pages[next_parent].key;
+            for (ordinal, key) in child_page_keys(parent).into_iter().enumerate() {
+                if pages.len() == count {
+                    break;
+                }
+                pages.push(ResidentPageDescription {
+                    key,
+                    revision: 1,
+                    child_revisions: [1; 8],
+                    parent: ParentLink {
+                        parent: Some(parent),
+                        child_ordinal: ordinal as u8,
+                    },
+                });
+            }
+            next_parent += 1;
+        }
+        let mut stream = PageStreamer::new(World::default(), count, 2048);
+        assert!(stream.residency.publish(&pages));
+        stream.roots = vec![root];
+        let mut camera = Camera::new(40.0, 0.0);
+        let mut publication = PreparedScene {
+            table: stream.page_table(&camera),
+            builds: PageBuilds {
+                jobs: vec![],
+                edits: vec![],
+            },
+            root_count: stream.roots.len(),
+            surface_range: stream.surface_elevation_range(),
+            view: view(camera),
+            settled: true,
+            cpu_ms: [0.0; 2],
+            audit: None,
+            keys: stream.gpu_keys.clone(),
+            anchor: HorizontalAnchor {
+                x: camera.position[0],
+                z: camera.position[2],
+            },
+        };
+        let mut times = Vec::new();
+        for _ in 0..12 {
+            camera.position[0] += 0.125;
+            camera.position[2] -= 0.0625;
+            let start = Instant::now();
+            assert!(publication.reanchor(&camera));
+            std::hint::black_box(&publication.table);
+            times.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        times.sort_by(f64::total_cmp);
+        eprintln!(
+            "Loaded publication reanchoring: median {:.3} ms, {} pages",
+            (times[5] + times[6]) * 0.5,
+            count
+        );
     }
 
     #[test]
