@@ -39,6 +39,7 @@ pub struct PageTableEntry {
 struct ResidentPage {
     description: ResidentPageDescription,
     physical_slot: usize,
+    last_touched: u64,
 }
 #[derive(Clone, Copy, Debug)]
 struct EvictionRank {
@@ -75,8 +76,7 @@ pub struct ResidencyCache {
     requests: BTreeSet<PageKey>,
     ordered_requests: Vec<PageKey>,
     next_request: usize,
-    last_touched: BTreeMap<PageKey, u64>,
-    pending_touch_cleanup: Vec<PageKey>,
+    retired_touches: BTreeMap<PageKey, u64>,
     worst_leaf: Option<EvictionRank>,
     frame: u64,
 }
@@ -98,8 +98,7 @@ impl ResidencyCache {
             requests: BTreeSet::new(),
             ordered_requests: Vec::new(),
             next_request: 0,
-            last_touched: BTreeMap::new(),
-            pending_touch_cleanup: Vec::new(),
+            retired_touches: BTreeMap::new(),
             worst_leaf: None,
             frame: 0,
         }
@@ -141,17 +140,13 @@ impl ResidencyCache {
         self.ordered_requests.clear();
         self.next_request = 0;
         self.frame += 1;
-        // Only evicted keys can have stale timestamps. Defer removal until
-        // this frame boundary so eviction/reinsertion within a frame retains age.
-        for key in self.pending_touch_cleanup.drain(..) {
-            if !self.resident.contains_key(&key) {
-                self.last_touched.remove(&key);
-            }
-        }
+        // Reinserted pages already own their timestamp. Only the same frame
+        // may reuse the age of an evicted page.
+        self.retired_touches.clear();
     }
     pub fn touch(&mut self, key: PageKey) {
-        if self.contains(key) {
-            self.last_touched.insert(key, self.frame);
+        if let Some(page) = self.resident.get_mut(&key) {
+            page.last_touched = self.frame;
             self.worst_leaf = None;
         }
     }
@@ -233,13 +228,17 @@ impl ResidencyCache {
             .values()
             .all(|p| Self::link_valid(p, &self.resident))
     }
-    fn eviction_rank(&self, description: &ResidentPageDescription) -> EvictionRank {
+    fn eviction_rank(
+        &self,
+        description: &ResidentPageDescription,
+        last_touched: u64,
+    ) -> EvictionRank {
         let key = description.key;
         EvictionRank {
             key,
             root: description.parent.parent.is_none(),
             distance: self.distance(key),
-            last_touched: *self.last_touched.get(&key).unwrap_or(&0),
+            last_touched,
         }
     }
     fn rejects_entire_batch(&mut self, pages: &[ResidentPageDescription]) -> bool {
@@ -262,7 +261,7 @@ impl ResidencyCache {
                     .resident
                     .iter()
                     .filter(|(key, _)| !parents.contains(key))
-                    .map(|(_, p)| self.eviction_rank(&p.description))
+                    .map(|(_, p)| self.eviction_rank(&p.description, p.last_touched))
                     .min()
                     .expect("A nonempty resident hierarchy has a leaf");
                 self.worst_leaf = Some(rank);
@@ -272,7 +271,9 @@ impl ResidencyCache {
         // Each incoming page is a leaf whose parent is already resident. If
         // all rank below every old leaf, eviction removes only incoming pages.
         // New children can protect old leaves, which only tightens this bound.
-        pages.iter().all(|d| self.eviction_rank(d) < worst)
+        pages.iter().all(|d| {
+            self.eviction_rank(d, self.retired_touches.get(&d.key).copied().unwrap_or(0)) < worst
+        })
     }
     fn update(&mut self, pages: &[ResidentPageDescription], require_all: bool) -> bool {
         if pages.iter().all(|d| {
@@ -301,6 +302,7 @@ impl ResidencyCache {
                 ResidentPage {
                     description: *description,
                     physical_slot: first_slot + offset,
+                    last_touched: self.retired_touches.get(key).copied().unwrap_or(0),
                 },
             );
         }
@@ -320,7 +322,7 @@ impl ResidencyCache {
     }
     fn replace_pages(&mut self, pages: &[ResidentPageDescription], require_all: bool) -> bool {
         let mut proposed = self.resident.clone();
-        let mut removed_keys = Vec::new();
+        let mut retired = Vec::new();
         let protected: BTreeSet<_> = if require_all {
             pages.iter().map(|p| p.key).collect()
         } else {
@@ -333,6 +335,7 @@ impl ResidencyCache {
                 .or_insert(ResidentPage {
                     description: *d,
                     physical_slot: self.config.physical_page_capacity,
+                    last_touched: self.retired_touches.get(&d.key).copied().unwrap_or(0),
                 });
         }
         if proposed.len() > self.config.physical_page_capacity {
@@ -347,7 +350,7 @@ impl ResidencyCache {
             let mut leaves: BTreeSet<_> = proposed
                 .iter()
                 .filter(|(k, _)| counts[k] == 0 && !protected.contains(k))
-                .map(|(_, p)| self.eviction_rank(&p.description))
+                .map(|(_, p)| self.eviction_rank(&p.description, p.last_touched))
                 .collect();
             while proposed.len() > self.config.physical_page_capacity {
                 let Some(eviction) = leaves.pop_first() else {
@@ -356,14 +359,17 @@ impl ResidencyCache {
                 let removed = proposed
                     .remove(&eviction.key)
                     .expect("Eviction candidate must be resident");
-                removed_keys.push(eviction.key);
+                if removed.last_touched != 0 {
+                    retired.push((eviction.key, removed.last_touched));
+                }
                 counts.remove(&eviction.key);
                 if let Some(parent) = removed.description.parent.parent
                     && let Some(n) = counts.get_mut(&parent)
                 {
                     *n -= 1;
                     if *n == 0 && !protected.contains(&parent) {
-                        leaves.insert(self.eviction_rank(&proposed[&parent].description));
+                        let p = &proposed[&parent];
+                        leaves.insert(self.eviction_rank(&p.description, p.last_touched));
                     }
                 }
             }
@@ -406,7 +412,7 @@ impl ResidencyCache {
             used[next] = true;
         }
         self.resident = proposed;
-        self.pending_touch_cleanup.extend(removed_keys);
+        self.retired_touches.extend(retired);
         self.worst_leaf = None;
         true
     }
@@ -475,28 +481,36 @@ mod tests {
             parent: ParentLink::default(),
         };
         let (a, b) = (page(0), page(1));
+        let age = |cache: &ResidencyCache| {
+            cache
+                .resident
+                .get(&a.key)
+                .map(|p| p.last_touched)
+                .or_else(|| cache.retired_touches.get(&a.key).copied())
+                .unwrap_or(0)
+        };
         cache.begin_frame(ResidencyFocus::default());
         assert!(cache.publish(&[a]));
         cache.touch(a.key);
         assert!(cache.publish(&[b]));
         assert!(cache.publish(&[a]));
         cache.begin_frame(ResidencyFocus::default());
-        assert_eq!(cache.last_touched.get(&a.key), Some(&1));
+        assert_eq!(age(&cache), 1);
 
         let mut invalid = b;
         invalid.parent.parent = Some(b.key.parent());
         assert!(!cache.publish(&[invalid]));
         cache.begin_frame(ResidencyFocus::default());
-        assert_eq!(cache.last_touched.get(&a.key), Some(&1));
+        assert_eq!(age(&cache), 1);
 
         assert!(cache.publish(&[b]));
         cache.begin_frame(ResidencyFocus::default());
-        assert!(!cache.last_touched.contains_key(&a.key));
+        assert_eq!(age(&cache), 0);
         assert!(cache.publish(&[a]));
-        assert!(!cache.last_touched.contains_key(&a.key));
+        assert_eq!(age(&cache), 0);
         cache.touch(a.key);
         cache.begin_frame(ResidencyFocus::default());
-        assert_eq!(cache.last_touched.get(&a.key), Some(&4));
+        assert_eq!(age(&cache), 4);
     }
 
     #[test]
@@ -629,6 +643,7 @@ mod tests {
             assert!(cache.publish(&catalogue[..96]));
         }
         let mut random = 0x4923a71u32;
+        let mut keyed_touch_history = BTreeMap::new();
         let mut rejected = 0;
         for step in 0..2048 {
             let mut next = || {
@@ -642,10 +657,14 @@ mod tests {
                 };
                 bounded.begin_frame(focus);
                 reference.begin_frame(focus);
+                keyed_touch_history.retain(|key, _| bounded.contains(*key));
             }
             let touched = catalogue[next() % catalogue.len()].key;
             bounded.touch(touched);
             reference.touch(touched);
+            if bounded.contains(touched) {
+                keyed_touch_history.insert(touched, bounded.frame);
+            }
             let pages: Vec<_> = (0..1 + next() % 8)
                 .map(|_| {
                     let mut d = catalogue[next() % catalogue.len()];
@@ -681,6 +700,22 @@ mod tests {
                 snapshot(&reference),
                 "transaction {step}"
             );
+            for (key, page) in &bounded.resident {
+                assert_eq!(
+                    page.last_touched,
+                    keyed_touch_history.get(key).copied().unwrap_or(0),
+                    "Timestamp changed at transaction {step}, key {key:?}"
+                );
+            }
+            for (key, touched) in &keyed_touch_history {
+                if !bounded.contains(*key) {
+                    assert_eq!(
+                        bounded.retired_touches.get(key),
+                        Some(touched),
+                        "Evicted timestamp changed at transaction {step}, key {key:?}"
+                    );
+                }
+            }
         }
         assert!(
             rejected > 0,
