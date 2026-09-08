@@ -133,9 +133,22 @@ fn generation_feedback_is_identical_when_looking_behind_and_up() {
     );
     assert!(checked > 100_000);
     let parameters = last_parameters.unwrap();
+    let counters = gpu.diagnostics().unwrap().0;
+    eprintln!(
+        "GPU traversal work: {} sampled rays, {} page intersections, {} DDA cells, {} hierarchy descents",
+        counters[4], counters[0], counters[1], counters[2]
+    );
+    eprintln!(
+        "GPU residency: {} requested children still missing at {} resident pages",
+        feedback
+            .iter()
+            .map(|mask| (mask & 255).count_ones())
+            .sum::<u32>(),
+        parameters.page_count
+    );
     // Identical data, camera, framebuffer, and generation-free frames. Repeating
     // the order reduces bias from GPU clocks and shader-cache warmup.
-    for mode in [0, 5, 5, 0, 6] {
+    for mode in [0, 7, 7, 0, 6] {
         gpu.mode = mode;
         gpu.diagnostics = super::Diagnostics::Timing;
         // SAFETY: The preceding frame is complete and the test owns this pipeline.
@@ -170,6 +183,32 @@ fn generation_feedback_is_identical_when_looking_behind_and_up() {
             parameters.page_count,
             gpu.extent.width,
             gpu.extent.height
+        );
+    }
+    // Keep the loaded pages fixed while testing other directions and a new
+    // camera-relative anchor. Mode 6 also checks 15,625 synthetic box rays.
+    for (x, z, yaw, pitch) in [
+        (0.0, 0.0, std::f32::consts::PI, -0.5),
+        (0.0, 0.0, -std::f32::consts::FRAC_PI_2, 1.5),
+        (123.456, -78.901, std::f32::consts::FRAC_PI_2, -1.5),
+    ] {
+        let mut moved = camera;
+        moved.position[0] += x;
+        moved.position[2] += z;
+        let table = stream.page_table(&moved);
+        let mut moved_parameters = parameters;
+        moved_parameters.camera_yaw_radians = yaw;
+        moved_parameters.camera_pitch_radians = pitch;
+        let Acquire::Image { index, .. } = gpu.acquire().unwrap() else {
+            panic!("Framebuffer changed during the traversal edge-case check");
+        };
+        gpu.upload(&table, &[], &[]);
+        gpu.submit(index, 0, moved_parameters).unwrap();
+        gpu.wait(&stop).unwrap();
+        assert_eq!(
+            gpu.diagnostics().unwrap().0[11],
+            0,
+            "Traversal differs after camera rotation or reanchoring"
         );
     }
     eprintln!(

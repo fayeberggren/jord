@@ -89,11 +89,13 @@ struct Ray {
     float minimum_distance;
     float maximum_distance;
     vec2 logical_interval;
+    bool reference_search;
 };
 
 struct LocalRay {
     vec3 origin;
     vec3 direction;
+    bool reference_search;
 };
 
 struct Hit {
@@ -164,7 +166,7 @@ bool intersect_axis(float origin,
     return entry <= exit;
 }
 
-bool intersect_box(LocalRay ray,
+bool intersect_box_reference(LocalRay ray,
                    vec3 lower_bound,
                    vec3 upper_bound,
                    out float entry,
@@ -196,10 +198,45 @@ bool intersect_box(LocalRay ray,
     return exit >= entry;
 }
 
+bool intersect_box(LocalRay ray,
+                   vec3 lower_bound,
+                   vec3 upper_bound,
+                   out float entry,
+                   out float exit,
+                   out ivec3 entry_normal)
+{
+    if (ray.reference_search) {
+        return intersect_box_reference(ray, lower_bound, upper_bound, entry, exit, entry_normal);
+    }
+    bvec3 parallel = lessThan(abs(ray.direction), vec3(1.0e-8));
+    if (any(bvec3(
+            parallel.x && (ray.origin.x < lower_bound.x || ray.origin.x > upper_bound.x),
+            parallel.y && (ray.origin.y < lower_bound.y || ray.origin.y > upper_bound.y),
+            parallel.z && (ray.origin.z < lower_bound.z || ray.origin.z > upper_bound.z)))) {
+        return false;
+    }
+    vec3 direction = mix(ray.direction, vec3(1.0), parallel);
+    vec3 first = (lower_bound - ray.origin) / direction;
+    vec3 second = (upper_bound - ray.origin) / direction;
+    vec3 entries = mix(min(first, second), vec3(-maximum_float), parallel);
+    vec3 exits = mix(max(first, second), vec3(maximum_float), parallel);
+    float raw_entry = max(entries.x, max(entries.y, entries.z));
+    entry = max(0.0, raw_entry);
+    exit = min(exits.x, min(exits.y, exits.z));
+    entry_normal = ivec3(0);
+    if (raw_entry >= 0.0) {
+        int axis = entries.x >= entries.y && entries.x >= entries.z ? 0
+            : (entries.y >= entries.z ? 1 : 2);
+        entry_normal[axis] = ray.direction[axis] > 0.0 ? -1 : 1;
+    }
+    return entry <= exit;
+}
+
 LocalRay local_ray(PageEntry page, Ray ray)
 {
     vec3 from_centre = ray.origin - page.centre_and_curvature_error.xyz;
     LocalRay local;
+    local.reference_search = ray.reference_search;
     local.origin = vec3(
         dot(from_centre, page.x_axis_and_half_extent.xyz),
         dot(from_centre, page.y_axis_and_half_extent.xyz),
@@ -941,8 +978,10 @@ void page_lod_decision(PageEntry page,
             || unsafe);
 }
 
-TraversalResult trace_hierarchy_impl(Ray ray, bool exact_mode, bool cached_parent_ordinal)
+TraversalResult trace_hierarchy_impl(Ray ray, bool exact_mode, bool optimized_search)
 {
+    ray.reference_search = !optimized_search;
+    bool cached_parent_ordinal = optimized_search || selected_render_mode == 7u;
     record_traced_ray();
     Hit empty = empty_hit(0u);
     TraversalResult result = TraversalResult(
@@ -1080,8 +1119,10 @@ TraversalResult trace_hierarchy_impl(Ray ray, bool exact_mode, bool cached_paren
 
 TraversalResult trace_hierarchy(Ray ray, bool exact_mode)
 {
-    // Mode 5 is the uncached timing reference used only by the GPU regression.
-    return trace_hierarchy_impl(ray, exact_mode, selected_render_mode != 5u);
+    // GPU-test references: mode 5 also scans parent links; mode 7 keeps cached
+    // parent links and isolates the original scalar box intersection.
+    return trace_hierarchy_impl(ray, exact_mode,
+        selected_render_mode != 5u && selected_render_mode != 7u);
 }
 
 bool curved_sphere_interval(Ray ray, float elevation, out float entry, out float exit)
@@ -1122,7 +1163,7 @@ Ray make_ray(vec2 position)
         normalize(camera_forward
                   + position.x * render_parameters.aspect_ratio * projection_scale * camera_right
                   + position.y * projection_scale * camera_down),
-        0.0, maximum_float, vec2(0.0, maximum_float)
+        0.0, maximum_float, vec2(0.0, maximum_float), false
     );
     float entry;
     float exit;
@@ -1297,6 +1338,33 @@ ExactReference supersampled_exact_reference(vec2 position)
 
 void main()
 {
+    if (selected_render_mode == 6u) {
+        uint test_index = uint(gl_FragCoord.x)
+            + uint(gl_FragCoord.y) * uint(render_parameters.framebuffer_height
+                * render_parameters.aspect_ratio);
+        if (test_index < 15625u) {
+            // Every combination of origins on, inside, and outside the box,
+            // and positive, negative, zero, or nearly parallel directions.
+            LocalRay test_ray;
+            test_ray.reference_search = false;
+            const float directions[5] = float[](-1.0, -1.0e-9, 0.0, 1.0e-9, 1.0);
+            for (uint axis = 0u; axis < 3u; ++axis) {
+                test_ray.origin[axis] = float(test_index % 5u) - 2.0;
+                test_index /= 5u;
+                test_ray.direction[axis] = directions[test_index % 5u];
+                test_index /= 5u;
+            }
+            float entry, exit, reference_entry, reference_exit;
+            ivec3 normal, reference_normal;
+            bool hit = intersect_box(test_ray, vec3(-1.0), vec3(1.0), entry, exit, normal);
+            bool reference_hit = intersect_box_reference(test_ray, vec3(-1.0), vec3(1.0),
+                reference_entry, reference_exit, reference_normal);
+            if (hit != reference_hit || (hit && (entry != reference_entry
+                    || exit != reference_exit || any(notEqual(normal, reference_normal))))) {
+                atomicAdd(traversal_diagnostics.page_search_mismatches, 1u);
+            }
+        }
+    }
     Ray centre_ray = make_ray(screen_position);
 
     if (selected_render_mode == 1u) {
