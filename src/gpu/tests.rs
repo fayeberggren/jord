@@ -148,7 +148,7 @@ fn generation_feedback_is_identical_when_looking_behind_and_up() {
     );
     // Identical data, camera, framebuffer, and generation-free frames. Repeating
     // the order reduces bias from GPU clocks and shader-cache warmup.
-    for mode in [0, 7, 7, 0, 6] {
+    for mode in [0, 8, 8, 0, 6] {
         gpu.mode = mode;
         gpu.diagnostics = super::Diagnostics::Timing;
         // SAFETY: The preceding frame is complete and the test owns this pipeline.
@@ -186,7 +186,8 @@ fn generation_feedback_is_identical_when_looking_behind_and_up() {
         );
     }
     // Keep the loaded pages fixed while testing other directions and a new
-    // camera-relative anchor. Mode 6 also checks 15,625 synthetic box rays.
+    // camera-relative anchor. Mode 6 also checks 15,625 synthetic box rays and
+    // horizontal bounds, including parallel directions and clipped intervals.
     for (x, z, yaw, pitch) in [
         (0.0, 0.0, std::f32::consts::PI, -0.5),
         (0.0, 0.0, -std::f32::consts::FRAC_PI_2, 1.5),

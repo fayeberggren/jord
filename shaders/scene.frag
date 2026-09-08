@@ -317,7 +317,7 @@ bool coarse_surface_sample(PageEntry page,
     return true;
 }
 
-bool logical_horizontal_overlap(vec2 lower, vec2 upper, Ray ray)
+bool logical_horizontal_overlap_reference(vec2 lower, vec2 upper, Ray ray)
 {
     if (ray.origin.y <= -render_parameters.planet_radius) {
         return true;
@@ -340,6 +340,30 @@ bool logical_horizontal_overlap(vec2 lower, vec2 upper, Ray ray)
         }
     }
     return entry <= exit;
+}
+
+bool logical_horizontal_overlap(vec2 lower, vec2 upper, Ray ray)
+{
+    if (ray.reference_search || selected_render_mode == 8u) {
+        return logical_horizontal_overlap_reference(lower, upper, ray);
+    }
+    if (ray.origin.y <= -render_parameters.planet_radius) {
+        return true;
+    }
+    lower -= vec2(voxel_edge_length);
+    upper += vec2(voxel_edge_length);
+    bvec2 parallel = lessThan(abs(ray.direction.xz), vec2(1.0e-8));
+    if ((parallel.x && (lower.x > 0.0 || upper.x < 0.0))
+        || (parallel.y && (lower.y > 0.0 || upper.y < 0.0))) {
+        return false;
+    }
+    vec2 direction = mix(ray.direction.xz, vec2(1.0), parallel);
+    vec2 first = lower / direction;
+    vec2 second = upper / direction;
+    vec2 entries = mix(min(first, second), vec2(-maximum_float), parallel);
+    vec2 exits = mix(max(first, second), vec2(maximum_float), parallel);
+    return max(ray.logical_interval.x, max(entries.x, entries.y))
+        <= min(ray.logical_interval.y, min(exits.x, exits.y));
 }
 
 bool intersect_page_interval(PageEntry page,
@@ -1120,7 +1144,8 @@ TraversalResult trace_hierarchy_impl(Ray ray, bool exact_mode, bool optimized_se
 TraversalResult trace_hierarchy(Ray ray, bool exact_mode)
 {
     // GPU-test references: mode 5 also scans parent links; mode 7 keeps cached
-    // parent links and isolates the original scalar box intersection.
+    // parent links with scalar intersections; mode 8 only uses scalar horizontal
+    // bounds, isolating their cost from the three-axis box intersection.
     return trace_hierarchy_impl(ray, exact_mode,
         selected_render_mode != 5u && selected_render_mode != 7u);
 }
@@ -1361,6 +1386,15 @@ void main()
                 reference_entry, reference_exit, reference_normal);
             if (hit != reference_hit || (hit && (entry != reference_entry
                     || exit != reference_exit || any(notEqual(normal, reference_normal))))) {
+                atomicAdd(traversal_diagnostics.page_search_mismatches, 1u);
+            }
+            Ray logical_ray = Ray(vec3(0.0), test_ray.direction,
+                0.0, maximum_float,
+                vec2(test_ray.origin.y, test_ray.origin.y + 2.0), false);
+            vec2 lower = test_ray.origin.xz - vec2(1.0);
+            vec2 upper = test_ray.origin.xz + vec2(1.0);
+            if (logical_horizontal_overlap(lower, upper, logical_ray)
+                != logical_horizontal_overlap_reference(lower, upper, logical_ray)) {
                 atomicAdd(traversal_diagnostics.page_search_mismatches, 1u);
             }
         }
