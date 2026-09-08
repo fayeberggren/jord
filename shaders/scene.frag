@@ -400,18 +400,58 @@ bool intersect_page_interval(PageEntry page,
     return entry <= exit && entry <= maximum_distance;
 }
 
+uint horizontal_quadrant_mask(vec2 lower, float width, Ray ray)
+{
+    if (ray.origin.y <= -render_parameters.planet_radius) {
+        return 15u;
+    }
+    vec4 lower_x = lower.x + vec4(0.0, 1.0, 0.0, 1.0) * width * 0.5;
+    vec4 lower_z = lower.y + vec4(0.0, 0.0, 1.0, 1.0) * width * 0.5;
+    vec4 upper_x = lower_x + width * 0.5 + voxel_edge_length;
+    vec4 upper_z = lower_z + width * 0.5 + voxel_edge_length;
+    lower_x -= voxel_edge_length;
+    lower_z -= voxel_edge_length;
+    bvec2 parallel = lessThan(abs(ray.direction.xz), vec2(1.0e-8));
+    vec2 direction = mix(ray.direction.xz, vec2(1.0), parallel);
+    vec4 first_x = lower_x / direction.x;
+    vec4 second_x = upper_x / direction.x;
+    vec4 first_z = lower_z / direction.y;
+    vec4 second_z = upper_z / direction.y;
+    vec4 entry_x = parallel.x ? vec4(-maximum_float) : min(first_x, second_x);
+    vec4 exit_x = parallel.x ? vec4(maximum_float) : max(first_x, second_x);
+    vec4 entry_z = parallel.y ? vec4(-maximum_float) : min(first_z, second_z);
+    vec4 exit_z = parallel.y ? vec4(maximum_float) : max(first_z, second_z);
+    bvec4 overlap = lessThanEqual(max(vec4(ray.logical_interval.x), max(entry_x, entry_z)),
+                                 min(vec4(ray.logical_interval.y), min(exit_x, exit_z)));
+    uint mask = 0u;
+    for (uint quadrant = 0u; quadrant < 4u; ++quadrant) {
+        if (overlap[quadrant]
+            && !(parallel.x && (lower_x[quadrant] > 0.0 || upper_x[quadrant] < 0.0))
+            && !(parallel.y && (lower_z[quadrant] > 0.0 || upper_z[quadrant] < 0.0))) {
+            mask |= 1u << quadrant;
+        }
+    }
+    return mask;
+}
+
 bool intersect_parent_octant(PageEntry page,
                              Ray ray,
                              uint ordinal,
+                             uint horizontal_mask,
                              float maximum_distance,
                              float margin,
                              out float entry)
 {
-    vec2 logical_lower = page.logical_bounds.xy
-        + vec2(float(ordinal & 1u), float((ordinal & 4u) >> 2u))
-            * page.logical_bounds.z * 0.5;
-    if (!logical_horizontal_overlap(logical_lower,
-                                    logical_lower + vec2(page.logical_bounds.z * 0.5), ray)) {
+    uint horizontal_quadrant = (ordinal & 1u) | ((ordinal & 4u) >> 1u);
+    if (ray.reference_search || selected_render_mode == 8u || selected_render_mode == 9u) {
+        vec2 logical_lower = page.logical_bounds.xy
+            + vec2(float(ordinal & 1u), float((ordinal & 4u) >> 2u))
+                * page.logical_bounds.z * 0.5;
+        if (!logical_horizontal_overlap(logical_lower,
+                                        logical_lower + vec2(page.logical_bounds.z * 0.5), ray)) {
+            return false;
+        }
+    } else if ((horizontal_mask & (1u << horizontal_quadrant)) == 0u) {
         return false;
     }
     LocalRay local = local_ray(page, ray);
@@ -421,7 +461,6 @@ bool intersect_parent_octant(PageEntry page,
     if ((ordinal & 2u) != 0u) lower.y = 0.0;
     if ((ordinal & 4u) != 0u) lower.z = 0.0;
     vec3 upper = lower + half_extent;
-    uint horizontal_quadrant = (ordinal & 1u) | ((ordinal & 4u) >> 1u);
     page_surface_bounds(page, 1u << horizontal_quadrant, lower, upper);
     if (lower.y > upper.y) {
         return false;
@@ -1098,10 +1137,13 @@ TraversalResult trace_hierarchy_impl(Ray ray, bool exact_mode, bool optimized_se
 
             uint next = invalid_page;
             if (refine) {
+                uint horizontal_mask = ray.reference_search
+                    || selected_render_mode == 8u || selected_render_mode == 9u ? 15u
+                    : horizontal_quadrant_mask(page.logical_bounds.xy, page.logical_bounds.z, ray);
                 for (uint position = next_child; position < 8u; ++position) {
                     uint ordinal = position ^ near_mask;
                     float entry;
-                    if (!intersect_parent_octant(page, ray, ordinal,
+                    if (!intersect_parent_octant(page, ray, ordinal, horizontal_mask,
                                                  result.fine.distance + result.fine.error_radius,
                                                  page.centre_and_curvature_error.w, entry)) {
                         continue;
@@ -1147,7 +1189,8 @@ TraversalResult trace_hierarchy(Ray ray, bool exact_mode)
 {
     // GPU-test references: mode 5 also scans parent links; mode 7 keeps cached
     // parent links with scalar intersections; mode 8 only uses scalar horizontal
-    // bounds, isolating their cost from the three-axis box intersection.
+    // bounds, isolating their cost from the three-axis box intersection. Mode 9
+    // checks each child horizontally instead of sharing a four-quadrant mask.
     return trace_hierarchy_impl(ray, exact_mode,
         selected_render_mode != 5u && selected_render_mode != 7u);
 }
@@ -1397,6 +1440,15 @@ void main()
             if (logical_horizontal_overlap(lower, upper, logical_ray)
                 != logical_horizontal_overlap_reference(lower, upper, logical_ray)) {
                 atomicAdd(traversal_diagnostics.page_search_mismatches, 1u);
+            }
+            uint quadrant_mask = horizontal_quadrant_mask(lower, 2.0, logical_ray);
+            for (uint quadrant = 0u; quadrant < 4u; ++quadrant) {
+                vec2 quadrant_lower = lower + vec2(float(quadrant & 1u), float(quadrant >> 1u));
+                if (((quadrant_mask & (1u << quadrant)) != 0u)
+                    != logical_horizontal_overlap_reference(quadrant_lower,
+                                                            quadrant_lower + vec2(1.0), logical_ray)) {
+                    atomicAdd(traversal_diagnostics.page_search_mismatches, 1u);
+                }
             }
         }
     }
