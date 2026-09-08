@@ -96,7 +96,7 @@ fn gpu_layout_matches_shader_storage_contract() {
     );
     assert_eq!(layout::HEIGHT_BOUNDS_EDGE, 2);
     assert_eq!(JOB_CAPACITY, 2048);
-    assert_eq!(PAGE_BYTES, 2624);
+    assert_eq!(PAGE_BYTES, 1328);
     assert_eq!(HEIGHT_GRID_EDGE, 18);
     assert_eq!(HEIGHT_GRID_SAMPLES, 324);
     assert_eq!(std::mem::size_of::<RenderParameters>(), 68);

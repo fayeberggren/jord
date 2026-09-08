@@ -55,7 +55,10 @@ fn generation_feedback_is_identical_when_looking_behind_and_up() {
     .unwrap();
     let world = World::default();
     let camera = crate::renderer::initial_camera(&world, None, -15.0f32.to_radians());
-    let mut stream = PageStreamer::new(world, gpu.capacity, gpu.job_budget);
+    // Keep the same loaded scene when comparing page-storage layouts. The
+    // device allocation still uses the production memory budget and page size.
+    let tested_capacity = gpu.capacity.min(101_800);
+    let mut stream = PageStreamer::new(world, tested_capacity, gpu.job_budget);
     let stop = AtomicBool::new(false);
     let started = Instant::now();
     let mut feedback = Vec::new();
@@ -220,7 +223,138 @@ fn generation_feedback_is_identical_when_looking_behind_and_up() {
         gpu.extent.height,
         started.elapsed().as_secs_f64()
     );
+    audit_page_payloads(&mut gpu, &mut glfw, &mut window, parameters, &stop);
     window.set_should_close(true);
+}
+
+fn audit_page_payloads(
+    gpu: &mut Gpu,
+    glfw: &mut glfw::Glfw,
+    window: &mut glfw::PWindow,
+    mut parameters: RenderParameters,
+    stop: &AtomicBool,
+) {
+    use crate::{
+        gpu_data::{DIAGNOSTIC_WORDS, GpuGenerationJob, GpuSparseEdit, HEIGHT_GRID_EDGE, layout},
+        terrain::{constants::DEFAULT_WORLD_SEED, split_coordinate, terrain_height_voxels},
+        world::{TerrainGeneration, Voxel, VoxelCoordinate},
+    };
+    let split = |v: i64| [v as u32, (v >> 32) as u32];
+    parameters.page_count = 0;
+    parameters.root_count = 0;
+    // Both payload kinds, negative/high coordinates, full/empty columns, and
+    // sparse edits on the interior and border. These LODs retain every octave.
+    for (lod, heights, generator, origin) in [
+        (0, false, TerrainGeneration::Procedural, [-16, 0, -16]),
+        (0, false, TerrainGeneration::Procedural, [0, -8192, 0]),
+        (0, false, TerrainGeneration::Procedural, [0, 16384, 0]),
+        (0, false, TerrainGeneration::Empty, [0, 0, 0]),
+        (4, false, TerrainGeneration::Procedural, [-256, 0, -256]),
+        (4, false, TerrainGeneration::Empty, [0, 0, 0]),
+        (4, true, TerrainGeneration::Procedural, [-256, 0, -256]),
+        (
+            4,
+            true,
+            TerrainGeneration::Procedural,
+            [1i64 << 40, 0, -(1i64 << 40)],
+        ),
+    ] {
+        let edge = 1i64 << lod;
+        let mut world = World::new(generator, DEFAULT_WORLD_SEED);
+        let mut edits = Vec::new();
+        if !heights {
+            for cell in [[-1, 0, -1], [3, 4, 5]] {
+                let p = VoxelCoordinate {
+                    x: origin[0] + cell[0] * edge,
+                    y: origin[1] + cell[1] * edge,
+                    z: origin[2] + cell[2] * edge,
+                };
+                let value = if world.voxel_at(p) == Voxel::Solid {
+                    Voxel::Air
+                } else {
+                    Voxel::Solid
+                };
+                world.set_voxel(p, value);
+                let [xl, xh] = split(p.x);
+                let [yl, yh] = split(p.y);
+                let [zl, zh] = split(p.z);
+                edits.push(GpuSparseEdit {
+                    x_y: [xl, xh, yl, yh],
+                    z_value: [zl, zh, value as u32, 0],
+                });
+            }
+        }
+        let [xl, xh] = split(origin[0]);
+        let [yl, yh] = split(origin[1]);
+        let [zl, zh] = split(origin[2]);
+        let job = GpuGenerationJob {
+            page: [
+                if heights {
+                    layout::PAGE_FLAG_HEIGHT_SAMPLES as u32
+                } else {
+                    0
+                },
+                0,
+                lod,
+                u32::from(generator == TerrainGeneration::Procedural),
+            ],
+            origin_xz: [xl, xh, zl, zh],
+            origin_y_revision: [yl, yh, 0, 0],
+            edits: [0, edits.len() as u32, DEFAULT_WORLD_SEED, 1],
+        };
+        glfw.poll_events();
+        assert!(!window.should_close());
+        let Acquire::Image { index, .. } = gpu.acquire().unwrap() else {
+            panic!("Framebuffer changed during the page-payload audit");
+        };
+        gpu.upload(&[], &[job], &edits);
+        gpu.submit(index, 1, parameters).unwrap();
+        gpu.wait(stop).unwrap();
+        let words = gpu.diagnostics().unwrap().0;
+        for z in 0..HEIGHT_GRID_EDGE {
+            for x in 0..HEIGHT_GRID_EDGE {
+                let px = origin[0] + (x as i64 - 1) * edge;
+                let pz = origin[2] + (z as i64 - 1) * edge;
+                let expected = if heights {
+                    terrain_height_voxels(
+                        split_coordinate(px),
+                        split_coordinate(pz),
+                        DEFAULT_WORLD_SEED,
+                    )
+                    .to_bits()
+                } else {
+                    (0..HEIGHT_GRID_EDGE).fold(0u32, |mask, y| {
+                        let p = VoxelCoordinate {
+                            x: px,
+                            y: origin[1] + (y as i64 - 1) * edge,
+                            z: pz,
+                        };
+                        mask | (u32::from(world.voxel_at(p) == Voxel::Solid) << y)
+                    })
+                };
+                let actual = words[DIAGNOSTIC_WORDS + x + z * HEIGHT_GRID_EDGE];
+                if heights {
+                    // The original GPU generator already differs by up to two
+                    // ULPs here from scalar CPU arithmetic. Storage preserves
+                    // all 32 bits; this comparison allows arithmetic rounding.
+                    let actual = f32::from_bits(actual);
+                    let expected = f32::from_bits(expected);
+                    assert!(
+                        (actual - expected).abs() <= 4.0 * f32::EPSILON * expected.abs().max(1.0),
+                        "Height mismatch at {origin:?}, column {x},{z}: {actual} != {expected}"
+                    );
+                } else {
+                    assert_eq!(
+                        actual, expected,
+                        "Voxel mask mismatch: LOD {lod}, origin {origin:?}, column {x},{z}"
+                    );
+                }
+            }
+        }
+    }
+    eprintln!(
+        "GPU page payloads: voxel masks and full-precision heights passed CPU-reference checks in all eight cases"
+    );
 }
 
 fn request_without_presenting(gpu: &mut Gpu, parameters: RenderParameters) -> Vec<u32> {

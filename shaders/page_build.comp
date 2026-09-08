@@ -5,7 +5,7 @@
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 struct GenerationJob {
-    uvec4 dispatch;
+    uvec4 page;
     uvec4 origin_xz;
     uvec4 origin_y_revision;
     uvec4 edits;
@@ -30,7 +30,6 @@ layout(set = 0, binding = 4, std430) buffer PageAudit {
     uint traversal_counters[12];
     uint words[];
 } page_audit;
-const uint mode_generate = 0u;
 const uint generator_empty = 0u;
 const uint generator_procedural = 1u;
 const uint invalid_page = 0xffffffffu;
@@ -264,7 +263,7 @@ bool edit_at(GenerationJob job,
 
 bool generated_solid(GenerationJob job, uvec2 y, float height)
 {
-    if (job.dispatch.w == generator_empty) {
+    if (job.page.w == generator_empty) {
         return false;
     }
     int highest_solid = int(floor(height - 0.5));
@@ -286,40 +285,40 @@ bool voxel_solid(GenerationJob job,
 void write_column(GenerationJob job, ivec2 position, uvec2 tile)
 {
     float height = tile_heights[tile.x + tile.y * 10u];
-    uvec2 x = add_cell_offset(job.origin_xz.xy, position.x, job.dispatch.z);
-    uvec2 z = add_cell_offset(job.origin_xz.zw, position.y, job.dispatch.z);
-    uint mask = 0u;
-    for (uint row = 0u; row < height_grid_edge; ++row) {
-        uvec2 y = add_cell_offset(job.origin_y_revision.xy, int(row) - 1, job.dispatch.z);
-        if (voxel_solid(job, x, y, z, height)) {
-            mask |= 1u << row;
+    uvec2 x = add_cell_offset(job.origin_xz.xy, position.x, job.page.z);
+    uvec2 z = add_cell_offset(job.origin_xz.zw, position.y, job.page.z);
+    uint payload = floatBitsToUint(height);
+    if ((job.page.x & page_flag_height_samples) == 0u) {
+        payload = 0u;
+        for (uint row = 0u; row < height_grid_edge; ++row) {
+            uvec2 y = add_cell_offset(job.origin_y_revision.xy, int(row) - 1, job.page.z);
+            if (voxel_solid(job, x, y, z, height)) {
+                payload |= 1u << row;
+            }
         }
     }
     uint column = uint(position.x + 1) + uint(position.y + 1) * height_grid_edge;
-    uint base = job.dispatch.y * page_word_count;
-    page_pool.words[base + column] = floatBitsToUint(height);
-    page_pool.words[base + height_grid_sample_count + column] = mask;
+    uint base = job.page.y * page_word_count;
+    page_pool.words[base + column] = payload;
     if (job.edits.w != 0u) {
         page_audit.words[column] = page_pool.words[base + column];
-        page_audit.words[height_grid_sample_count + column]
-            = page_pool.words[base + height_grid_sample_count + column];
     }
 }
 
 void main()
 {
     GenerationJob job = generation_queue.jobs[parameters.batch.x + gl_WorkGroupID.z];
-    if (job.dispatch.y == invalid_page || job.dispatch.x != mode_generate) {
+    if (job.page.y == invalid_page) {
         return;
     }
     uint invocation = gl_LocalInvocationID.x + gl_LocalInvocationID.y * 8u;
     for (uint sample_index = invocation; sample_index < 100u; sample_index += 64u) {
         ivec2 cell = ivec2(gl_WorkGroupID.xy * 8u
             + uvec2(sample_index % 10u, sample_index / 10u)) - ivec2(1);
-        uvec2 x = add_cell_offset(job.origin_xz.xy, cell.x, job.dispatch.z);
-        uvec2 z = add_cell_offset(job.origin_xz.zw, cell.y, job.dispatch.z);
-        tile_heights[sample_index] = job.dispatch.w == generator_procedural
-            ? terrain_height(x, z, job.edits.z, job.dispatch.z) : 0.0;
+        uvec2 x = add_cell_offset(job.origin_xz.xy, cell.x, job.page.z);
+        uvec2 z = add_cell_offset(job.origin_xz.zw, cell.y, job.page.z);
+        tile_heights[sample_index] = job.page.w == generator_procedural
+            ? terrain_height(x, z, job.edits.z, job.page.z) : 0.0;
     }
     barrier();
     ivec2 cell = ivec2(gl_WorkGroupID.xy * 8u + gl_LocalInvocationID.xy);
@@ -344,7 +343,7 @@ void main()
             }
         }
         uint quadrant = gl_WorkGroupID.x + gl_WorkGroupID.y * height_bounds_edge;
-        uint base = job.dispatch.y * page_word_count + height_bounds_offset + quadrant * 2u;
+        uint base = job.page.y * page_word_count + height_bounds_offset + quadrant * 2u;
         page_pool.words[base] = floatBitsToUint(minimum_height);
         page_pool.words[base + 1u] = floatBitsToUint(maximum_height);
     }

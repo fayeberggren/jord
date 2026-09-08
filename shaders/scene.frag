@@ -259,10 +259,13 @@ vec3 world_normal(PageEntry page, ivec3 local_normal)
 
 bool solid_voxel(PageEntry page, ivec3 cell)
 {
+    if (selected_render_mode == 6u && (page.data.z & page_flag_height_samples) != 0u) {
+        atomicAdd(traversal_diagnostics.page_search_mismatches, 1u);
+    }
     uvec3 bordered = uvec3(cell + ivec3(1));
     uint column = bordered.x + bordered.z * height_grid_edge;
     uint mask = page_pool.words[page.data.x * page_word_count
-        + height_grid_sample_count + column];
+        + column];
     return (mask & (1u << bordered.y)) != 0u;
 }
 
@@ -283,6 +286,9 @@ float decoded_surface_height(uint encoded_height)
 
 float page_height_sample(PageEntry page, ivec2 grid_position)
 {
+    if (selected_render_mode == 6u && (page.data.z & page_flag_height_samples) == 0u) {
+        atomicAdd(traversal_diagnostics.page_search_mismatches, 1u);
+    }
     uint sample_index = uint(grid_position.x + 1)
         + uint(grid_position.y + 1) * height_grid_edge;
     return decoded_surface_height(
@@ -616,9 +622,7 @@ void trace_coarse_fixed_point(PageEntry page, Ray ray, inout Hit result)
 
 void trace_coarse_curved_terrain(PageEntry page, Ray ray, inout Hit result)
 {
-    if (page.data.y == 0u
-        || (page.data.z & page_flag_procedural_heightfield) == 0u
-        || (page.data.z & page_flag_unbounded_error) != 0u) {
+    if ((page.data.z & page_flag_height_samples) == 0u) {
         return;
     }
     float page_width = page.logical_bounds.z;
@@ -850,9 +854,7 @@ Hit trace_page(PageEntry page, Ray ray)
     }
     Hit result = empty_hit(page.data.y);
     trace_coarse_curved_terrain(page, ray, result);
-    if (page.data.y != 0u
-        && (page.data.z & page_flag_procedural_heightfield) != 0u
-        && (page.data.z & page_flag_unbounded_error) == 0u) {
+    if ((page.data.z & page_flag_height_samples) != 0u) {
         return result;
     }
     LocalRay local = local_ray(page, ray);
@@ -1314,8 +1316,7 @@ void record_surface_residual(Ray ray, Hit hit)
         return;
     }
     PageEntry page = page_table.pages[hit.page_index];
-    if ((page.data.z & page_flag_procedural_heightfield) == 0u
-        || (page.data.z & (page_flag_uniform | page_flag_unbounded_error)) != 0u) {
+    if ((page.data.z & page_flag_height_samples) == 0u) {
         return;
     }
     vec3 position = ray.origin + ray.direction * hit.distance;

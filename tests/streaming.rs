@@ -7,6 +7,26 @@ use jord::{
 };
 
 #[test]
+fn generation_jobs_and_render_table_agree_on_page_storage() {
+    let mut stream = PageStreamer::new(World::default(), 512, 64);
+    let camera = Camera::new(40.0, 0.0);
+    let mut feedback = Vec::new();
+    for _ in 0..8 {
+        let builds = stream.prepare(&camera, &feedback, false, 64).unwrap();
+        let table = stream.page_table(&camera);
+        for job in &builds.jobs {
+            let page = table.iter().find(|p| p.data[0] == job.page[1]).unwrap();
+            assert_eq!(job.page[0], page.data[2] & !1, "Page flags differ");
+            assert_eq!(job.page[2], page.data[1], "Page LOD differs");
+        }
+        feedback = table
+            .iter()
+            .map(|p| if p.data[1] > 0 { 255 } else { 0 })
+            .collect();
+    }
+}
+
+#[test]
 fn uploaded_parent_ordinals_match_links_after_refinement_and_reanchoring() {
     let mut stream = PageStreamer::new(World::default(), 512, 64);
     let mut camera = Camera::new(600.0, 0.0);

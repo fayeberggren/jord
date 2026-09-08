@@ -28,13 +28,14 @@ fn main() {
     let grid_edge = brick_edge + 2;
     let grid_samples = grid_edge * grid_edge;
     let bounds_edge = brick_edge / 8;
-    let bounds_offset = grid_samples * 2;
+    let bounds_offset = grid_samples;
     let layout = [
         ("brick_edge", brick_edge),
         ("height_grid_edge", grid_edge),
         ("height_grid_sample_count", grid_samples),
         ("height_bounds_edge", bounds_edge),
         ("height_bounds_offset", bounds_offset),
+        ("page_flag_height_samples", 1 << 6),
         (
             "page_word_count",
             bounds_offset + bounds_edge * bounds_edge * 2,

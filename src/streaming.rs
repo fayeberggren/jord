@@ -268,8 +268,8 @@ impl PageStreamer {
                 self.audited_page = Some(key);
             }
             jobs.push(GpuGenerationJob {
-                dispatch: [
-                    0,
+                page: [
+                    self.page_flags(key, edits.len() != first),
                     slot as u32,
                     key.lod,
                     u32::from(self.world.terrain_generation() == TerrainGeneration::Procedural),
@@ -289,24 +289,14 @@ impl PageStreamer {
     fn geometry(&self, source: &PageTableEntry, anchor: HorizontalAnchor) -> GpuPageEntry {
         let bounds = page_bounds(source.key);
         let edited = self.world.edits().keys().any(|p| affects(*p, bounds));
-        let procedural = self.world.terrain_generation() == TerrainGeneration::Procedural;
-        let uniform = procedural
-            && bounds.maximum.y - 1 <= (MINIMUM_HEIGHT_VOXELS - 0.5).floor() as i64
-            && !edited;
-        let empty = (!procedural
-            || bounds.minimum.y > (MAXIMUM_HEIGHT_VOXELS - 0.5).floor() as i64)
-            && !edited;
+        let flags = self.page_flags(source.key, edited);
         let edge = (cell_edge_voxels(source.key.lod) as f64 * VOXEL_EDGE_LENGTH) as f32;
         let omitted = terrain::terrain_lod_omitted_error_metres(source.key.lod);
-        let error = if source.key.lod == 0 || empty || uniform {
+        let error = if source.key.lod == 0 || flags & ((1 << 1) | (1 << 2)) != 0 {
             0.0
         } else {
             omitted + edge * (3.0f32).sqrt()
         };
-        let flags = (u32::from(empty) << 1)
-            | (u32::from(uniform) << 2)
-            | (u32::from(edited) << 3)
-            | (u32::from(procedural) << 5);
         let mut entry = GpuPageEntry {
             centre_and_curvature_error: [0.0; 4],
             x_axis_and_half_extent: [0.0; 4],
@@ -330,6 +320,22 @@ impl PageStreamer {
         };
         reanchor_page(&mut entry, source.key, &self.coordinates, anchor);
         entry
+    }
+    fn page_flags(&self, key: PageKey, edited: bool) -> u32 {
+        let bounds = page_bounds(key);
+        let procedural = self.world.terrain_generation() == TerrainGeneration::Procedural;
+        let uniform = procedural
+            && bounds.maximum.y - 1 <= (MINIMUM_HEIGHT_VOXELS - 0.5).floor() as i64
+            && !edited;
+        let empty = (!procedural
+            || bounds.minimum.y > (MAXIMUM_HEIGHT_VOXELS - 0.5).floor() as i64)
+            && !edited;
+        let heights = key.lod > 0 && procedural && !uniform && !empty && !edited;
+        (u32::from(empty) << 1)
+            | (u32::from(uniform) << 2)
+            | (u32::from(edited) << 3)
+            | (u32::from(procedural) << 5)
+            | (u32::from(heights) * layout::PAGE_FLAG_HEIGHT_SAMPLES as u32)
     }
     pub fn page_table(&mut self, camera: &Camera) -> Vec<GpuPageEntry> {
         let root_set: BTreeSet<_> = self.roots.iter().copied().collect();
@@ -424,7 +430,7 @@ pub(crate) fn audit_voxels(world: &World, page: Option<PageKey>, words: &[u32]) 
     let mut mismatches = 0;
     for z in 0..HEIGHT_GRID_EDGE {
         for x in 0..HEIGHT_GRID_EDGE {
-            let mask = words[DIAGNOSTIC_WORDS + HEIGHT_GRID_SAMPLES + x + z * HEIGHT_GRID_EDGE];
+            let mask = words[DIAGNOSTIC_WORDS + x + z * HEIGHT_GRID_EDGE];
             for y in 0..HEIGHT_GRID_EDGE {
                 let p = VoxelCoordinate {
                     x: origin.x + x as i64 - 1,
@@ -462,4 +468,42 @@ fn reanchor_page(
         (logical.maximum.x - logical.minimum.x) as f32,
         logical.maximum.y as f32,
     ];
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_payload_matches_the_surface_or_voxel_traversal_path() {
+        let stream = PageStreamer::new(World::default(), 8, 8);
+        for (lod, y, edited, heights) in [
+            (0, 0, false, false),
+            (4, 0, false, true),
+            (4, -32, false, false),
+            (4, 64, false, false),
+            (4, 0, true, false),
+            (4, -32, true, false),
+            (4, 64, true, false),
+        ] {
+            let flags = stream.page_flags(PageKey { lod, x: 0, y, z: 0 }, edited);
+            assert_eq!(
+                flags & layout::PAGE_FLAG_HEIGHT_SAMPLES as u32 != 0,
+                heights
+            );
+        }
+        let empty = PageStreamer::new(World::new(TerrainGeneration::Empty, 0), 8, 8);
+        for edited in [false, true] {
+            let flags = empty.page_flags(
+                PageKey {
+                    lod: 4,
+                    x: 0,
+                    y: 0,
+                    z: 0,
+                },
+                edited,
+            );
+            assert_eq!(flags & layout::PAGE_FLAG_HEIGHT_SAMPLES as u32, 0);
+        }
+    }
 }
