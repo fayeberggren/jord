@@ -338,12 +338,17 @@ impl PageStreamer {
             | (u32::from(heights) * layout::PAGE_FLAG_HEIGHT_SAMPLES as u32)
     }
     pub fn page_table(&mut self, camera: &Camera) -> Vec<GpuPageEntry> {
-        let root_set: BTreeSet<_> = self.roots.iter().copied().collect();
-        let (mut table, rest): (Vec<_>, Vec<_>) = self
-            .residency
-            .page_table()
-            .into_iter()
-            .partition(|p| root_set.contains(&p.key));
+        let table = self.residency.page_table();
+        let mut order = Vec::with_capacity(table.len());
+        order.extend(
+            self.roots
+                .iter()
+                .filter_map(|key| table.binary_search_by_key(key, |p| p.key).ok()),
+        );
+        // Equal-distance roots retain canonical key order, including duplicate
+        // root inputs. Non-roots keep the residency table's canonical order.
+        order.sort_unstable();
+        order.dedup();
         let distance = |key| {
             let b = logical_bounds_in_metres(key);
             let p = camera.position;
@@ -351,13 +356,21 @@ impl PageStreamer {
                 + (p[1] - p[1].clamp(b.minimum.y, b.maximum.y)).powi(2)
                 + (p[2] - p[2].clamp(b.minimum.z, b.maximum.z)).powi(2)
         };
-        table.sort_by(|a, b| distance(a.key).total_cmp(&distance(b.key)));
-        table.extend(rest);
+        order.sort_by(|a, b| distance(table[*a].key).total_cmp(&distance(table[*b].key)));
         let mut indices = vec![INVALID_PAGE; self.residency.capacity()];
         self.gpu_keys.clear();
-        for (i, p) in table.iter().enumerate() {
-            indices[p.physical_slot] = i as u32;
-            self.gpu_keys.push(p.key);
+        self.gpu_keys.reserve(table.len());
+        for (i, index) in order.iter().enumerate() {
+            let source = &table[*index];
+            indices[source.physical_slot] = i as u32;
+            self.gpu_keys.push(source.key);
+        }
+        for (index, source) in table.iter().enumerate() {
+            if indices[source.physical_slot] == INVALID_PAGE {
+                indices[source.physical_slot] = order.len() as u32;
+                order.push(index);
+                self.gpu_keys.push(source.key);
+            }
         }
         let anchor = HorizontalAnchor {
             x: camera.position[0],
@@ -368,7 +381,8 @@ impl PageStreamer {
             self.geometry_anchor = Some(anchor);
         }
         let mut output = Vec::with_capacity(table.len());
-        for (i, source) in table.iter().enumerate() {
+        for (i, index) in order.iter().enumerate() {
+            let source = &table[*index];
             let slot = source.physical_slot;
             if self.geometry[slot]
                 .as_ref()
@@ -473,6 +487,166 @@ fn reanchor_page(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn reference_page_table(
+        stream: &PageStreamer,
+        camera: &Camera,
+    ) -> (Vec<PageKey>, Vec<GpuPageEntry>) {
+        let roots: BTreeSet<_> = stream.roots.iter().copied().collect();
+        let (mut table, rest): (Vec<_>, Vec<_>) = stream
+            .residency
+            .page_table()
+            .into_iter()
+            .partition(|page| roots.contains(&page.key));
+        let distance = |key| {
+            let b = logical_bounds_in_metres(key);
+            camera
+                .position
+                .iter()
+                .zip([
+                    [b.minimum.x, b.maximum.x],
+                    [b.minimum.y, b.maximum.y],
+                    [b.minimum.z, b.maximum.z],
+                ])
+                .map(|(p, [min, max])| (p - p.clamp(min, max)).powi(2))
+                .sum::<f64>()
+        };
+        table.sort_by(|a, b| distance(a.key).total_cmp(&distance(b.key)));
+        table.extend(rest);
+        let mut indices = vec![INVALID_PAGE; stream.residency.capacity()];
+        for (index, source) in table.iter().enumerate() {
+            indices[source.physical_slot] = index as u32;
+        }
+        let anchor = HorizontalAnchor {
+            x: camera.position[0],
+            z: camera.position[2],
+        };
+        let output = table
+            .iter()
+            .enumerate()
+            .map(|(index, source)| {
+                // Recompute geometry so this also checks the production cache.
+                let mut entry = stream.geometry(source, anchor);
+                entry.data[2] |= u32::from(index < stream.roots.len());
+                entry.data[3] = source
+                    .parent_slot
+                    .map_or(INVALID_PAGE, |slot| indices[slot]);
+                for (ordinal, slot) in source.child_slots.iter().enumerate() {
+                    let child = slot.map_or(INVALID_PAGE, |slot| indices[slot]);
+                    if ordinal < 4 {
+                        entry.child_indices_0_to_3[ordinal] = child;
+                    } else {
+                        entry.child_indices_4_to_7[ordinal - 4] = child;
+                    }
+                }
+                entry
+            })
+            .collect();
+        (table.iter().map(|page| page.key).collect(), output)
+    }
+
+    #[test]
+    fn ordered_table_matches_partition_across_cache_and_link_changes() {
+        let mut stream = PageStreamer::new(World::default(), 6, 6);
+        let roots = [-1, 0].map(|x| PageKey {
+            lod: 1,
+            x,
+            y: 0,
+            z: 0,
+        });
+        stream.roots = roots.into_iter().rev().collect();
+        let mut pages: Vec<_> = roots
+            .into_iter()
+            .map(|key| stream.description(key, ParentLink::default()))
+            .collect();
+        for root in roots {
+            for (ordinal, key) in child_page_keys(root).into_iter().enumerate().take(2) {
+                pages.push(stream.description(
+                    key,
+                    ParentLink {
+                        parent: Some(root),
+                        child_ordinal: ordinal as u8,
+                    },
+                ));
+            }
+        }
+        assert!(stream.residency.publish(&pages));
+        let check = |stream: &mut PageStreamer, camera: &Camera| {
+            let (keys, expected) = reference_page_table(stream, camera);
+            let actual = stream.page_table(camera);
+            assert_eq!(stream.gpu_keys, keys);
+            assert_eq!(bytes(&actual), bytes(&expected));
+        };
+        let mut camera = Camera::new(0.0, 0.0);
+        camera.position = [0.0; 3];
+        for _ in 0..2 {
+            check(&mut stream, &camera);
+            assert_eq!(&stream.gpu_keys[..2], &roots);
+        }
+        // Duplicate root keys must retain the old set membership and tie order.
+        stream.roots.push(roots[1]);
+        check(&mut stream, &camera);
+        stream.roots.pop();
+        for [x, y, z] in [
+            [0.125, 10.0, -0.0625],
+            [-2.0, 0.0, 0.0],
+            [1e12, 40.0, -1e12],
+        ] {
+            camera.position = [x, y, z];
+            check(&mut stream, &camera);
+        }
+        let before = stream.residency.page_table();
+        let replacement = child_page_keys(roots[1])[2];
+        let replacement = stream.description(
+            replacement,
+            ParentLink {
+                parent: Some(roots[1]),
+                child_ordinal: 2,
+            },
+        );
+        assert!(stream.residency.publish(&[replacement]));
+        let removed = before
+            .iter()
+            .find(|page| !stream.residency.contains(page.key))
+            .unwrap();
+        assert_eq!(
+            stream.residency.physical_slot(replacement.key),
+            Some(removed.physical_slot)
+        );
+        check(&mut stream, &camera);
+
+        let edited = page_bounds(replacement.key).minimum;
+        let world = Arc::get_mut(&mut stream.world).unwrap();
+        let value = if world.voxel_at(edited) == Voxel::Solid {
+            Voxel::Air
+        } else {
+            Voxel::Solid
+        };
+        assert!(world.set_voxel(edited, value));
+        let table = stream.residency.page_table();
+        let revised: Vec<_> = table
+            .iter()
+            .map(|page| {
+                let parent = page.parent_slot.map(|slot| {
+                    table
+                        .iter()
+                        .find(|entry| entry.physical_slot == slot)
+                        .unwrap()
+                        .key
+                });
+                stream.description(
+                    page.key,
+                    ParentLink {
+                        parent,
+                        child_ordinal: page.key.child_ordinal() as u8,
+                    },
+                )
+            })
+            .collect();
+        assert!(stream.residency.publish(&revised));
+        check(&mut stream, &camera);
+        check(&mut stream, &camera);
+    }
 
     #[test]
     fn page_payload_matches_the_surface_or_voxel_traversal_path() {

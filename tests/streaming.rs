@@ -1,10 +1,68 @@
 use jord::{
     camera::Camera,
+    residency::{ParentLink, ResidentPageDescription},
     streaming::PageStreamer,
+    voxel_hierarchy::{PageKey, child_page_keys},
     voxel_traversal::logical_bounds_in_metres,
     world::World,
     world_coordinates::{HorizontalAnchor, Vec3d},
 };
+
+#[test]
+#[ignore = "bounded full-size table timing; run with --release --ignored --nocapture"]
+fn warm_streaming_page_table_cost() {
+    let count = 201_148;
+    let roots = [-1, 0]
+        .into_iter()
+        .flat_map(|x| [-1, 0].map(|z| PageKey { lod: 6, x, y: 0, z }))
+        .collect::<Vec<_>>();
+    let mut pages: Vec<_> = roots
+        .iter()
+        .map(|&key| ResidentPageDescription {
+            key,
+            revision: 1,
+            child_revisions: [1; 8],
+            parent: ParentLink::default(),
+        })
+        .collect();
+    let mut next_parent = 0;
+    while pages.len() < count {
+        let parent = pages[next_parent].key;
+        for (ordinal, key) in child_page_keys(parent).into_iter().enumerate() {
+            if pages.len() == count {
+                break;
+            }
+            pages.push(ResidentPageDescription {
+                key,
+                revision: 1,
+                child_revisions: [1; 8],
+                parent: ParentLink {
+                    parent: Some(parent),
+                    child_ordinal: ordinal as u8,
+                },
+            });
+        }
+        next_parent += 1;
+    }
+    let mut stream = PageStreamer::new(World::default(), count, 2048);
+    assert!(stream.residency.publish(&pages));
+    stream.roots = roots;
+    let camera = Camera::new(40.0, 0.0);
+    std::hint::black_box(stream.page_table(&camera));
+    let mut times = Vec::new();
+    for _ in 0..12 {
+        let start = std::time::Instant::now();
+        let table = std::hint::black_box(stream.page_table(&camera));
+        times.push(start.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(table.len(), count);
+    }
+    times.sort_by(f64::total_cmp);
+    eprintln!(
+        "Warm streaming page table: median {:.3} ms, {} pages",
+        (times[5] + times[6]) * 0.5,
+        count
+    );
+}
 
 #[test]
 fn generation_jobs_and_render_table_agree_on_page_storage() {
