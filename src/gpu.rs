@@ -1,4 +1,7 @@
-use crate::gpu_data::*;
+use crate::{
+    gpu_data::*,
+    residency::{PayloadMove, ResidencyConfig},
+};
 use ash::{vk, vk::Handle};
 use std::{
     ffi::{CStr, CString},
@@ -318,7 +321,17 @@ impl Buffer {
             let handle = context.device.create_buffer(
                 &vk::BufferCreateInfo::default()
                     .size(size as u64)
-                    .usage(vk::BufferUsageFlags::STORAGE_BUFFER)
+                    .usage(
+                        vk::BufferUsageFlags::STORAGE_BUFFER
+                            | match usage {
+                                BufferMemory::Device => {
+                                    vk::BufferUsageFlags::TRANSFER_SRC
+                                        | vk::BufferUsageFlags::TRANSFER_DST
+                                }
+                                BufferMemory::Readback => vk::BufferUsageFlags::TRANSFER_DST,
+                                BufferMemory::Upload => vk::BufferUsageFlags::empty(),
+                            },
+                    )
                     .sharing_mode(vk::SharingMode::EXCLUSIVE),
                 None,
             )?;
@@ -439,6 +452,7 @@ pub struct Gpu {
     present_time_domain: u64,
     pub extent: vk::Extent2D,
     pub capacity: usize,
+    pub payload_slab_capacity: usize,
     pub job_budget: usize,
     mode: u32,
     diagnostics: Diagnostics,
@@ -455,9 +469,13 @@ impl Gpu {
             .map(|h| h.size)
             .max()
             .unwrap_or(0);
-        let capacity = ((heap / 64).clamp(PAGE_BYTES as u64, 256 * 1024 * 1024) / PAGE_BYTES as u64)
+        let payload_slab_capacity = ((heap / 64).clamp(PAGE_BYTES as u64, 256 * 1024 * 1024)
+            / PAGE_BYTES as u64)
             .min(context.properties.limits.max_storage_buffer_range as u64 / PAGE_BYTES as u64)
             as usize;
+        let capacity = (payload_slab_capacity * layout::PACKED_PAGES_PER_SLAB).min(
+            context.properties.limits.max_storage_buffer_range as usize / size_of::<GpuPageEntry>(),
+        );
         let job_budget = (capacity / 32)
             .clamp(64, JOB_CAPACITY)
             .min(capacity)
@@ -487,6 +505,7 @@ impl Gpu {
             present_time_domain: 0,
             extent: vk::Extent2D::default(),
             capacity,
+            payload_slab_capacity,
             job_budget,
             mode,
             diagnostics,
@@ -495,9 +514,19 @@ impl Gpu {
         gpu.initialize()?;
         Ok(gpu)
     }
+    pub fn residency_config(&self) -> ResidencyConfig {
+        ResidencyConfig {
+            resident_page_capacity: self.capacity,
+            payload_slab_capacity: self.payload_slab_capacity,
+            request_capacity: self.capacity * 8,
+        }
+    }
     fn initialize(&mut self) -> Result<()> {
         for (size, usage) in [
-            (self.capacity * PAGE_BYTES, BufferMemory::Device),
+            (
+                self.payload_slab_capacity * PAGE_BYTES,
+                BufferMemory::Device,
+            ),
             (self.capacity * 144, BufferMemory::Upload),
             (self.capacity * 4, BufferMemory::Readback),
             (JOB_CAPACITY * 64 + EDIT_CAPACITY * 32, BufferMemory::Upload),
@@ -671,10 +700,10 @@ impl Gpu {
                 )?;
             }
             eprintln!(
-                "Jord: {}, {} voxel pages, {} MiB page pool",
+                "Jord: {}, up to {} resident pages, {} MiB payload pool",
                 CStr::from_ptr(self.context.properties.device_name.as_ptr()).to_string_lossy(),
                 self.capacity,
-                self.capacity * PAGE_BYTES / (1024 * 1024)
+                self.payload_slab_capacity * PAGE_BYTES / (1024 * 1024)
             );
         }
         Ok(())
@@ -1041,9 +1070,11 @@ impl Gpu {
         &mut self,
         index: u32,
         build_count: usize,
+        payload_moves: &[Vec<PayloadMove>],
         parameters: RenderParameters,
-    ) -> Result<bool> {
+    ) -> Result<Submission> {
         assert!(!self.in_flight);
+        let recording_start = std::time::Instant::now();
         // SAFETY: All mapped uploads are complete. One command buffer and fence
         // serialize page writes and feedback reads. Presentation has one finished
         // semaphore per swapchain image to avoid reusing a pending present wait.
@@ -1073,6 +1104,72 @@ impl Gpu {
                 &[],
                 &[],
             );
+            if !payload_moves.is_empty() {
+                let before = [vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
+                    .dst_access_mask(
+                        vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE,
+                    )];
+                d.cmd_pipeline_barrier(
+                    command,
+                    vk::PipelineStageFlags::COMPUTE_SHADER
+                        | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &before,
+                    &[],
+                    &[],
+                );
+                for batch in payload_moves {
+                    // Each allocator transaction selects all source slabs before
+                    // choosing destinations, so regions in one batch never overlap.
+                    let regions: Vec<_> = batch
+                        .iter()
+                        .map(|movement| vk::BufferCopy {
+                            src_offset: u64::from(movement.source_word) * 4,
+                            dst_offset: u64::from(movement.destination_word) * 4,
+                            size: u64::from(movement.word_count) * 4,
+                        })
+                        .collect();
+                    if regions.is_empty() {
+                        continue;
+                    }
+                    d.cmd_copy_buffer(
+                        command,
+                        self.buffers[0].handle,
+                        self.buffers[0].handle,
+                        &regions,
+                    );
+                    // A later transaction may move the destination of an earlier one.
+                    let between = [vk::MemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .dst_access_mask(
+                            vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE,
+                        )];
+                    d.cmd_pipeline_barrier(
+                        command,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::DependencyFlags::empty(),
+                        &between,
+                        &[],
+                        &[],
+                    );
+                }
+                let after = [vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
+                d.cmd_pipeline_barrier(
+                    command,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER
+                        | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &after,
+                    &[],
+                    &[],
+                );
+            }
             if build_count > 0 {
                 d.cmd_bind_pipeline(command, vk::PipelineBindPoint::COMPUTE, self.compute);
                 d.cmd_bind_descriptor_sets(
@@ -1223,6 +1320,7 @@ impl Gpu {
                 self.fence,
             )?;
             self.in_flight = true;
+            let command_cpu_ms = recording_start.elapsed().as_secs_f64() * 1000.0;
             let timing = present_timing::PresentInfo::new(self.present_time_domain);
             let mut timings = present_timing::PresentInfos::new(&timing);
             let swapchains = [self.swapchain];
@@ -1241,12 +1339,23 @@ impl Gpu {
                 .swap_loader
                 .queue_present(self.context.present_queue, &present)
             {
-                Ok(suboptimal) => Ok(suboptimal),
-                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Ok(true),
+                Ok(suboptimal) => Ok(Submission {
+                    suboptimal,
+                    command_cpu_ms,
+                }),
+                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Ok(Submission {
+                    suboptimal: true,
+                    command_cpu_ms,
+                }),
                 Err(e) => Err(e.into()),
             }
         }
     }
+}
+pub struct Submission {
+    pub suboptimal: bool,
+    /// CPU command recording and queue submission, excluding presentation waits.
+    pub command_cpu_ms: f64,
 }
 pub enum Acquire {
     Image { index: u32, suboptimal: bool },

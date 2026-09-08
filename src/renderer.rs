@@ -333,7 +333,7 @@ fn render(
     }
     let mut camera = initial_camera(&world, options.height, options.pitch);
     let mut worker = StreamingWorker::new(
-        PageStreamer::new(world, gpu.capacity, gpu.job_budget),
+        PageStreamer::new(world, gpu.residency_config(), gpu.job_budget),
         options.diagnostics == Diagnostics::Traversal,
     )?;
     let mut scene: Option<PreparedScene> = None;
@@ -460,6 +460,10 @@ fn render(
             .as_ref()
             .filter(|_| published)
             .map_or(&[][..], |s| &s.builds.edits);
+        let payload_moves = scene
+            .as_ref()
+            .filter(|_| published)
+            .map_or(&[][..], |s| &s.builds.payload_moves);
         let upload_start = Instant::now();
         gpu.upload(if table_changed { table } else { &[] }, jobs, edits);
         publication_cpu_ms = if published {
@@ -486,8 +490,14 @@ fn render(
             minimum_surface_elevation: range[0],
             maximum_surface_elevation: range[1],
         };
-        if gpu.submit(index, generated, parameters)? || suboptimal {
+        let submission = gpu.submit(index, generated, payload_moves, parameters)?;
+        if submission.suboptimal || suboptimal {
             configured = 0;
+        }
+        if published {
+            publication_cpu_ms += submission.command_cpu_ms;
+        } else {
+            frame_cpu_ms += submission.command_cpu_ms;
         }
         if options.frames.is_some_and(|n| frame >= n) {
             break;

@@ -18,7 +18,7 @@ pub(crate) struct StreamingView {
     pub framebuffer_generation: u64,
 }
 
-/// A table and all builds that make its physical slots valid are published together.
+/// A table, payload moves, and builds are published together.
 /// Preparing the next table never writes GPU-visible memory.
 pub(crate) struct PreparedScene {
     pub table: Vec<GpuPageEntry>,
@@ -202,11 +202,14 @@ mod tests {
     #[test]
     fn publication_reanchors_exactly_like_a_synchronous_table() {
         let camera = Camera::new(600.0, 0.0);
-        let mut reference = PageStreamer::new(World::default(), 256, 64);
+        let mut reference = PageStreamer::new(World::default(), test_config(256), 64);
         reference.prepare(&camera, &[], false, 64).unwrap();
         reference.page_table(&camera);
-        let mut worker =
-            StreamingWorker::new(PageStreamer::new(World::default(), 256, 64), false).unwrap();
+        let mut worker = StreamingWorker::new(
+            PageStreamer::new(World::default(), test_config(256), 64),
+            false,
+        )
+        .unwrap();
         worker.request(view(camera), vec![], 64, false).unwrap();
         let mut publication = worker.results.recv().unwrap().unwrap();
         let bounds = logical_bounds_in_metres(publication.keys[0]);
@@ -248,6 +251,7 @@ mod tests {
             z: -1,
         };
         let mut pages = vec![ResidentPageDescription {
+            storage: PageStorage::Full,
             key: root,
             revision: 1,
             child_revisions: [1; 8],
@@ -261,6 +265,7 @@ mod tests {
                     break;
                 }
                 pages.push(ResidentPageDescription {
+                    storage: PageStorage::Full,
                     key,
                     revision: 1,
                     child_revisions: [1; 8],
@@ -272,7 +277,7 @@ mod tests {
             }
             next_parent += 1;
         }
-        let mut stream = PageStreamer::new(World::default(), count, 2048);
+        let mut stream = PageStreamer::new(World::default(), test_config(count), 2048);
         assert!(stream.residency.publish(&pages));
         stream.roots = vec![root];
         let mut camera = Camera::new(40.0, 0.0);
@@ -281,6 +286,7 @@ mod tests {
             builds: PageBuilds {
                 jobs: vec![],
                 edits: vec![],
+                payload_moves: vec![],
             },
             root_count: stream.roots.len(),
             surface_range: stream.surface_elevation_range(),
@@ -313,8 +319,11 @@ mod tests {
 
     #[test]
     fn dropping_worker_with_an_unconsumed_publication_does_not_block() {
-        let mut worker =
-            StreamingWorker::new(PageStreamer::new(World::default(), 256, 64), false).unwrap();
+        let mut worker = StreamingWorker::new(
+            PageStreamer::new(World::default(), test_config(256), 64),
+            false,
+        )
+        .unwrap();
         worker
             .request(view(Camera::new(600.0, 0.0)), vec![], 64, false)
             .unwrap();
@@ -324,9 +333,12 @@ mod tests {
     #[test]
     fn background_publications_match_serial_slot_reuse_and_feedback() {
         let mut camera = Camera::new(600.0, 0.0);
-        let mut reference = PageStreamer::new(World::default(), 96, 32);
-        let mut worker =
-            StreamingWorker::new(PageStreamer::new(World::default(), 96, 32), false).unwrap();
+        let mut reference = PageStreamer::new(World::default(), test_config(96), 32);
+        let mut worker = StreamingWorker::new(
+            PageStreamer::new(World::default(), test_config(96), 32),
+            false,
+        )
+        .unwrap();
         let mut feedback = Vec::new();
         for generation in 0..20 {
             camera.position[0] += generation as f64;
@@ -352,8 +364,11 @@ mod tests {
     #[test]
     fn stale_view_feedback_cannot_mark_generation_settled() {
         let camera = Camera::new(600.0, 0.0);
-        let mut worker =
-            StreamingWorker::new(PageStreamer::new(World::default(), 256, 64), false).unwrap();
+        let mut worker = StreamingWorker::new(
+            PageStreamer::new(World::default(), test_config(256), 64),
+            false,
+        )
+        .unwrap();
         worker.request(view(camera), vec![], 64, false).unwrap();
         let first = wait(&mut worker);
         assert!(!first.settled);

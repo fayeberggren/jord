@@ -265,14 +265,13 @@ bool solid_voxel(PageEntry page, ivec3 cell)
     uvec3 bordered = uvec3(cell + ivec3(1));
     uint column = bordered.x + bordered.z * height_grid_edge;
     if ((page.data.z & page_flag_packed_columns) != 0u) {
-        uint packed = page_pool.words[page.data.x * page_word_count
+        uint packed = page_pool.words[page.data.x
             + column / packed_columns_per_word];
         uint count = (packed >> ((column % packed_columns_per_word) * packed_column_bits))
             & ((1u << packed_column_bits) - 1u);
         return bordered.y < count;
     }
-    uint mask = page_pool.words[page.data.x * page_word_count
-        + column];
+    uint mask = page_pool.words[page.data.x + column];
     return (mask & (1u << bordered.y)) != 0u;
 }
 
@@ -299,7 +298,7 @@ float page_height_sample(PageEntry page, ivec2 grid_position)
     uint sample_index = uint(grid_position.x + 1)
         + uint(grid_position.y + 1) * height_grid_edge;
     return decoded_surface_height(
-        page_pool.words[page.data.x * page_word_count + sample_index]);
+        page_pool.words[page.data.x + sample_index]);
 }
 
 bool coarse_surface_sample(PageEntry page,

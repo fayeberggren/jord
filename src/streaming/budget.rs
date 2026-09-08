@@ -7,9 +7,9 @@ const BASELINE_HISTORY: usize = 16;
 pub(crate) struct FrameCost {
     /// CPU frame work plus GPU draw time, excluding waits and terrain publication.
     pub render_ms: f64,
-    /// CPU publication plus GPU requests and acceleration-structure maintenance.
+    /// CPU publication and command recording plus GPU page requests.
     pub publication_ms: f64,
-    /// GPU page generation only, excluding fixed publication costs.
+    /// GPU payload relocation and generation, excluding fixed publication costs.
     pub generation_ms: f64,
     pub jobs: usize,
 }

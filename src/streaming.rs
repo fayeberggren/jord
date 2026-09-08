@@ -34,6 +34,7 @@ pub struct PageStreamer {
 pub struct PageBuilds {
     pub jobs: Vec<GpuGenerationJob>,
     pub edits: Vec<GpuSparseEdit>,
+    pub payload_moves: Vec<Vec<PayloadMove>>,
 }
 fn split(value: i64) -> [u32; 2] {
     [value as u32, ((value as u64) >> 32) as u32]
@@ -42,21 +43,17 @@ fn affects(p: VoxelCoordinate, b: VoxelBounds) -> bool {
     b.expanded().contains(p)
 }
 impl PageStreamer {
-    pub fn new(world: World, capacity: usize, job_budget: usize) -> Self {
+    pub fn new(world: World, config: ResidencyConfig, job_budget: usize) -> Self {
         Self {
             world: Arc::new(world),
             coordinates: WorldCoordinateSystem::default(),
-            residency: ResidencyCache::new(ResidencyConfig {
-                physical_page_capacity: capacity,
-                request_capacity: capacity * 8,
-                bytes_per_page: PAGE_BYTES,
-            }),
+            residency: ResidencyCache::new(config),
             roots: Vec::new(),
             gpu_keys: Vec::new(),
             frame: 0,
             audited_page: None,
             job_budget,
-            geometry: (0..capacity).map(|_| None).collect(),
+            geometry: (0..config.resident_page_capacity).map(|_| None).collect(),
             geometry_anchor: None,
         }
     }
@@ -157,6 +154,19 @@ impl PageStreamer {
         let generator = WorldGenerator::new(&self.world);
         ResidentPageDescription {
             key,
+            storage: if self.page_flags(
+                key,
+                self.world
+                    .edits()
+                    .keys()
+                    .any(|p| affects(*p, page_bounds(key))),
+            ) & layout::PAGE_FLAG_PACKED_COLUMNS as u32
+                != 0
+            {
+                PageStorage::Packed
+            } else {
+                PageStorage::Full
+            },
             revision: generator.revision_for(page_bounds(key)),
             child_revisions: if key.lod > 0 {
                 child_page_keys(key).map(|c| generator.revision_for(page_bounds(c)))
@@ -198,10 +208,11 @@ impl PageStreamer {
         let mut descriptions = Vec::with_capacity(roots.len());
         for key in &roots {
             self.residency.touch(*key);
-            descriptions.push(self.description(*key, ParentLink::default()));
-            if !self.residency.contains(*key) {
+            let description = self.description(*key, ParentLink::default());
+            if self.residency.revision(*key) != Some(description.revision) {
                 missing.push(*key);
             }
+            descriptions.push(description);
         }
         if !self.residency.publish(&descriptions) {
             return Err("Page pool cannot retain visible roots".into());
@@ -233,10 +244,10 @@ impl PageStreamer {
         let mut jobs = Vec::with_capacity(missing.len());
         let mut edits = Vec::new();
         for key in missing {
-            let slot = self
+            let offset = self
                 .residency
-                .physical_slot(key)
-                .ok_or("Page build has no physical slot")?;
+                .payload_word_offset(key)
+                .ok_or("Page build has no payload allocation")?;
             let bounds = page_bounds(key);
             let x = split(bounds.minimum.x);
             let y = split(bounds.minimum.y);
@@ -270,7 +281,7 @@ impl PageStreamer {
             jobs.push(GpuGenerationJob {
                 page: [
                     self.page_flags(key, edits.len() != first),
-                    slot as u32,
+                    offset.word(),
                     key.lod,
                     u32::from(self.world.terrain_generation() == TerrainGeneration::Procedural),
                 ],
@@ -284,7 +295,11 @@ impl PageStreamer {
                 ],
             });
         }
-        Ok(PageBuilds { jobs, edits })
+        Ok(PageBuilds {
+            jobs,
+            edits,
+            payload_moves: self.residency.take_payload_moves(),
+        })
     }
     fn geometry(&self, source: &PageTableEntry, anchor: HorizontalAnchor) -> GpuPageEntry {
         let bounds = page_bounds(source.key);
@@ -318,7 +333,7 @@ impl PageStreamer {
                 logical.maximum.y as f32,
             ],
             data: [
-                source.physical_slot as u32,
+                source.payload_word_offset.word(),
                 source.key.lod,
                 flags,
                 INVALID_PAGE,
@@ -376,12 +391,12 @@ impl PageStreamer {
         self.gpu_keys.reserve(table.len());
         for (i, index) in order.iter().enumerate() {
             let source = &table[*index];
-            indices[source.physical_slot] = i as u32;
+            indices[source.resident_slot] = i as u32;
             self.gpu_keys.push(source.key);
         }
         for (index, source) in table.iter().enumerate() {
-            if indices[source.physical_slot] == INVALID_PAGE {
-                indices[source.physical_slot] = order.len() as u32;
+            if indices[source.resident_slot] == INVALID_PAGE {
+                indices[source.resident_slot] = order.len() as u32;
                 order.push(index);
                 self.gpu_keys.push(source.key);
             }
@@ -397,7 +412,7 @@ impl PageStreamer {
         let mut output = Vec::with_capacity(table.len());
         for (i, index) in order.iter().enumerate() {
             let source = &table[*index];
-            let slot = source.physical_slot;
+            let slot = source.resident_slot;
             if self.geometry[slot]
                 .as_ref()
                 .is_none_or(|g| g.key != source.key || g.revision != source.revision)
@@ -409,6 +424,8 @@ impl PageStreamer {
                 });
             }
             let mut entry = self.geometry[slot].as_ref().unwrap().entry;
+            // Compaction changes the address without changing page geometry or revision.
+            entry.data[0] = source.payload_word_offset.word();
             if i < self.roots.len() {
                 entry.data[2] |= 1;
             }
@@ -497,6 +514,15 @@ fn reanchor_page(
 }
 
 #[cfg(test)]
+fn test_config(capacity: usize) -> ResidencyConfig {
+    ResidencyConfig {
+        resident_page_capacity: capacity,
+        payload_slab_capacity: capacity,
+        request_capacity: capacity * 8,
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -527,7 +553,7 @@ mod tests {
         table.extend(rest);
         let mut indices = vec![INVALID_PAGE; stream.residency.capacity()];
         for (index, source) in table.iter().enumerate() {
-            indices[source.physical_slot] = index as u32;
+            indices[source.resident_slot] = index as u32;
         }
         let anchor = HorizontalAnchor {
             x: camera.position[0],
@@ -559,7 +585,7 @@ mod tests {
 
     #[test]
     fn ordered_table_matches_partition_across_cache_and_link_changes() {
-        let mut stream = PageStreamer::new(World::default(), 6, 6);
+        let mut stream = PageStreamer::new(World::default(), test_config(6), 6);
         let roots = [-1, 0].map(|x| PageKey {
             lod: 1,
             x,
@@ -622,8 +648,8 @@ mod tests {
             .find(|page| !stream.residency.contains(page.key))
             .unwrap();
         assert_eq!(
-            stream.residency.physical_slot(replacement.key),
-            Some(removed.physical_slot)
+            stream.residency.resident_slot(replacement.key),
+            Some(removed.resident_slot)
         );
         check(&mut stream, &camera);
 
@@ -642,7 +668,7 @@ mod tests {
                 let parent = page.parent_slot.map(|slot| {
                     table
                         .iter()
-                        .find(|entry| entry.physical_slot == slot)
+                        .find(|entry| entry.resident_slot == slot)
                         .unwrap()
                         .key
                 });
@@ -662,7 +688,7 @@ mod tests {
 
     #[test]
     fn packed_columns_exclude_wrapped_vertical_borders() {
-        let stream = PageStreamer::new(World::default(), 8, 8);
+        let stream = PageStreamer::new(World::default(), test_config(8), 8);
         for lod in [0, 1, 16, 30] {
             let minimum_y = i64::MIN / (RENDER_BRICK_EDGE * cell_edge_voxels(lod));
             for (y, packed) in [(minimum_y, false), (minimum_y + 1, true)] {
@@ -674,7 +700,7 @@ mod tests {
 
     #[test]
     fn page_payload_matches_the_surface_or_voxel_traversal_path() {
-        let stream = PageStreamer::new(World::default(), 8, 8);
+        let stream = PageStreamer::new(World::default(), test_config(8), 8);
         for (lod, y, edited, heights) in [
             (0, 0, false, false),
             (4, 0, false, true),
@@ -694,7 +720,7 @@ mod tests {
                 !edited && !heights
             );
         }
-        let empty = PageStreamer::new(World::new(TerrainGeneration::Empty, 0), 8, 8);
+        let empty = PageStreamer::new(World::new(TerrainGeneration::Empty, 0), test_config(8), 8);
         for edited in [false, true] {
             let flags = empty.page_flags(
                 PageKey {

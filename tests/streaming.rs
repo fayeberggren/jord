@@ -1,12 +1,20 @@
 use jord::{
     camera::Camera,
-    residency::{ParentLink, ResidentPageDescription},
+    residency::{PageStorage, ParentLink, ResidencyConfig, ResidentPageDescription},
     streaming::PageStreamer,
     voxel_hierarchy::{PageKey, child_page_keys},
     voxel_traversal::logical_bounds_in_metres,
     world::World,
     world_coordinates::{HorizontalAnchor, Vec3d},
 };
+
+fn test_config(capacity: usize) -> ResidencyConfig {
+    ResidencyConfig {
+        resident_page_capacity: capacity,
+        payload_slab_capacity: capacity,
+        request_capacity: capacity * 8,
+    }
+}
 
 #[test]
 #[ignore = "bounded full-size table timing; run with --release --ignored --nocapture"]
@@ -19,6 +27,7 @@ fn warm_streaming_page_table_cost() {
     let mut pages: Vec<_> = roots
         .iter()
         .map(|&key| ResidentPageDescription {
+            storage: PageStorage::Full,
             key,
             revision: 1,
             child_revisions: [1; 8],
@@ -33,6 +42,7 @@ fn warm_streaming_page_table_cost() {
                 break;
             }
             pages.push(ResidentPageDescription {
+                storage: PageStorage::Full,
                 key,
                 revision: 1,
                 child_revisions: [1; 8],
@@ -44,7 +54,7 @@ fn warm_streaming_page_table_cost() {
         }
         next_parent += 1;
     }
-    let mut stream = PageStreamer::new(World::default(), count, 2048);
+    let mut stream = PageStreamer::new(World::default(), test_config(count), 2048);
     assert!(stream.residency.publish(&pages));
     stream.roots = roots;
     let camera = Camera::new(40.0, 0.0);
@@ -66,7 +76,7 @@ fn warm_streaming_page_table_cost() {
 
 #[test]
 fn generation_jobs_and_render_table_agree_on_page_storage() {
-    let mut stream = PageStreamer::new(World::default(), 512, 64);
+    let mut stream = PageStreamer::new(World::default(), test_config(512), 64);
     let camera = Camera::new(40.0, 0.0);
     let mut feedback = Vec::new();
     for _ in 0..8 {
@@ -86,7 +96,7 @@ fn generation_jobs_and_render_table_agree_on_page_storage() {
 
 #[test]
 fn uploaded_parent_ordinals_match_links_after_refinement_and_reanchoring() {
-    let mut stream = PageStreamer::new(World::default(), 512, 64);
+    let mut stream = PageStreamer::new(World::default(), test_config(512), 64);
     let mut camera = Camera::new(600.0, 0.0);
     let mut feedback = Vec::new();
     let mut checked = 0;
@@ -121,7 +131,7 @@ fn uploaded_parent_ordinals_match_links_after_refinement_and_reanchoring() {
 #[test]
 fn refinement_respects_the_current_generation_budget() {
     let camera = Camera::new(600.0, 0.0);
-    let mut stream = PageStreamer::new(World::default(), 4096, 64);
+    let mut stream = PageStreamer::new(World::default(), test_config(4096), 64);
     stream.prepare(&camera, &[], false, 64).unwrap();
     for limit in [1, 7, 0, 32, 2] {
         let table = stream.page_table(&camera);
@@ -138,7 +148,7 @@ fn refinement_respects_the_current_generation_budget() {
 
 #[test]
 fn default_view_does_not_allocate_an_outer_ring_of_roots() {
-    let mut stream = PageStreamer::new(World::default(), 4096, 64);
+    let mut stream = PageStreamer::new(World::default(), test_config(4096), 64);
     let camera = Camera::new(40.0, -15.0f32.to_radians());
     let builds = stream.prepare(&camera, &[], false, 64).unwrap();
     eprintln!("Default root pages: {}", stream.roots.len());
@@ -158,7 +168,7 @@ fn selected_roots_cover_visible_points_across_horizons_and_signed_boundaries() {
         [9e12, -7e12],
     ] {
         for observer in [-15.0, -2.0, 0.0, 1.7, 40.0, 1000.0, 10000.0] {
-            let mut stream = PageStreamer::new(World::default(), 4096, 64);
+            let mut stream = PageStreamer::new(World::default(), test_config(4096), 64);
             let mut camera = Camera::new(observer, 0.0);
             camera.position = [x, observer, z];
             stream.prepare(&camera, &[], false, 64).unwrap();

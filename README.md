@@ -18,9 +18,11 @@ renderer streams 16x16x16 pages through a bounded Vulkan page pool. A batched
 compute shader stores either full-precision terrain heights for coarse surface
 pages, five-bit solid-column counts for unedited voxel pages, or complete
 occupancy masks for edited pages. All include a one-voxel border and quadrant
-height bounds. Allocation still reserves 1,328 bytes per page; the packed
-encoding alone does not increase capacity. No height precision or voxel
-occupancy is discarded. Loading children
+height bounds. Each 1,328-byte pool slab holds one full page or five 248-byte
+packed pages. Admission accounts for payload size and page-table capacity;
+compaction moves packed pages before publishing their new addresses. The payload
+pool keeps its existing byte budget, while page tables can retain more entries.
+No height precision or voxel occupancy is discarded. Loading children
 does not change an existing parent's heightfield.
 Fragment rays trace the loaded page data while applying Earth curvature.
 
@@ -40,9 +42,9 @@ view finishes loading the pages its budget can retain, GPU submissions stop unti
 the camera or framebuffer changes. Minimized windows also pause rendering.
 
 Cache admission and page-table construction run on one background worker. The
-renderer keeps drawing the last published terrain until the next table and its
-generation jobs are ready. Frame-critical generation targets at most 20% of total
-work when rendering is below the display refresh rate. Above it, generation uses
+renderer keeps drawing the last published terrain until the next table, payload
+moves, and generation jobs are ready. Frame-critical generation targets at most
+20% of total work when rendering is below the display refresh rate. Above it, generation uses
 measured spare time, reserving room for p95/p99 variation. Vulkan presentation
 feedback supplies the current display period; if unavailable, the 20% policy
 applies. This is an adaptive estimate, not a hard deadline: initial roots publish

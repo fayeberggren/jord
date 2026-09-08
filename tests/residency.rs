@@ -11,6 +11,7 @@ fn description(
 ) -> ResidentPageDescription {
     ResidentPageDescription {
         key,
+        storage: PageStorage::Full,
         revision,
         child_revisions: children,
         parent: parent.map_or(ParentLink::default(), |(p, i)| ParentLink {
@@ -21,10 +22,195 @@ fn description(
 }
 fn cache(capacity: usize, requests: usize) -> ResidencyCache {
     ResidencyCache::new(ResidencyConfig {
-        physical_page_capacity: capacity,
+        resident_page_capacity: capacity,
+        payload_slab_capacity: capacity,
         request_capacity: requests,
-        bytes_per_page: 1,
     })
+}
+
+fn weighted_cache(capacity: usize, slabs: usize) -> ResidencyCache {
+    ResidencyCache::new(ResidencyConfig {
+        resident_page_capacity: capacity,
+        payload_slab_capacity: slabs,
+        request_capacity: capacity,
+    })
+}
+
+fn stored_page(key: PageKey, storage: PageStorage) -> ResidentPageDescription {
+    ResidentPageDescription {
+        storage,
+        ..description(key, 1, [0; 8], None)
+    }
+}
+
+#[test]
+fn packed_residency_exceeds_slab_count_but_protected_full_pages_respect_bytes() {
+    let mut c = weighted_cache(5, 1);
+    let full: Vec<_> = (0..3)
+        .map(|x| stored_page(key(0, x, 0, 0), PageStorage::Full))
+        .collect();
+    assert!(!c.publish(&full));
+    assert_eq!(c.resident_count(), 0);
+    let packed: Vec<_> = (0..5)
+        .map(|x| stored_page(key(0, x, 0, 0), PageStorage::Packed))
+        .collect();
+    assert!(c.publish(&packed));
+    assert_eq!(c.resident_count(), 5);
+    assert_eq!(c.pool_byte_budget(), jord::gpu_data::PAGE_BYTES);
+    let offsets: std::collections::BTreeSet<_> = packed
+        .iter()
+        .map(|p| c.payload_word_offset(p.key).unwrap().word())
+        .collect();
+    assert_eq!(offsets.len(), packed.len());
+    assert!(c.publish(&[full[0]]));
+    assert_eq!(c.resident_count(), 1);
+    assert_eq!(c.revision(full[0].key), Some(1));
+}
+
+#[test]
+fn byte_pressure_evicts_before_metadata_capacity_and_fast_insert_reuses_holes() {
+    let mut c = weighted_cache(10, 2);
+    let packed: Vec<_> = (0..8)
+        .map(|x| stored_page(key(0, x, 0, 0), PageStorage::Packed))
+        .collect();
+    assert!(c.publish(&packed));
+    let mut full = stored_page(key(0, -1, 0, 0), PageStorage::Full);
+    assert!(c.publish(&[full]));
+    assert_eq!(c.resident_count(), 6);
+    assert!(!c.contains(packed[5].key));
+    assert!(!c.contains(packed[6].key));
+    assert!(!c.contains(packed[7].key));
+    assert_eq!(c.resident_slot(full.key), Some(5));
+    for (slot, page) in packed[..5].iter().enumerate() {
+        assert_eq!(c.resident_slot(page.key), Some(slot));
+    }
+    full.storage = PageStorage::Packed;
+    full.revision = 2;
+    assert!(c.publish(&[full]));
+    let new = stored_page(key(0, 32, 0, 0), PageStorage::Packed);
+    assert!(c.publish(&[new]));
+    assert_eq!(c.resident_slot(new.key), Some(6));
+    assert_eq!(c.resident_slot(full.key), Some(5));
+    let slots: std::collections::BTreeSet<_> =
+        c.page_table().iter().map(|p| p.resident_slot).collect();
+    assert_eq!(slots.len(), c.resident_count());
+
+    // Spare payload units must admit a low-ranked packed page without eviction.
+    let far = stored_page(key(0, 10000, 0, 0), PageStorage::Packed);
+    assert_eq!(c.admit(&[far]), vec![far.key]);
+}
+
+#[test]
+fn fragmented_payloads_keep_ordered_move_batches_until_drain() {
+    let mut c = weighted_cache(15, 3);
+    let packed: Vec<_> = (0..3)
+        .flat_map(|y| (0..5).map(move |z| stored_page(key(0, 0, y, z), PageStorage::Packed)))
+        .collect();
+    assert!(c.publish(&packed));
+    assert!(c.take_payload_moves().is_empty());
+    let before = c.page_table();
+    let mut full = stored_page(key(0, 0, 3, 0), PageStorage::Full);
+    assert!(c.publish(&[full]));
+    assert_eq!(c.resident_count(), 11);
+    let first_moves: Vec<_> = before
+        .iter()
+        .filter_map(|page| {
+            let next = c.payload_word_offset(page.key)?;
+            (next != page.payload_word_offset)
+                .then_some((page.payload_word_offset.word(), next.word()))
+        })
+        .collect();
+    assert!(
+        !first_moves.is_empty(),
+        "Fragmented slabs must relocate surviving packed pages"
+    );
+
+    let mut invalid = stored_page(key(0, 8, 0, 0), PageStorage::Full);
+    invalid.parent = ParentLink {
+        parent: Some(key(1, 4, 0, 0)),
+        child_ordinal: 0,
+    };
+    assert!(!c.publish(&[invalid]));
+    c.begin_frame(ResidencyFocus::default());
+    full.storage = PageStorage::Packed;
+    full.revision = 2;
+    assert!(c.publish(&[full]));
+    let mut promoted = packed[0];
+    promoted.storage = PageStorage::Full;
+    promoted.revision = 2;
+    assert!(c.publish(&[promoted]));
+    let batches = c.take_payload_moves();
+    assert_eq!(batches.len(), 2);
+    assert_eq!(batches[0].len(), first_moves.len());
+    for (source, destination) in first_moves {
+        assert!(
+            batches[0]
+                .iter()
+                .any(|movement| movement.source_word == source
+                    && movement.destination_word == destination)
+        );
+    }
+    for batch in &batches {
+        for source in batch {
+            for destination in batch {
+                assert!(
+                    source.source_word + source.word_count <= destination.destination_word
+                        || destination.destination_word + destination.word_count
+                            <= source.source_word
+                );
+            }
+        }
+    }
+    assert!(c.take_payload_moves().is_empty());
+    assert!(c.page_table_is_revision_consistent());
+}
+
+#[test]
+fn storage_revision_failures_preserve_payloads_and_parent_metadata_slots() {
+    let mut c = weighted_cache(5, 2);
+    let root = key(1, 0, 0, 0);
+    let child = key(0, 0, 0, 0);
+    let mut parent = description(root, 1, [1; 8], None);
+    let mut fine = description(child, 1, [0; 8], Some((root, 0)));
+    fine.storage = PageStorage::Packed;
+    assert!(c.publish(&[fine, parent]));
+    let snapshot = |c: &ResidencyCache| {
+        c.page_table()
+            .iter()
+            .map(|p| {
+                (
+                    p.key,
+                    p.revision,
+                    p.resident_slot,
+                    p.payload_word_offset,
+                    p.parent_slot,
+                    p.child_slots,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = snapshot(&c);
+    fine.storage = PageStorage::Full;
+    fine.revision = 2;
+    assert!(!c.publish(&[fine]));
+    assert_eq!(snapshot(&c), before);
+    assert!(c.take_payload_moves().is_empty());
+    parent.revision = 2;
+    parent.child_revisions[0] = 2;
+    assert!(c.publish(&[fine, parent]));
+    let after = c.page_table();
+    for page in &after {
+        let old = before.iter().find(|old| old.0 == page.key).unwrap();
+        assert_eq!(page.resident_slot, old.2);
+        assert_eq!(page.parent_slot, old.4);
+        assert_eq!(page.child_slots, old.5);
+    }
+    assert_eq!(c.revision(child), Some(2));
+    assert!(c.page_table_is_revision_consistent());
+    let before = snapshot(&c);
+    let extra = stored_page(key(0, 10, 0, 0), PageStorage::Full);
+    assert!(!c.publish(&[fine, parent, extra]));
+    assert_eq!(snapshot(&c), before);
 }
 
 #[test]
@@ -106,9 +292,9 @@ fn publication_links_slots_and_atomic_revision_changes() {
     assert!(c.publish(&[description(child, 1, expected, Some((root, 0)))]));
     let f = description(fine, 1, [0; 8], Some((child, 0)));
     assert!(c.publish(&[f]));
-    let slot = c.physical_slot(fine);
+    let slot = c.resident_slot(fine);
     assert!(c.publish(&[f]));
-    assert_eq!(c.physical_slot(fine), slot);
+    assert_eq!(c.resident_slot(fine), slot);
     assert_eq!(c.resident_count(), 3);
     expected[1] = 1;
     let sibling = key(1, 1, 0, 0);
@@ -139,8 +325,8 @@ fn publication_links_slots_and_atomic_revision_changes() {
         table.iter().map(|p| p.key).collect::<Vec<_>>(),
         [child, parent]
     );
-    assert_eq!(table[0].parent_slot, Some(table[1].physical_slot));
-    assert_eq!(table[1].child_slots[0], Some(table[0].physical_slot));
+    assert_eq!(table[0].parent_slot, Some(table[1].resident_slot));
+    assert_eq!(table[1].child_slots[0], Some(table[0].resident_slot));
     assert!(c.page_table_is_revision_consistent());
 }
 #[test]
@@ -281,7 +467,7 @@ fn full_cache_batches_and_incremental_link_validation() {
         assert!(c.page_table_is_revision_consistent());
         assert!(c.resident_count() <= 96);
         let table = c.page_table();
-        let slots: std::collections::BTreeSet<_> = table.iter().map(|p| p.physical_slot).collect();
+        let slots: std::collections::BTreeSet<_> = table.iter().map(|p| p.resident_slot).collect();
         assert_eq!(slots.len(), table.len());
     }
 }
@@ -342,7 +528,7 @@ fn rejected_full_cache_batches_leave_residency_unchanged() {
     let before: Vec<_> = c
         .page_table()
         .iter()
-        .map(|p| (p.key, p.physical_slot))
+        .map(|p| (p.key, p.resident_slot))
         .collect();
     let start = Instant::now();
     for batch in 0..32 {
@@ -363,7 +549,7 @@ fn rejected_full_cache_batches_leave_residency_unchanged() {
         before,
         c.page_table()
             .iter()
-            .map(|p| (p.key, p.physical_slot))
+            .map(|p| (p.key, p.resident_slot))
             .collect::<Vec<_>>()
     );
     assert!(

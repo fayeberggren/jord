@@ -29,26 +29,28 @@ fn main() {
     let grid_samples = grid_edge * grid_edge;
     let packed_columns_per_word = 6;
     let packed_column_bits = 5;
+    let packed_column_words =
+        (grid_samples + packed_columns_per_word - 1) / packed_columns_per_word;
     let bounds_edge = brick_edge / 8;
     let bounds_offset = grid_samples;
+    let bounds_words = bounds_edge * bounds_edge * 2;
+    let page_words = bounds_offset + bounds_words;
+    let packed_page_words = packed_column_words + bounds_words;
     let layout = [
         ("brick_edge", brick_edge),
         ("height_grid_edge", grid_edge),
         ("height_grid_sample_count", grid_samples),
         ("packed_columns_per_word", packed_columns_per_word),
         ("packed_column_bits", packed_column_bits),
-        (
-            "packed_column_word_count",
-            (grid_samples + packed_columns_per_word - 1) / packed_columns_per_word,
-        ),
+        ("packed_column_word_count", packed_column_words),
+        ("packed_page_word_count", packed_page_words),
+        ("packed_pages_per_slab", page_words / packed_page_words),
+        ("packed_height_bounds_offset", packed_column_words),
         ("height_bounds_edge", bounds_edge),
         ("height_bounds_offset", bounds_offset),
         ("page_flag_height_samples", 1 << 6),
         ("page_flag_packed_columns", 1 << 7),
-        (
-            "page_word_count",
-            bounds_offset + bounds_edge * bounds_edge * 2,
-        ),
+        ("page_word_count", page_words),
         ("page_generation_job_capacity", 2048),
     ];
     let rust: String = layout

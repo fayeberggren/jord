@@ -66,7 +66,8 @@ void page_surface_bounds(PageEntry page, uint quadrants, inout vec3 lower, inout
         || (page.data.z & page_flag_unbounded_error) != 0u) {
         return;
     }
-    uint base = page.data.x * page_word_count + height_bounds_offset;
+    uint base = page.data.x + ((page.data.z & page_flag_packed_columns) != 0u
+        ? packed_height_bounds_offset : height_bounds_offset);
     float minimum_height = maximum_float;
     float maximum_height = -maximum_float;
     for (uint quadrant = 0u; quadrant < 4u; ++quadrant) {

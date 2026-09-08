@@ -300,7 +300,7 @@ void write_column(GenerationJob job, ivec2 position, uvec2 tile)
         }
     }
     uint column = uint(position.x + 1) + uint(position.y + 1) * height_grid_edge;
-    uint base = job.page.y * page_word_count;
+    uint base = job.page.y;
     page_pool.words[base + column] = payload;
     if (job.edits.w != 0u) {
         page_audit.words[column] = page_pool.words[base + column];
@@ -327,7 +327,7 @@ void write_packed_page(GenerationJob job, uint invocation)
     }
     barrier();
 
-    uint base = job.page.y * page_word_count;
+    uint base = job.page.y;
     for (uint word = invocation; word < packed_column_word_count; word += 64u) {
         uint payload = 0u;
         for (uint lane = 0u; lane < packed_columns_per_word; ++lane) {
@@ -351,7 +351,7 @@ void write_packed_page(GenerationJob job, uint invocation)
                 maximum_height = max(maximum_height, height);
             }
         }
-        uint bounds = base + height_bounds_offset + invocation * 2u;
+        uint bounds = base + packed_height_bounds_offset + invocation * 2u;
         page_pool.words[bounds] = floatBitsToUint(minimum_height);
         page_pool.words[bounds + 1u] = floatBitsToUint(maximum_height);
     }
@@ -416,7 +416,7 @@ void main()
             }
         }
         uint quadrant = gl_WorkGroupID.x + gl_WorkGroupID.y * height_bounds_edge;
-        uint base = job.page.y * page_word_count + height_bounds_offset + quadrant * 2u;
+        uint base = job.page.y + height_bounds_offset + quadrant * 2u;
         page_pool.words[base] = floatBitsToUint(minimum_height);
         page_pool.words[base + 1u] = floatBitsToUint(maximum_height);
     }

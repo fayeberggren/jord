@@ -1,11 +1,12 @@
 use crate::{
     gpu::{Acquire, Gpu, SurfaceContext},
-    gpu_data::RenderParameters,
+    gpu_data::{GpuGenerationJob, RenderParameters},
     lod_policy::MAXIMUM_ERROR_PIXELS,
+    residency::ResidencyConfig,
     streaming::PageStreamer,
     world::World,
 };
-use std::{sync::atomic::AtomicBool, time::Instant};
+use std::{collections::BTreeMap, sync::atomic::AtomicBool, time::Instant};
 
 #[test]
 fn buffer_placement_matches_gpu_upload_and_cpu_readback_access() {
@@ -57,14 +58,19 @@ fn generation_feedback_is_identical_when_looking_behind_and_up() {
     let camera = crate::renderer::initial_camera(&world, None, -15.0f32.to_radians());
     // Keep the same loaded scene when comparing page-storage layouts. The
     // device allocation still uses the production memory budget and page size.
-    let tested_capacity = gpu.capacity.min(101_800);
-    let mut stream = PageStreamer::new(world, tested_capacity, gpu.job_budget);
+    let tested_capacity = gpu.capacity.min(gpu.payload_slab_capacity).min(101_800);
+    let config = ResidencyConfig {
+        resident_page_capacity: tested_capacity,
+        payload_slab_capacity: tested_capacity,
+        ..gpu.residency_config()
+    };
+    let mut stream = PageStreamer::new(world, config, gpu.job_budget);
     let stop = AtomicBool::new(false);
     let started = Instant::now();
     let mut feedback = Vec::new();
     let mut checked = 0;
     let mut last_parameters = None;
-    let mut generated_jobs = vec![None; tested_capacity];
+    let mut generated_jobs: BTreeMap<u32, GpuGenerationJob> = BTreeMap::new();
     for frame in 0..72 {
         assert!(
             started.elapsed().as_secs() < 20,
@@ -92,8 +98,22 @@ fn generation_feedback_is_identical_when_looking_behind_and_up() {
             }
         };
         gpu.upload(&table, &builds.jobs, &builds.edits);
+        for moves in &builds.payload_moves {
+            let relocated: Vec<_> = moves
+                .iter()
+                .filter_map(|m| {
+                    generated_jobs
+                        .remove(&m.source_word)
+                        .map(|job| (m.destination_word, job))
+                })
+                .collect();
+            for (destination, mut job) in relocated {
+                job.page[1] = destination;
+                generated_jobs.insert(destination, job);
+            }
+        }
         for job in &builds.jobs {
-            generated_jobs[job.page[1] as usize] = Some(*job);
+            generated_jobs.insert(job.page[1], *job);
         }
         let mut parameters = RenderParameters {
             camera_position: [0.0, camera.position[1] as f32, 0.0, 0.0],
@@ -111,7 +131,8 @@ fn generation_feedback_is_identical_when_looking_behind_and_up() {
             minimum_surface_elevation: range[0],
             maximum_surface_elevation: range[1],
         };
-        gpu.submit(index, builds.jobs.len(), parameters).unwrap();
+        gpu.submit(index, builds.jobs.len(), &builds.payload_moves, parameters)
+            .unwrap();
         gpu.wait(&stop).unwrap();
         last_parameters = Some(parameters);
         assert_eq!(
@@ -156,25 +177,26 @@ fn generation_feedback_is_identical_when_looking_behind_and_up() {
     let packed_table = stream.page_table(&camera);
     let mut unpacked_table = packed_table.clone();
     let mut unpacked_jobs = Vec::new();
-    let mut shadow_slot = tested_capacity;
+    let mut shadow_word = tested_capacity * crate::gpu_data::layout::PAGE_WORD_COUNT;
     for page in &mut unpacked_table {
         let flag = crate::gpu_data::layout::PAGE_FLAG_PACKED_COLUMNS as u32;
         if page.data[2] & flag == 0 {
             continue;
         }
         assert!(
-            shadow_slot < gpu.capacity,
+            shadow_word + crate::gpu_data::layout::PAGE_WORD_COUNT
+                <= gpu.payload_slab_capacity * crate::gpu_data::layout::PAGE_WORD_COUNT,
             "Unpacked comparison exceeds the test page pool"
         );
-        let mut job = generated_jobs[page.data[0] as usize].unwrap();
+        let mut job = generated_jobs[&page.data[0]];
         assert_eq!(job.edits[1], 0);
         job.page[0] &= !flag;
-        job.page[1] = shadow_slot as u32;
+        job.page[1] = shadow_word as u32;
         job.edits[3] = 0;
         unpacked_jobs.push(job);
-        page.data[0] = shadow_slot as u32;
+        page.data[0] = shadow_word as u32;
         page.data[2] &= !flag;
-        shadow_slot += 1;
+        shadow_word += crate::gpu_data::layout::PAGE_WORD_COUNT;
     }
     let mut empty_parameters = parameters;
     empty_parameters.page_count = 0;
@@ -184,7 +206,8 @@ fn generation_feedback_is_identical_when_looking_behind_and_up() {
             panic!("Framebuffer changed while building the unpacked reference");
         };
         gpu.upload(&[], jobs, &[]);
-        gpu.submit(index, jobs.len(), empty_parameters).unwrap();
+        gpu.submit(index, jobs.len(), &[], empty_parameters)
+            .unwrap();
         gpu.wait(&stop).unwrap();
     }
     // Same terrain, camera, framebuffer, and shader. Only the exact column
@@ -214,7 +237,7 @@ fn generation_feedback_is_identical_when_looking_behind_and_up() {
                 &[],
                 &[],
             );
-            gpu.submit(index, 0, parameters).unwrap();
+            gpu.submit(index, 0, &[], parameters).unwrap();
             gpu.wait(&stop).unwrap();
             measured.push(gpu.timings().unwrap()[0]);
             if mode == 6 {
@@ -254,7 +277,7 @@ fn generation_feedback_is_identical_when_looking_behind_and_up() {
             panic!("Framebuffer changed during the traversal edge-case check");
         };
         gpu.upload(&table, &[], &[]);
-        gpu.submit(index, 0, moved_parameters).unwrap();
+        gpu.submit(index, 0, &[], moved_parameters).unwrap();
         gpu.wait(&stop).unwrap();
         assert_eq!(
             gpu.diagnostics().unwrap().0[11],
@@ -271,6 +294,7 @@ fn generation_feedback_is_identical_when_looking_behind_and_up() {
         started.elapsed().as_secs_f64()
     );
     audit_page_payloads(&mut gpu, &mut glfw, &mut window, parameters, &stop);
+    audit_payload_relocation(&mut gpu, &mut glfw, &mut window, parameters, &stop);
     window.set_should_close(true);
 }
 
@@ -392,7 +416,7 @@ fn audit_page_payloads(
             panic!("Framebuffer changed during the page-payload audit");
         };
         gpu.upload(&[], &[job], &edits);
-        gpu.submit(index, 1, parameters).unwrap();
+        gpu.submit(index, 1, &[], parameters).unwrap();
         gpu.wait(stop).unwrap();
         let words = gpu.diagnostics().unwrap().0;
         for z in 0..HEIGHT_GRID_EDGE {
@@ -440,6 +464,178 @@ fn audit_page_payloads(
         "GPU page payloads: packed columns, edited masks, and full-precision heights passed CPU-reference checks in all {} cases",
         cases.len()
     );
+}
+
+fn audit_payload_relocation(
+    gpu: &mut Gpu,
+    glfw: &mut glfw::Glfw,
+    window: &mut glfw::PWindow,
+    mut parameters: RenderParameters,
+    stop: &AtomicBool,
+) {
+    use crate::{
+        gpu_data::layout,
+        residency::payload::{PageStorage, PayloadAllocator},
+        terrain::{constants::DEFAULT_WORLD_SEED, split_coordinate, terrain_height_voxels},
+    };
+    assert!(gpu.payload_slab_capacity >= 3);
+    parameters.page_count = 0;
+    parameters.root_count = 0;
+    let mut allocator = PayloadAllocator::new(3);
+    let packed: Vec<_> = (0..15).map(|owner| (owner, PageStorage::Packed)).collect();
+    assert!(allocator.allocate(&packed).unwrap().is_empty());
+    let jobs: Vec<_> = packed
+        .iter()
+        .map(|&(owner, _)| {
+            let x = owner as i64 * 1280 - 8960;
+            let z = owner as i64 * -1536 + 6144;
+            let height =
+                terrain_height_voxels(split_coordinate(x), split_coordinate(z), DEFAULT_WORLD_SEED);
+            let y = ((height - 0.5).floor() as i64).div_euclid(16) * 16;
+            GpuGenerationJob {
+                page: [
+                    layout::PAGE_FLAG_PACKED_COLUMNS as u32,
+                    allocator.offset(owner).unwrap().word(),
+                    0,
+                    1,
+                ],
+                origin_xz: [x as u32, (x >> 32) as u32, z as u32, (z >> 32) as u32],
+                origin_y_revision: [y as u32, (y >> 32) as u32, 0, 0],
+                edits: [0, 0, DEFAULT_WORLD_SEED, 0],
+            }
+        })
+        .collect();
+    glfw.poll_events();
+    assert!(!window.should_close());
+    let Acquire::Image { index, .. } = gpu.acquire().unwrap() else {
+        panic!("Framebuffer changed during payload-relocation generation");
+    };
+    gpu.upload(&[], &jobs, &[]);
+    gpu.submit(index, jobs.len(), &[], parameters).unwrap();
+    gpu.wait(stop).unwrap();
+    let original: Vec<_> = [0, 10]
+        .into_iter()
+        .map(|owner| {
+            (
+                owner,
+                read_payload_words(
+                    gpu,
+                    allocator.offset(owner).unwrap().word(),
+                    layout::PACKED_PAGE_WORD_COUNT,
+                    stop,
+                ),
+            )
+        })
+        .collect();
+    for owner in 0..15 {
+        if owner % layout::PACKED_PAGES_PER_SLAB != 0 {
+            assert!(allocator.release(owner));
+        }
+    }
+    let first = allocator.allocate(&[(1, PageStorage::Full)]).unwrap();
+    assert_eq!(first.len(), 1);
+    assert!(allocator.release(5));
+    let second = allocator.allocate(&[(2, PageStorage::Full)]).unwrap();
+    assert_eq!(second.len(), 1);
+    assert_eq!(
+        first[0].destination_word, second[0].source_word,
+        "The second relocation must depend on the first copy"
+    );
+    // Copy both dependent batches before generation overwrites their source
+    // slabs. Compare the entire payload, including all four quadrant bounds.
+    let overwrites: Vec<_> = [1, 2]
+        .into_iter()
+        .map(|owner| GpuGenerationJob {
+            page: [0, allocator.offset(owner).unwrap().word(), 0, 0],
+            edits: [0, 0, DEFAULT_WORLD_SEED, 0],
+            ..Default::default()
+        })
+        .collect();
+    glfw.poll_events();
+    assert!(!window.should_close());
+    let Acquire::Image { index, .. } = gpu.acquire().unwrap() else {
+        panic!("Framebuffer changed during payload relocation");
+    };
+    gpu.upload(&[], &overwrites, &[]);
+    gpu.submit(index, overwrites.len(), &[first, second], parameters)
+        .unwrap();
+    gpu.wait(stop).unwrap();
+    for (owner, expected) in original {
+        let actual = read_payload_words(
+            gpu,
+            allocator.offset(owner).unwrap().word(),
+            layout::PACKED_PAGE_WORD_COUNT,
+            stop,
+        );
+        assert_eq!(
+            actual, expected,
+            "Packed payload {owner} changed during compaction and source reuse"
+        );
+    }
+    eprintln!(
+        "GPU payload relocation: dependent copy batches preserved packed columns and quadrant bounds before source-slab reuse"
+    );
+}
+
+fn read_payload_words(gpu: &mut Gpu, offset: u32, count: usize, stop: &AtomicBool) -> Vec<u32> {
+    use ash::vk;
+    assert!(!gpu.in_flight);
+    assert!((offset as usize + count) * 4 <= gpu.buffers[0].size);
+    assert!(count * 4 <= gpu.buffers[4].size);
+    // SAFETY: The previous frame has completed. This test owns the queue and
+    // copies an in-bounds pool range into the host-readable diagnostic buffer.
+    // The transfer barrier and fence complete before its mapping is read.
+    unsafe {
+        let d = &gpu.context.device;
+        let command = gpu.command;
+        d.reset_command_buffer(command, vk::CommandBufferResetFlags::empty())
+            .unwrap();
+        d.begin_command_buffer(command, &vk::CommandBufferBeginInfo::default())
+            .unwrap();
+        d.cmd_pipeline_barrier(
+            command,
+            vk::PipelineStageFlags::ALL_COMMANDS,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::DependencyFlags::empty(),
+            &[vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE)],
+            &[],
+            &[],
+        );
+        d.cmd_copy_buffer(
+            command,
+            gpu.buffers[0].handle,
+            gpu.buffers[4].handle,
+            &[vk::BufferCopy {
+                src_offset: u64::from(offset) * 4,
+                dst_offset: 0,
+                size: count as u64 * 4,
+            }],
+        );
+        d.cmd_pipeline_barrier(
+            command,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::HOST,
+            vk::DependencyFlags::empty(),
+            &[vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::HOST_READ)],
+            &[],
+            &[],
+        );
+        d.end_command_buffer(command).unwrap();
+        d.reset_fences(&[gpu.fence]).unwrap();
+        d.queue_submit(
+            gpu.context.graphics_queue,
+            &[vk::SubmitInfo::default().command_buffers(&[command])],
+            gpu.fence,
+        )
+        .unwrap();
+        gpu.in_flight = true;
+    }
+    gpu.wait(stop).unwrap();
+    gpu.buffers[4].words(count)
 }
 
 fn request_without_presenting(gpu: &mut Gpu, parameters: RenderParameters) -> Vec<u32> {
