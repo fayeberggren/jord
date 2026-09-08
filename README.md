@@ -16,9 +16,11 @@ chunk, and region sizes are unchanged.
 `World` keeps sparse edits and a scalar terrain reference for queries. The
 renderer streams 16x16x16 pages through a bounded Vulkan page pool. A batched
 compute shader stores either full-precision terrain heights for coarse surface
-pages or packed solid/air columns for exact, uniform, and edited pages. Both
-include a one-voxel border and quadrant height bounds. Each page costs 1,328
-bytes; no height precision or voxel occupancy is discarded. Loading children
+pages, five-bit solid-column counts for unedited voxel pages, or complete
+occupancy masks for edited pages. All include a one-voxel border and quadrant
+height bounds. Allocation still reserves 1,328 bytes per page; the packed
+encoding alone does not increase capacity. No height precision or voxel
+occupancy is discarded. Loading children
 does not change an existing parent's heightfield.
 Fragment rays trace the loaded page data while applying Earth curvature.
 

@@ -264,6 +264,13 @@ bool solid_voxel(PageEntry page, ivec3 cell)
     }
     uvec3 bordered = uvec3(cell + ivec3(1));
     uint column = bordered.x + bordered.z * height_grid_edge;
+    if ((page.data.z & page_flag_packed_columns) != 0u) {
+        uint packed = page_pool.words[page.data.x * page_word_count
+            + column / packed_columns_per_word];
+        uint count = (packed >> ((column % packed_columns_per_word) * packed_column_bits))
+            & ((1u << packed_column_bits) - 1u);
+        return bordered.y < count;
+    }
     uint mask = page_pool.words[page.data.x * page_word_count
         + column];
     return (mask & (1u << bordered.y)) != 0u;

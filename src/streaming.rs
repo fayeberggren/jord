@@ -337,11 +337,19 @@ impl PageStreamer {
             || bounds.minimum.y > (MAXIMUM_HEIGHT_VOXELS - 0.5).floor() as i64)
             && !edited;
         let heights = key.lod > 0 && procedural && !uniform && !empty && !edited;
+        let packed = !edited
+            && !heights
+            && bounds
+                .minimum
+                .y
+                .checked_sub(cell_edge_voxels(key.lod))
+                .is_some();
         (u32::from(empty) << 1)
             | (u32::from(uniform) << 2)
             | (u32::from(edited) << 3)
             | (u32::from(procedural) << 5)
             | (u32::from(heights) * layout::PAGE_FLAG_HEIGHT_SAMPLES as u32)
+            | (u32::from(packed) * layout::PAGE_FLAG_PACKED_COLUMNS as u32)
     }
     pub fn page_table(&mut self, camera: &Camera) -> Vec<GpuPageEntry> {
         let table = self.residency.page_table();
@@ -653,6 +661,18 @@ mod tests {
     }
 
     #[test]
+    fn packed_columns_exclude_wrapped_vertical_borders() {
+        let stream = PageStreamer::new(World::default(), 8, 8);
+        for lod in [0, 1, 16, 30] {
+            let minimum_y = i64::MIN / (RENDER_BRICK_EDGE * cell_edge_voxels(lod));
+            for (y, packed) in [(minimum_y, false), (minimum_y + 1, true)] {
+                let flags = stream.page_flags(PageKey { lod, x: 0, y, z: 0 }, false);
+                assert_eq!(flags & layout::PAGE_FLAG_PACKED_COLUMNS as u32 != 0, packed);
+            }
+        }
+    }
+
+    #[test]
     fn page_payload_matches_the_surface_or_voxel_traversal_path() {
         let stream = PageStreamer::new(World::default(), 8, 8);
         for (lod, y, edited, heights) in [
@@ -669,6 +689,10 @@ mod tests {
                 flags & layout::PAGE_FLAG_HEIGHT_SAMPLES as u32 != 0,
                 heights
             );
+            assert_eq!(
+                flags & layout::PAGE_FLAG_PACKED_COLUMNS as u32 != 0,
+                !edited && !heights
+            );
         }
         let empty = PageStreamer::new(World::new(TerrainGeneration::Empty, 0), 8, 8);
         for edited in [false, true] {
@@ -682,6 +706,10 @@ mod tests {
                 edited,
             );
             assert_eq!(flags & layout::PAGE_FLAG_HEIGHT_SAMPLES as u32, 0);
+            assert_eq!(
+                flags & layout::PAGE_FLAG_PACKED_COLUMNS as u32 != 0,
+                !edited
+            );
         }
     }
 }

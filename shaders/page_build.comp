@@ -34,6 +34,8 @@ const uint generator_empty = 0u;
 const uint generator_procedural = 1u;
 const uint invalid_page = 0xffffffffu;
 shared float tile_heights[100];
+shared float packed_heights[height_grid_sample_count];
+shared uint packed_column_counts[height_grid_sample_count];
 
 uvec2 add_split(uvec2 left, uvec2 right)
 {
@@ -305,6 +307,71 @@ void write_column(GenerationJob job, ivec2 position, uvec2 tile)
     }
 }
 
+void write_packed_page(GenerationJob job, uint invocation)
+{
+    for (uint column = invocation; column < height_grid_sample_count; column += 64u) {
+        ivec2 cell = ivec2(column % height_grid_edge, column / height_grid_edge) - ivec2(1);
+        uvec2 x = add_cell_offset(job.origin_xz.xy, cell.x, job.page.z);
+        uvec2 z = add_cell_offset(job.origin_xz.zw, cell.y, job.page.z);
+        float height = job.page.w == generator_procedural
+            ? terrain_height(x, z, job.edits.z, job.page.z) : 0.0;
+        packed_heights[column] = height;
+        uint mask = 0u;
+        for (uint row = 0u; row < height_grid_edge; ++row) {
+            uvec2 y = add_cell_offset(job.origin_y_revision.xy, int(row) - 1, job.page.z);
+            if (generated_solid(job, y, height)) {
+                mask |= 1u << row;
+            }
+        }
+        packed_column_counts[column] = uint(bitCount(mask));
+    }
+    barrier();
+
+    uint base = job.page.y * page_word_count;
+    for (uint word = invocation; word < packed_column_word_count; word += 64u) {
+        uint payload = 0u;
+        for (uint lane = 0u; lane < packed_columns_per_word; ++lane) {
+            uint column = word * packed_columns_per_word + lane;
+            if (column < height_grid_sample_count) {
+                payload |= packed_column_counts[column] << (lane * packed_column_bits);
+            }
+        }
+        page_pool.words[base + word] = payload;
+    }
+    if (invocation < height_bounds_edge * height_bounds_edge) {
+        uvec2 quadrant = uvec2(invocation % height_bounds_edge, invocation / height_bounds_edge);
+        float minimum_height = 3.402823466e+38;
+        float maximum_height = -3.402823466e+38;
+        for (uint z = 1u; z <= 9u; ++z) {
+            for (uint x = 1u; x <= 9u; ++x) {
+                uvec2 sample_position = quadrant * 8u + uvec2(x, z);
+                float height = packed_heights[sample_position.x
+                    + sample_position.y * height_grid_edge] / 16.0;
+                minimum_height = min(minimum_height, height);
+                maximum_height = max(maximum_height, height);
+            }
+        }
+        uint bounds = base + height_bounds_offset + invocation * 2u;
+        page_pool.words[bounds] = floatBitsToUint(minimum_height);
+        page_pool.words[bounds + 1u] = floatBitsToUint(maximum_height);
+    }
+    if (job.edits.w != 0u) {
+        memoryBarrierBuffer();
+        barrier();
+        for (uint word = invocation; word < packed_column_word_count; word += 64u) {
+            uint payload = page_pool.words[base + word];
+            for (uint lane = 0u; lane < packed_columns_per_word; ++lane) {
+                uint column = word * packed_columns_per_word + lane;
+                if (column < height_grid_sample_count) {
+                    uint count = (payload >> (lane * packed_column_bits))
+                        & ((1u << packed_column_bits) - 1u);
+                    page_audit.words[column] = (1u << count) - 1u;
+                }
+            }
+        }
+    }
+}
+
 void main()
 {
     GenerationJob job = generation_queue.jobs[parameters.batch.x + gl_WorkGroupID.z];
@@ -312,6 +379,12 @@ void main()
         return;
     }
     uint invocation = gl_LocalInvocationID.x + gl_LocalInvocationID.y * 8u;
+    if ((job.page.x & page_flag_packed_columns) != 0u) {
+        if (all(equal(gl_WorkGroupID.xy, uvec2(0)))) {
+            write_packed_page(job, invocation);
+        }
+        return;
+    }
     for (uint sample_index = invocation; sample_index < 100u; sample_index += 64u) {
         ivec2 cell = ivec2(gl_WorkGroupID.xy * 8u
             + uvec2(sample_index % 10u, sample_index / 10u)) - ivec2(1);

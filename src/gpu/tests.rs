@@ -64,6 +64,7 @@ fn generation_feedback_is_identical_when_looking_behind_and_up() {
     let mut feedback = Vec::new();
     let mut checked = 0;
     let mut last_parameters = None;
+    let mut generated_jobs = vec![None; tested_capacity];
     for frame in 0..72 {
         assert!(
             started.elapsed().as_secs() < 20,
@@ -91,6 +92,9 @@ fn generation_feedback_is_identical_when_looking_behind_and_up() {
             }
         };
         gpu.upload(&table, &builds.jobs, &builds.edits);
+        for job in &builds.jobs {
+            generated_jobs[job.page[1] as usize] = Some(*job);
+        }
         let mut parameters = RenderParameters {
             camera_position: [0.0, camera.position[1] as f32, 0.0, 0.0],
             camera_yaw_radians: camera.yaw,
@@ -149,9 +153,43 @@ fn generation_feedback_is_identical_when_looking_behind_and_up() {
             .sum::<u32>(),
         parameters.page_count
     );
-    // Identical data, camera, framebuffer, and generation-free frames. Repeating
-    // the order reduces bias from GPU clocks and shader-cache warmup.
-    for mode in [0, 9, 9, 0, 6] {
+    let packed_table = stream.page_table(&camera);
+    let mut unpacked_table = packed_table.clone();
+    let mut unpacked_jobs = Vec::new();
+    let mut shadow_slot = tested_capacity;
+    for page in &mut unpacked_table {
+        let flag = crate::gpu_data::layout::PAGE_FLAG_PACKED_COLUMNS as u32;
+        if page.data[2] & flag == 0 {
+            continue;
+        }
+        assert!(
+            shadow_slot < gpu.capacity,
+            "Unpacked comparison exceeds the test page pool"
+        );
+        let mut job = generated_jobs[page.data[0] as usize].unwrap();
+        assert_eq!(job.edits[1], 0);
+        job.page[0] &= !flag;
+        job.page[1] = shadow_slot as u32;
+        job.edits[3] = 0;
+        unpacked_jobs.push(job);
+        page.data[0] = shadow_slot as u32;
+        page.data[2] &= !flag;
+        shadow_slot += 1;
+    }
+    let mut empty_parameters = parameters;
+    empty_parameters.page_count = 0;
+    empty_parameters.root_count = 0;
+    for jobs in unpacked_jobs.chunks(gpu.job_budget) {
+        let Acquire::Image { index, .. } = gpu.acquire().unwrap() else {
+            panic!("Framebuffer changed while building the unpacked reference");
+        };
+        gpu.upload(&[], jobs, &[]);
+        gpu.submit(index, jobs.len(), empty_parameters).unwrap();
+        gpu.wait(&stop).unwrap();
+    }
+    // Same terrain, camera, framebuffer, and shader. Only the exact column
+    // representation differs; all measured frames are generation-free.
+    for (mode, packed) in [(0, true), (0, false), (0, false), (0, true), (6, true)] {
         gpu.mode = mode;
         gpu.diagnostics = super::Diagnostics::Timing;
         // SAFETY: The preceding frame is complete and the test owns this pipeline.
@@ -167,7 +205,15 @@ fn generation_feedback_is_identical_when_looking_behind_and_up() {
             let Acquire::Image { index, .. } = gpu.acquire().unwrap() else {
                 panic!("Framebuffer changed during the controlled renderer comparison");
             };
-            gpu.upload(&[], &[], &[]);
+            gpu.upload(
+                if packed {
+                    &packed_table
+                } else {
+                    &unpacked_table
+                },
+                &[],
+                &[],
+            );
             gpu.submit(index, 0, parameters).unwrap();
             gpu.wait(&stop).unwrap();
             measured.push(gpu.timings().unwrap()[0]);
@@ -181,7 +227,7 @@ fn generation_feedback_is_identical_when_looking_behind_and_up() {
         }
         measured.sort_by(f64::total_cmp);
         eprintln!(
-            "GPU page search: mode {mode}, median {:.3} ms, {} resident pages, native {}x{}",
+            "GPU page search: mode {mode}, packed {packed}, median {:.3} ms, {} resident pages, native {}x{}",
             (measured[1] + measured[2]) * 0.5,
             parameters.page_count,
             gpu.extent.width,
@@ -243,27 +289,68 @@ fn audit_page_payloads(
     let split = |v: i64| [v as u32, (v >> 32) as u32];
     parameters.page_count = 0;
     parameters.root_count = 0;
-    // Both payload kinds, negative/high coordinates, full/empty columns, and
-    // sparse edits on the interior and border. These LODs retain every octave.
-    for (lod, heights, generator, origin) in [
-        (0, false, TerrainGeneration::Procedural, [-16, 0, -16]),
-        (0, false, TerrainGeneration::Procedural, [0, -8192, 0]),
-        (0, false, TerrainGeneration::Procedural, [0, 16384, 0]),
-        (0, false, TerrainGeneration::Empty, [0, 0, 0]),
-        (4, false, TerrainGeneration::Procedural, [-256, 0, -256]),
-        (4, false, TerrainGeneration::Empty, [0, 0, 0]),
-        (4, true, TerrainGeneration::Procedural, [-256, 0, -256]),
+    let height_flag = layout::PAGE_FLAG_HEIGHT_SAMPLES as u32;
+    let packed_flag = layout::PAGE_FLAG_PACKED_COLUMNS as u32;
+    let surface_origin = |x, z| {
+        let height =
+            terrain_height_voxels(split_coordinate(x), split_coordinate(z), DEFAULT_WORLD_SEED);
+        [x, ((height - 0.5).floor() as i64).div_euclid(16) * 16, z]
+    };
+    // All three payload kinds, negative/high coordinates, full/empty/partial
+    // columns, and sparse edits on the interior and border.
+    let cases = [
+        (0, 0, TerrainGeneration::Procedural, [-16, 0, -16]),
+        (0, 0, TerrainGeneration::Procedural, [0, -8192, 0]),
+        (0, 0, TerrainGeneration::Procedural, [0, 16384, 0]),
+        (0, 0, TerrainGeneration::Empty, [0, 0, 0]),
+        (4, 0, TerrainGeneration::Procedural, [-256, 0, -256]),
+        (4, 0, TerrainGeneration::Empty, [0, 0, 0]),
         (
             4,
-            true,
+            height_flag,
+            TerrainGeneration::Procedural,
+            [-256, 0, -256],
+        ),
+        (
+            4,
+            height_flag,
             TerrainGeneration::Procedural,
             [1i64 << 40, 0, -(1i64 << 40)],
         ),
-    ] {
+        (0, packed_flag, TerrainGeneration::Procedural, [0, -8192, 0]),
+        (0, packed_flag, TerrainGeneration::Procedural, [0, 16384, 0]),
+        (0, packed_flag, TerrainGeneration::Empty, [0, 0, 0]),
+        (
+            4,
+            packed_flag,
+            TerrainGeneration::Procedural,
+            [-256, 0, -256],
+        ),
+        (
+            0,
+            packed_flag,
+            TerrainGeneration::Procedural,
+            surface_origin(1536, -2560),
+        ),
+        (
+            0,
+            packed_flag,
+            TerrainGeneration::Procedural,
+            surface_origin(-1536, 2560),
+        ),
+        (
+            0,
+            packed_flag,
+            TerrainGeneration::Procedural,
+            surface_origin(1i64 << 40, -(1i64 << 40)),
+        ),
+    ];
+    for (lod, flags, generator, origin) in cases {
+        let heights = flags == height_flag;
         let edge = 1i64 << lod;
         let mut world = World::new(generator, DEFAULT_WORLD_SEED);
         let mut edits = Vec::new();
-        if !heights {
+        if flags == 0 {
             for cell in [[-1, 0, -1], [3, 4, 5]] {
                 let p = VoxelCoordinate {
                     x: origin[0] + cell[0] * edge,
@@ -290,11 +377,7 @@ fn audit_page_payloads(
         let [zl, zh] = split(origin[2]);
         let job = GpuGenerationJob {
             page: [
-                if heights {
-                    layout::PAGE_FLAG_HEIGHT_SAMPLES as u32
-                } else {
-                    0
-                },
+                flags,
                 0,
                 lod,
                 u32::from(generator == TerrainGeneration::Procedural),
@@ -354,7 +437,8 @@ fn audit_page_payloads(
         }
     }
     eprintln!(
-        "GPU page payloads: voxel masks and full-precision heights passed CPU-reference checks in all eight cases"
+        "GPU page payloads: packed columns, edited masks, and full-precision heights passed CPU-reference checks in all {} cases",
+        cases.len()
     );
 }
 
