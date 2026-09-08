@@ -56,6 +56,44 @@ fn resident_frame_maintenance_cost() {
         pages.len()
     );
 }
+
+#[test]
+#[ignore = "bounded full-size cache timing; run with --release --ignored --nocapture"]
+fn resident_hierarchy_page_table_cost() {
+    let count = 201_148;
+    let mut pages = vec![description(key(6, -1, 0, -1), 1, [1; 8], None)];
+    let mut next_parent = 0;
+    while pages.len() < count {
+        let parent = pages[next_parent].key;
+        assert!(parent.lod > 0);
+        for (ordinal, child) in child_page_keys(parent).into_iter().enumerate() {
+            if pages.len() == count {
+                break;
+            }
+            pages.push(description(child, 1, [1; 8], Some((parent, ordinal as u8))));
+        }
+        next_parent += 1;
+    }
+    let mut c = cache(count, count);
+    assert!(c.publish(&pages));
+    let mut times = Vec::new();
+    for _ in 0..12 {
+        let started = Instant::now();
+        let table = std::hint::black_box(c.page_table());
+        times.push(started.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(table.len(), count);
+        assert_eq!(
+            table.iter().filter(|p| p.parent_slot.is_some()).count(),
+            count - 1
+        );
+    }
+    times.sort_by(f64::total_cmp);
+    eprintln!(
+        "Resident hierarchy page table: median {:.3} ms, {} pages",
+        (times[5] + times[6]) * 0.5,
+        count
+    );
+}
 #[test]
 fn publication_links_slots_and_atomic_revision_changes() {
     let mut c = cache(3, 2);

@@ -39,6 +39,7 @@ pub struct PageTableEntry {
 struct ResidentPage {
     description: ResidentPageDescription,
     physical_slot: usize,
+    parent_slot: Option<usize>,
     last_touched: u64,
 }
 #[derive(Clone, Copy, Debug)]
@@ -302,6 +303,7 @@ impl ResidencyCache {
                 ResidentPage {
                     description: *description,
                     physical_slot: first_slot + offset,
+                    parent_slot: None,
                     last_touched: self.retired_touches.get(key).copied().unwrap_or(0),
                 },
             );
@@ -317,8 +319,27 @@ impl ResidencyCache {
             }
             return false;
         }
+        Self::refresh_parent_slots(&mut self.resident, additions.keys().copied());
         self.worst_leaf = None;
         true
+    }
+    fn refresh_parent_slots(
+        resident: &mut BTreeMap<PageKey, ResidentPage>,
+        changed: impl IntoIterator<Item = PageKey>,
+    ) {
+        // Surviving pages keep their physical slot, and a parent cannot be
+        // evicted while it has resident children. Only changed links need work.
+        for key in changed {
+            let Some(page) = resident.get(&key) else {
+                continue;
+            };
+            let parent_slot = page
+                .description
+                .parent
+                .parent
+                .map(|parent| resident[&parent].physical_slot);
+            resident.get_mut(&key).unwrap().parent_slot = parent_slot;
+        }
     }
     fn replace_pages(&mut self, pages: &[ResidentPageDescription], require_all: bool) -> bool {
         let mut proposed = self.resident.clone();
@@ -335,6 +356,7 @@ impl ResidencyCache {
                 .or_insert(ResidentPage {
                     description: *d,
                     physical_slot: self.config.physical_page_capacity,
+                    parent_slot: None,
                     last_touched: self.retired_touches.get(&d.key).copied().unwrap_or(0),
                 });
         }
@@ -411,6 +433,7 @@ impl ResidencyCache {
             page.physical_slot = next;
             used[next] = true;
         }
+        Self::refresh_parent_slots(&mut proposed, pages.iter().map(|page| page.key));
         self.resident = proposed;
         self.retired_touches.extend(retired);
         self.worst_leaf = None;
@@ -441,15 +464,13 @@ impl ResidencyCache {
                     key: *key,
                     revision: p.description.revision,
                     physical_slot: p.physical_slot,
-                    parent_slot: None,
+                    parent_slot: p.parent_slot,
                     child_slots: [None; 8],
                 }
             })
             .collect();
-        for (i, p) in self.resident.values().enumerate() {
-            if let Some(parent) = p.description.parent.parent {
-                let parent_slot = self.resident[&parent].physical_slot;
-                table[i].parent_slot = Some(parent_slot);
+        for p in self.resident.values() {
+            if let Some(parent_slot) = p.parent_slot {
                 table[slot_to_index[parent_slot]].child_slots
                     [p.description.parent.child_ordinal as usize] = Some(p.physical_slot);
             }
@@ -461,6 +482,106 @@ impl ResidencyCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assert_canonical_table_links(cache: &ResidencyCache) {
+        let table = cache.page_table();
+        assert_eq!(table.len(), cache.resident.len());
+        for (entry, (key, resident)) in table.iter().zip(&cache.resident) {
+            assert_eq!(entry.key, *key);
+            assert_eq!(entry.revision, resident.description.revision);
+            assert_eq!(entry.physical_slot, resident.physical_slot);
+            assert_eq!(
+                entry.parent_slot,
+                resident
+                    .description
+                    .parent
+                    .parent
+                    .map(|parent| cache.resident[&parent].physical_slot)
+            );
+            let mut expected_children = [None; 8];
+            if key.lod > 0 {
+                for child in child_page_keys(*key) {
+                    if let Some(page) = cache.resident.get(&child)
+                        && page.description.parent.parent == Some(*key)
+                    {
+                        expected_children[page.description.parent.child_ordinal as usize] =
+                            Some(page.physical_slot);
+                    }
+                }
+            }
+            assert_eq!(entry.child_slots, expected_children);
+        }
+    }
+
+    #[test]
+    fn table_links_follow_root_promotion_reattachment_and_reused_slots() {
+        let mut cache = ResidencyCache::new(ResidencyConfig {
+            physical_page_capacity: 3,
+            request_capacity: 3,
+            bytes_per_page: 1,
+        });
+        let root = PageKey {
+            lod: 2,
+            x: 0,
+            y: 0,
+            z: 0,
+        };
+        let child = child_page_keys(root)[0];
+        let describe = |key, parent| ResidentPageDescription {
+            key,
+            revision: 1,
+            child_revisions: [1; 8],
+            parent,
+        };
+        let root_page = describe(root, ParentLink::default());
+        let linked_child = describe(
+            child,
+            ParentLink {
+                parent: Some(root),
+                child_ordinal: 0,
+            },
+        );
+        let promoted_child = describe(child, ParentLink::default());
+        assert!(cache.publish(&[linked_child, root_page]));
+        assert_canonical_table_links(&cache);
+        assert!(cache.publish(&[promoted_child]));
+        assert_canonical_table_links(&cache);
+        assert!(cache.publish(&[linked_child]));
+        assert_canonical_table_links(&cache);
+
+        let far = describe(
+            PageKey {
+                lod: 0,
+                x: 1024,
+                y: 0,
+                z: 0,
+            },
+            ParentLink::default(),
+        );
+        assert!(cache.publish(&[far]));
+        let reclaimed_slot = cache.physical_slot(far.key);
+        let fine = child_page_keys(child)[0];
+        let fine_page = describe(
+            fine,
+            ParentLink {
+                parent: Some(child),
+                child_ordinal: 0,
+            },
+        );
+        assert!(cache.publish(&[fine_page]));
+        assert!(!cache.contains(far.key));
+        assert_eq!(cache.physical_slot(fine), reclaimed_slot);
+        assert_canonical_table_links(&cache);
+
+        let mut invalid_root = root_page;
+        invalid_root.child_revisions[0] = 2;
+        assert!(!cache.publish(&[invalid_root]));
+        assert_canonical_table_links(&cache);
+        let mut revised_child = linked_child;
+        revised_child.revision = 2;
+        assert!(cache.publish(&[revised_child, invalid_root]));
+        assert_canonical_table_links(&cache);
+    }
 
     #[test]
     fn touch_cleanup_preserves_same_frame_reinsertion_and_failed_transactions() {
@@ -597,6 +718,8 @@ mod tests {
                 .collect();
             assert_eq!(slots, (0..incremental.resident_count()).collect());
             assert!(incremental.page_table_is_revision_consistent());
+            assert_canonical_table_links(&incremental);
+            assert_canonical_table_links(&reference);
         }
         assert_eq!(incremental.resident_count(), config.physical_page_capacity);
     }
@@ -700,6 +823,8 @@ mod tests {
                 snapshot(&reference),
                 "transaction {step}"
             );
+            assert_canonical_table_links(&bounded);
+            assert_canonical_table_links(&reference);
             for (key, page) in &bounded.resident {
                 assert_eq!(
                     page.last_touched,
