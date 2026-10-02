@@ -428,6 +428,10 @@ impl ResidencyCache {
         }
     }
     fn replace_pages(&mut self, pages: &[ResidentPageDescription], require_all: bool) -> bool {
+        // Small regression fixtures check each step against a full-pool oracle.
+        // Full-size GPU and timing tests must exercise the production-cost path.
+        #[cfg(test)]
+        let audit_full_pool = self.capacity() <= 4096;
         let mut proposed = self.resident.clone();
         let mut retired = Vec::new();
         let mut evicted_slots = Vec::new();
@@ -457,11 +461,13 @@ impl ResidencyCache {
             payload_budget.add(proposed[key].description);
         }
         #[cfg(test)]
-        assert_eq!(
-            payload_budget.used_units(),
-            tests::full_pool_payload_units(&proposed),
-            "Incremental payload budget differs from the full-pool census"
-        );
+        if audit_full_pool {
+            assert_eq!(
+                payload_budget.used_units(),
+                tests::full_pool_payload_units(&proposed),
+                "Incremental payload budget differs from the full-pool census"
+            );
+        }
         let mut leaf_bound = None;
         if proposed.len() > self.config.resident_page_capacity
             || payload_budget.used_units() > maximum_units
@@ -493,11 +499,13 @@ impl ResidencyCache {
                 }
                 payload_budget.remove(removed.description);
                 #[cfg(test)]
-                assert_eq!(
-                    payload_budget.used_units(),
-                    tests::full_pool_payload_units(&proposed),
-                    "Eviction payload budget differs from the full-pool census"
-                );
+                if audit_full_pool {
+                    assert_eq!(
+                        payload_budget.used_units(),
+                        tests::full_pool_payload_units(&proposed),
+                        "Eviction payload budget differs from the full-pool census"
+                    );
+                }
                 if removed.last_touched != 0 {
                     retired.push((eviction.key, removed.last_touched));
                 }
@@ -576,14 +584,13 @@ impl ResidencyCache {
         }
         let changes: Vec<_> = changes.into_iter().collect();
         #[cfg(test)]
-        let (reference_payload, reference_moves) =
-            tests::full_pool_payload_reference(self, &proposed);
+        let reference = audit_full_pool.then(|| tests::full_pool_payload_reference(self, &proposed));
         // Reconciliation rejects invalid reference or capacity changes before
         // mutation. All hierarchy checks are complete, so the store can commit
         // directly without cloning allocations belonging to unchanged pages.
         let moves = self.payload.reconcile(&changes);
         #[cfg(test)]
-        {
+        if let Some((reference_payload, reference_moves)) = reference {
             assert_eq!(
                 self.payload, reference_payload,
                 "Payload allocation differs from full-pool reconciliation"
