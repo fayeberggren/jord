@@ -89,9 +89,46 @@ impl Options {
         })
     }
 }
-fn populate_stress(world: &mut World) {
+fn diagnostic_vertical_origin_voxels(world: &World) -> i64 {
+    use crate::{
+        terrain::{split_coordinate, terrain_height_voxels},
+        world::TerrainGeneration,
+        world_coordinates::VOXEL_EDGE_LENGTH,
+    };
+    if world.terrain_generation() == TerrainGeneration::Empty {
+        return 0;
+    }
+    let height =
+        |x, z| terrain_height_voxels(split_coordinate(x), split_coordinate(z), world.world_seed());
+    let mut maximum = f32::NEG_INFINITY;
+    // Cover every fixture column, including gaps between its separate shapes.
+    for z in 32..112 {
+        for x in -32..36 {
+            maximum = maximum.max(height(x, z));
+        }
+    }
+    // One-voxel horizontal samples over the unchanged route. Its minimum
+    // camera clearance remains 28 metres above this stable terrain origin.
+    let mut camera = Camera::new(0.0, 0.0);
+    for frame in 0..513 {
+        camera.follow_diagnostic_path(frame, 1539, 0.0);
+        let x = (camera.position[0] / VOXEL_EDGE_LENGTH).floor() as i64;
+        let z = (camera.position[2] / VOXEL_EDGE_LENGTH).floor() as i64;
+        maximum = maximum.max(height(x, z));
+    }
+    maximum.ceil() as i64
+}
+
+fn populate_stress(world: &mut World, vertical_origin: i64) {
     let mut set = |x, y, z| {
-        world.set_voxel(VoxelCoordinate { x, y, z }, Voxel::Solid);
+        world.set_voxel(
+            VoxelCoordinate {
+                x,
+                y: y + vertical_origin,
+                z,
+            },
+            Voxel::Solid,
+        );
     };
     for z in 32..48 {
         for x in -8..8 {
@@ -328,8 +365,13 @@ fn render(
 ) -> Result<()> {
     let mut gpu = Gpu::new(surface, options.mode, options.diagnostics)?;
     let mut world = World::default();
+    let diagnostic_origin = if options.frames.is_some() || options.stress {
+        diagnostic_vertical_origin_voxels(&world)
+    } else {
+        0
+    };
     if options.stress {
-        populate_stress(&mut world);
+        populate_stress(&mut world, diagnostic_origin);
     }
     let mut camera = initial_camera(&world, options.height, options.pitch);
     let mut worker = StreamingWorker::new(
@@ -356,7 +398,11 @@ fn render(
             let elapsed = previous_time.elapsed().as_secs_f32().min(0.1);
             previous_time = Instant::now();
             if let Some(frames) = options.frames {
-                camera.follow_diagnostic_path(frame, frames);
+                camera.follow_diagnostic_path(
+                    frame,
+                    frames,
+                    diagnostic_origin as f64 * crate::world_coordinates::VOXEL_EDGE_LENGTH,
+                );
                 state.look.clear();
             } else {
                 for look in state.look.drain(..) {
@@ -527,6 +573,42 @@ fn report_budget(budget: &GenerationBudget) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn diagnostic_camera_path_clears_generated_terrain_and_holds_its_final_view() {
+        let world = World::default();
+        let origin = diagnostic_vertical_origin_voxels(&world) as f64
+            * crate::world_coordinates::VOXEL_EDGE_LENGTH;
+        let mut camera = Camera::new(40.0, 0.0);
+        for frame in 0..180 {
+            camera.follow_diagnostic_path(frame, 180, origin);
+            let p = camera.position.map(|v| (v * 16.0).floor() as i64);
+            assert_eq!(
+                world.generated_voxel_at(VoxelCoordinate {
+                    x: p[0],
+                    y: p[1],
+                    z: p[2],
+                }),
+                Voxel::Air,
+                "Diagnostic camera is buried at frame {frame}"
+            );
+        }
+        let held = camera;
+        camera.follow_diagnostic_path(59, 180, origin);
+        assert_eq!(camera, held);
+        assert_eq!([camera.position[0], camera.position[2]], [0.0, 5.0]);
+    }
+
+    #[test]
+    fn diagnostic_stress_fixture_is_above_generated_terrain() {
+        let mut world = World::default();
+        let origin = diagnostic_vertical_origin_voxels(&world);
+        populate_stress(&mut world, origin);
+        assert_eq!(world.edits().len(), 653);
+        for coordinate in world.edits().keys() {
+            assert_eq!(world.generated_voxel_at(*coordinate), Voxel::Air);
+        }
+    }
+
     #[test]
     fn default_spawn_clears_scaled_terrain_but_explicit_height_is_preserved() {
         let world = World::default();
