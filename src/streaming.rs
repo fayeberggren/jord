@@ -29,7 +29,7 @@ pub struct PageStreamer {
     pub audited_page: Option<PageKey>,
     job_budget: usize,
     geometry: Vec<Option<CachedGeometry>>,
-    geometry_anchor: Option<HorizontalAnchor>,
+    geometry_context: Option<(HorizontalAnchor, f64)>,
 }
 pub struct PageBuilds {
     pub jobs: Vec<GpuGenerationJob>,
@@ -54,7 +54,7 @@ impl PageStreamer {
             audited_page: None,
             job_budget,
             geometry: (0..config.resident_page_capacity).map(|_| None).collect(),
-            geometry_anchor: None,
+            geometry_context: None,
         }
     }
     fn generated_height_range(&self) -> [f64; 2] {
@@ -405,9 +405,21 @@ impl PageStreamer {
             x: camera.position[0],
             z: camera.position[2],
         };
-        if self.geometry_anchor != Some(anchor) {
-            self.geometry.iter_mut().for_each(|p| *p = None);
-            self.geometry_anchor = Some(anchor);
+        let radius = self.coordinates.planet_radius();
+        if self.geometry_context != Some((anchor, radius)) {
+            if self
+                .geometry_context
+                .is_some_and(|(_, previous_radius)| previous_radius == radius)
+            {
+                // Reanchor every cached slot, including temporarily evicted pages
+                // that may return with the same key and revision.
+                for cached in self.geometry.iter_mut().flatten() {
+                    reanchor_page(&mut cached.entry, cached.key, &self.coordinates, anchor);
+                }
+            } else {
+                self.geometry.iter_mut().for_each(|p| *p = None);
+            }
+            self.geometry_context = Some((anchor, radius));
         }
         let mut output = Vec::with_capacity(table.len());
         for (i, index) in order.iter().enumerate() {
@@ -629,6 +641,8 @@ mod tests {
             [0.125, 10.0, -0.0625],
             [-2.0, 0.0, 0.0],
             [1e12, 40.0, -1e12],
+            [-1e12, -40.0, 1e12],
+            [0.0; 3],
         ] {
             camera.position = [x, y, z];
             check(&mut stream, &camera);
@@ -684,6 +698,10 @@ mod tests {
         assert!(stream.residency.publish(&revised));
         check(&mut stream, &camera);
         check(&mut stream, &camera);
+        // Shape is anchor-independent only while the planet radius is fixed.
+        stream.coordinates = WorldCoordinateSystem::new(EARTH_MEAN_RADIUS * 0.5);
+        camera.position[0] += 0.125;
+        check(&mut stream, &camera);
     }
 
     #[test]
@@ -696,6 +714,53 @@ mod tests {
                 assert_eq!(flags & layout::PAGE_FLAG_PACKED_COLUMNS as u32 != 0, packed);
             }
         }
+    }
+
+    #[test]
+    fn reanchored_geometry_matches_fresh_table_after_temporarily_unused_slots_return() {
+        let mut stream = PageStreamer::new(
+            World::default(),
+            ResidencyConfig {
+                resident_page_capacity: 5,
+                payload_slab_capacity: 1,
+                request_capacity: 40,
+            },
+            5,
+        );
+        let pages: Vec<_> = (0..5)
+            .map(|x| {
+                stream.description(
+                    PageKey {
+                        lod: 0,
+                        x,
+                        y: 0,
+                        z: 0,
+                    },
+                    ParentLink::default(),
+                )
+            })
+            .collect();
+        assert!(stream.residency.publish(&pages));
+        stream.roots = pages.iter().map(|page| page.key).collect();
+        let mut camera = Camera::new(40.0, 0.0);
+        stream.page_table(&camera);
+
+        let mut full = pages[0];
+        full.storage = PageStorage::Full;
+        full.revision += 1;
+        assert!(stream.residency.publish(&[full]));
+        assert_eq!(stream.residency.resident_count(), 1);
+        stream.roots = vec![full.key];
+        camera.position[0] += 32.0;
+        camera.position[2] -= 16.0;
+        stream.page_table(&camera);
+
+        assert!(stream.residency.publish(&pages));
+        stream.roots = pages.iter().map(|page| page.key).collect();
+        let (keys, expected) = reference_page_table(&stream, &camera);
+        let actual = stream.page_table(&camera);
+        assert_eq!(stream.gpu_keys, keys);
+        assert_eq!(bytes(&actual), bytes(&expected));
     }
 
     #[test]

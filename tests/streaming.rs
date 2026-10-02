@@ -19,6 +19,16 @@ fn test_config(capacity: usize) -> ResidencyConfig {
 #[test]
 #[ignore = "bounded full-size table timing; run with --release --ignored --nocapture"]
 fn warm_streaming_page_table_cost() {
+    streaming_page_table_cost(false);
+}
+
+#[test]
+#[ignore = "bounded full-size moving table timing; run with --release --ignored --nocapture"]
+fn moving_streaming_page_table_cost() {
+    streaming_page_table_cost(true);
+}
+
+fn streaming_page_table_cost(moving: bool) {
     let count = 201_148;
     let roots = [-1, 0]
         .into_iter()
@@ -57,10 +67,14 @@ fn warm_streaming_page_table_cost() {
     let mut stream = PageStreamer::new(World::default(), test_config(count), 2048);
     assert!(stream.residency.publish(&pages));
     stream.roots = roots;
-    let camera = Camera::new(40.0, 0.0);
+    let mut camera = Camera::new(40.0, 0.0);
     std::hint::black_box(stream.page_table(&camera));
     let mut times = Vec::new();
     for _ in 0..12 {
+        if moving {
+            camera.position[0] += 0.125;
+            camera.position[2] -= 0.0625;
+        }
         let start = std::time::Instant::now();
         let table = std::hint::black_box(stream.page_table(&camera));
         times.push(start.elapsed().as_secs_f64() * 1000.0);
@@ -68,7 +82,8 @@ fn warm_streaming_page_table_cost() {
     }
     times.sort_by(f64::total_cmp);
     eprintln!(
-        "Warm streaming page table: median {:.3} ms, {} pages",
+        "{} streaming page table: median {:.3} ms, {} pages",
+        if moving { "Moving" } else { "Warm" },
         (times[5] + times[6]) * 0.5,
         count
     );
