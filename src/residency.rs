@@ -435,6 +435,7 @@ impl ResidencyCache {
             .values()
             .map(|p| p.description.storage.units())
             .sum::<usize>();
+        let mut leaf_bound = None;
         if proposed.len() > self.config.resident_page_capacity || proposed_units > maximum_units {
             let mut counts: BTreeMap<_, usize> = proposed.keys().map(|k| (*k, 0)).collect();
             for p in proposed.values() {
@@ -475,6 +476,10 @@ impl ResidencyCache {
                         leaves.insert(self.eviction_rank(&p.description, p.last_touched));
                     }
                 }
+            }
+            if !require_all {
+                // Without protected pages, this index includes every retained leaf.
+                leaf_bound = leaves.first().copied();
             }
         }
         for d in pages {
@@ -568,7 +573,7 @@ impl ResidencyCache {
             self.payload_moves.push(moves);
         }
         self.retired_touches.extend(retired);
-        self.worst_leaf = None;
+        self.worst_leaf = leaf_bound;
         true
     }
     pub fn publish(&mut self, pages: &[ResidentPageDescription]) -> bool {
@@ -743,6 +748,19 @@ mod tests {
                 }
             }
             assert_eq!(entry.child_slots, expected_children);
+        }
+        if let Some(bound) = cache.worst_leaf {
+            let actual = table
+                .iter()
+                .filter(|page| page.child_slots.iter().all(Option::is_none))
+                .map(|page| &cache.resident[&page.key])
+                .map(|page| cache.eviction_rank(&page.description, page.last_touched))
+                .min()
+                .expect("A cached leaf bound requires a resident leaf");
+            assert!(
+                bound <= actual,
+                "Cached bound exceeds the actual leaf minimum"
+            );
         }
     }
 
@@ -1025,11 +1043,28 @@ mod tests {
         });
         assert!(cache.worst_leaf.is_none());
         assert_eq!(cache.admit(&[candidate]), vec![far_child]);
-        assert!(
-            cache.worst_leaf.is_none(),
-            "Publication invalidates the bound"
+        let final_bound = cache.eviction_rank(&candidate, 0);
+        assert_eq!(
+            cache.worst_leaf,
+            Some(final_bound),
+            "Admission retains the final hierarchy's least-ranked leaf"
         );
         assert!(!cache.contains(near_child));
+        assert_canonical_table_links(&cache);
+
+        let mut invalid = candidate;
+        invalid.parent.child_ordinal = 7;
+        assert!(cache.admit(&[candidate, invalid]).is_empty());
+        assert_eq!(cache.worst_leaf, Some(final_bound));
+
+        // Protected incoming leaves were excluded from the eviction index.
+        // Its first entry therefore cannot bound the committed hierarchy.
+        let protected = describe(PageKey { x: -1000, ..near }, ParentLink::default());
+        assert!(cache.publish(&[protected]));
+        assert!(cache.worst_leaf.is_none());
+        let replacement = describe(PageKey { x: -500, ..near }, ParentLink::default());
+        assert_eq!(cache.admit(&[replacement]), vec![replacement.key]);
+        assert!(!cache.contains(protected.key));
         assert_canonical_table_links(&cache);
     }
 
