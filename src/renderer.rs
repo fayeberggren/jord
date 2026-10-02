@@ -427,7 +427,6 @@ fn render(
         }
         let frame_start = Instant::now();
         let maximum_jobs = budget.job_limit();
-        let feedback = gpu.feedback(scene.as_ref().map_or(0, |s| s.table.len()));
         let mut published = false;
         if worker.is_pending() {
             if let Some(next) = worker.poll()? {
@@ -439,6 +438,7 @@ fn render(
         } else if maximum_jobs > 0 {
             // Feedback indexes the last completed publication. Do not send it
             // after replacing that table until the replacement has rendered.
+            let feedback = gpu.feedback(scene.as_ref().map_or(0, |s| s.table.len()));
             worker.request(view, feedback, maximum_jobs, submitted == Some(view))?;
             settled = None;
         }

@@ -1012,9 +1012,8 @@ impl Gpu {
     }
     pub fn feedback(&mut self, count: usize) -> Vec<u32> {
         assert!(!self.in_flight);
-        let result = self.buffers[2].words(count);
-        self.buffers[2].write(0, &vec![0u32; count]);
-        result
+        // The request pass overwrites every active entry, including zero masks.
+        self.buffers[2].words(count)
     }
     pub fn upload(
         &mut self,
