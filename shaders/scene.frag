@@ -106,7 +106,6 @@ struct Hit {
     float coverage;
     float error_radius;
     vec3 normal;
-    vec4 colour;
     uint lod;
     uint page_index;
 };
@@ -136,7 +135,6 @@ Hit empty_hit(uint lod)
                0.0,
                0.0,
                vec3(0.0),
-               vec4(0.0),
                lod,
                invalid_page);
 }
@@ -604,7 +602,6 @@ void trace_curved_top(PageEntry page, Ray ray, inout Hit result)
     result.unsafe_approximation = false;
     result.normal = normalize(vec3(
         position.x, position.y + render_parameters.planet_radius, position.z));
-    result.colour = vec4(1.0);
 }
 
 void set_refinement_surface_proxy(PageEntry page, float distance, inout Hit result)
@@ -615,7 +612,6 @@ void set_refinement_surface_proxy(PageEntry page, float distance, inout Hit resu
     result.error_radius = page.metrics.x + page.centre_and_curvature_error.w;
     result.unsafe_approximation = true;
     result.normal = page.y_axis_and_half_extent.xyz;
-    result.colour = vec4(1.0);
 }
 
 float surface_intersection_tolerance(float distance)
@@ -690,7 +686,6 @@ void trace_coarse_fixed_point(PageEntry page, Ray ray, inout Hit result)
         page.y_axis_and_half_extent.xyz
         - page.x_axis_and_half_extent.xyz * gradient.x
         - page.z_axis_and_half_extent.xyz * gradient.y);
-    result.colour = vec4(1.0);
 }
 
 void trace_coarse_curved_terrain(PageEntry page, Ray ray, inout Hit result)
@@ -856,7 +851,6 @@ void trace_coarse_curved_terrain(PageEntry page, Ray ray, inout Hit result)
             page.y_axis_and_half_extent.xyz
             - page.x_axis_and_half_extent.xyz * gradient.x
             - page.z_axis_and_half_extent.xyz * gradient.y);
-        result.colour = vec4(1.0);
         return;
     }
     trace_coarse_fixed_point(page, ray, result);
@@ -915,7 +909,6 @@ Hit trace_uniform_page(PageEntry page, Ray ray)
         result.error_radius = 0.0;
         result.unsafe_approximation = false;
         result.normal = world_normal(page, local_normal);
-        result.colour = vec4(1.0);
     }
     return result;
 }
@@ -1000,7 +993,6 @@ Hit trace_page(PageEntry page, Ray ray)
             result.normal = all(equal(surface_normal, ivec3(0)))
                 ? normalize(-ray.direction)
                 : world_normal(page, surface_normal);
-            result.colour = vec4(1.0);
             return result;
         }
 
@@ -1305,7 +1297,7 @@ vec4 shade(Hit hit)
     const float ambient_light = 0.18;
     float diffuse_light = max(dot(hit.normal, direction_to_light), 0.0);
     float brightness = ambient_light + (1.0 - ambient_light) * diffuse_light;
-    return vec4(hit.colour.rgb * brightness, 1.0);
+    return vec4(vec3(brightness), 1.0);
 }
 
 Hit blend_loaded_lods(TraversalResult traversal)
@@ -1344,7 +1336,6 @@ Hit blend_loaded_lods(TraversalResult traversal)
     blended.error_radius = mix(
         traversal.fine.error_radius, traversal.coarse.error_radius, blend);
     blended.normal = normalize(mix(traversal.fine.normal, traversal.coarse.normal, blend));
-    blended.colour = mix(traversal.fine.colour, traversal.coarse.colour, blend);
     blended.lod = blend < 0.5 ? traversal.fine.lod : traversal.coarse.lod;
     return blended;
 }
@@ -1359,8 +1350,7 @@ Hit perceptual_hit(Ray ray)
         if (result.hit != reference.hit || result.incomplete != reference.incomplete
             || (result.hit && (result.distance != reference.distance
                 || result.coverage != reference.coverage
-                || any(notEqual(result.normal, reference.normal))
-                || any(notEqual(result.colour, reference.colour))))) {
+                || any(notEqual(result.normal, reference.normal))))) {
             atomicAdd(traversal_diagnostics.page_search_mismatches, 1u);
         }
     }
