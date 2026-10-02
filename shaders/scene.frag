@@ -205,6 +205,13 @@ bool intersect_box(LocalRay ray,
                    out float exit,
                    out ivec3 entry_normal)
 {
+    // Callers ignore outputs on a miss. Define them so inlined calls need not
+    // preserve unused values across the surrounding traversal loops.
+    if (!ray.reference_search && selected_render_mode != 11u) {
+        entry = 0.0;
+        exit = 0.0;
+        entry_normal = ivec3(0);
+    }
     if (ray.reference_search) {
         return intersect_box_reference(ray, lower_bound, upper_bound, entry, exit, entry_normal);
     }
@@ -384,6 +391,10 @@ bool intersect_page_interval(PageEntry page,
                              out float entry,
                              out float exit)
 {
+    if (!ray.reference_search && selected_render_mode != 11u) {
+        entry = 0.0;
+        exit = 0.0;
+    }
     record_page_intersection();
     if (!logical_horizontal_overlap(page.logical_bounds.xy,
                                     page.logical_bounds.xy + vec2(page.logical_bounds.z), ray)) {
@@ -448,6 +459,9 @@ bool intersect_parent_octant(PageEntry page,
                              float margin,
                              out float entry)
 {
+    if (!ray.reference_search && selected_render_mode != 11u) {
+        entry = 0.0;
+    }
     uint horizontal_quadrant = (ordinal & 1u) | ((ordinal & 4u) >> 1u);
     if (ray.reference_search || selected_render_mode == 8u || selected_render_mode == 9u) {
         vec2 logical_lower = page.logical_bounds.xy
@@ -492,6 +506,11 @@ bool intersect_curved_elevation_from_either_side(
     out vec3 position,
     out vec2 logical_horizontal)
 {
+    if (!ray.reference_search && selected_render_mode != 11u) {
+        distance = maximum_float;
+        position = vec3(0.0);
+        logical_horizontal = vec2(0.0);
+    }
     float radius = render_parameters.planet_radius;
     float half_b = dot(ray.origin, ray.direction) + radius * ray.direction.y;
     float constant = dot(ray.origin, ray.origin)
@@ -533,6 +552,11 @@ bool intersect_curved_elevation(Ray ray,
                                 out vec3 position,
                                 out vec2 logical_horizontal)
 {
+    if (!ray.reference_search && selected_render_mode != 11u) {
+        distance = maximum_float;
+        position = vec3(0.0);
+        logical_horizontal = vec2(0.0);
+    }
     return ray.origin.y >= surface_elevation
         && intersect_curved_elevation_from_either_side(
             ray, surface_elevation, distance, position, logical_horizontal);
@@ -1201,7 +1225,8 @@ TraversalResult trace_hierarchy(Ray ray, bool exact_mode)
     // parent links with scalar intersections; mode 8 only uses scalar horizontal
     // bounds, isolating their cost from the three-axis box intersection. Mode 9
     // checks each child horizontally instead of sharing a four-quadrant mask.
-    // Mode 10 isolates the general quadrant-mask bounds loop.
+    // Mode 10 isolates the general quadrant-mask bounds loop. Mode 11 keeps
+    // unspecified intersection outputs on misses to compare their live-state cost.
     return trace_hierarchy_impl(ray, exact_mode,
         selected_render_mode != 5u && selected_render_mode != 7u);
 }

@@ -40,7 +40,7 @@ fn buffer_placement_matches_gpu_upload_and_cpu_readback_access() {
 }
 
 #[test]
-#[ignore = "opens a Vulkan window; requires an authorized workspace and an external timeout"]
+#[ignore = "opens a Vulkan window; requires an accelerated agent realm and an external timeout"]
 fn generation_feedback_is_identical_when_looking_behind_and_up() {
     let mut glfw = glfw::init(glfw::fail_on_errors).unwrap();
     glfw.window_hint(glfw::WindowHint::ClientApi(glfw::ClientApiHint::NoApi));
@@ -210,10 +210,10 @@ fn generation_feedback_is_identical_when_looking_behind_and_up() {
             .unwrap();
         gpu.wait(&stop).unwrap();
     }
-    // The first ABBA quartet compares exact column representations; the second
-    // compares quadrant bounds paths. Terrain, camera, and framebuffer stay fixed,
-    // and all measured frames are generation-free.
-    for (mode, packed) in [
+    // ABBA quartets compare exact column representations, quadrant bounds paths,
+    // and ignored intersection outputs. Terrain, camera, and framebuffer stay
+    // fixed, and measured frames are generation-free.
+    for (comparison, (mode, packed)) in [
         (0, true),
         (0, false),
         (0, false),
@@ -222,8 +222,15 @@ fn generation_feedback_is_identical_when_looking_behind_and_up() {
         (0, true),
         (0, true),
         (10, true),
+        (11, true),
+        (0, true),
+        (0, true),
+        (11, true),
         (6, true),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         gpu.mode = mode;
         gpu.diagnostics = super::Diagnostics::Timing;
         // SAFETY: The preceding frame is complete and the test owns this pipeline.
@@ -267,6 +274,7 @@ fn generation_feedback_is_identical_when_looking_behind_and_up() {
             gpu.extent.width,
             gpu.extent.height
         );
+        wait_for_realm_capture(comparison);
     }
     // Keep the loaded pages fixed while testing other directions and a new
     // camera-relative anchor. Mode 6 also checks 15,625 synthetic box rays and
@@ -307,6 +315,28 @@ fn generation_feedback_is_identical_when_looking_behind_and_up() {
     audit_page_payloads(&mut gpu, &mut glfw, &mut window, parameters, &stop);
     audit_payload_relocation(&mut gpu, &mut glfw, &mut window, parameters, &stop);
     window.set_should_close(true);
+}
+
+fn wait_for_realm_capture(comparison: usize) {
+    let Some(directory) = std::env::var_os("JORD_GPU_CAPTURE_DIRECTORY") else {
+        return;
+    };
+    // Hold one completed fixed-scene frame for each representation/search path.
+    // The realm runner captures it before allowing the next submission.
+    if ![0, 1, 4, 8].contains(&comparison) {
+        return;
+    }
+    let directory = std::path::PathBuf::from(directory);
+    std::fs::write(directory.join(format!("ready-{comparison}")), []).unwrap();
+    let acknowledged = directory.join(format!("captured-{comparison}"));
+    let deadline = Instant::now() + std::time::Duration::from_secs(3);
+    while !acknowledged.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "Realm did not acknowledge frame capture {comparison} within three seconds"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
 }
 
 fn audit_page_payloads(
