@@ -90,6 +90,7 @@ pub struct ResidencyCache {
     ordered_requests: Vec<PageKey>,
     next_request: usize,
     retired_touches: BTreeMap<PageKey, u64>,
+    // Touches may raise the true minimum, leaving this conservative bound valid.
     worst_leaf: Option<EvictionRank>,
     frame: u64,
 }
@@ -167,8 +168,10 @@ impl ResidencyCache {
     }
     pub fn begin_frame(&mut self, focus: ResidencyFocus) {
         assert!(focus.voxel_x.is_finite() && focus.voxel_z.is_finite());
+        if self.focus.voxel_x != focus.voxel_x || self.focus.voxel_z != focus.voxel_z {
+            self.worst_leaf = None;
+        }
         self.focus = focus;
-        self.worst_leaf = None;
         self.requests.clear();
         self.ordered_requests.clear();
         self.next_request = 0;
@@ -180,7 +183,8 @@ impl ResidencyCache {
     pub fn touch(&mut self, key: PageKey) {
         if let Some(page) = self.resident.get_mut(&key) {
             page.last_touched = self.frame;
-            self.worst_leaf = None;
+            // Touches only raise eviction ranks. The cached leaf rank remains
+            // a lower bound until the focus or resident hierarchy changes.
         }
     }
     fn distance(&self, key: PageKey) -> f64 {
@@ -833,6 +837,79 @@ mod tests {
             assert_canonical_table_links(&reference);
         }
         assert_eq!(incremental.resident_count(), config.resident_page_capacity);
+    }
+
+    #[test]
+    fn rejection_bound_survives_touches_and_unchanged_focus() {
+        let mut cache = ResidencyCache::new(ResidencyConfig {
+            resident_page_capacity: 3,
+            payload_slab_capacity: 3,
+            request_capacity: 3,
+        });
+        let describe = |key, parent| ResidentPageDescription {
+            key,
+            storage: PageStorage::Full,
+            revision: 1,
+            child_revisions: [1; 8],
+            parent,
+        };
+        let near = PageKey {
+            lod: 1,
+            x: 0,
+            y: 0,
+            z: 0,
+        };
+        let far = PageKey { x: 100, ..near };
+        let near_child = child_page_keys(near)[0];
+        let far_child = child_page_keys(far)[0];
+        assert!(cache.publish(&[
+            describe(near, ParentLink::default()),
+            describe(far, ParentLink::default()),
+            describe(
+                near_child,
+                ParentLink {
+                    parent: Some(near),
+                    child_ordinal: 0,
+                },
+            ),
+        ]));
+        let candidate = describe(
+            far_child,
+            ParentLink {
+                parent: Some(far),
+                child_ordinal: 0,
+            },
+        );
+        cache.begin_frame(ResidencyFocus::default());
+        assert!(cache.rejects_entire_batch(&[candidate]));
+        let bound = cache.worst_leaf.expect("Rejection caches the leaf bound");
+        assert_eq!(bound.key, near_child);
+
+        // Touching the old minimum raises its rank. The stored lower bound
+        // must still avoid another full hierarchy scan.
+        cache.touch(near_child);
+        assert_eq!(cache.worst_leaf, Some(bound));
+        let touched = &cache.resident[&near_child];
+        assert!(cache.eviction_rank(&touched.description, touched.last_touched) > bound);
+        cache.touch(far);
+        assert_eq!(cache.worst_leaf, Some(bound));
+        cache.begin_frame(ResidencyFocus::default());
+        assert_eq!(cache.worst_leaf, Some(bound));
+        assert!(cache.admit(&[candidate]).is_empty());
+        assert_eq!(cache.worst_leaf, Some(bound));
+
+        cache.begin_frame(ResidencyFocus {
+            voxel_x: page_bounds(far).minimum.x as f64,
+            voxel_z: 0.0,
+        });
+        assert!(cache.worst_leaf.is_none());
+        assert_eq!(cache.admit(&[candidate]), vec![far_child]);
+        assert!(
+            cache.worst_leaf.is_none(),
+            "Publication invalidates the bound"
+        );
+        assert!(!cache.contains(near_child));
+        assert_canonical_table_links(&cache);
     }
 
     #[test]
