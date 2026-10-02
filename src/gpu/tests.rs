@@ -149,7 +149,7 @@ fn generation_feedback_is_identical_when_looking_behind_and_up() {
             "Generation changed with viewing direction at frame {frame}"
         );
         checked += table.len();
-        if builds.jobs.is_empty() && frame > 0 {
+        if builds.jobs.is_empty() && !builds.table_changed && frame > 0 {
             break;
         }
     }
@@ -382,6 +382,18 @@ fn audit_page_payloads(
             TerrainGeneration::Procedural,
             [1i64 << 40, 0, -(1i64 << 40)],
         ),
+        (
+            4,
+            height_flag,
+            TerrainGeneration::Procedural,
+            [-256, -2048, -256],
+        ),
+        (
+            4,
+            height_flag,
+            TerrainGeneration::Procedural,
+            [-256, 2304, -256],
+        ),
         (0, packed_flag, TerrainGeneration::Procedural, [0, -8192, 0]),
         (0, packed_flag, TerrainGeneration::Procedural, [0, 16384, 0]),
         (0, packed_flag, TerrainGeneration::Empty, [0, 0, 0]),
@@ -410,7 +422,8 @@ fn audit_page_payloads(
             surface_origin(1i64 << 40, -(1i64 << 40)),
         ),
     ];
-    for (lod, flags, generator, origin) in cases {
+    let mut height_payloads = BTreeMap::new();
+    for (case, (lod, flags, generator, origin)) in cases.into_iter().enumerate() {
         let heights = flags == height_flag;
         let edge = 1i64 << lod;
         let mut world = World::new(generator, DEFAULT_WORLD_SEED);
@@ -448,7 +461,7 @@ fn audit_page_payloads(
                 u32::from(generator == TerrainGeneration::Procedural),
             ],
             origin_xz: [xl, xh, zl, zh],
-            origin_y_revision: [yl, yh, 0, 0],
+            origin_y_revision: [yl, yh, case as u32, 1],
             edits: [0, edits.len() as u32, DEFAULT_WORLD_SEED, 1],
         };
         glfw.poll_events();
@@ -498,6 +511,16 @@ fn audit_page_payloads(
                         "Voxel mask mismatch: LOD {lod}, origin {origin:?}, column {x},{z}"
                     );
                 }
+            }
+        }
+        if heights {
+            let payload = read_payload_words(gpu, 0, layout::PAGE_WORD_COUNT, stop);
+            let key = (lod, origin[0], origin[2]);
+            if let Some(previous) = height_payloads.insert(key, payload.clone()) {
+                assert_eq!(
+                    payload, previous,
+                    "All height samples and quadrant bounds must be bit-identical across page Y and revision"
+                );
             }
         }
     }

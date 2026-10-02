@@ -90,6 +90,7 @@ impl StreamingWorker {
                         Ok(PreparedScene {
                             table,
                             settled: request.feedback_is_current
+                                && !builds.table_changed
                                 && builds.jobs.is_empty()
                                 && stream.residency.request_count() == 0,
                             builds,
@@ -251,7 +252,7 @@ mod tests {
             z: -1,
         };
         let mut pages = vec![ResidentPageDescription {
-            storage: PageStorage::Full,
+            payload: PagePayload::ColumnMasks,
             key: root,
             revision: 1,
             child_revisions: [1; 8],
@@ -265,7 +266,7 @@ mod tests {
                     break;
                 }
                 pages.push(ResidentPageDescription {
-                    storage: PageStorage::Full,
+                    payload: PagePayload::ColumnMasks,
                     key,
                     revision: 1,
                     child_revisions: [1; 8],
@@ -287,6 +288,7 @@ mod tests {
                 jobs: vec![],
                 edits: vec![],
                 payload_moves: vec![],
+                table_changed: false,
             },
             root_count: stream.roots.len(),
             surface_range: stream.surface_elevation_range(),
@@ -384,6 +386,51 @@ mod tests {
         assert!(!stale.settled);
         worker
             .request(resized, vec![0; stale.table.len()], 64, true)
+            .unwrap();
+        assert!(wait(&mut worker).settled);
+    }
+
+    #[test]
+    fn cached_height_alias_admission_requires_another_feedback_frame() {
+        let camera = Camera::new(40.0, 0.0);
+        let mut stream = PageStreamer::new(World::default(), test_config(256), 64);
+        stream.prepare(&camera, &[], false, 64).unwrap();
+        let upper = *stream.roots.iter().find(|key| key.y == 0).unwrap();
+        let lower = PageKey { y: -1, ..upper };
+        assert!(stream.residency.contains(lower));
+        let existing = child_page_keys(upper)[0];
+        let joining = child_page_keys(lower)[2];
+        let description = stream.description(
+            existing,
+            ParentLink {
+                parent: Some(upper),
+                child_ordinal: 0,
+            },
+        );
+        assert!(matches!(
+            description.payload,
+            PagePayload::ProceduralHeights { .. }
+        ));
+        assert!(stream.residency.publish(&[description]));
+        assert_eq!(stream.residency.take_payload_builds().len(), 1);
+        let previous = stream.page_table(&camera);
+        let mut feedback = vec![0; previous.len()];
+        let parent_index = stream
+            .gpu_keys
+            .iter()
+            .position(|key| *key == lower)
+            .unwrap();
+        feedback[parent_index] = 1 << 2;
+        let mut worker = StreamingWorker::new(stream, false).unwrap();
+        worker.request(view(camera), feedback, 64, true).unwrap();
+        let publication = wait(&mut worker);
+        assert!(publication.keys.contains(&joining));
+        assert_eq!(publication.table.len(), previous.len() + 1);
+        assert!(publication.builds.jobs.is_empty());
+        assert!(publication.builds.table_changed);
+        assert!(!publication.settled);
+        worker
+            .request(view(camera), vec![0; publication.table.len()], 64, true)
             .unwrap();
         assert!(wait(&mut worker).settled);
     }

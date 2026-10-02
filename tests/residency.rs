@@ -11,7 +11,7 @@ fn description(
 ) -> ResidentPageDescription {
     ResidentPageDescription {
         key,
-        storage: PageStorage::Full,
+        payload: PagePayload::ColumnMasks,
         revision,
         child_revisions: children,
         parent: parent.map_or(ParentLink::default(), |(p, i)| ParentLink {
@@ -36,9 +36,9 @@ fn weighted_cache(capacity: usize, slabs: usize) -> ResidencyCache {
     })
 }
 
-fn stored_page(key: PageKey, storage: PageStorage) -> ResidentPageDescription {
+fn stored_page(key: PageKey, payload: PagePayload) -> ResidentPageDescription {
     ResidentPageDescription {
-        storage,
+        payload,
         ..description(key, 1, [0; 8], None)
     }
 }
@@ -47,12 +47,12 @@ fn stored_page(key: PageKey, storage: PageStorage) -> ResidentPageDescription {
 fn packed_residency_exceeds_slab_count_but_protected_full_pages_respect_bytes() {
     let mut c = weighted_cache(5, 1);
     let full: Vec<_> = (0..3)
-        .map(|x| stored_page(key(0, x, 0, 0), PageStorage::Full))
+        .map(|x| stored_page(key(0, x, 0, 0), PagePayload::ColumnMasks))
         .collect();
     assert!(!c.publish(&full));
     assert_eq!(c.resident_count(), 0);
     let packed: Vec<_> = (0..5)
-        .map(|x| stored_page(key(0, x, 0, 0), PageStorage::Packed))
+        .map(|x| stored_page(key(0, x, 0, 0), PagePayload::PackedColumns))
         .collect();
     assert!(c.publish(&packed));
     assert_eq!(c.resident_count(), 5);
@@ -71,10 +71,10 @@ fn packed_residency_exceeds_slab_count_but_protected_full_pages_respect_bytes() 
 fn byte_pressure_evicts_before_metadata_capacity_and_fast_insert_reuses_holes() {
     let mut c = weighted_cache(10, 2);
     let packed: Vec<_> = (0..8)
-        .map(|x| stored_page(key(0, x, 0, 0), PageStorage::Packed))
+        .map(|x| stored_page(key(0, x, 0, 0), PagePayload::PackedColumns))
         .collect();
     assert!(c.publish(&packed));
-    let mut full = stored_page(key(0, -1, 0, 0), PageStorage::Full);
+    let mut full = stored_page(key(0, -1, 0, 0), PagePayload::ColumnMasks);
     assert!(c.publish(&[full]));
     assert_eq!(c.resident_count(), 6);
     assert!(!c.contains(packed[5].key));
@@ -84,10 +84,10 @@ fn byte_pressure_evicts_before_metadata_capacity_and_fast_insert_reuses_holes() 
     for (slot, page) in packed[..5].iter().enumerate() {
         assert_eq!(c.resident_slot(page.key), Some(slot));
     }
-    full.storage = PageStorage::Packed;
+    full.payload = PagePayload::PackedColumns;
     full.revision = 2;
     assert!(c.publish(&[full]));
-    let new = stored_page(key(0, 32, 0, 0), PageStorage::Packed);
+    let new = stored_page(key(0, 32, 0, 0), PagePayload::PackedColumns);
     assert!(c.publish(&[new]));
     assert_eq!(c.resident_slot(new.key), Some(6));
     assert_eq!(c.resident_slot(full.key), Some(5));
@@ -96,7 +96,7 @@ fn byte_pressure_evicts_before_metadata_capacity_and_fast_insert_reuses_holes() 
     assert_eq!(slots.len(), c.resident_count());
 
     // Spare payload units must admit a low-ranked packed page without eviction.
-    let far = stored_page(key(0, 10000, 0, 0), PageStorage::Packed);
+    let far = stored_page(key(0, 10000, 0, 0), PagePayload::PackedColumns);
     assert_eq!(c.admit(&[far]), vec![far.key]);
 }
 
@@ -104,12 +104,12 @@ fn byte_pressure_evicts_before_metadata_capacity_and_fast_insert_reuses_holes() 
 fn fragmented_payloads_keep_ordered_move_batches_until_drain() {
     let mut c = weighted_cache(15, 3);
     let packed: Vec<_> = (0..3)
-        .flat_map(|y| (0..5).map(move |z| stored_page(key(0, 0, y, z), PageStorage::Packed)))
+        .flat_map(|y| (0..5).map(move |z| stored_page(key(0, 0, y, z), PagePayload::PackedColumns)))
         .collect();
     assert!(c.publish(&packed));
     assert!(c.take_payload_moves().is_empty());
     let before = c.page_table();
-    let mut full = stored_page(key(0, 0, 3, 0), PageStorage::Full);
+    let mut full = stored_page(key(0, 0, 3, 0), PagePayload::ColumnMasks);
     assert!(c.publish(&[full]));
     assert_eq!(c.resident_count(), 11);
     let first_moves: Vec<_> = before
@@ -125,18 +125,18 @@ fn fragmented_payloads_keep_ordered_move_batches_until_drain() {
         "Fragmented slabs must relocate surviving packed pages"
     );
 
-    let mut invalid = stored_page(key(0, 8, 0, 0), PageStorage::Full);
+    let mut invalid = stored_page(key(0, 8, 0, 0), PagePayload::ColumnMasks);
     invalid.parent = ParentLink {
         parent: Some(key(1, 4, 0, 0)),
         child_ordinal: 0,
     };
     assert!(!c.publish(&[invalid]));
     c.begin_frame(ResidencyFocus::default());
-    full.storage = PageStorage::Packed;
+    full.payload = PagePayload::PackedColumns;
     full.revision = 2;
     assert!(c.publish(&[full]));
     let mut promoted = packed[0];
-    promoted.storage = PageStorage::Full;
+    promoted.payload = PagePayload::ColumnMasks;
     promoted.revision = 2;
     assert!(c.publish(&[promoted]));
     let batches = c.take_payload_moves();
@@ -172,7 +172,7 @@ fn storage_revision_failures_preserve_payloads_and_parent_metadata_slots() {
     let child = key(0, 0, 0, 0);
     let mut parent = description(root, 1, [1; 8], None);
     let mut fine = description(child, 1, [0; 8], Some((root, 0)));
-    fine.storage = PageStorage::Packed;
+    fine.payload = PagePayload::PackedColumns;
     assert!(c.publish(&[fine, parent]));
     let snapshot = |c: &ResidencyCache| {
         c.page_table()
@@ -190,7 +190,7 @@ fn storage_revision_failures_preserve_payloads_and_parent_metadata_slots() {
             .collect::<Vec<_>>()
     };
     let before = snapshot(&c);
-    fine.storage = PageStorage::Full;
+    fine.payload = PagePayload::ColumnMasks;
     fine.revision = 2;
     assert!(!c.publish(&[fine]));
     assert_eq!(snapshot(&c), before);
@@ -208,7 +208,7 @@ fn storage_revision_failures_preserve_payloads_and_parent_metadata_slots() {
     assert_eq!(c.revision(child), Some(2));
     assert!(c.page_table_is_revision_consistent());
     let before = snapshot(&c);
-    let extra = stored_page(key(0, 10, 0, 0), PageStorage::Full);
+    let extra = stored_page(key(0, 10, 0, 0), PagePayload::ColumnMasks);
     assert!(!c.publish(&[fine, parent, extra]));
     assert_eq!(snapshot(&c), before);
 }
@@ -483,7 +483,7 @@ fn byte_pressure_replacement_cost() {
         initial.push(description(parent, 1, [1; 8], None));
         for (ordinal, child) in child_page_keys(parent).into_iter().enumerate().take(4) {
             initial.push(ResidentPageDescription {
-                storage: PageStorage::Packed,
+                payload: PagePayload::PackedColumns,
                 ..description(child, 1, [0; 8], Some((parent, ordinal as u8)))
             });
         }
@@ -497,7 +497,7 @@ fn byte_pressure_replacement_cost() {
                 let parent = key(1, index / 4, 0, 0);
                 let ordinal = index as usize % 4 + 4;
                 ResidentPageDescription {
-                    storage: PageStorage::Packed,
+                    payload: PagePayload::PackedColumns,
                     ..description(
                         child_page_keys(parent)[ordinal],
                         1,

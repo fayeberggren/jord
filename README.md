@@ -18,9 +18,14 @@ renderer streams 16x16x16 pages through a bounded Vulkan page pool. A batched
 compute shader stores either full-precision terrain heights for coarse surface
 pages, five-bit solid-column counts for unedited voxel pages, or complete
 occupancy masks for edited pages. All include a one-voxel border and quadrant
-height bounds. Each 1,328-byte pool slab holds one full page or five 248-byte
-packed pages. Admission accounts for payload size and page-table capacity;
-compaction moves packed pages before publishing their new addresses. The payload
+height bounds. Each 1,328-byte pool slab holds one full payload or five 248-byte
+packed payloads. Coarse procedural pages with the same seed, LOD, and horizontal
+coordinates share one height payload across vertical pages. Generation writes
+each distinct payload once; logical page identities, revisions, and links stay
+independent. Edits detach affected pages to private occupancy masks; reverting
+the edits rejoins the shared heights. Admission accounts for distinct payload
+size and page-table capacity. Compaction moves packed pages before publishing
+their new addresses. The payload
 pool keeps its existing byte budget, while page tables can retain more entries.
 No height precision or voxel occupancy is discarded. Loading children
 does not change an existing parent's heightfield.

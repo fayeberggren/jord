@@ -1,6 +1,6 @@
 use jord::{
     camera::Camera,
-    residency::{PageStorage, ParentLink, ResidencyConfig, ResidentPageDescription},
+    residency::{PagePayload, ParentLink, ResidencyConfig, ResidentPageDescription},
     streaming::PageStreamer,
     voxel_hierarchy::{PageKey, child_page_keys},
     voxel_traversal::logical_bounds_in_metres,
@@ -37,7 +37,7 @@ fn streaming_page_table_cost(moving: bool) {
     let mut pages: Vec<_> = roots
         .iter()
         .map(|&key| ResidentPageDescription {
-            storage: PageStorage::Full,
+            payload: PagePayload::ColumnMasks,
             key,
             revision: 1,
             child_revisions: [1; 8],
@@ -52,7 +52,7 @@ fn streaming_page_table_cost(moving: bool) {
                 break;
             }
             pages.push(ResidentPageDescription {
-                storage: PageStorage::Full,
+                payload: PagePayload::ColumnMasks,
                 key,
                 revision: 1,
                 child_revisions: [1; 8],
@@ -97,16 +97,164 @@ fn generation_jobs_and_render_table_agree_on_page_storage() {
     for _ in 0..8 {
         let builds = stream.prepare(&camera, &feedback, false, 64).unwrap();
         let table = stream.page_table(&camera);
+        let offsets: std::collections::BTreeSet<_> =
+            builds.jobs.iter().map(|job| job.page[1]).collect();
+        assert_eq!(
+            offsets.len(),
+            builds.jobs.len(),
+            "Each payload has exactly one writer"
+        );
         for job in &builds.jobs {
-            let page = table.iter().find(|p| p.data[0] == job.page[1]).unwrap();
-            assert_eq!(job.page[0], page.data[2] & !1, "Page flags differ");
-            assert_eq!(job.page[2], page.data[1], "Page LOD differs");
+            let aliases: Vec<_> = table.iter().filter(|p| p.data[0] == job.page[1]).collect();
+            assert!(!aliases.is_empty());
+            for page in aliases {
+                assert_eq!(job.page[0], page.data[2] & !1, "Page flags differ");
+                assert_eq!(job.page[2], page.data[1], "Page LOD differs");
+            }
         }
         feedback = table
             .iter()
             .map(|p| if p.data[1] > 0 { 255 } else { 0 })
             .collect();
     }
+}
+
+#[test]
+fn procedural_height_roots_generate_each_horizontal_tile_once() {
+    let mut stream = PageStreamer::new(World::default(), test_config(512), 64);
+    let camera = Camera::new(40.0, 0.0);
+    let builds = stream.prepare(&camera, &[], false, 64).unwrap();
+    let tiles: std::collections::BTreeSet<_> = stream
+        .roots
+        .iter()
+        .map(|key| (key.lod, key.x, key.z))
+        .collect();
+    assert!(
+        tiles.len() < stream.roots.len(),
+        "Exercise vertical height aliases"
+    );
+    assert_eq!(builds.jobs.len(), tiles.len());
+    let mut offsets = std::collections::BTreeMap::new();
+    for key in &stream.roots {
+        let offset = stream.residency.payload_word_offset(*key).unwrap();
+        if let Some(previous) = offsets.insert((key.lod, key.x, key.z), offset) {
+            assert_eq!(offset, previous);
+        }
+    }
+    for job in &builds.jobs {
+        assert_eq!(job.origin_y_revision, [0; 4]);
+        assert_eq!(job.edits[1], 0);
+        assert_eq!(job.edits[2], stream.world.world_seed());
+    }
+}
+
+#[test]
+fn edited_roots_detach_and_rejoin_shared_heights_without_regeneration() {
+    use jord::{
+        voxel_hierarchy::page_bounds,
+        world::{Voxel, VoxelCoordinate},
+    };
+    let mut stream = PageStreamer::new(World::default(), test_config(512), 64);
+    let camera = Camera::new(40.0, 0.0);
+    stream.prepare(&camera, &[], false, 64).unwrap();
+    let key = *stream.roots.iter().find(|key| key.y == 0).unwrap();
+    let alias = *stream
+        .roots
+        .iter()
+        .find(|candidate| {
+            candidate.lod == key.lod
+                && candidate.x == key.x
+                && candidate.z == key.z
+                && candidate.y != key.y
+        })
+        .unwrap();
+    let original_offset = stream.residency.payload_word_offset(key).unwrap();
+    assert_eq!(
+        Some(original_offset),
+        stream.residency.payload_word_offset(alias)
+    );
+    let minimum = page_bounds(key).minimum;
+    let edited = VoxelCoordinate {
+        x: minimum.x + 8,
+        y: minimum.y + 8,
+        z: minimum.z + 8,
+    };
+    let original_voxel = stream.world.voxel_at(edited);
+    let replacement = if original_voxel == Voxel::Solid {
+        Voxel::Air
+    } else {
+        Voxel::Solid
+    };
+    assert!(
+        std::sync::Arc::get_mut(&mut stream.world)
+            .unwrap()
+            .set_voxel(edited, replacement)
+    );
+    let feedback = vec![0; stream.page_table(&camera).len()];
+    let changed = stream.prepare(&camera, &feedback, false, 64).unwrap();
+    assert!(changed.table_changed);
+    assert_eq!(changed.jobs.len(), 1);
+    assert_eq!(changed.edits.len(), 1);
+    assert_ne!(
+        stream.residency.payload_word_offset(key),
+        Some(original_offset)
+    );
+    assert_eq!(
+        stream.residency.payload_word_offset(alias),
+        Some(original_offset)
+    );
+    assert_eq!(
+        changed.jobs[0].page[0] & jord::gpu_data::layout::PAGE_FLAG_HEIGHT_SAMPLES as u32,
+        0
+    );
+    let changed_revision = stream.residency.revision(key).unwrap();
+
+    assert!(
+        std::sync::Arc::get_mut(&mut stream.world)
+            .unwrap()
+            .set_voxel(edited, original_voxel)
+    );
+    let feedback = vec![0; stream.page_table(&camera).len()];
+    let restored = stream.prepare(&camera, &feedback, false, 64).unwrap();
+    assert!(restored.table_changed);
+    assert!(restored.jobs.is_empty());
+    assert!(restored.edits.is_empty());
+    assert_eq!(
+        stream.residency.payload_word_offset(key),
+        Some(original_offset)
+    );
+    assert!(stream.residency.revision(key).unwrap() > changed_revision);
+}
+
+#[test]
+fn shared_height_jobs_ignore_edits_at_their_canonical_y() {
+    use jord::world::{Voxel, VoxelCoordinate};
+    let mut world = World::default();
+    let edit = VoxelCoordinate { x: 8, y: 8, z: 8 };
+    let value = if world.voxel_at(edit) == Voxel::Solid {
+        Voxel::Air
+    } else {
+        Voxel::Solid
+    };
+    assert!(world.set_voxel(edit, value));
+    let mut stream = PageStreamer::new(world, test_config(512), 64);
+    let builds = stream
+        .prepare(&Camera::new(40.0, 0.0), &[], false, 64)
+        .unwrap();
+    let mut canonical_overlap = false;
+    for job in &builds.jobs {
+        if job.page[0] & jord::gpu_data::layout::PAGE_FLAG_HEIGHT_SAMPLES as u32 == 0 {
+            continue;
+        }
+        assert_eq!(job.origin_y_revision, [0; 4]);
+        assert_eq!(job.edits[1], 0);
+        canonical_overlap |= job.origin_xz == [0; 4];
+    }
+    assert!(
+        canonical_overlap,
+        "An unedited vertical alias must share the edited tile's X/Z"
+    );
+    assert_eq!(builds.edits.len(), 1);
 }
 
 #[test]
@@ -156,7 +304,15 @@ fn refinement_respects_the_current_generation_budget() {
             .collect();
         let builds = stream.prepare(&camera, &feedback, false, limit).unwrap();
         assert!(builds.jobs.len() <= limit);
-        assert_eq!(builds.jobs.is_empty(), limit == 0);
+        if limit == 0 {
+            assert!(builds.jobs.is_empty());
+            assert!(!builds.table_changed);
+        } else {
+            assert!(
+                builds.table_changed,
+                "Budget admits either a new payload or a cached alias"
+            );
+        }
         assert!(stream.residency.page_table_is_revision_consistent());
     }
 }
@@ -168,7 +324,7 @@ fn default_view_does_not_allocate_an_outer_ring_of_roots() {
     let builds = stream.prepare(&camera, &[], false, 64).unwrap();
     eprintln!("Default root pages: {}", stream.roots.len());
     assert_eq!(stream.roots.len(), 8);
-    assert_eq!(builds.jobs.len(), stream.roots.len());
+    assert_eq!(builds.jobs.len(), 4);
 }
 
 #[test]

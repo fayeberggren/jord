@@ -1,7 +1,7 @@
 use jord::{
     camera::Camera,
     gpu_data::{GpuPageEntry, bytes, layout},
-    residency::{PageStorage, ParentLink, PayloadMove, ResidencyConfig, ResidentPageDescription},
+    residency::{PagePayload, ParentLink, PayloadMove, ResidencyConfig, ResidentPageDescription},
     streaming::PageStreamer,
     voxel_hierarchy::PageKey,
     world::World,
@@ -22,7 +22,7 @@ fn packed_pages(count: usize) -> Vec<ResidentPageDescription> {
                     0
                 },
             },
-            storage: PageStorage::Packed,
+            payload: PagePayload::PackedColumns,
             revision: 1,
             child_revisions: [0; 8],
             parent: ParentLink::default(),
@@ -38,7 +38,7 @@ fn full_page(x: i64) -> ResidentPageDescription {
             y: 0,
             z: 0,
         },
-        storage: PageStorage::Full,
+        payload: PagePayload::ColumnMasks,
         revision: 1,
         child_revisions: [1; 8],
         parent: ParentLink::default(),

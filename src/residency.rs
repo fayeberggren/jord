@@ -3,8 +3,10 @@ use crate::{
     voxel_hierarchy::{MAXIMUM_LOD, PageKey, child_page_keys, page_bounds},
 };
 pub mod payload;
-use payload::PayloadAllocator;
+mod payload_store;
 pub use payload::{PageStorage, PayloadMove, PayloadWordOffset};
+use payload_store::PayloadStore;
+pub use payload_store::{PagePayload, PayloadBuild};
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
@@ -29,7 +31,7 @@ pub struct ParentLink {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResidentPageDescription {
     pub key: PageKey,
-    pub storage: PageStorage,
+    pub payload: PagePayload,
     pub revision: u64,
     pub child_revisions: [u64; 8],
     pub parent: ParentLink,
@@ -82,7 +84,7 @@ pub struct ResidencyCache {
     config: ResidencyConfig,
     focus: ResidencyFocus,
     resident: BTreeMap<PageKey, ResidentPage>,
-    payload: PayloadAllocator,
+    payload: PayloadStore,
     payload_moves: Vec<Vec<PayloadMove>>,
     next_slot: usize,
     free_slots: BTreeSet<usize>,
@@ -93,6 +95,7 @@ pub struct ResidencyCache {
     // Touches may raise the true minimum, leaving this conservative bound valid.
     worst_leaf: Option<EvictionRank>,
     frame: u64,
+    table_revision: u64,
 }
 impl ResidencyCache {
     pub fn new(config: ResidencyConfig) -> Self {
@@ -114,7 +117,7 @@ impl ResidencyCache {
             config,
             focus: Default::default(),
             resident: BTreeMap::new(),
-            payload: PayloadAllocator::new(config.payload_slab_capacity),
+            payload: PayloadStore::new(config.payload_slab_capacity),
             payload_moves: Vec::new(),
             next_slot: 0,
             free_slots: BTreeSet::new(),
@@ -124,6 +127,7 @@ impl ResidencyCache {
             retired_touches: BTreeMap::new(),
             worst_leaf: None,
             frame: 0,
+            table_revision: 0,
         }
     }
     pub fn pool_byte_budget(&self) -> usize {
@@ -137,6 +141,9 @@ impl ResidencyCache {
     }
     pub fn request_count(&self) -> usize {
         self.requests.len()
+    }
+    pub fn table_revision(&self) -> u64 {
+        self.table_revision
     }
     pub fn contains(&self, key: PageKey) -> bool {
         self.resident.contains_key(&key)
@@ -154,6 +161,13 @@ impl ResidencyCache {
     }
     pub fn take_payload_moves(&mut self) -> Vec<Vec<PayloadMove>> {
         std::mem::take(&mut self.payload_moves)
+    }
+    pub fn pending_payload_build_count(&self) -> usize {
+        self.payload.pending_build_count()
+    }
+    /// Drain after all admissions so each unique build uses its final payload address.
+    pub fn take_payload_builds(&mut self) -> Vec<PayloadBuild> {
+        self.payload.take_builds()
     }
     pub fn best_resident_ancestor(&self, mut key: PageKey) -> Option<PageKey> {
         loop {
@@ -280,9 +294,10 @@ impl ResidencyCache {
     }
     fn rejects_entire_batch(&mut self, pages: &[ResidentPageDescription]) -> bool {
         if (self.resident.len() != self.capacity()
-            && pages
-                .iter()
-                .any(|page| page.storage.units() <= self.payload.free_units()))
+            && pages.iter().any(|page| {
+                self.payload.contains_key(page.payload.key(page.key))
+                    || page.payload.storage().units() <= self.payload.free_units()
+            }))
             || pages
                 .iter()
                 .any(|d| self.contains(d.key) || d.parent.parent.is_some_and(|p| !self.contains(p)))
@@ -325,12 +340,7 @@ impl ResidencyCache {
         }
         if pages.len() <= self.capacity() - self.resident.len()
             && pages.iter().all(|d| !self.contains(d.key))
-            && pages
-                .iter()
-                .try_fold(0usize, |units, page| {
-                    units.checked_add(page.storage.units())
-                })
-                .is_some_and(|units| units <= self.payload.free_units())
+            && self.payload.additional_units(pages) <= self.payload.free_units()
         {
             return self.insert_new_pages(pages);
         }
@@ -373,9 +383,9 @@ impl ResidencyCache {
         let owners: Vec<_> = additions
             .values()
             .zip(&slots)
-            .map(|(description, slot)| (*slot, description.storage))
+            .map(|(description, slot)| (*slot, *description))
             .collect();
-        let Some(moves) = self.payload.allocate(&owners) else {
+        let Some(moves) = self.payload.insert(&owners) else {
             for key in additions.keys() {
                 self.resident.remove(key);
             }
@@ -390,7 +400,14 @@ impl ResidencyCache {
         }
         Self::refresh_parent_slots(&mut self.resident, additions.keys().copied());
         self.worst_leaf = None;
+        self.advance_table_revision();
         true
+    }
+    fn advance_table_revision(&mut self) {
+        self.table_revision = self
+            .table_revision
+            .checked_add(1)
+            .expect("Resident table revision exhausted");
     }
     fn refresh_parent_slots(
         resident: &mut BTreeMap<PageKey, ResidentPage>,
@@ -431,12 +448,24 @@ impl ResidencyCache {
                 });
         }
         let maximum_units = self.config.payload_slab_capacity * PACKED_PAGES_PER_SLAB;
-        let mut proposed_units = proposed
-            .values()
-            .map(|p| p.description.storage.units())
-            .sum::<usize>();
+        let changed_keys: BTreeSet<_> = pages.iter().map(|page| page.key).collect();
+        let mut payload_budget = self.payload.budget();
+        for key in &changed_keys {
+            if let Some(previous) = self.resident.get(key) {
+                payload_budget.remove(previous.description);
+            }
+            payload_budget.add(proposed[key].description);
+        }
+        #[cfg(test)]
+        assert_eq!(
+            payload_budget.used_units(),
+            tests::full_pool_payload_units(&proposed),
+            "Incremental payload budget differs from the full-pool census"
+        );
         let mut leaf_bound = None;
-        if proposed.len() > self.config.resident_page_capacity || proposed_units > maximum_units {
+        if proposed.len() > self.config.resident_page_capacity
+            || payload_budget.used_units() > maximum_units
+        {
             let mut counts: BTreeMap<_, usize> = proposed.keys().map(|k| (*k, 0)).collect();
             for p in proposed.values() {
                 if let Some(parent) = p.description.parent.parent
@@ -451,7 +480,7 @@ impl ResidencyCache {
                 .map(|(_, p)| self.eviction_rank(&p.description, p.last_touched))
                 .collect();
             while proposed.len() > self.config.resident_page_capacity
-                || proposed_units > maximum_units
+                || payload_budget.used_units() > maximum_units
             {
                 let Some(eviction) = leaves.pop_first() else {
                     return false;
@@ -462,7 +491,13 @@ impl ResidencyCache {
                 if removed.resident_slot < self.capacity() {
                     evicted_slots.push(removed.resident_slot);
                 }
-                proposed_units -= removed.description.storage.units();
+                payload_budget.remove(removed.description);
+                #[cfg(test)]
+                assert_eq!(
+                    payload_budget.used_units(),
+                    tests::full_pool_payload_units(&proposed),
+                    "Eviction payload budget differs from the full-pool census"
+                );
                 if removed.last_touched != 0 {
                     retired.push((eviction.key, removed.last_touched));
                 }
@@ -520,35 +555,37 @@ impl ResidencyCache {
             used[next] = true;
         }
         Self::refresh_parent_slots(&mut proposed, pages.iter().map(|page| page.key));
+        let table_changed = !evicted_slots.is_empty()
+            || pages.iter().any(|description| {
+                proposed.get(&description.key).is_some_and(|next| {
+                    self.resident
+                        .get(&description.key)
+                        .is_none_or(|previous| previous.description != next.description)
+                })
+            });
         // A failed hierarchy/revision transaction cannot release live payloads.
-        // Surviving owners with unchanged storage retain their allocation.
-        let mut payload = self.payload.clone();
-        for slot in evicted_slots {
-            assert!(payload.release(slot));
-        }
-        // Only incoming descriptions can change a survivor's representation.
+        // Reconcile final references together so replacing the final old sharer
+        // does not discard a payload still needed by a new logical page.
+        let mut changes: BTreeMap<_, _> =
+            evicted_slots.into_iter().map(|slot| (slot, None)).collect();
         // Compare final descriptions so duplicate inputs keep last-wins semantics.
-        let changed_keys: BTreeSet<_> = pages.iter().map(|page| page.key).collect();
         for key in &changed_keys {
-            if let (Some(previous), Some(next)) = (self.resident.get(key), proposed.get(key))
-                && next.description.storage != previous.description.storage
-            {
-                assert!(payload.release(previous.resident_slot));
+            if let Some(page) = proposed.get(key) {
+                changes.insert(page.resident_slot, Some(page.description));
             }
         }
-        let allocations: Vec<_> = changed_keys
-            .iter()
-            .filter_map(|key| proposed.get(key))
-            .filter(|page| payload.offset(page.resident_slot).is_none())
-            .map(|page| (page.resident_slot, page.description.storage))
-            .collect();
-        let moves = payload.allocate(&allocations);
+        let changes: Vec<_> = changes.into_iter().collect();
+        #[cfg(test)]
+        let (reference_payload, reference_moves) =
+            tests::full_pool_payload_reference(self, &proposed);
+        // Reconciliation rejects invalid reference or capacity changes before
+        // mutation. All hierarchy checks are complete, so the store can commit
+        // directly without cloning allocations belonging to unchanged pages.
+        let moves = self.payload.reconcile(&changes);
         #[cfg(test)]
         {
-            let (reference_payload, reference_moves) =
-                tests::full_pool_payload_reference(self, &proposed);
             assert_eq!(
-                payload, reference_payload,
+                self.payload, reference_payload,
                 "Payload allocation differs from full-pool reconciliation"
             );
             assert_eq!(
@@ -568,12 +605,14 @@ impl ResidencyCache {
         );
         self.free_slots = (0..self.next_slot).filter(|slot| !used[*slot]).collect();
         self.resident = proposed;
-        self.payload = payload;
         if !moves.is_empty() {
             self.payload_moves.push(moves);
         }
         self.retired_touches.extend(retired);
         self.worst_leaf = leaf_bound;
+        if table_changed {
+            self.advance_table_revision();
+        }
         true
     }
     pub fn publish(&mut self, pages: &[ResidentPageDescription]) -> bool {
@@ -624,25 +663,34 @@ impl ResidencyCache {
 mod tests {
     use super::*;
 
+    pub(super) fn full_pool_payload_units(pages: &BTreeMap<PageKey, ResidentPage>) -> usize {
+        pages
+            .values()
+            .map(|page| {
+                let d = page.description;
+                (d.payload.key(d.key), d.payload.storage().units())
+            })
+            .collect::<BTreeMap<_, _>>()
+            .values()
+            .sum()
+    }
+
     pub(super) fn full_pool_payload_reference(
         cache: &ResidencyCache,
         proposed: &BTreeMap<PageKey, ResidentPage>,
-    ) -> (PayloadAllocator, Option<Vec<PayloadMove>>) {
+    ) -> (PayloadStore, Option<Vec<PayloadMove>>) {
         let mut payload = cache.payload.clone();
-        for (key, page) in &cache.resident {
-            if proposed
-                .get(key)
-                .is_none_or(|next| next.description.storage != page.description.storage)
-            {
-                assert!(payload.release(page.resident_slot));
-            }
-        }
-        let allocations: Vec<_> = proposed
+        // Independently derive the complete final owner map. Production only
+        // reconciles evicted slots and the batch's final changed descriptions.
+        let mut owners: BTreeMap<_, _> = cache
+            .resident
             .values()
-            .filter(|page| payload.offset(page.resident_slot).is_none())
-            .map(|page| (page.resident_slot, page.description.storage))
+            .map(|page| (page.resident_slot, None))
             .collect();
-        let moves = payload.allocate(&allocations);
+        for page in proposed.values() {
+            owners.insert(page.resident_slot, Some(page.description));
+        }
+        let moves = payload.reconcile(&owners.into_iter().collect::<Vec<_>>());
         (payload, moves)
     }
 
@@ -662,7 +710,7 @@ mod tests {
                     y: 0,
                     z: 0,
                 },
-                storage: PageStorage::Packed,
+                payload: PagePayload::PackedColumns,
                 revision: 1,
                 child_revisions: [0; 8],
                 parent: ParentLink::default(),
@@ -671,7 +719,7 @@ mod tests {
         assert!(cache.publish(&packed));
         let old = packed[0];
         let full = ResidentPageDescription {
-            storage: PageStorage::Full,
+            payload: PagePayload::ColumnMasks,
             revision: 2,
             ..old
         };
@@ -687,7 +735,7 @@ mod tests {
         assert!(cache.publish(&packed));
         let newcomer = ResidentPageDescription {
             key: PageKey { x: -1, ..old.key },
-            storage: PageStorage::Full,
+            payload: PagePayload::ColumnMasks,
             ..old
         };
         let evicted_slot = cache.resident_slot(packed[5].key);
@@ -699,7 +747,7 @@ mod tests {
         let mut cache = ResidencyCache::new(config);
         assert!(cache.publish(&packed));
         let changed_then_evicted = ResidentPageDescription {
-            storage: PageStorage::Full,
+            payload: PagePayload::ColumnMasks,
             ..packed[9]
         };
         let near = ResidentPageDescription {
@@ -780,7 +828,7 @@ mod tests {
         let child = child_page_keys(root)[0];
         let describe = |key, parent| ResidentPageDescription {
             key,
-            storage: PageStorage::Full,
+            payload: PagePayload::ColumnMasks,
             revision: 1,
             child_revisions: [1; 8],
             parent,
@@ -843,7 +891,7 @@ mod tests {
             request_capacity: 1,
         });
         let page = |x| ResidentPageDescription {
-            storage: PageStorage::Full,
+            payload: PagePayload::ColumnMasks,
             key: PageKey {
                 lod: 0,
                 x,
@@ -904,7 +952,7 @@ mod tests {
         };
         let describe = |key, parent| ResidentPageDescription {
             key,
-            storage: PageStorage::Full,
+            payload: PagePayload::ColumnMasks,
             revision: 1,
             child_revisions: [1; 8],
             parent,
@@ -987,7 +1035,7 @@ mod tests {
         });
         let describe = |key, parent| ResidentPageDescription {
             key,
-            storage: PageStorage::Full,
+            payload: PagePayload::ColumnMasks,
             revision: 1,
             child_revisions: [1; 8],
             parent,
@@ -1071,13 +1119,15 @@ mod tests {
     #[test]
     fn admission_bound_matches_full_transactions() {
         for mixed in [false, true] {
-            admission_bound_case(mixed);
+            for shared in [false, true] {
+                admission_bound_case(mixed, shared);
+            }
         }
     }
 
-    fn admission_bound_case(mixed: bool) {
+    fn admission_bound_case(mixed: bool, shared: bool) {
         let mut catalogue = vec![ResidentPageDescription {
-            storage: PageStorage::Full,
+            payload: PagePayload::ColumnMasks,
             key: PageKey {
                 lod: 3,
                 x: 0,
@@ -1095,7 +1145,7 @@ mod tests {
                 for (i, key) in child_page_keys(parent).into_iter().enumerate() {
                     catalogue.push(ResidentPageDescription {
                         key,
-                        storage: PageStorage::Full,
+                        payload: PagePayload::ColumnMasks,
                         revision: 1,
                         child_revisions: [1; 8],
                         parent: ParentLink {
@@ -1109,16 +1159,27 @@ mod tests {
         }
         if mixed {
             for (index, page) in catalogue.iter_mut().enumerate() {
-                page.storage = if index % 8 == 0 {
-                    PageStorage::Full
+                page.payload = if index % 8 == 0 {
+                    PagePayload::ColumnMasks
                 } else {
-                    PageStorage::Packed
+                    PagePayload::PackedColumns
                 };
+            }
+        }
+        if shared {
+            for (index, page) in catalogue.iter_mut().enumerate() {
+                if page.key.lod > 0 && index % 3 != 0 {
+                    page.payload = PagePayload::ProceduralHeights { seed: 42 };
+                }
             }
         }
         let config = ResidencyConfig {
             resident_page_capacity: 96,
-            payload_slab_capacity: if mixed { 32 } else { 96 },
+            payload_slab_capacity: match (mixed, shared) {
+                (true, true) => 36,
+                (true, false) => 32,
+                (false, _) => 96,
+            },
             request_capacity: 96,
         };
         let (mut bounded, mut reference) =
@@ -1156,11 +1217,14 @@ mod tests {
                         d.revision = 2;
                     }
                     if mixed {
-                        d.storage = if next() & 3 == 0 {
-                            PageStorage::Full
+                        d.payload = if next() & 3 == 0 {
+                            PagePayload::ColumnMasks
                         } else {
-                            PageStorage::Packed
+                            PagePayload::PackedColumns
                         };
+                    }
+                    if shared && d.key.lod > 0 && next() & 3 != 0 {
+                        d.payload = PagePayload::ProceduralHeights { seed: 42 };
                     }
                     d
                 })
@@ -1207,11 +1271,7 @@ mod tests {
             );
             assert_eq!(
                 bounded.payload.used_units(),
-                bounded
-                    .resident
-                    .values()
-                    .map(|p| p.description.storage.units())
-                    .sum::<usize>()
+                full_pool_payload_units(&bounded.resident)
             );
             for (key, page) in &bounded.resident {
                 assert_eq!(

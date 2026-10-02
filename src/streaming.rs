@@ -35,6 +35,7 @@ pub struct PageBuilds {
     pub jobs: Vec<GpuGenerationJob>,
     pub edits: Vec<GpuSparseEdit>,
     pub payload_moves: Vec<Vec<PayloadMove>>,
+    pub table_changed: bool,
 }
 fn split(value: i64) -> [u32; 2] {
     [value as u32, ((value as u64) >> 32) as u32]
@@ -152,20 +153,23 @@ impl PageStreamer {
     }
     fn description(&self, key: PageKey, parent: ParentLink) -> ResidentPageDescription {
         let generator = WorldGenerator::new(&self.world);
+        let flags = self.page_flags(
+            key,
+            self.world
+                .edits()
+                .keys()
+                .any(|p| affects(*p, page_bounds(key))),
+        );
         ResidentPageDescription {
             key,
-            storage: if self.page_flags(
-                key,
-                self.world
-                    .edits()
-                    .keys()
-                    .any(|p| affects(*p, page_bounds(key))),
-            ) & layout::PAGE_FLAG_PACKED_COLUMNS as u32
-                != 0
-            {
-                PageStorage::Packed
+            payload: if flags & layout::PAGE_FLAG_HEIGHT_SAMPLES as u32 != 0 {
+                PagePayload::ProceduralHeights {
+                    seed: self.world.world_seed(),
+                }
+            } else if flags & layout::PAGE_FLAG_PACKED_COLUMNS as u32 != 0 {
+                PagePayload::PackedColumns
             } else {
-                PageStorage::Full
+                PagePayload::ColumnMasks
             },
             revision: generator.revision_for(page_bounds(key)),
             child_revisions: if key.lod > 0 {
@@ -183,6 +187,7 @@ impl PageStreamer {
         diagnostics: bool,
         maximum_jobs: usize,
     ) -> Result<PageBuilds> {
+        let previous_table_revision = self.residency.table_revision();
         self.frame += 1;
         self.residency.begin_frame(ResidencyFocus {
             voxel_x: camera.position[0] / VOXEL_EDGE_LENGTH,
@@ -204,25 +209,21 @@ impl PageStreamer {
             }
         }
         let roots = self.select_roots(camera);
-        let mut missing = Vec::new();
         let mut descriptions = Vec::with_capacity(roots.len());
         for key in &roots {
             self.residency.touch(*key);
-            let description = self.description(*key, ParentLink::default());
-            if self.residency.revision(*key) != Some(description.revision) {
-                missing.push(*key);
-            }
-            descriptions.push(description);
+            descriptions.push(self.description(*key, ParentLink::default()));
         }
         if !self.residency.publish(&descriptions) {
             return Err("Page pool cannot retain visible roots".into());
         }
+        let roots_changed = self.roots != roots;
         self.roots = roots;
         let budget = maximum_jobs
             .min(self.job_budget)
-            .saturating_sub(missing.len());
-        let mut admitted = Vec::new();
-        while budget > 0 && self.residency.request_count() > 0 && admitted.is_empty() {
+            .saturating_sub(self.residency.pending_payload_build_count());
+        let mut admitted = false;
+        while budget > 0 && self.residency.request_count() > 0 && !admitted {
             let requests = self.residency.take_generation_jobs(budget);
             let descriptions: Vec<_> = requests
                 .into_iter()
@@ -237,60 +238,78 @@ impl PageStreamer {
                     )
                 })
                 .collect();
-            admitted = self.residency.admit(&descriptions);
+            admitted = !self.residency.admit(&descriptions).is_empty();
         }
-        missing.extend(admitted);
         self.audited_page = None;
-        let mut jobs = Vec::with_capacity(missing.len());
+        let payload_builds = self.residency.take_payload_builds();
+        let mut jobs = Vec::with_capacity(payload_builds.len());
         let mut edits = Vec::new();
-        for key in missing {
-            let offset = self
-                .residency
-                .payload_word_offset(key)
-                .ok_or("Page build has no payload allocation")?;
+        for build in payload_builds {
+            let key = build.key;
             let bounds = page_bounds(key);
             let x = split(bounds.minimum.x);
             let y = split(bounds.minimum.y);
             let z = split(bounds.minimum.z);
-            let revision = self.world.revision();
+            let revision = build.revision;
             let first = edits.len();
-            for (p, v) in self
-                .world
-                .edits()
-                .iter()
-                .filter(|(p, _)| affects(**p, bounds))
-            {
-                if edits.len() >= EDIT_CAPACITY {
-                    return Err("Sparse edit queue is full".into());
+            let (flags, procedural, seed) = match build.payload {
+                PagePayload::ProceduralHeights { seed } => (
+                    (1 << 5) | layout::PAGE_FLAG_HEIGHT_SAMPLES as u32,
+                    true,
+                    seed,
+                ),
+                PagePayload::PackedColumns | PagePayload::ColumnMasks => {
+                    for (p, v) in self
+                        .world
+                        .edits()
+                        .iter()
+                        .filter(|(p, _)| affects(**p, bounds))
+                    {
+                        if edits.len() >= EDIT_CAPACITY {
+                            return Err("Sparse edit queue is full".into());
+                        }
+                        let x = split(p.x);
+                        let y = split(p.y);
+                        let z = split(p.z);
+                        edits.push(GpuSparseEdit {
+                            x_y: [x[0], x[1], y[0], y[1]],
+                            z_value: [z[0], z[1], *v as u32, 0],
+                        });
+                    }
+                    let mut flags = self.page_flags(key, edits.len() != first)
+                        & !(layout::PAGE_FLAG_HEIGHT_SAMPLES | layout::PAGE_FLAG_PACKED_COLUMNS)
+                            as u32;
+                    if build.payload == PagePayload::PackedColumns {
+                        flags |= layout::PAGE_FLAG_PACKED_COLUMNS as u32;
+                    }
+                    (
+                        flags,
+                        self.world.terrain_generation() == TerrainGeneration::Procedural,
+                        self.world.world_seed(),
+                    )
                 }
-                let x = split(p.x);
-                let y = split(p.y);
-                let z = split(p.z);
-                edits.push(GpuSparseEdit {
-                    x_y: [x[0], x[1], y[0], y[1]],
-                    z_value: [z[0], z[1], *v as u32, 0],
-                });
-            }
+            };
             let audit = diagnostics
                 && self.frame.is_multiple_of(60)
                 && key.lod == 0
+                && !matches!(build.payload, PagePayload::ProceduralHeights { .. })
                 && self.audited_page.is_none();
             if audit {
                 self.audited_page = Some(key);
             }
             jobs.push(GpuGenerationJob {
                 page: [
-                    self.page_flags(key, edits.len() != first),
-                    offset.word(),
+                    flags,
+                    build.payload_word_offset.word(),
                     key.lod,
-                    u32::from(self.world.terrain_generation() == TerrainGeneration::Procedural),
+                    u32::from(procedural),
                 ],
                 origin_xz: [x[0], x[1], z[0], z[1]],
                 origin_y_revision: [y[0], y[1], revision as u32, (revision >> 32) as u32],
                 edits: [
                     first as u32,
                     (edits.len() - first) as u32,
-                    self.world.world_seed(),
+                    seed,
                     u32::from(audit),
                 ],
             });
@@ -299,6 +318,8 @@ impl PageStreamer {
             jobs,
             edits,
             payload_moves: self.residency.take_payload_moves(),
+            table_changed: roots_changed
+                || self.residency.table_revision() != previous_table_revision,
         })
     }
     fn geometry(&self, source: &PageTableEntry, anchor: HorizontalAnchor) -> GpuPageEntry {
@@ -746,7 +767,7 @@ mod tests {
         stream.page_table(&camera);
 
         let mut full = pages[0];
-        full.storage = PageStorage::Full;
+        full.payload = PagePayload::ColumnMasks;
         full.revision += 1;
         assert!(stream.residency.publish(&[full]));
         assert_eq!(stream.residency.resident_count(), 1);
