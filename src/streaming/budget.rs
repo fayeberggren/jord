@@ -11,12 +11,14 @@ pub(crate) struct FrameCost {
     pub publication_ms: f64,
     /// GPU payload relocation and generation, excluding fixed publication costs.
     pub generation_ms: f64,
+    /// Whether this frame submitted a terrain-worker publication, even with no jobs.
+    pub terrain_publication: bool,
     pub jobs: usize,
 }
 impl FrameCost {
     fn baseline_ms(&self) -> f64 {
         self.render_ms
-            + if self.jobs == 0 {
+            + if !self.terrain_publication {
                 self.generation_ms + self.publication_ms
             } else {
                 0.0
@@ -111,7 +113,15 @@ impl GenerationBudget {
         for sample in &self.samples {
             if sample.jobs > 0 {
                 per_job = per_job.max(sample.generation_ms / sample.jobs as f64);
-                publication = publication.max(sample.publication_ms);
+            }
+            if sample.terrain_publication {
+                let fixed_cost = sample.publication_ms
+                    + if sample.jobs == 0 {
+                        sample.generation_ms
+                    } else {
+                        0.0
+                    };
+                publication = publication.max(fixed_cost);
             }
         }
         if per_job == 0.0 {
@@ -135,6 +145,7 @@ mod tests {
                 render_ms,
                 generation_ms,
                 publication_ms: 0.1,
+                terrain_publication: true,
                 jobs: 100,
             });
         }
@@ -165,6 +176,7 @@ mod tests {
                     render_ms: 4.0,
                     generation_ms: 0.0,
                     publication_ms: 0.0,
+                    terrain_publication: false,
                     jobs: 0,
                 });
             }
@@ -174,6 +186,7 @@ mod tests {
                     render_ms: 1.0,
                     generation_ms: 0.0,
                     publication_ms: 0.0,
+                    terrain_publication: false,
                     jobs: 0,
                 });
             }
@@ -204,6 +217,7 @@ mod tests {
                 render_ms: 8.0,
                 generation_ms: 0.0,
                 publication_ms: 0.0,
+                terrain_publication: false,
                 jobs: 0,
             });
         }
@@ -217,9 +231,38 @@ mod tests {
             render_ms: 8.0,
             generation_ms: 0.01,
             publication_ms: 1.0,
+            terrain_publication: true,
             jobs: 1,
         });
         assert_eq!(budget.job_limit(), 100);
+    }
+
+    #[test]
+    fn zero_job_publication_and_relocation_pause_the_next_terrain_batch() {
+        let mut budget = budget(8.0, 1.0);
+        budget.observe(FrameCost {
+            render_ms: 8.0,
+            publication_ms: 1.5,
+            generation_ms: 0.75,
+            terrain_publication: true,
+            jobs: 0,
+        });
+        assert_eq!(budget.job_limit(), 0);
+    }
+
+    #[test]
+    fn steady_request_pass_without_terrain_publication_remains_render_baseline() {
+        let mut budget = budget(8.0, 1.0);
+        let sample = FrameCost {
+            render_ms: 8.0,
+            publication_ms: 1.5,
+            generation_ms: 0.75,
+            terrain_publication: false,
+            jobs: 0,
+        };
+        assert_eq!(sample.baseline_ms(), 10.25);
+        budget.observe(sample);
+        assert_eq!(budget.job_limit(), 190);
     }
 
     #[test]
@@ -231,6 +274,7 @@ mod tests {
                 render_ms: 1.0,
                 generation_ms: 10.0,
                 publication_ms: 0.1,
+                terrain_publication: true,
                 jobs: 100,
             });
         }

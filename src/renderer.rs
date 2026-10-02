@@ -390,6 +390,7 @@ fn render(
     let mut settled = None;
     let mut previous_time = Instant::now();
     let mut generated = 0;
+    let mut terrain_publication = false;
     let mut cpu = [0.0; 2];
     let mut reported = 0;
     while !stop.load(Ordering::Relaxed) {
@@ -434,6 +435,7 @@ fn render(
                 publication_ms: publication_cpu_ms + (times[1] - times[2]).max(0.0),
                 generation_ms: times[2],
                 jobs: generated,
+                terrain_publication,
             });
             measured_frame = frame;
         }
@@ -537,6 +539,7 @@ fn render(
             maximum_surface_elevation: range[1],
         };
         let submission = gpu.submit(index, generated, payload_moves, parameters)?;
+        terrain_publication = published;
         if submission.suboptimal || suboptimal {
             configured = 0;
         }
