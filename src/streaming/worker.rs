@@ -50,8 +50,37 @@ impl PreparedScene {
             return false;
         }
         let coordinates = WorldCoordinateSystem::default();
-        for (entry, key) in self.table.iter_mut().zip(&self.keys) {
-            reanchor_page(entry, *key, &coordinates, anchor);
+        const MINIMUM_PAGES_PER_WORKER: usize = 16_384;
+        let maximum_workers = if self.table.len() < 2 * MINIMUM_PAGES_PER_WORKER {
+            1
+        } else {
+            thread::available_parallelism().map_or(1, |count| count.get().min(4))
+        };
+        let workers = (self.table.len() / MINIMUM_PAGES_PER_WORKER).clamp(1, maximum_workers);
+        if workers == 1 {
+            for (entry, key) in self.table.iter_mut().zip(&self.keys) {
+                reanchor_page(entry, *key, &coordinates, anchor);
+            }
+        } else {
+            let chunk_size = self.table.len().div_ceil(workers);
+            thread::scope(|scope| {
+                let mut chunks = self
+                    .table
+                    .chunks_mut(chunk_size)
+                    .zip(self.keys.chunks(chunk_size));
+                let (caller_entries, caller_keys) = chunks.next().unwrap();
+                for (entries, keys) in chunks {
+                    let coordinates = &coordinates;
+                    scope.spawn(move || {
+                        for (entry, key) in entries.iter_mut().zip(keys) {
+                            reanchor_page(entry, *key, coordinates, anchor);
+                        }
+                    });
+                }
+                for (entry, key) in caller_entries.iter_mut().zip(caller_keys) {
+                    reanchor_page(entry, *key, &coordinates, anchor);
+                }
+            });
         }
         self.anchor = anchor;
         true
@@ -242,6 +271,47 @@ mod tests {
     }
 
     #[test]
+    fn parallel_publication_reanchoring_is_bit_identical_to_serial() {
+        let camera = Camera::new(600.0, 0.0);
+        let mut worker = StreamingWorker::new(
+            PageStreamer::new(World::default(), test_config(256), 64),
+            false,
+        )
+        .unwrap();
+        worker.request(view(camera), vec![], 64, false).unwrap();
+        let mut publication = wait(&mut worker);
+        let original_table = publication.table.clone();
+        let original_keys = publication.keys.clone();
+        publication.table = original_table
+            .iter()
+            .copied()
+            .cycle()
+            .take(65_537)
+            .collect();
+        publication.keys = original_keys.iter().copied().cycle().take(65_537).collect();
+        let mut serial = publication.table.clone();
+        let coordinates = WorldCoordinateSystem::default();
+        let mut moved = camera;
+        for [x, z] in [
+            [123.456, -78.901],
+            [-0.0625, 0.0625],
+            [1e12, -1e12],
+            [0.0, 0.0],
+        ] {
+            moved.position[0] = x;
+            moved.position[2] = z;
+            let anchor = HorizontalAnchor { x, z };
+            for (entry, key) in serial.iter_mut().zip(&publication.keys) {
+                reanchor_page(entry, *key, &coordinates, anchor);
+            }
+            assert!(publication.reanchor(&moved));
+            assert_eq!(bytes(&publication.table), bytes(&serial));
+            assert_eq!(publication.anchor, anchor);
+            assert!(!publication.reanchor(&moved));
+        }
+    }
+
+    #[test]
     #[ignore = "bounded full-size reanchoring timing; run with --release --ignored --nocapture"]
     fn loaded_publication_reanchoring_cost() {
         let count = 201_148;
@@ -302,21 +372,48 @@ mod tests {
                 z: camera.position[2],
             },
         };
-        let mut times = Vec::new();
-        for _ in 0..12 {
-            camera.position[0] += 0.125;
-            camera.position[2] -= 0.0625;
-            let start = Instant::now();
-            assert!(publication.reanchor(&camera));
-            std::hint::black_box(&publication.table);
-            times.push(start.elapsed().as_secs_f64() * 1000.0);
+        let full_table = publication.table.clone();
+        let full_keys = publication.keys.clone();
+        for count in [8192, 32_768, 65_537, count] {
+            publication.table = full_table[..count].to_vec();
+            publication.keys = full_keys[..count].to_vec();
+            let mut times = Vec::new();
+            let mut serial_times = Vec::new();
+            let mut serial = publication.table.clone();
+            let coordinates = WorldCoordinateSystem::default();
+            for iteration in 0..12 {
+                camera.position[0] += 0.125;
+                camera.position[2] -= 0.0625;
+                let anchor = HorizontalAnchor {
+                    x: camera.position[0],
+                    z: camera.position[2],
+                };
+                // Alternate order to avoid assigning every cold run to one path.
+                for parallel in [iteration % 2 == 0, iteration % 2 != 0] {
+                    let start = Instant::now();
+                    if parallel {
+                        assert!(publication.reanchor(&camera));
+                        std::hint::black_box(&publication.table);
+                        times.push(start.elapsed().as_secs_f64() * 1000.0);
+                    } else {
+                        for (entry, key) in serial.iter_mut().zip(&publication.keys) {
+                            reanchor_page(entry, *key, &coordinates, anchor);
+                        }
+                        std::hint::black_box(&serial);
+                        serial_times.push(start.elapsed().as_secs_f64() * 1000.0);
+                    }
+                }
+                assert_eq!(bytes(&publication.table), bytes(&serial));
+            }
+            times.sort_by(f64::total_cmp);
+            serial_times.sort_by(f64::total_cmp);
+            eprintln!(
+                "Loaded publication reanchoring: parallel median {:.3} ms, serial median {:.3} ms, {} pages",
+                (times[5] + times[6]) * 0.5,
+                (serial_times[5] + serial_times[6]) * 0.5,
+                count
+            );
         }
-        times.sort_by(f64::total_cmp);
-        eprintln!(
-            "Loaded publication reanchoring: median {:.3} ms, {} pages",
-            (times[5] + times[6]) * 0.5,
-            count
-        );
     }
 
     #[test]
