@@ -210,9 +210,20 @@ fn generation_feedback_is_identical_when_looking_behind_and_up() {
             .unwrap();
         gpu.wait(&stop).unwrap();
     }
-    // Same terrain, camera, framebuffer, and shader. Only the exact column
-    // representation differs; all measured frames are generation-free.
-    for (mode, packed) in [(0, true), (0, false), (0, false), (0, true), (6, true)] {
+    // The first ABBA quartet compares exact column representations; the second
+    // compares quadrant bounds paths. Terrain, camera, and framebuffer stay fixed,
+    // and all measured frames are generation-free.
+    for (mode, packed) in [
+        (0, true),
+        (0, false),
+        (0, false),
+        (0, true),
+        (10, true),
+        (0, true),
+        (0, true),
+        (10, true),
+        (6, true),
+    ] {
         gpu.mode = mode;
         gpu.diagnostics = super::Diagnostics::Timing;
         // SAFETY: The preceding frame is complete and the test owns this pipeline.

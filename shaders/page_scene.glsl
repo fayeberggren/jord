@@ -82,3 +82,18 @@ void page_surface_bounds(PageEntry page, uint quadrants, inout vec3 lower, inout
     lower.y = max(lower.y, minimum_height - page.metrics.z - centre_elevation);
     upper.y = min(upper.y, maximum_height + page.metrics.z - centre_elevation);
 }
+
+void page_quadrant_surface_bounds(PageEntry page, uint quadrant, inout vec3 lower, inout vec3 upper)
+{
+    if ((page.data.z & page_flag_procedural_heightfield) == 0u
+        || (page.data.z & page_flag_unbounded_error) != 0u) {
+        return;
+    }
+    uint base = page.data.x + ((page.data.z & page_flag_packed_columns) != 0u
+        ? packed_height_bounds_offset : height_bounds_offset) + quadrant * 2u;
+    float minimum_height = min(maximum_float, uintBitsToFloat(page_pool.words[base]));
+    float maximum_height = max(-maximum_float, uintBitsToFloat(page_pool.words[base + 1u]));
+    float centre_elevation = page.logical_bounds.w - page.logical_bounds.z * 0.5;
+    lower.y = max(lower.y, minimum_height - page.metrics.z - centre_elevation);
+    upper.y = min(upper.y, maximum_height + page.metrics.z - centre_elevation);
+}

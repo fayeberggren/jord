@@ -467,7 +467,11 @@ bool intersect_parent_octant(PageEntry page,
     if ((ordinal & 2u) != 0u) lower.y = 0.0;
     if ((ordinal & 4u) != 0u) lower.z = 0.0;
     vec3 upper = lower + half_extent;
-    page_surface_bounds(page, 1u << horizontal_quadrant, lower, upper);
+    if (ray.reference_search || selected_render_mode == 10u) {
+        page_surface_bounds(page, 1u << horizontal_quadrant, lower, upper);
+    } else {
+        page_quadrant_surface_bounds(page, horizontal_quadrant, lower, upper);
+    }
     if (lower.y > upper.y) {
         return false;
     }
@@ -1197,6 +1201,7 @@ TraversalResult trace_hierarchy(Ray ray, bool exact_mode)
     // parent links with scalar intersections; mode 8 only uses scalar horizontal
     // bounds, isolating their cost from the three-axis box intersection. Mode 9
     // checks each child horizontally instead of sharing a four-quadrant mask.
+    // Mode 10 isolates the general quadrant-mask bounds loop.
     return trace_hierarchy_impl(ray, exact_mode,
         selected_render_mode != 5u && selected_render_mode != 7u);
 }
