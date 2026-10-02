@@ -413,6 +413,7 @@ impl ResidencyCache {
     fn replace_pages(&mut self, pages: &[ResidentPageDescription], require_all: bool) -> bool {
         let mut proposed = self.resident.clone();
         let mut retired = Vec::new();
+        let mut evicted_slots = Vec::new();
         let protected: BTreeSet<_> = if require_all {
             pages.iter().map(|p| p.key).collect()
         } else {
@@ -457,6 +458,9 @@ impl ResidencyCache {
                 let removed = proposed
                     .remove(&eviction.key)
                     .expect("Eviction candidate must be resident");
+                if removed.resident_slot < self.capacity() {
+                    evicted_slots.push(removed.resident_slot);
+                }
                 proposed_units -= removed.description.storage.units();
                 if removed.last_touched != 0 {
                     retired.push((eviction.key, removed.last_touched));
@@ -514,20 +518,40 @@ impl ResidencyCache {
         // A failed hierarchy/revision transaction cannot release live payloads.
         // Surviving owners with unchanged storage retain their allocation.
         let mut payload = self.payload.clone();
-        for (key, page) in &self.resident {
-            if proposed
-                .get(key)
-                .is_none_or(|next| next.description.storage != page.description.storage)
+        for slot in evicted_slots {
+            assert!(payload.release(slot));
+        }
+        // Only incoming descriptions can change a survivor's representation.
+        // Compare final descriptions so duplicate inputs keep last-wins semantics.
+        let changed_keys: BTreeSet<_> = pages.iter().map(|page| page.key).collect();
+        for key in &changed_keys {
+            if let (Some(previous), Some(next)) = (self.resident.get(key), proposed.get(key))
+                && next.description.storage != previous.description.storage
             {
-                assert!(payload.release(page.resident_slot));
+                assert!(payload.release(previous.resident_slot));
             }
         }
-        let allocations: Vec<_> = proposed
-            .values()
+        let allocations: Vec<_> = changed_keys
+            .iter()
+            .filter_map(|key| proposed.get(key))
             .filter(|page| payload.offset(page.resident_slot).is_none())
             .map(|page| (page.resident_slot, page.description.storage))
             .collect();
-        let Some(moves) = payload.allocate(&allocations) else {
+        let moves = payload.allocate(&allocations);
+        #[cfg(test)]
+        {
+            let (reference_payload, reference_moves) =
+                tests::full_pool_payload_reference(self, &proposed);
+            assert_eq!(
+                payload, reference_payload,
+                "Payload allocation differs from full-pool reconciliation"
+            );
+            assert_eq!(
+                moves, reference_moves,
+                "Payload copies differ from full-pool reconciliation"
+            );
+        }
+        let Some(moves) = moves else {
             return false;
         };
         self.next_slot = self.next_slot.max(
@@ -594,6 +618,103 @@ impl ResidencyCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    pub(super) fn full_pool_payload_reference(
+        cache: &ResidencyCache,
+        proposed: &BTreeMap<PageKey, ResidentPage>,
+    ) -> (PayloadAllocator, Option<Vec<PayloadMove>>) {
+        let mut payload = cache.payload.clone();
+        for (key, page) in &cache.resident {
+            if proposed
+                .get(key)
+                .is_none_or(|next| next.description.storage != page.description.storage)
+            {
+                assert!(payload.release(page.resident_slot));
+            }
+        }
+        let allocations: Vec<_> = proposed
+            .values()
+            .filter(|page| payload.offset(page.resident_slot).is_none())
+            .map(|page| (page.resident_slot, page.description.storage))
+            .collect();
+        let moves = payload.allocate(&allocations);
+        (payload, moves)
+    }
+
+    #[test]
+    fn replacement_payload_reconciliation_handles_duplicate_storage_and_slot_reuse() {
+        let config = ResidencyConfig {
+            resident_page_capacity: 10,
+            payload_slab_capacity: 2,
+            request_capacity: 10,
+        };
+        let mut cache = ResidencyCache::new(config);
+        let packed: Vec<_> = (0..10)
+            .map(|x| ResidentPageDescription {
+                key: PageKey {
+                    lod: 0,
+                    x,
+                    y: 0,
+                    z: 0,
+                },
+                storage: PageStorage::Packed,
+                revision: 1,
+                child_revisions: [0; 8],
+                parent: ParentLink::default(),
+            })
+            .collect();
+        assert!(cache.publish(&packed));
+        let old = packed[0];
+        let full = ResidentPageDescription {
+            storage: PageStorage::Full,
+            revision: 2,
+            ..old
+        };
+        // Earlier duplicates cannot release or change the final representation.
+        assert!(cache.publish(&[full, old]));
+        assert_eq!(cache.resident_count(), 10);
+        assert_eq!(cache.revision(old.key), Some(1));
+        assert!(cache.publish(&[old, full, full]));
+        assert_eq!(cache.resident_count(), 6);
+        assert_eq!(cache.revision(old.key), Some(2));
+
+        assert!(cache.publish(&[old]));
+        assert!(cache.publish(&packed));
+        let newcomer = ResidentPageDescription {
+            key: PageKey { x: -1, ..old.key },
+            storage: PageStorage::Full,
+            ..old
+        };
+        let evicted_slot = cache.resident_slot(packed[5].key);
+        assert!(cache.publish(&[newcomer, newcomer]));
+        assert_eq!(cache.resident_count(), 6);
+        assert_eq!(cache.resident_slot(newcomer.key), evicted_slot);
+        assert_canonical_table_links(&cache);
+
+        let mut cache = ResidencyCache::new(config);
+        assert!(cache.publish(&packed));
+        let changed_then_evicted = ResidentPageDescription {
+            storage: PageStorage::Full,
+            ..packed[9]
+        };
+        let near = ResidentPageDescription {
+            key: PageKey { x: -1, ..old.key },
+            ..old
+        };
+        let never_allocated = ResidentPageDescription {
+            key: PageKey { x: 1000, ..old.key },
+            ..old
+        };
+        assert_eq!(
+            cache.admit(&[changed_then_evicted, near, never_allocated]),
+            vec![near.key]
+        );
+        assert_eq!(cache.resident_count(), 10);
+        assert_eq!(cache.resident_slot(near.key), Some(9));
+        assert!(!cache.contains(changed_then_evicted.key));
+        assert!(!cache.contains(never_allocated.key));
+        assert_canonical_table_links(&cache);
+    }
 
     fn assert_canonical_table_links(cache: &ResidencyCache) {
         let table = cache.page_table();

@@ -474,6 +474,55 @@ fn full_cache_batches_and_incremental_link_validation() {
 
 #[test]
 #[ignore = "bounded full-size cache timing; run with --release --ignored --nocapture"]
+fn byte_pressure_replacement_cost() {
+    let parent_count = 60_000;
+    let mut c = weighted_cache(parent_count * 9, parent_count * 9 / 5);
+    let mut initial = Vec::with_capacity(parent_count * 5);
+    for x in 0..parent_count as i64 {
+        let parent = key(1, x, 0, 0);
+        initial.push(description(parent, 1, [1; 8], None));
+        for (ordinal, child) in child_page_keys(parent).into_iter().enumerate().take(4) {
+            initial.push(ResidentPageDescription {
+                storage: PageStorage::Packed,
+                ..description(child, 1, [0; 8], Some((parent, ordinal as u8)))
+            });
+        }
+    }
+    assert!(c.publish(&initial));
+    c.begin_frame(ResidencyFocus::default());
+    let mut times = Vec::new();
+    for batch in 0..12 {
+        let incoming: Vec<_> = (batch * 64..(batch + 1) * 64)
+            .map(|index| {
+                let parent = key(1, index / 4, 0, 0);
+                let ordinal = index as usize % 4 + 4;
+                ResidentPageDescription {
+                    storage: PageStorage::Packed,
+                    ..description(
+                        child_page_keys(parent)[ordinal],
+                        1,
+                        [0; 8],
+                        Some((parent, ordinal as u8)),
+                    )
+                }
+            })
+            .collect();
+        let started = Instant::now();
+        assert_eq!(c.admit(&incoming).len(), incoming.len());
+        times.push(started.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(c.resident_count(), initial.len());
+    }
+    assert!(c.page_table_is_revision_consistent());
+    times.sort_by(f64::total_cmp);
+    eprintln!(
+        "Byte-pressure residency: 64-page batches into {} pages, median {:.3} ms",
+        initial.len(),
+        (times[5] + times[6]) * 0.5,
+    );
+}
+
+#[test]
+#[ignore = "bounded full-size cache timing; run with --release --ignored --nocapture"]
 fn growing_cache_publication_cost() {
     let mut c = cache(101800, 65536);
     let initial: Vec<_> = (0..98000)
