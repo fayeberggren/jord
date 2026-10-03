@@ -410,26 +410,31 @@ impl PageStreamer {
                 + (p[2] - p[2].clamp(b.minimum.z, b.maximum.z)).powi(2)
         };
         order.sort_by(|a, b| distance(table[*a].key).total_cmp(&distance(table[*b].key)));
-        let mut indices = vec![INVALID_PAGE; self.residency.capacity()];
+        let mut indices = vec![INVALID_PAGE; table.len()];
         self.gpu_keys.clear();
         self.gpu_keys.reserve(table.len());
         for (i, index) in order.iter().enumerate() {
             let source = &table[*index];
+            if indices.len() <= source.resident_slot {
+                assert!(source.resident_slot < self.residency.capacity());
+                indices.resize(source.resident_slot + 1, INVALID_PAGE);
+            }
             indices[source.resident_slot] = i as u32;
             self.gpu_keys.push(source.key);
         }
-        let mut geometry_slots = 0;
         for (index, source) in table.iter().enumerate() {
-            geometry_slots = geometry_slots.max(source.resident_slot + 1);
+            if indices.len() <= source.resident_slot {
+                assert!(source.resident_slot < self.residency.capacity());
+                indices.resize(source.resident_slot + 1, INVALID_PAGE);
+            }
             if indices[source.resident_slot] == INVALID_PAGE {
                 indices[source.resident_slot] = order.len() as u32;
                 order.push(index);
                 self.gpu_keys.push(source.key);
             }
         }
-        assert!(geometry_slots <= self.residency.capacity());
-        if self.geometry.len() < geometry_slots {
-            self.geometry.resize_with(geometry_slots, || None);
+        if self.geometry.len() < indices.len() {
+            self.geometry.resize_with(indices.len(), || None);
         }
         let anchor = HorizontalAnchor {
             x: camera.position[0],
@@ -857,7 +862,7 @@ mod tests {
 
     #[test]
     fn million_slot_geometry_cache_starts_unallocated() {
-        let stream = PageStreamer::new(
+        let mut stream = PageStreamer::new(
             World::default(),
             ResidencyConfig {
                 resident_page_capacity: 1_000_000,
@@ -869,6 +874,117 @@ mod tests {
         assert_eq!(stream.residency.capacity(), 1_000_000);
         assert!(stream.geometry.is_empty());
         assert_eq!(stream.geometry.capacity(), 0);
+        let camera = Camera::new(40.0, 0.0);
+        let (_, expected) = reference_page_table(&stream, &camera);
+        assert_eq!(bytes(&stream.page_table(&camera)), bytes(&expected));
+        let parent = stream.description(
+            PageKey {
+                lod: 1,
+                x: 0,
+                y: 0,
+                z: 0,
+            },
+            ParentLink::default(),
+        );
+        let child = stream.description(
+            child_page_keys(parent.key)[0],
+            ParentLink {
+                parent: Some(parent.key),
+                child_ordinal: 0,
+            },
+        );
+        assert!(stream.residency.publish(&[parent, child]));
+        stream.roots = vec![parent.key];
+        let (keys, expected) = reference_page_table(&stream, &camera);
+        assert_eq!(bytes(&stream.page_table(&camera)), bytes(&expected));
+        assert_eq!(stream.gpu_keys, keys);
+        assert_eq!(stream.geometry.len(), 2);
+    }
+
+    #[test]
+    fn sparse_table_matches_full_capacity_reference_after_eviction_and_slot_reuse() {
+        let mut stream = PageStreamer::new(
+            World::new(TerrainGeneration::Empty, 0),
+            ResidencyConfig {
+                resident_page_capacity: 10,
+                payload_slab_capacity: 2,
+                request_capacity: 10,
+            },
+            10,
+        );
+        let fillers: Vec<_> = (0..8)
+            .map(|x| {
+                stream.description(
+                    PageKey {
+                        lod: 0,
+                        x,
+                        y: 0,
+                        z: 0,
+                    },
+                    ParentLink::default(),
+                )
+            })
+            .collect();
+        assert!(stream.residency.publish(&fillers));
+        let parent = stream.description(
+            PageKey {
+                lod: 1,
+                x: 100,
+                y: 0,
+                z: 0,
+            },
+            ParentLink::default(),
+        );
+        let child = stream.description(
+            child_page_keys(parent.key)[0],
+            ParentLink {
+                parent: Some(parent.key),
+                child_ordinal: 0,
+            },
+        );
+        assert!(stream.residency.publish(&[parent]));
+        assert!(stream.residency.publish(&[child]));
+        stream.roots = fillers
+            .iter()
+            .map(|page| page.key)
+            .chain([parent.key])
+            .collect();
+        let camera = Camera::new(40.0, 0.0);
+        let check = |stream: &mut PageStreamer| {
+            let (keys, expected) = reference_page_table(stream, &camera);
+            assert_eq!(bytes(&stream.page_table(&camera)), bytes(&expected));
+            assert_eq!(stream.gpu_keys, keys);
+            assert!(stream.residency.page_table_is_revision_consistent());
+        };
+        check(&mut stream);
+
+        let full = [parent, child].map(|page| ResidentPageDescription {
+            payload: PagePayload::ColumnMasks,
+            ..page
+        });
+        assert!(stream.residency.publish(&full));
+        assert_eq!(stream.residency.resident_count(), 2);
+        assert_eq!(stream.residency.resident_slot(parent.key), Some(8));
+        assert_eq!(stream.residency.resident_slot(child.key), Some(9));
+        stream.roots = vec![parent.key];
+        check(&mut stream);
+        check(&mut stream);
+
+        let newcomer = stream.description(
+            PageKey {
+                x: -1,
+                ..fillers[0].key
+            },
+            ParentLink::default(),
+        );
+        assert!(stream.residency.publish(&[newcomer]));
+        assert!(!stream.residency.contains(child.key));
+        assert_eq!(stream.residency.resident_slot(newcomer.key), Some(0));
+        stream.roots.push(newcomer.key);
+        check(&mut stream);
+        assert!(stream.residency.publish(&[child]));
+        assert_eq!(stream.residency.resident_slot(child.key), Some(1));
+        check(&mut stream);
     }
 
     #[test]

@@ -636,12 +636,16 @@ impl ResidencyCache {
             .collect()
     }
     pub fn page_table(&self) -> Vec<PageTableEntry> {
-        let mut slot_to_index = vec![usize::MAX; self.config.resident_page_capacity];
+        let mut slot_to_index = vec![usize::MAX; self.resident.len()];
         let mut table: Vec<_> = self
             .resident
             .iter()
             .enumerate()
             .map(|(i, (key, p))| {
+                if slot_to_index.len() <= p.resident_slot {
+                    assert!(p.resident_slot < self.config.resident_page_capacity);
+                    slot_to_index.resize(p.resident_slot + 1, usize::MAX);
+                }
                 slot_to_index[p.resident_slot] = i;
                 PageTableEntry {
                     key: *key,
@@ -817,6 +821,83 @@ mod tests {
                 "Cached bound exceeds the actual leaf minimum"
             );
         }
+    }
+
+    #[test]
+    fn table_links_preserve_sparse_high_slots_after_payload_eviction() {
+        let mut cache = ResidencyCache::new(ResidencyConfig {
+            resident_page_capacity: 10,
+            payload_slab_capacity: 2,
+            request_capacity: 10,
+        });
+        let describe = |key, parent| ResidentPageDescription {
+            key,
+            payload: PagePayload::PackedColumns,
+            revision: 1,
+            child_revisions: [1; 8],
+            parent,
+        };
+        let fillers: Vec<_> = (0..8)
+            .map(|x| {
+                describe(
+                    PageKey {
+                        lod: 0,
+                        x,
+                        y: 0,
+                        z: 0,
+                    },
+                    ParentLink::default(),
+                )
+            })
+            .collect();
+        assert!(cache.publish(&fillers));
+        let parent = describe(
+            PageKey {
+                lod: 1,
+                x: 100,
+                y: 0,
+                z: 0,
+            },
+            ParentLink::default(),
+        );
+        let child = describe(
+            child_page_keys(parent.key)[0],
+            ParentLink {
+                parent: Some(parent.key),
+                child_ordinal: 0,
+            },
+        );
+        assert!(cache.publish(&[parent]));
+        assert!(cache.publish(&[child]));
+        assert_eq!(cache.resident_slot(parent.key), Some(8));
+        assert_eq!(cache.resident_slot(child.key), Some(9));
+        assert_canonical_table_links(&cache);
+
+        let full = [parent, child].map(|page| ResidentPageDescription {
+            payload: PagePayload::ColumnMasks,
+            ..page
+        });
+        assert!(cache.publish(&full));
+        assert_eq!(cache.resident_count(), 2);
+        assert_eq!(cache.resident_slot(parent.key), Some(8));
+        assert_eq!(cache.resident_slot(child.key), Some(9));
+        assert_canonical_table_links(&cache);
+
+        let newcomer = describe(
+            PageKey {
+                x: -1,
+                ..fillers[0].key
+            },
+            ParentLink::default(),
+        );
+        assert!(cache.publish(&[newcomer]));
+        assert!(!cache.contains(child.key));
+        assert_eq!(cache.resident_slot(newcomer.key), Some(0));
+        assert_canonical_table_links(&cache);
+        assert!(cache.publish(&[child]));
+        assert_eq!(cache.resident_slot(child.key), Some(1));
+        assert_eq!(cache.resident_slot(parent.key), Some(8));
+        assert_canonical_table_links(&cache);
     }
 
     #[test]

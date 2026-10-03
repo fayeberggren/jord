@@ -28,6 +28,107 @@ fn moving_streaming_page_table_cost() {
     streaming_page_table_cost(true);
 }
 
+#[test]
+#[ignore = "bounded partial table timing; run with --release --ignored --nocapture"]
+fn partial_streaming_page_table_cost() {
+    const CAPACITY: usize = 1_005_740;
+    const SAMPLES: usize = 24;
+    let world = World::default();
+    let seed = world.world_seed();
+    let roots: Vec<_> = (-2..2)
+        .flat_map(|x| {
+            [-1, 0].map(move |z| PageKey {
+                lod: 19,
+                x,
+                y: 0,
+                z,
+            })
+        })
+        .collect();
+    let pages: Vec<_> = roots
+        .iter()
+        .map(|&key| ResidentPageDescription {
+            payload: PagePayload::ProceduralHeights { seed },
+            key,
+            revision: 1,
+            child_revisions: [1; 8],
+            parent: ParentLink::default(),
+        })
+        .collect();
+    let mut stream = PageStreamer::new(
+        world,
+        ResidencyConfig {
+            resident_page_capacity: CAPACITY,
+            // Residency requires five potential logical slots per configured slab.
+            // Only the eight independent root payloads below are live.
+            payload_slab_capacity: CAPACITY.div_ceil(jord::gpu_data::layout::PACKED_PAGES_PER_SLAB),
+            request_capacity: CAPACITY * 8,
+        },
+        8,
+    );
+    assert!(stream.residency.publish(&pages));
+    assert_eq!(stream.residency.take_payload_builds().len(), 8);
+    stream.roots = roots;
+    let snapshot = |table: &[jord::residency::PageTableEntry]| {
+        table
+            .iter()
+            .map(|page| {
+                (
+                    page.key,
+                    page.revision,
+                    page.resident_slot,
+                    page.payload_word_offset.word(),
+                    page.parent_slot,
+                    page.child_slots,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected_residency = snapshot(&stream.residency.page_table());
+    for moving in [false, true] {
+        let mut camera = Camera::new(40.0, 0.0);
+        let mut poses = Vec::with_capacity(SAMPLES);
+        let mut expected = Vec::with_capacity(SAMPLES);
+        for _ in 0..SAMPLES {
+            if moving {
+                camera.position[0] += 0.125;
+                camera.position[2] -= 0.0625;
+            }
+            poses.push(camera);
+            expected.push(jord::gpu_data::bytes(&stream.page_table(&camera)).to_vec());
+        }
+        let baseline = Camera::new(40.0, 0.0);
+        for _ in 0..SAMPLES {
+            std::hint::black_box(stream.page_table(&baseline));
+            std::hint::black_box(stream.residency.page_table());
+        }
+        let mut streaming_times = Vec::with_capacity(SAMPLES);
+        let mut residency_times = Vec::with_capacity(SAMPLES);
+        for (camera, expected) in poses.iter().zip(&expected) {
+            let start = std::time::Instant::now();
+            let table = std::hint::black_box(stream.page_table(camera));
+            streaming_times.push(start.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(table.len(), 8);
+            assert_eq!(jord::gpu_data::bytes(&table), expected);
+
+            let start = std::time::Instant::now();
+            let table = std::hint::black_box(stream.residency.page_table());
+            residency_times.push(start.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(snapshot(&table), expected_residency);
+        }
+        streaming_times.sort_by(f64::total_cmp);
+        residency_times.sort_by(f64::total_cmp);
+        eprintln!(
+            "Partial {} tables: streaming median {:.6} ms, residency median {:.6} ms, 8 LOD19 roots, {} resident capacity, {} samples",
+            if moving { "moving" } else { "warm" },
+            (streaming_times[SAMPLES / 2 - 1] + streaming_times[SAMPLES / 2]) * 0.5,
+            (residency_times[SAMPLES / 2 - 1] + residency_times[SAMPLES / 2]) * 0.5,
+            CAPACITY,
+            SAMPLES,
+        );
+    }
+}
+
 fn streaming_page_table_cost(moving: bool) {
     let count = 201_148;
     let roots = [-1, 0]
