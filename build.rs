@@ -67,6 +67,11 @@ fn main() {
     for (name, output, defines) in [
         ("scene.vert", "scene.vert", &[][..]),
         ("scene.frag", "scene.frag", &[][..]),
+        (
+            "scene.frag",
+            "scene.uncached-mask.frag",
+            &["-DJORD_UNCACHED_PARENT_MASKS"][..],
+        ),
         ("page_build.comp", "page_build.comp", &[][..]),
         (
             "page_build.comp",

@@ -17,6 +17,9 @@ TraversalResult trace_hierarchy_impl(Ray ray, bool exact_mode,
         }
         uint current = root;
         uint completed_child = invalid_page;
+#if !defined(JORD_UNCACHED_PARENT_MASKS) && !defined(JORD_INDEPENDENT_REFERENCE)
+        uvec4 horizontal_masks = uvec4(0u);
+#endif
         while (
 #ifndef JORD_INDEPENDENT_REFERENCE
             coherent_schedule ||
@@ -115,9 +118,28 @@ TraversalResult trace_hierarchy_impl(Ray ray, bool exact_mode,
 
             uint next = invalid_page;
             if (refine && (selected_render_mode == 16u || next_child < 8u)) {
+#if !defined(JORD_UNCACHED_PARENT_MASKS) && !defined(JORD_INDEPENDENT_REFERENCE)
+                bool cache_mask = coherent_schedule && page.data.y < 32u
+                    && selected_render_mode != 8u && selected_render_mode != 9u;
+                uint word = page.data.y >> 3u;
+                uint shift = (page.data.y & 7u) << 2u;
+                uint horizontal_mask;
+                if (cache_mask && completed_child != invalid_page) {
+                    horizontal_mask = (horizontal_masks[word] >> shift) & 15u;
+                } else {
+                    horizontal_mask = ray.reference_search
+                        || selected_render_mode == 8u || selected_render_mode == 9u ? 15u
+                        : horizontal_quadrant_mask(page.logical_bounds.xy, page.logical_bounds.z, ray);
+                    if (cache_mask) {
+                        horizontal_masks[word] = (horizontal_masks[word] & ~(15u << shift))
+                            | ((horizontal_mask & 15u) << shift);
+                    }
+                }
+#else
                 uint horizontal_mask = ray.reference_search
                     || selected_render_mode == 8u || selected_render_mode == 9u ? 15u
                     : horizontal_quadrant_mask(page.logical_bounds.xy, page.logical_bounds.z, ray);
+#endif
                 for (uint position = next_child; position < 8u; ++position) {
                     uint ordinal = position ^ near_mask;
                     float entry;
