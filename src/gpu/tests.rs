@@ -278,14 +278,17 @@ fn generation_feedback_is_identical_when_looking_behind_and_up() {
             wait_for_realm_capture(comparison);
         }
     }
-    compare_interval_reuse(
-        &mut gpu,
-        &mut glfw,
-        &mut window,
-        &packed_table,
-        parameters,
-        &stop,
-    );
+    for comparison in [(14, 12), (16, 13)] {
+        compare_render_modes(
+            &mut gpu,
+            &mut glfw,
+            &mut window,
+            &packed_table,
+            parameters,
+            &stop,
+            comparison,
+        );
+    }
     // Keep the loaded pages fixed while testing other directions and a new
     // camera-relative anchor. Mode 6 also checks 15,625 synthetic box rays and
     // horizontal bounds and quadrant masks, including parallel directions and
@@ -333,7 +336,7 @@ fn wait_for_realm_capture(comparison: usize) {
     };
     // Hold one completed fixed-scene frame for each representation/search path.
     // The realm runner captures it before allowing the next submission.
-    if ![0, 1, 4, 8, 12].contains(&comparison) {
+    if ![0, 1, 4, 8, 12, 13].contains(&comparison) {
         return;
     }
     let directory = std::path::PathBuf::from(directory);
@@ -349,13 +352,14 @@ fn wait_for_realm_capture(comparison: usize) {
     }
 }
 
-fn compare_interval_reuse(
+fn compare_render_modes(
     gpu: &mut Gpu,
     glfw: &mut glfw::Glfw,
     window: &mut glfw::PWindow,
     table: &[crate::gpu_data::GpuPageEntry],
     parameters: RenderParameters,
     stop: &AtomicBool,
+    (reference_mode, capture_index): (u32, usize),
 ) {
     use ash::vk;
 
@@ -395,7 +399,7 @@ fn compare_interval_reuse(
         original_diagnostics,
         temporary: [vk::Pipeline::null(); 2],
     };
-    for (index, mode) in [14, 0].into_iter().enumerate() {
+    for (index, mode) in [reference_mode, 0].into_iter().enumerate() {
         comparison.gpu.mode = mode;
         comparison.gpu.diagnostics = super::Diagnostics::Timing;
         comparison.gpu.graphics = vk::Pipeline::null();
@@ -412,7 +416,7 @@ fn compare_interval_reuse(
     for frame in 0..56 {
         let position = frame % 4;
         let pipeline = [0, 1, 1, 0][position];
-        comparison.gpu.mode = [14, 0][pipeline];
+        comparison.gpu.mode = [reference_mode, 0][pipeline];
         comparison.gpu.graphics = comparison.temporary[pipeline];
         glfw.poll_events();
         assert!(!window.should_close());
@@ -437,7 +441,7 @@ fn compare_interval_reuse(
             production.push(elapsed);
         }
         if frame == 8 {
-            wait_for_realm_capture(12);
+            wait_for_realm_capture(capture_index);
         }
         if position == 3 {
             paired_difference.push((quartet[1] + quartet[2]) / (quartet[0] + quartet[3]) - 1.0);
@@ -449,7 +453,7 @@ fn compare_interval_reuse(
         (values[middle - 1] + values[middle]) * 0.5
     };
     eprintln!(
-        "GPU interval reuse: reference median {:.3} ms, production median {:.3} ms, paired ABBA relative difference {:+.2}%, 24 frames per mode, native {}x{}",
+        "GPU render modes: reference {reference_mode} median {:.3} ms, production 0 median {:.3} ms, paired ABBA relative difference {:+.2}%, 24 frames per mode, native {}x{}",
         median(&mut reference),
         median(&mut production),
         median(&mut paired_difference) * 100.0,

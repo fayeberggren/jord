@@ -1165,7 +1165,7 @@ TraversalResult trace_hierarchy_impl(Ray ray, bool exact_mode, bool optimized_se
             }
 
             uint next = invalid_page;
-            if (refine) {
+            if (refine && (selected_render_mode == 16u || next_child < 8u)) {
                 uint horizontal_mask = ray.reference_search
                     || selected_render_mode == 8u || selected_render_mode == 9u ? 15u
                     : horizontal_quadrant_mask(page.logical_bounds.xy, page.logical_bounds.z, ray);

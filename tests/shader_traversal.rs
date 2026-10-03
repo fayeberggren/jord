@@ -49,6 +49,7 @@ fn production_shader_traversal_contract() {
     );
     assert!(hierarchy.contains("(completed_child ^ near_mask) + 1u"));
     assert!(hierarchy.contains("floatBitsToUint(page.metrics.w)"));
+    assert!(hierarchy.contains("next_child < 8u"));
     for term in [
         "current == root ? invalid_page : page.data.w",
         "completed_child",
