@@ -1,6 +1,6 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
-#ifdef JORD_COHERENT_HIERARCHY
+#ifndef JORD_INDEPENDENT_REFERENCE
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #endif
 
@@ -26,7 +26,7 @@ bool diagnostic_sample()
 
 void main()
 {
-#ifdef JORD_COHERENT_HIERARCHY
+#ifndef JORD_INDEPENDENT_REFERENCE
     if (gl_HelperInvocation) {
         return;
     }

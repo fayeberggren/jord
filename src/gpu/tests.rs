@@ -70,9 +70,6 @@ fn run_loaded_scene_checks(checks: LoadedSceneChecks) {
         super::Diagnostics::Traversal,
     )
     .unwrap();
-    if checks == LoadedSceneChecks::Coherent {
-        assert_coherent_subgroups_supported(&gpu);
-    }
     let mut world = World::default();
     let camera = crate::renderer::initial_camera(&world, None, -15.0f32.to_radians());
     if checks == LoadedSceneChecks::Coherent {
@@ -280,9 +277,6 @@ fn run_loaded_scene_checks(checks: LoadedSceneChecks) {
             "Sparse edits did not produce private column masks"
         );
         eprintln!("GPU coherent fixture: 17 sparse edits, {edited_pages} edited resident pages");
-        // The final loading submission presented the unchanged production path
-        // at the default view. Capture it before installing the parity pipeline.
-        wait_for_realm_capture(0);
         gpu.mode = 6;
         // SAFETY: Loading completed and this test owns the pipeline.
         unsafe {
@@ -503,31 +497,6 @@ pub(super) fn wait_for_realm_capture(comparison: usize) {
     }
 }
 
-fn assert_coherent_subgroups_supported(gpu: &Gpu) {
-    use ash::vk;
-    let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
-    let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut subgroup);
-    // SAFETY: This immutable capability query uses the selected physical device.
-    unsafe {
-        gpu.context
-            .surface
-            .instance
-            .get_physical_device_properties2(gpu.context.physical, &mut properties);
-    }
-    assert!(
-        subgroup
-            .supported_stages
-            .contains(vk::ShaderStageFlags::FRAGMENT),
-        "Coherent hierarchy experiment requires fragment-stage subgroup support"
-    );
-    assert!(
-        subgroup
-            .supported_operations
-            .contains(vk::SubgroupFeatureFlags::BASIC | vk::SubgroupFeatureFlags::ARITHMETIC),
-        "Coherent hierarchy experiment requires subgroup BASIC and ARITHMETIC operations"
-    );
-}
-
 fn compare_render_modes(
     gpu: &mut Gpu,
     glfw: &mut glfw::Glfw,
@@ -535,22 +504,19 @@ fn compare_render_modes(
     table: &[crate::gpu_data::GpuPageEntry],
     parameters: RenderParameters,
     stop: &AtomicBool,
-    (reference_mode, capture_index, coherent): (u32, usize, bool),
+    (reference_mode, capture_index, independent_baseline): (u32, usize, bool),
 ) {
     use ash::vk;
 
-    const COHERENT_SHADER: &[u8] =
-        include_bytes!(concat!(env!("OUT_DIR"), "/scene.coherent.frag.spv"));
-    if coherent {
-        assert_coherent_subgroups_supported(gpu);
-    }
+    const REFERENCE_SHADER: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/scene.reference.frag.spv"));
 
     struct TimingPipelines<'a> {
         gpu: &'a mut Gpu,
         original_graphics: vk::Pipeline,
         original_mode: u32,
         original_diagnostics: super::Diagnostics,
-        temporary: [vk::Pipeline; 3],
+        temporary: [vk::Pipeline; 4],
     }
     impl Drop for TimingPipelines<'_> {
         fn drop(&mut self) {
@@ -581,16 +547,16 @@ fn compare_render_modes(
         original_graphics,
         original_mode,
         original_diagnostics,
-        temporary: [vk::Pipeline::null(); 3],
+        temporary: [vk::Pipeline::null(); 4],
     };
     for (index, mode) in [reference_mode, 0].into_iter().enumerate() {
         comparison.gpu.mode = mode;
         comparison.gpu.diagnostics = super::Diagnostics::Timing;
         comparison.gpu.graphics = vk::Pipeline::null();
-        if coherent && index == 0 {
+        if independent_baseline && index == 0 {
             comparison
                 .gpu
-                .create_graphics_pipeline_from(COHERENT_SHADER)
+                .create_graphics_pipeline_from(REFERENCE_SHADER)
                 .unwrap();
         } else {
             comparison.gpu.create_graphics_pipeline().unwrap();
@@ -603,8 +569,8 @@ fn compare_render_modes(
     let mut paired_difference = Vec::with_capacity(12);
     let mut quartet = [0.0; 4];
     // Two warmup quartets give each pipeline four frames. Keep each measured
-    // pair adjacent; bound the new scheduler trial to four quartets.
-    let measured_quartets = if coherent { 4 } else { 12 };
+    // pair adjacent; bound the independent baseline to four quartets.
+    let measured_quartets = if independent_baseline { 4 } else { 12 };
     for frame in 0..(8 + measured_quartets * 4) {
         let position = frame % 4;
         let pipeline = [0, 1, 1, 0][position];
@@ -632,8 +598,14 @@ fn compare_render_modes(
         } else {
             production.push(elapsed);
         }
-        if frame == 8 && !coherent {
-            wait_for_realm_capture(capture_index);
+        if frame == 8 {
+            if independent_baseline {
+                if capture_index == 16 {
+                    wait_for_realm_capture(0);
+                }
+            } else {
+                wait_for_realm_capture(capture_index);
+            }
         }
         if position == 3 {
             paired_difference.push((quartet[1] + quartet[2]) / (quartet[0] + quartet[3]) - 1.0);
@@ -645,7 +617,7 @@ fn compare_render_modes(
         (values[middle - 1] + values[middle]) * 0.5
     };
     eprintln!(
-        "GPU render modes: reference {reference_mode} coherent {coherent} median {:.3} ms, production 0 median {:.3} ms, paired ABBA relative difference {:+.2}%, {} frames per mode, native {}x{}",
+        "GPU render modes: reference {reference_mode} independent baseline {independent_baseline} median {:.3} ms, production 0 median {:.3} ms, paired ABBA relative difference {:+.2}%, {} frames per mode, native {}x{}",
         median(&mut reference),
         median(&mut production),
         median(&mut paired_difference) * 100.0,
@@ -653,13 +625,10 @@ fn compare_render_modes(
         comparison.gpu.extent.width,
         comparison.gpu.extent.height
     );
-    if coherent {
+    if independent_baseline {
         comparison.gpu.mode = 6;
         comparison.gpu.graphics = vk::Pipeline::null();
-        comparison
-            .gpu
-            .create_graphics_pipeline_from(COHERENT_SHADER)
-            .unwrap();
+        comparison.gpu.create_graphics_pipeline().unwrap();
         comparison.temporary[2] = comparison.gpu.graphics;
         for (view, (yaw, pitch)) in [
             (
@@ -693,6 +662,24 @@ fn compare_render_modes(
         eprintln!(
             "GPU coherent hierarchy: full fine/coarse/blended Hit bit parity, lineage and completion at three native views"
         );
+        comparison.gpu.graphics = vk::Pipeline::null();
+        comparison
+            .gpu
+            .create_graphics_pipeline_from(REFERENCE_SHADER)
+            .unwrap();
+        comparison.temporary[3] = comparison.gpu.graphics;
+        let Acquire::Image { index, .. } = comparison.gpu.acquire().unwrap() else {
+            panic!("Framebuffer changed during independent scalar traversal parity");
+        };
+        comparison.gpu.upload(table, &[], &[]);
+        comparison.gpu.submit(index, 0, &[], parameters).unwrap();
+        assert!(comparison.gpu.wait(stop).unwrap());
+        assert_eq!(
+            comparison.gpu.diagnostics().unwrap().0[11],
+            0,
+            "Independent optimized traversal differs from the scalar reference"
+        );
+        eprintln!("GPU independent hierarchy: full-pixel scalar traversal parity");
     }
 }
 

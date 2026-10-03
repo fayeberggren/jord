@@ -30,6 +30,8 @@ pool keeps its existing byte budget, while page tables can retain more entries.
 No height precision or voxel occupancy is discarded. Loading children
 does not change an existing parent's heightfield.
 Fragment rays trace the loaded page data while applying Earth curvature.
+Neighboring rays schedule a common hierarchy page when possible, while keeping
+each ray's original traversal order, hit decisions, and completion state.
 
 Normal rendering chooses LOD from the ray's pixel footprint and a 0.25-pixel
 error limit. It blends adjacent eligible levels. A separate compute pass requests
@@ -69,7 +71,7 @@ and the background worker. They are not displayed-frame latency measurements.
 - Linux development files for X11, Wayland, and xkbcommon
 - The `x86_64-pc-windows-gnu` Rust target and a MinGW-w64 x86-64 cross-compiler
   for Windows release builds
-- A Vulkan 1.1 driver with fragment subgroup votes and graphics timestamps at runtime
+- A Vulkan 1.1 driver with fragment subgroup arithmetic and graphics timestamps at runtime
 
 `Cargo.lock` pins the dependencies. The application and CPU reference tests use
 Rust. Vulkan shaders remain GLSL and compile to embedded SPIR-V during the Cargo

@@ -50,11 +50,15 @@ fn production_shader_traversal_contract() {
     assert!(exact.contains("trace_hierarchy(") && exact.contains("true"));
     let hierarchy = body(
         SCENE,
-        "TraversalResult trace_hierarchy_impl(Ray ray, bool exact_mode, bool optimized_search)",
+        "TraversalResult trace_hierarchy_impl(Ray ray, bool exact_mode,",
     );
     assert!(hierarchy.contains("(completed_child ^ near_mask) + 1u"));
     assert!(hierarchy.contains("floatBitsToUint(page.metrics.w)"));
     assert!(hierarchy.contains("next_child < 8u"));
+    assert!(hierarchy.contains("uint cohort = subgroupMin(current)"));
+    assert!(hierarchy.contains("if (cohort == invalid_page)"));
+    assert!(hierarchy.contains("if (current != cohort)"));
+    assert!(hierarchy.contains("page_index = cohort"));
     for term in [
         "current == root ? invalid_page : page.data.w",
         "completed_child",

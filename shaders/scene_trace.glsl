@@ -1,9 +1,5 @@
-#ifdef JORD_COHERENT_HIERARCHY
-TraversalResult trace_hierarchy_scheduled(Ray ray, bool exact_mode,
-                                        bool optimized_search, bool coherent_schedule)
-#else
-TraversalResult trace_hierarchy_impl(Ray ray, bool exact_mode, bool optimized_search)
-#endif
+TraversalResult trace_hierarchy_impl(Ray ray, bool exact_mode,
+                                    bool optimized_search, bool coherent_schedule)
 {
     ray.reference_search = !optimized_search;
     bool cached_parent_ordinal = optimized_search || selected_render_mode == 7u;
@@ -22,11 +18,11 @@ TraversalResult trace_hierarchy_impl(Ray ray, bool exact_mode, bool optimized_se
         uint current = root;
         uint completed_child = invalid_page;
         while (
-#ifdef JORD_COHERENT_HIERARCHY
+#ifndef JORD_INDEPENDENT_REFERENCE
             coherent_schedule ||
 #endif
             current != invalid_page) {
-#ifdef JORD_COHERENT_HIERARCHY
+#ifndef JORD_INDEPENDENT_REFERENCE
             uint page_index = current;
             if (coherent_schedule) {
                 uint cohort = subgroupMin(current);
@@ -167,13 +163,6 @@ TraversalResult trace_hierarchy_impl(Ray ray, bool exact_mode, bool optimized_se
     return result;
 }
 
-#ifdef JORD_COHERENT_HIERARCHY
-TraversalResult trace_hierarchy_impl(Ray ray, bool exact_mode, bool optimized_search)
-{
-    return trace_hierarchy_scheduled(ray, exact_mode, optimized_search, optimized_search);
-}
-#endif
-
 TraversalResult trace_hierarchy(Ray ray, bool exact_mode)
 {
     // GPU-test references: mode 5 also scans parent links; mode 7 keeps cached
@@ -182,8 +171,8 @@ TraversalResult trace_hierarchy(Ray ray, bool exact_mode)
     // checks each child horizontally instead of sharing a four-quadrant mask.
     // Mode 10 isolates the general quadrant-mask bounds loop. Mode 11 keeps
     // unspecified intersection outputs on misses to compare their live-state cost.
-    return trace_hierarchy_impl(ray, exact_mode,
-        selected_render_mode != 5u && selected_render_mode != 7u);
+    bool optimized_search = selected_render_mode != 5u && selected_render_mode != 7u;
+    return trace_hierarchy_impl(ray, exact_mode, optimized_search, optimized_search);
 }
 
 bool curved_sphere_interval(Ray ray, float elevation, out float entry, out float exit)
@@ -305,7 +294,7 @@ Hit blend_loaded_lods(TraversalResult traversal)
 
 bool same_hit(Hit left, Hit right)
 {
-#ifdef JORD_COHERENT_HIERARCHY
+#ifndef JORD_INDEPENDENT_REFERENCE
     return left.hit == right.hit && left.incomplete == right.incomplete
         && left.unsafe_approximation == right.unsafe_approximation
         && floatBitsToUint(left.distance) == floatBitsToUint(right.distance)
@@ -330,10 +319,11 @@ Hit perceptual_hit(Ray ray)
     // Mode 6 compares every pixel during the GPU regression without changing
     // the displayed view. Production diagnostics compare their usual samples.
     if (selected_render_mode == 6u || diagnostic_sample()) {
-#ifdef JORD_COHERENT_HIERARCHY
-        TraversalResult reference = trace_hierarchy_scheduled(ray, false, true, false);
+#ifndef JORD_INDEPENDENT_REFERENCE
+        // Keep the same per-ray arithmetic and cursor path, without scheduling.
+        TraversalResult reference = trace_hierarchy_impl(ray, false, true, false);
 #else
-        TraversalResult reference = trace_hierarchy_impl(ray, false, false);
+        TraversalResult reference = trace_hierarchy_impl(ray, false, false, false);
 #endif
         if (!same_hit(traversal.fine, reference.fine)
             || !same_hit(traversal.coarse, reference.coarse)

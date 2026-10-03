@@ -68,13 +68,17 @@ fn main() {
         ("scene.frag", "scene.frag", &[][..]),
         ("page_build.comp", "page_build.comp", &[][..]),
         ("page_requests.comp", "page_requests.comp", &[][..]),
-        ("trace_record.frag", "trace_record.frag", &[][..]),
+        (
+            "trace_record.frag",
+            "trace_record.frag",
+            &["-DJORD_INDEPENDENT_REFERENCE"][..],
+        ),
         ("trace_classify.comp", "trace_classify.comp", &[][..]),
         ("trace_replay.comp", "trace_replay.comp", &[][..]),
         (
             "scene.frag",
-            "scene.coherent.frag",
-            &["-DJORD_COHERENT_HIERARCHY"][..],
+            "scene.reference.frag",
+            &["-DJORD_INDEPENDENT_REFERENCE"][..],
         ),
     ] {
         let source = format!("shaders/{name}");

@@ -158,9 +158,9 @@ impl DeviceContext {
                     || !subgroup
                         .supported_stages
                         .contains(vk::ShaderStageFlags::FRAGMENT)
-                    || !subgroup
-                        .supported_operations
-                        .contains(vk::SubgroupFeatureFlags::BASIC | vk::SubgroupFeatureFlags::VOTE)
+                    || !subgroup.supported_operations.contains(
+                        vk::SubgroupFeatureFlags::BASIC | vk::SubgroupFeatureFlags::ARITHMETIC,
+                    )
                     || limits.max_compute_work_group_invocations < 64
                     || limits.max_compute_work_group_size[0] < 8
                     || limits.max_compute_work_group_size[1] < 8
@@ -201,7 +201,7 @@ impl DeviceContext {
                     ));
                 }
             }
-            let (_,physical,properties,graphics_family,present_family,timestamp_bits)=selected.ok_or("No Vulkan 1.1 device supports fragment subgroup votes, page generation, and presentation")?;
+            let (_,physical,properties,graphics_family,present_family,timestamp_bits)=selected.ok_or("No Vulkan 1.1 device supports fragment subgroup arithmetic, page generation, and presentation")?;
             let mut families = vec![graphics_family, present_family];
             families.sort_unstable();
             families.dedup();
@@ -880,7 +880,10 @@ impl Gpu {
         Ok(())
     }
     fn create_graphics_pipeline(&mut self) -> Result<()> {
-        self.create_graphics_pipeline_from(include_bytes!(concat!(env!("OUT_DIR"), "/scene.frag.spv")))
+        self.create_graphics_pipeline_from(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/scene.frag.spv"
+        )))
     }
     fn create_graphics_pipeline_from(&mut self, fragment_bytes: &[u8]) -> Result<()> {
         let vertex = Shader::new(

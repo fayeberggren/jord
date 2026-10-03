@@ -43,7 +43,7 @@ void record_page_trace(uint page_index, Ray ray, float entry, float exit, Hit hi
 
 void main()
 {
-    // This capture pipeline specializes selected_render_mode to production mode 0.
+    // Capture the production ray math and per-ray work with independent scheduling.
     Ray centre_ray = make_ray(screen_position);
     Hit perceptual = perceptual_hit(centre_ray);
     record_surface_residual(centre_ray, perceptual);
