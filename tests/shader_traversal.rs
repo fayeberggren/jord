@@ -57,6 +57,7 @@ fn production_shader_traversal_contract() {
         "position < 8u",
         "page_flag_empty",
         "if (!candidate.hit)",
+        "trace_page(page, ray, entry, exit)",
         "page_flag_uniform",
     ] {
         assert!(hierarchy.contains(term), "Missing {term}");
@@ -64,12 +65,14 @@ fn production_shader_traversal_contract() {
     assert!(!SCENE.contains("frontier_push") && !hierarchy.contains("parent_fallback"));
     let coarse = body(
         SCENE,
-        "void trace_coarse_curved_terrain(PageEntry page, Ray ray, inout Hit result)",
+        "void trace_coarse_curved_terrain(PageEntry page, Ray ray,",
     );
     for term in [
         "trace_coarse_fixed_point",
         "if (!inside_horizontal)",
         "have_above_sample = false",
+        "if (ray.reference_search || selected_render_mode == 14u)",
+        "interval_exit = min(interval_exit, result.distance)",
     ] {
         assert!(coarse.contains(term));
     }

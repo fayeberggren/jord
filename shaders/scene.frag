@@ -688,7 +688,8 @@ void trace_coarse_fixed_point(PageEntry page, Ray ray, inout Hit result)
         - page.z_axis_and_half_extent.xyz * gradient.y);
 }
 
-void trace_coarse_curved_terrain(PageEntry page, Ray ray, inout Hit result)
+void trace_coarse_curved_terrain(PageEntry page, Ray ray,
+                                float interval_entry, float interval_exit, inout Hit result)
 {
     if ((page.data.z & page_flag_height_samples) == 0u) {
         return;
@@ -698,11 +699,13 @@ void trace_coarse_curved_terrain(PageEntry page, Ray ray, inout Hit result)
     vec2 minimum = page.logical_bounds.xy;
     float page_minimum_y = page.logical_bounds.w - page_width;
     float surface_uncertainty = page.metrics.z;
-    float interval_entry;
-    float interval_exit;
-    if (!intersect_page_interval(
-            page, ray, result.distance, interval_entry, interval_exit)) {
-        return;
+    // The caller already intersected this page. Its nearest-hit cutoff only
+    // rejects entry; the returned exit is not shortened by that cutoff.
+    if (ray.reference_search || selected_render_mode == 14u) {
+        if (!intersect_page_interval(
+                page, ray, result.distance, interval_entry, interval_exit)) {
+            return;
+        }
     }
     interval_exit = min(interval_exit, result.distance);
 
@@ -913,13 +916,13 @@ Hit trace_uniform_page(PageEntry page, Ray ray)
     return result;
 }
 
-Hit trace_page(PageEntry page, Ray ray)
+Hit trace_page(PageEntry page, Ray ray, float interval_entry, float interval_exit)
 {
     if ((page.data.z & page_flag_uniform) != 0u) {
         return trace_uniform_page(page, ray);
     }
     Hit result = empty_hit(page.data.y);
-    trace_coarse_curved_terrain(page, ray, result);
+    trace_coarse_curved_terrain(page, ray, interval_entry, interval_exit, result);
     if ((page.data.z & page_flag_height_samples) != 0u) {
         return result;
     }
@@ -1116,7 +1119,7 @@ TraversalResult trace_hierarchy_impl(Ray ray, bool exact_mode, bool optimized_se
                             || page.metrics.x + page.centre_and_curvature_error.w
                                 > footprint * render_parameters.maximum_projected_error_pixels);
                     if (!requires_descendants) {
-                        Hit candidate = trace_page(page, ray);
+                        Hit candidate = trace_page(page, ray, entry, exit);
                         candidate.page_index = current;
                         if (!candidate.hit) {
                             refine = false;
