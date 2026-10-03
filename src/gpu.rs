@@ -624,39 +624,10 @@ impl Gpu {
                 env!("OUT_DIR"),
                 "/page_build.comp.spv"
             )))?;
-            let shader = Shader::new(
-                self.context.clone(),
-                include_bytes!(concat!(env!("OUT_DIR"), "/page_requests.comp.spv")),
-            )?;
-            let values = [self.mode];
-            let entries = [vk::SpecializationMapEntry {
-                constant_id: 0,
-                offset: 0,
-                size: 4,
-            }];
-            let specialization = vk::SpecializationInfo::default()
-                .map_entries(&entries)
-                .data(bytes(&values));
-            let stage = vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::COMPUTE)
-                .module(shader.handle)
-                .name(c"main")
-                .specialization_info(&specialization);
-            self.requests = match d.create_compute_pipelines(
-                vk::PipelineCache::null(),
-                &[vk::ComputePipelineCreateInfo::default()
-                    .stage(stage)
-                    .layout(self.scene_layout)],
-                None,
-            ) {
-                Ok(p) => p[0],
-                Err((pipelines, e)) => {
-                    for p in pipelines {
-                        d.destroy_pipeline(p, None);
-                    }
-                    return Err(e.into());
-                }
-            };
+            self.requests = self.create_request_pipeline_from(include_bytes!(concat!(
+                env!("OUT_DIR"),
+                "/page_requests.comp.spv"
+            )))?;
             self.command_pool = d.create_command_pool(
                 &vk::CommandPoolCreateInfo::default()
                     .queue_family_index(self.context.graphics_family)
@@ -709,6 +680,43 @@ impl Gpu {
                 &[vk::ComputePipelineCreateInfo::default()
                     .stage(stage)
                     .layout(self.compute_layout)],
+                None,
+            ) {
+                Ok(pipelines) => Ok(pipelines[0]),
+                Err((pipelines, error)) => {
+                    for pipeline in pipelines {
+                        d.destroy_pipeline(pipeline, None);
+                    }
+                    Err(error.into())
+                }
+            }
+        }
+    }
+    fn create_request_pipeline_from(&self, shader_bytes: &[u8]) -> Result<vk::Pipeline> {
+        let shader = Shader::new(self.context.clone(), shader_bytes)?;
+        let values = [self.mode];
+        let entries = [vk::SpecializationMapEntry {
+            constant_id: 0,
+            offset: 0,
+            size: 4,
+        }];
+        let specialization = vk::SpecializationInfo::default()
+            .map_entries(&entries)
+            .data(bytes(&values));
+        let stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(shader.handle)
+            .name(c"main")
+            .specialization_info(&specialization);
+        // SAFETY: The shader module and scene layout belong to this device.
+        // Failed creation leaves any partial handles owned by this function.
+        unsafe {
+            let d = &self.context.device;
+            match d.create_compute_pipelines(
+                vk::PipelineCache::null(),
+                &[vk::ComputePipelineCreateInfo::default()
+                    .stage(stage)
+                    .layout(self.scene_layout)],
                 None,
             ) {
                 Ok(pipelines) => Ok(pipelines[0]),

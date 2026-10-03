@@ -7,6 +7,7 @@ use crate::{
     world::World,
 };
 use std::{collections::BTreeMap, sync::atomic::AtomicBool, time::Instant};
+mod root_requests;
 
 mod column_edits;
 
@@ -53,10 +54,17 @@ fn coherent_hierarchy_matches_production_with_sparse_edits() {
     run_loaded_scene_checks(LoadedSceneChecks::Coherent);
 }
 
+#[test]
+#[ignore = "opens a Vulkan window; requires an accelerated agent realm and an external timeout"]
+fn root_reachability_requests_match_parent_walk() {
+    run_loaded_scene_checks(LoadedSceneChecks::RootRequests);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LoadedSceneChecks {
     Full,
     Coherent,
+    RootRequests,
 }
 
 fn run_loaded_scene_checks(checks: LoadedSceneChecks) {
@@ -256,6 +264,28 @@ fn run_loaded_scene_checks(checks: LoadedSceneChecks) {
         parameters.page_count
     );
     let packed_table = stream.page_table(&camera);
+    if checks == LoadedSceneChecks::RootRequests {
+        root_requests::compare(&mut gpu, &mut stream, camera, parameters);
+        // Restore the default current roots and present their production view.
+        // The request-only intervals above contain no rendering or generation.
+        glfw.poll_events();
+        assert!(!window.should_close());
+        let Acquire::Image { index, .. } = gpu.acquire().unwrap() else {
+            panic!("Framebuffer changed during root-reachability capture");
+        };
+        gpu.upload(&packed_table, &[], &[]);
+        gpu.submit(index, 0, &[], parameters).unwrap();
+        assert!(gpu.wait(&stop).unwrap());
+        wait_for_realm_capture(0);
+        eprintln!(
+            "GPU root requests: native {}x{}, {:.3} s",
+            gpu.extent.width,
+            gpu.extent.height,
+            started.elapsed().as_secs_f64()
+        );
+        window.set_should_close(true);
+        return;
+    }
     if checks == LoadedSceneChecks::Coherent {
         let edited_pages = packed_table
             .iter()
@@ -1155,7 +1185,25 @@ fn read_payload_words(gpu: &mut Gpu, offset: u32, count: usize, stop: &AtomicBoo
 }
 
 fn request_without_presenting(gpu: &mut Gpu, parameters: RenderParameters) -> Vec<u32> {
+    record_request_without_presenting(gpu, parameters, None).0
+}
+
+fn timed_request_without_presenting(
+    gpu: &mut Gpu,
+    parameters: RenderParameters,
+    queries: ash::vk::QueryPool,
+) -> (Vec<u32>, f64) {
+    let (masks, elapsed) = record_request_without_presenting(gpu, parameters, Some(queries));
+    (masks, elapsed.unwrap())
+}
+
+fn record_request_without_presenting(
+    gpu: &mut Gpu,
+    parameters: RenderParameters,
+    queries: Option<ash::vk::QueryPool>,
+) -> (Vec<u32>, Option<f64>) {
     use ash::vk;
+    assert!(!gpu.in_flight);
     gpu.request_cache.invalidate();
     // SAFETY: The preceding frame fence has signaled. This test owns the queue,
     // buffers and command buffer. It submits only the request pass, then waits
@@ -1167,6 +1215,9 @@ fn request_without_presenting(gpu: &mut Gpu, parameters: RenderParameters) -> Ve
             .unwrap();
         d.begin_command_buffer(command, &vk::CommandBufferBeginInfo::default())
             .unwrap();
+        if let Some(queries) = queries {
+            d.cmd_reset_query_pool(command, queries, 0, 2);
+        }
         d.cmd_pipeline_barrier(
             command,
             vk::PipelineStageFlags::HOST,
@@ -1194,7 +1245,13 @@ fn request_without_presenting(gpu: &mut Gpu, parameters: RenderParameters) -> Ve
             0,
             crate::gpu_data::bytes(&[parameters]),
         );
+        if let Some(queries) = queries {
+            d.cmd_write_timestamp(command, vk::PipelineStageFlags::TOP_OF_PIPE, queries, 0);
+        }
         d.cmd_dispatch(command, parameters.page_count.div_ceil(64), 1, 1);
+        if let Some(queries) = queries {
+            d.cmd_write_timestamp(command, vk::PipelineStageFlags::BOTTOM_OF_PIPE, queries, 1);
+        }
         d.cmd_pipeline_barrier(
             command,
             vk::PipelineStageFlags::COMPUTE_SHADER,
@@ -1216,6 +1273,23 @@ fn request_without_presenting(gpu: &mut Gpu, parameters: RenderParameters) -> Ve
         .unwrap();
         gpu.in_flight = true;
     }
-    gpu.wait(&AtomicBool::new(false)).unwrap();
-    gpu.feedback(parameters.page_count as usize)
+    assert!(gpu.wait(&AtomicBool::new(false)).unwrap());
+    let elapsed = queries.map(|queries| {
+        let mut times = [0u64; 2];
+        // SAFETY: The owned fence signaled after both request-only timestamp
+        // writes. This pool is separate from presented-frame diagnostics.
+        unsafe {
+            gpu.context
+                .device
+                .get_query_pool_results(queries, 0, &mut times, vk::QueryResultFlags::TYPE_64)
+                .unwrap();
+        }
+        let mask = u64::MAX >> (64 - gpu.context.timestamp_bits);
+        let elapsed = (times[1].wrapping_sub(times[0]) & mask) as f64
+            * gpu.context.properties.limits.timestamp_period as f64
+            / 1_000_000.0;
+        assert!(elapsed.is_finite() && elapsed > 0.0);
+        elapsed
+    });
+    (gpu.feedback(parameters.page_count as usize), elapsed)
 }

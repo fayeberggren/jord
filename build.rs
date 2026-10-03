@@ -50,6 +50,7 @@ fn main() {
         ("height_bounds_offset", bounds_offset),
         ("page_flag_height_samples", 1 << 6),
         ("page_flag_packed_columns", 1 << 7),
+        ("page_flag_current_root_reachable", 1 << 8),
         ("page_word_count", page_words),
         ("page_generation_job_capacity", 2048),
     ];
@@ -73,6 +74,11 @@ fn main() {
             &["-DJORD_INDEPENDENT_COLUMN_EDITS"][..],
         ),
         ("page_requests.comp", "page_requests.comp", &[][..]),
+        (
+            "page_requests.comp",
+            "page_requests.reference.comp",
+            &["-DJORD_PARENT_WALK_REFERENCE"][..],
+        ),
         (
             "trace_record.frag",
             "trace_record.frag",

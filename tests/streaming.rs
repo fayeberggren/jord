@@ -17,6 +17,56 @@ fn test_config(capacity: usize) -> ResidencyConfig {
 }
 
 #[test]
+fn current_root_reachability_matches_uploaded_parent_walk_during_streaming() {
+    use jord::gpu_data::{INVALID_PAGE, layout::PAGE_FLAG_CURRENT_ROOT_REACHABLE};
+    let mut stream = PageStreamer::new(World::default(), test_config(512), 64);
+    let mut camera = Camera::new(600.0, 0.0);
+    let mut feedback = Vec::new();
+    let mut checked_descendants = 0;
+    for [x, z] in [
+        [-96.25, 32.125],
+        [-96.125, 32.0],
+        [-96.125, 32.0],
+        [512.0, -256.0],
+        [512.125, -256.0625],
+        [-512.0, 256.0],
+    ] {
+        camera.position[0] = x;
+        camera.position[2] = z;
+        stream.prepare(&camera, &feedback, false, 64).unwrap();
+        let table = stream.page_table(&camera);
+        for (start, page) in table.iter().enumerate() {
+            let mut ancestor = start as u32;
+            let mut expected = false;
+            for _ in 0..=30 {
+                if ancestor == INVALID_PAGE {
+                    break;
+                }
+                let current = &table[ancestor as usize];
+                if current.data[2] & 1 != 0 {
+                    expected = true;
+                    break;
+                }
+                ancestor = current.data[3];
+            }
+            assert_eq!(
+                page.data[2] & PAGE_FLAG_CURRENT_ROOT_REACHABLE as u32 != 0,
+                expected,
+                "Page {} with parent {}",
+                start,
+                page.data[3],
+            );
+            checked_descendants += usize::from(expected && page.data[2] & 1 == 0);
+        }
+        feedback = table
+            .iter()
+            .map(|page| (1 << 31) | if page.data[1] > 0 { 255 } else { 0 })
+            .collect();
+    }
+    assert!(checked_descendants > 0);
+}
+
+#[test]
 #[ignore = "bounded full-size table timing; run with --release --ignored --nocapture"]
 fn warm_streaming_page_table_cost() {
     streaming_page_table_cost(false);
@@ -209,7 +259,13 @@ fn generation_jobs_and_render_table_agree_on_page_storage() {
             let aliases: Vec<_> = table.iter().filter(|p| p.data[0] == job.page[1]).collect();
             assert!(!aliases.is_empty());
             for page in aliases {
-                assert_eq!(job.page[0], page.data[2] & !1, "Page flags differ");
+                let table_flags =
+                    1 | jord::gpu_data::layout::PAGE_FLAG_CURRENT_ROOT_REACHABLE as u32;
+                assert_eq!(
+                    job.page[0],
+                    page.data[2] & !table_flags,
+                    "Page flags differ"
+                );
                 assert_eq!(job.page[2], page.data[1], "Page LOD differs");
             }
         }

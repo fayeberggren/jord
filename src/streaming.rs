@@ -474,7 +474,7 @@ impl PageStreamer {
             // Compaction changes the address without changing page geometry or revision.
             entry.data[0] = source.payload_word_offset.word();
             if i < self.roots.len() {
-                entry.data[2] |= 1;
+                entry.data[2] |= 1 | layout::PAGE_FLAG_CURRENT_ROOT_REACHABLE as u32;
             }
             entry.data[3] = source.parent_slot.map_or(INVALID_PAGE, |s| indices[s]);
             for (ordinal, slot) in source.child_slots.iter().enumerate() {
@@ -486,6 +486,18 @@ impl PageStreamer {
                 }
             }
             output.push(entry);
+        }
+        // Non-roots retain canonical LOD-ascending order. Validated parents
+        // have LOD + 1, so they are later in this suffix or in the seeded prefix.
+        for index in (self.roots.len()..output.len()).rev() {
+            let parent = output[index].data[3];
+            if parent != INVALID_PAGE {
+                let parent = parent as usize;
+                debug_assert!(parent < self.roots.len() || parent > index);
+                let reachable =
+                    output[parent].data[2] & layout::PAGE_FLAG_CURRENT_ROOT_REACHABLE as u32;
+                output[index].data[2] |= reachable;
+            }
         }
         output
     }
@@ -715,7 +727,7 @@ mod tests {
             x: camera.position[0],
             z: camera.position[2],
         };
-        let output = table
+        let mut output: Vec<GpuPageEntry> = table
             .iter()
             .enumerate()
             .map(|(index, source)| {
@@ -736,7 +748,126 @@ mod tests {
                 entry
             })
             .collect();
+        // Independently reproduce the old request shader's bounded parent walk.
+        // Follow the emitted root flags, including the duplicate-root prefix.
+        let reachable: Vec<_> = (0..output.len())
+            .map(|start| {
+                let mut index = start as u32;
+                for _ in 0..=MAXIMUM_LOD {
+                    if index == INVALID_PAGE {
+                        break;
+                    }
+                    let page = &output[index as usize];
+                    if page.data[2] & 1 != 0 {
+                        return true;
+                    }
+                    index = page.data[3];
+                }
+                false
+            })
+            .collect();
+        for (page, reachable) in output.iter_mut().zip(reachable) {
+            if reachable {
+                page.data[2] |= layout::PAGE_FLAG_CURRENT_ROOT_REACHABLE as u32;
+            }
+        }
         (table.iter().map(|page| page.key).collect(), output)
+    }
+
+    #[test]
+    fn current_root_reachability_matches_parent_walk_across_root_and_link_changes() {
+        let mut stream = PageStreamer::new(World::default(), test_config(8), 8);
+        let mut camera = Camera::new(40.0, 0.0);
+        assert!(stream.page_table(&camera).is_empty());
+        let root = PageKey {
+            lod: 3,
+            x: -2,
+            y: -1,
+            z: -3,
+        };
+        let child = child_page_keys(root)[7];
+        let leaf = child_page_keys(child)[0];
+        let cached = PageKey { x: 20, ..root };
+        let cached_child = child_page_keys(cached)[3];
+        let linked = |stream: &PageStreamer, key: PageKey, parent: PageKey| {
+            stream.description(
+                key,
+                ParentLink {
+                    parent: Some(parent),
+                    child_ordinal: key.child_ordinal() as u8,
+                },
+            )
+        };
+        let pages = [
+            stream.description(root, ParentLink::default()),
+            linked(&stream, child, root),
+            linked(&stream, leaf, child),
+            stream.description(cached, ParentLink::default()),
+            linked(&stream, cached_child, cached),
+        ];
+        assert!(stream.residency.publish(&pages));
+        let check = |stream: &mut PageStreamer, camera: &Camera| {
+            let (keys, expected) = reference_page_table(stream, camera);
+            let actual = stream.page_table(camera);
+            assert_eq!(stream.gpu_keys, keys);
+            assert_eq!(bytes(&actual), bytes(&expected));
+            assert!(stream.residency.page_table_is_revision_consistent());
+        };
+        for roots in [
+            vec![],
+            vec![root],
+            vec![child],
+            vec![cached],
+            vec![root, root],
+        ] {
+            stream.roots = roots;
+            check(&mut stream, &camera);
+        }
+        stream.roots = vec![child];
+        let promoted = stream.description(child, ParentLink::default());
+        assert!(stream.residency.publish(&[promoted]));
+        check(&mut stream, &camera);
+        let reattached = linked(&stream, child, root);
+        assert!(stream.residency.publish(&[reattached]));
+        check(&mut stream, &camera);
+        stream.roots = vec![root];
+        check(&mut stream, &camera);
+        camera.position = [-16.25, 40.0, -24.125];
+        check(&mut stream, &camera);
+        stream.roots.clear();
+        check(&mut stream, &camera);
+    }
+
+    #[test]
+    fn current_root_reachability_matches_parent_walk_at_maximum_depth() {
+        let capacity = MAXIMUM_LOD as usize + 1;
+        let mut stream = PageStreamer::new(World::default(), test_config(capacity), capacity);
+        let mut key = PageKey {
+            lod: MAXIMUM_LOD,
+            x: -1,
+            y: 0,
+            z: -1,
+        };
+        stream.roots = vec![key];
+        let mut pages = vec![stream.description(key, ParentLink::default())];
+        while key.lod > 0 {
+            let parent = key;
+            key = child_page_keys(parent)[0];
+            pages.push(stream.description(
+                key,
+                ParentLink {
+                    parent: Some(parent),
+                    child_ordinal: 0,
+                },
+            ));
+        }
+        assert!(stream.residency.publish(&pages));
+        let camera = Camera::new(40.0, 0.0);
+        for roots in [stream.roots.clone(), vec![]] {
+            stream.roots = roots;
+            let (_, expected) = reference_page_table(&stream, &camera);
+            assert_eq!(bytes(&stream.page_table(&camera)), bytes(&expected));
+        }
     }
 
     #[test]
