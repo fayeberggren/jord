@@ -13,6 +13,8 @@ use std::{
 };
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 mod present_timing;
+#[cfg(test)]
+mod replay;
 
 pub struct SurfaceContext {
     _entry: ash::Entry,

@@ -68,6 +68,9 @@ fn main() {
         "scene.frag",
         "page_build.comp",
         "page_requests.comp",
+        "trace_record.frag",
+        "trace_classify.comp",
+        "trace_replay.comp",
     ] {
         let source = format!("shaders/{name}");
         let status = Command::new(env::var_os("GLSLC").unwrap_or_else(|| "glslc".into()))
@@ -88,6 +91,7 @@ fn main() {
         "shaders/trace_state.glsl",
         "shaders/page_trace.glsl",
         "shaders/scene_trace.glsl",
+        "shaders/trace_replay.glsl",
     ] {
         println!("cargo:rerun-if-changed={source}");
     }

@@ -1,0 +1,55 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+#include "page_scene.glsl"
+#include "trace_state.glsl"
+#include "trace_replay.glsl"
+
+layout(local_size_x = 64) in;
+shared uint workgroup_count[3];
+shared uint workgroup_base[3];
+
+void main()
+{
+    uint lane = gl_LocalInvocationID.x;
+    if (lane < 3u) {
+        workgroup_count[lane] = 0u;
+    }
+    barrier();
+
+    uint record_index = gl_GlobalInvocationID.x;
+    uint kind = 3u;
+    uint ordinal = 0u;
+    if (record_index < trace_record_count()) {
+        TraceRecord record = trace_records.records[record_index];
+        if (trace_record_valid(record)) {
+            kind = trace_page_kind(page_table.pages[record.metadata.x]);
+            ordinal = atomicAdd(workgroup_count[kind], 1u);
+        } else {
+            atomicAdd(trace_control.header.z, 1u);
+        }
+    }
+    barrier();
+
+    if (lane < 3u) {
+        uint count = workgroup_count[lane];
+        uint base = count == 0u ? 0u : atomicAdd(trace_control.queue_count[lane], count);
+        workgroup_base[lane] = base;
+        if (count != 0u) {
+            uint bounded_end = min(base + count, trace_capacity());
+            atomicMax(trace_control.dispatch_words[lane * 3u],
+                      (bounded_end + trace_replay_workgroup_size - 1u)
+                          / trace_replay_workgroup_size);
+        }
+    }
+    barrier();
+
+    if (kind < 3u) {
+        uint position = workgroup_base[kind] + ordinal;
+        if (position < trace_capacity()) {
+            trace_queues.record_indices[kind * trace_capacity() + position] = record_index;
+        } else {
+            atomicAdd(trace_control.queue_overflow[kind], 1u);
+        }
+    }
+}

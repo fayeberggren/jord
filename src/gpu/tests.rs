@@ -289,6 +289,7 @@ fn generation_feedback_is_identical_when_looking_behind_and_up() {
             comparison,
         );
     }
+    super::replay::compare_page_replay(&mut gpu, parameters).unwrap();
     // Keep the loaded pages fixed while testing other directions and a new
     // camera-relative anchor. Mode 6 also checks 15,625 synthetic box rays and
     // horizontal bounds and quadrant masks, including parallel directions and
@@ -330,13 +331,13 @@ fn generation_feedback_is_identical_when_looking_behind_and_up() {
     window.set_should_close(true);
 }
 
-fn wait_for_realm_capture(comparison: usize) {
+pub(super) fn wait_for_realm_capture(comparison: usize) {
     let Some(directory) = std::env::var_os("JORD_GPU_CAPTURE_DIRECTORY") else {
         return;
     };
     // Hold one completed fixed-scene frame for each representation/search path.
     // The realm runner captures it before allowing the next submission.
-    if ![0, 1, 4, 8, 12, 13].contains(&comparison) {
+    if ![0, 1, 4, 8, 12, 13, 14].contains(&comparison) {
         return;
     }
     let directory = std::path::PathBuf::from(directory);

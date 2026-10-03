@@ -47,6 +47,9 @@ TraversalResult trace_hierarchy_impl(Ray ray, bool exact_mode, bool optimized_se
                     if (!requires_descendants) {
                         Hit candidate = trace_page(page, ray, entry, exit);
                         candidate.page_index = current;
+#ifdef JORD_RECORD_PAGE_TRACE
+                        JORD_RECORD_PAGE_TRACE(current, ray, entry, exit, candidate);
+#endif
                         if (!candidate.hit) {
                             refine = false;
                         } else {

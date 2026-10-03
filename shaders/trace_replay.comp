@@ -1,0 +1,67 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+#include "terrain_constants.glsl"
+#include "lod_policy.glsl"
+#include "page_scene.glsl"
+#include "trace_state.glsl"
+#include "trace_replay.glsl"
+
+layout(local_size_x = 64) in;
+// 0 replays mixed capture order; 1, 2, and 3 replay the classified queues.
+layout(constant_id = 2) const uint replay_kind = 0u;
+
+bool diagnostic_sample()
+{
+    return false;
+}
+
+#include "page_trace.glsl"
+
+void main()
+{
+    uint invocation = gl_GlobalInvocationID.x;
+    uint record_index;
+    if (replay_kind == 0u) {
+        if (invocation >= trace_record_count()) {
+            return;
+        }
+        record_index = invocation;
+    } else {
+        uint kind = replay_kind - 1u;
+        if (kind >= 3u || invocation >= min(trace_control.queue_count[kind], trace_capacity())) {
+            return;
+        }
+        record_index = trace_queues.record_indices[kind * trace_capacity() + invocation];
+        if (record_index >= trace_record_count()) {
+            atomicAdd(trace_control.header.z, 1u);
+            return;
+        }
+    }
+    TraceRecord record = trace_records.records[record_index];
+    if (!trace_record_valid(record)) {
+        trace_outputs.hits[record_index] = TraceHitWords(
+            uvec4(0xffffffffu), uvec4(0xffffffffu), uvec4(0xffffffffu));
+        return;
+    }
+    PageEntry page = page_table.pages[record.metadata.x];
+    if (replay_kind != 0u && trace_page_kind(page) != replay_kind - 1u) {
+        atomicAdd(trace_control.header.z, 1u);
+        trace_outputs.hits[record_index] = TraceHitWords(
+            uvec4(0xffffffffu), uvec4(0xffffffffu), uvec4(0xffffffffu));
+        return;
+    }
+    // Classification proves these branch bits; all other page state is unchanged.
+    if (replay_kind == 1u) {
+        page.data.z |= page_flag_uniform;
+    } else if (replay_kind == 2u) {
+        page.data.z = (page.data.z & ~page_flag_uniform) | page_flag_height_samples;
+    } else if (replay_kind == 3u) {
+        page.data.z &= ~(page_flag_uniform | page_flag_height_samples);
+    }
+    Hit hit = trace_page(page, trace_record_ray(record),
+                         record.logical_interval_and_page_interval.z,
+                         record.logical_interval_and_page_interval.w);
+    hit.page_index = record.metadata.x;
+    trace_outputs.hits[record_index] = trace_hit_words(hit);
+}
