@@ -165,6 +165,9 @@ impl PayloadStore {
     pub(super) fn free_units(&self) -> usize {
         self.allocator.free_units()
     }
+    pub(super) fn grow(&mut self, new_slab_count: usize) -> bool {
+        self.allocator.grow(new_slab_count)
+    }
     pub(super) fn used_units(&self) -> usize {
         self.allocator.used_units()
     }
@@ -379,6 +382,72 @@ mod tests {
 
     fn heights(x: i64, y: i64) -> ResidentPageDescription {
         page(x, y, PagePayload::ProceduralHeights { seed: 23 })
+    }
+
+    #[test]
+    fn growth_preserves_aliases_reusable_ids_and_pending_builds() {
+        let mut store = PayloadStore::new(3);
+        let mut pages = vec![(0, heights(-7, -8)), (1, heights(-7, 9))];
+        pages
+            .extend((2..7).map(|owner| (owner, page(owner as i64, 0, PagePayload::PackedColumns))));
+        pages.push((7, page(7, 0, PagePayload::ColumnMasks)));
+        assert_eq!(store.insert(&pages), Some(vec![]));
+        let reusable_id = store.owners[2].unwrap();
+        assert_eq!(store.reconcile(&[(2, None)]), Some(vec![]));
+        let previous = store.clone();
+        assert!(store.grow(5));
+        assert_eq!(store.owners, previous.owners);
+        assert_eq!(store.allocations, previous.allocations);
+        assert_eq!(store.keys, previous.keys);
+        assert_eq!(store.free_ids, previous.free_ids);
+        assert_eq!(store.pending, previous.pending);
+        for owner in 0..8 {
+            assert_eq!(store.offset(owner), previous.offset(owner));
+        }
+        assert_eq!(store.offset(0), store.offset(1));
+        assert_eq!(store.free_units(), previous.free_units() + 10);
+        let grown = store.clone();
+        assert!(store.grow(5));
+        assert_eq!(store, grown);
+        assert_eq!(store.insert(&[(8, heights(-7, 30))]), Some(vec![]));
+        assert_eq!(store.offset(8), store.offset(0));
+        assert_eq!(store.pending_build_count(), previous.pending_build_count());
+        assert_eq!(
+            store.insert(&[
+                (9, page(9, 0, PagePayload::ColumnMasks)),
+                (10, page(10, 0, PagePayload::PackedColumns)),
+            ]),
+            Some(vec![])
+        );
+        assert_eq!(store.owners[10], Some(reusable_id));
+        let builds = store.take_builds();
+        assert_eq!(builds.len(), previous.pending_build_count() + 2);
+        let offsets: BTreeSet<_> = builds
+            .iter()
+            .map(|build| build.payload_word_offset.word())
+            .collect();
+        assert_eq!(offsets.len(), builds.len());
+        assert_eq!(
+            builds
+                .iter()
+                .filter(|build| matches!(build.payload, PagePayload::ProceduralHeights { .. }))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn growth_rejection_preserves_store_references_and_build_queue() {
+        let mut store = PayloadStore::new(2);
+        assert_eq!(
+            store.insert(&[(0, heights(1, 0)), (1, heights(1, 1))]),
+            Some(vec![])
+        );
+        let previous = store.clone();
+        for count in [1, usize::MAX, u32::MAX as usize / PAGE_WORD_COUNT + 1] {
+            assert!(!store.grow(count));
+            assert_eq!(store, previous);
+        }
     }
 
     #[test]

@@ -13,6 +13,7 @@ use std::{
 };
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 mod dispatch;
+mod growth;
 mod present_timing;
 #[cfg(test)]
 mod replay;
@@ -99,6 +100,7 @@ struct DeviceContext {
     graphics_queue: vk::Queue,
     present_queue: vk::Queue,
     timestamp_bits: u32,
+    memory_budget: bool,
     present_timing: Option<present_timing::PresentTiming>,
     surface: SurfaceContext,
 }
@@ -236,6 +238,12 @@ impl DeviceContext {
             timing_features = present_timing::Features::default();
             timing_features.present_timing = u32::from(present_timing);
             let mut extensions = vec![ash::khr::swapchain::NAME.as_ptr()];
+            let memory_budget = available.iter().any(|extension| {
+                CStr::from_ptr(extension.extension_name.as_ptr()) == ash::ext::memory_budget::NAME
+            });
+            if memory_budget {
+                extensions.push(ash::ext::memory_budget::NAME.as_ptr());
+            }
             if present_timing {
                 extensions.extend(present_timing::EXTENSIONS.iter().map(|name| name.as_ptr()));
             }
@@ -265,6 +273,7 @@ impl DeviceContext {
                 graphics_queue,
                 present_queue,
                 timestamp_bits,
+                memory_budget,
                 present_timing: None,
                 surface,
             };
@@ -325,17 +334,7 @@ impl Buffer {
             let handle = context.device.create_buffer(
                 &vk::BufferCreateInfo::default()
                     .size(size as u64)
-                    .usage(
-                        vk::BufferUsageFlags::STORAGE_BUFFER
-                            | match usage {
-                                BufferMemory::Device => {
-                                    vk::BufferUsageFlags::TRANSFER_SRC
-                                        | vk::BufferUsageFlags::TRANSFER_DST
-                                }
-                                BufferMemory::Readback => vk::BufferUsageFlags::TRANSFER_DST,
-                                BufferMemory::Upload => vk::BufferUsageFlags::empty(),
-                            },
-                    )
+                    .usage(usage.usage_flags())
                     .sharing_mode(vk::SharingMode::EXCLUSIVE),
                 None,
             )?;
@@ -462,6 +461,8 @@ pub struct Gpu {
     mode: u32,
     diagnostics: Diagnostics,
     in_flight: bool,
+    growth: Option<growth::Growth>,
+    submitted_copy_bytes: usize,
 }
 impl Gpu {
     pub fn new(surface: SurfaceContext, mode: u32, diagnostics: Diagnostics) -> Result<Self> {
@@ -516,6 +517,8 @@ impl Gpu {
             mode,
             diagnostics,
             in_flight: false,
+            growth: None,
+            submitted_copy_bytes: 0,
         };
         gpu.initialize()?;
         Ok(gpu)
@@ -526,6 +529,83 @@ impl Gpu {
             payload_slab_capacity: self.payload_slab_capacity,
             request_capacity: self.capacity * 8,
         }
+    }
+    pub fn is_growing(&self) -> bool {
+        self.growth.is_some()
+    }
+    pub fn begin_growth(&mut self) -> Result<()> {
+        assert!(!self.in_flight && !self.is_growing());
+        let target = growth::next_config(
+            self.residency_config(),
+            self.context.properties.limits.max_storage_buffer_range,
+        )
+        .ok_or("Capacity growth denied: single-buffer storage limit reached")?;
+        self.growth = Some(growth::Growth::start(
+            Arc::clone(&self.context),
+            self.buffers[0].size,
+            target,
+            self.context.memory_budget,
+        )?);
+        Ok(())
+    }
+    /// Activate replacement storage only after the last copy fence. The caller
+    /// must upload the current table and render before consuming fresh feedback.
+    pub fn poll_growth(&mut self) -> Result<bool> {
+        assert!(!self.in_flight);
+        let Some(growth) = self.growth.as_mut() else {
+            return Ok(false);
+        };
+        if let Err(error) = growth.poll_allocation() {
+            self.growth = None;
+            return Err(error);
+        }
+        if !growth.is_complete() {
+            return Ok(false);
+        }
+        let (buffers, target) = self.growth.take().unwrap().into_buffers()?;
+        for (active, replacement) in self.buffers.iter_mut().zip(buffers) {
+            *active = replacement;
+        }
+        self.capacity = target.resident_page_capacity;
+        self.payload_slab_capacity = target.payload_slab_capacity;
+        self.update_buffer_descriptors();
+        self.request_cache.invalidate();
+        Ok(true)
+    }
+    fn finish_growth_copy(&mut self) -> Result<()> {
+        if self.submitted_copy_bytes != 0 {
+            self.growth
+                .as_mut()
+                .expect("Submitted capacity copy retains its replacement buffer")
+                .complete_copy(self.submitted_copy_bytes)?;
+            self.submitted_copy_bytes = 0;
+        }
+        Ok(())
+    }
+    fn update_buffer_descriptors(&self) {
+        let infos: Vec<_> = self
+            .buffers
+            .iter()
+            .map(|buffer| {
+                [vk::DescriptorBufferInfo::default()
+                    .buffer(buffer.handle)
+                    .range(buffer.size as u64)]
+            })
+            .collect();
+        let writes: Vec<_> = infos
+            .iter()
+            .enumerate()
+            .map(|(index, info)| {
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.descriptor_set)
+                    .dst_binding(index as u32)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(info)
+            })
+            .collect();
+        // SAFETY: No submission references this set while it is updated. Every
+        // buffer range is live, storage-compatible, and owned by this Gpu.
+        unsafe { self.context.device.update_descriptor_sets(&writes, &[]) };
     }
     fn initialize(&mut self) -> Result<()> {
         for (size, usage) in [
@@ -580,27 +660,7 @@ impl Gpu {
                     .descriptor_pool(self.descriptor_pool)
                     .set_layouts(&[self.descriptor_layout]),
             )?[0];
-            let infos: Vec<_> = self
-                .buffers
-                .iter()
-                .map(|b| {
-                    [vk::DescriptorBufferInfo::default()
-                        .buffer(b.handle)
-                        .range(b.size as u64)]
-                })
-                .collect();
-            let writes: Vec<_> = infos
-                .iter()
-                .enumerate()
-                .map(|(i, b)| {
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(self.descriptor_set)
-                        .dst_binding(i as u32)
-                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                        .buffer_info(b)
-                })
-                .collect();
-            d.update_descriptor_sets(&writes, &[]);
+            self.update_buffer_descriptors();
             self.compute_layout = d.create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default()
                     .set_layouts(&[self.descriptor_layout])
@@ -999,6 +1059,7 @@ impl Gpu {
             } {
                 Ok(()) => {
                     self.in_flight = false;
+                    self.finish_growth_copy()?;
                     return Ok(true);
                 }
                 Err(vk::Result::TIMEOUT) => {
@@ -1016,6 +1077,7 @@ impl Gpu {
             self.context.device.device_wait_idle()?;
         }
         self.in_flight = false;
+        self.finish_growth_copy()?;
         Ok(())
     }
     pub fn acquire(&self) -> Result<Acquire> {
@@ -1047,6 +1109,7 @@ impl Gpu {
         edits: &[GpuSparseEdit],
     ) {
         assert!(!self.in_flight && jobs.len() <= JOB_CAPACITY && edits.len() <= EDIT_CAPACITY);
+        assert!(!self.is_growing() || jobs.is_empty());
         if !table.is_empty() || !jobs.is_empty() || !edits.is_empty() {
             self.request_cache.invalidate();
         }
@@ -1100,8 +1163,15 @@ impl Gpu {
         build_count: usize,
         payload_moves: &[Vec<PayloadMove>],
         parameters: RenderParameters,
+        maximum_copy_bytes: usize,
     ) -> Result<Submission> {
         assert!(!self.in_flight);
+        assert!(!self.is_growing() || (build_count == 0 && payload_moves.is_empty()));
+        let growth_copy = self
+            .growth
+            .as_mut()
+            .and_then(|growth| growth.copy_region(maximum_copy_bytes));
+        let growth_copy_bytes = growth_copy.map_or(0, |(_, region)| region.size as usize);
         let recording_start = std::time::Instant::now();
         if build_count > 0 || !payload_moves.is_empty() {
             self.request_cache.invalidate();
@@ -1143,6 +1213,36 @@ impl Gpu {
                 &[],
             );
             let terrain_recording_start = std::time::Instant::now();
+            if let Some((destination, region)) = growth_copy {
+                let before = [vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ)];
+                d.cmd_pipeline_barrier(
+                    command,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &before,
+                    &[],
+                    &[],
+                );
+                d.cmd_copy_buffer(command, self.buffers[0].handle, destination, &[region]);
+                // The destination remains hidden until activation. This scope
+                // makes all copied bytes visible to its eventual shader reads.
+                let after = [vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
+                d.cmd_pipeline_barrier(
+                    command,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER
+                        | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &after,
+                    &[],
+                    &[],
+                );
+            }
             if !payload_moves.is_empty() {
                 let before = [vk::MemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
@@ -1379,6 +1479,7 @@ impl Gpu {
                 self.fence,
             )?;
             self.in_flight = true;
+            self.submitted_copy_bytes = growth_copy_bytes;
             if dispatch_requests {
                 // Cache hits are only considered after this submission's fence
                 // completes, as required by submit's !in_flight assertion.
@@ -1408,11 +1509,13 @@ impl Gpu {
                     suboptimal,
                     command_cpu_ms,
                     terrain_command_cpu_ms,
+                    growth_copy_bytes,
                 }),
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Ok(Submission {
                     suboptimal: true,
                     command_cpu_ms,
                     terrain_command_cpu_ms,
+                    growth_copy_bytes,
                 }),
                 Err(e) => Err(e.into()),
             }
@@ -1425,6 +1528,8 @@ pub struct Submission {
     pub command_cpu_ms: f64,
     /// CPU recording of payload relocation, generation, and request commands.
     pub terrain_command_cpu_ms: f64,
+    /// Payload bytes staged into hidden replacement storage by this submission.
+    pub growth_copy_bytes: usize,
 }
 pub enum Acquire {
     Image { index: u32, suboptimal: bool },

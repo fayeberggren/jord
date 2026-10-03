@@ -7,6 +7,7 @@ use crate::{
     world::World,
 };
 use std::{collections::BTreeMap, sync::atomic::AtomicBool, time::Instant};
+mod growth;
 mod root_requests;
 
 mod column_edits;
@@ -66,12 +67,19 @@ fn root_reachability_requests_match_parent_walk() {
     run_loaded_scene_checks(LoadedSceneChecks::RootRequests);
 }
 
+#[test]
+#[ignore = "opens a native Vulkan window; requires an accelerated agent realm and an external timeout"]
+fn capacity_growth_preserves_loaded_terrain() {
+    run_loaded_scene_checks(LoadedSceneChecks::Growth);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LoadedSceneChecks {
     Full,
     Coherent,
     RootRequests,
     CachedMasks,
+    Growth,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,7 +105,9 @@ impl RenderShader {
 
 fn run_loaded_scene_checks(checks: LoadedSceneChecks) {
     let reference_shader = match checks {
-        LoadedSceneChecks::Full | LoadedSceneChecks::RootRequests => RenderShader::Production,
+        LoadedSceneChecks::Full | LoadedSceneChecks::RootRequests | LoadedSceneChecks::Growth => {
+            RenderShader::Production
+        }
         LoadedSceneChecks::Coherent => RenderShader::Independent,
         LoadedSceneChecks::CachedMasks => RenderShader::UncachedMasks,
     };
@@ -110,12 +120,16 @@ fn run_loaded_scene_checks(checks: LoadedSceneChecks) {
     let mut gpu = Gpu::new(
         SurfaceContext::new(&glfw, &window).unwrap(),
         0,
-        super::Diagnostics::Traversal,
+        if checks == LoadedSceneChecks::Growth {
+            super::Diagnostics::Timing
+        } else {
+            super::Diagnostics::Traversal
+        },
     )
     .unwrap();
     let mut world = World::default();
     let camera = crate::renderer::initial_camera(&world, None, -15.0f32.to_radians());
-    if reference_shader != RenderShader::Production {
+    if reference_shader != RenderShader::Production || checks == LoadedSceneChecks::Growth {
         use crate::{
             terrain::{split_coordinate, terrain_height_voxels},
             voxel_hierarchy::RENDER_BRICK_EDGE,
@@ -253,8 +267,14 @@ fn run_loaded_scene_checks(checks: LoadedSceneChecks) {
             minimum_surface_elevation: range[0],
             maximum_surface_elevation: range[1],
         };
-        gpu.submit(index, builds.jobs.len(), &builds.payload_moves, parameters)
-            .unwrap();
+        gpu.submit(
+            index,
+            builds.jobs.len(),
+            &builds.payload_moves,
+            parameters,
+            0,
+        )
+        .unwrap();
         gpu.wait(&stop).unwrap();
         last_parameters = Some(parameters);
         assert_eq!(
@@ -297,6 +317,15 @@ fn run_loaded_scene_checks(checks: LoadedSceneChecks) {
         parameters.page_count
     );
     let packed_table = stream.page_table(&camera);
+    if checks == LoadedSceneChecks::Growth {
+        growth::compare(&mut gpu, &packed_table, parameters, &stop);
+        assert!(
+            started.elapsed().as_secs() < 20,
+            "Native growth and loading exceeded twenty seconds"
+        );
+        window.set_should_close(true);
+        return;
+    }
     if checks == LoadedSceneChecks::RootRequests {
         root_requests::compare(&mut gpu, &mut stream, camera, parameters);
         // Restore the default current roots and present their production view.
@@ -307,7 +336,7 @@ fn run_loaded_scene_checks(checks: LoadedSceneChecks) {
             panic!("Framebuffer changed during root-reachability capture");
         };
         gpu.upload(&packed_table, &[], &[]);
-        gpu.submit(index, 0, &[], parameters).unwrap();
+        gpu.submit(index, 0, &[], parameters, 0).unwrap();
         assert!(gpu.wait(&stop).unwrap());
         wait_for_realm_capture(0);
         eprintln!(
@@ -416,7 +445,7 @@ fn run_loaded_scene_checks(checks: LoadedSceneChecks) {
             panic!("Framebuffer changed while building the unpacked reference");
         };
         gpu.upload(&[], jobs, &[]);
-        gpu.submit(index, jobs.len(), &[], empty_parameters)
+        gpu.submit(index, jobs.len(), &[], empty_parameters, 0)
             .unwrap();
         gpu.wait(&stop).unwrap();
     }
@@ -465,7 +494,7 @@ fn run_loaded_scene_checks(checks: LoadedSceneChecks) {
                 &[],
                 &[],
             );
-            gpu.submit(index, 0, &[], parameters).unwrap();
+            gpu.submit(index, 0, &[], parameters, 0).unwrap();
             gpu.wait(&stop).unwrap();
             measured.push(gpu.timings().unwrap()[0]);
             if mode == 6 {
@@ -525,7 +554,7 @@ fn run_loaded_scene_checks(checks: LoadedSceneChecks) {
             panic!("Framebuffer changed during the traversal edge-case check");
         };
         gpu.upload(&table, &[], &[]);
-        gpu.submit(index, 0, &[], moved_parameters).unwrap();
+        gpu.submit(index, 0, &[], moved_parameters, 0).unwrap();
         gpu.wait(&stop).unwrap();
         assert_eq!(
             gpu.diagnostics().unwrap().0[11],
@@ -654,7 +683,7 @@ fn compare_render_modes(
             panic!("Framebuffer changed during the interleaved interval comparison");
         };
         comparison.gpu.upload(table, &[], &[]);
-        comparison.gpu.submit(index, 0, &[], parameters).unwrap();
+        comparison.gpu.submit(index, 0, &[], parameters, 0).unwrap();
         assert!(
             comparison.gpu.wait(stop).unwrap(),
             "Interleaved interval comparison was interrupted"
@@ -732,7 +761,7 @@ fn compare_render_modes(
                 panic!("Framebuffer changed during {shader:?} traversal parity");
             };
             comparison.gpu.upload(table, &[], &[]);
-            comparison.gpu.submit(index, 0, &[], changed).unwrap();
+            comparison.gpu.submit(index, 0, &[], changed, 0).unwrap();
             assert!(comparison.gpu.wait(stop).unwrap());
             assert_eq!(
                 comparison.gpu.diagnostics().unwrap().0[11],
@@ -759,7 +788,7 @@ fn compare_render_modes(
             panic!("Framebuffer changed during independent scalar traversal parity");
         };
         comparison.gpu.upload(table, &[], &[]);
-        comparison.gpu.submit(index, 0, &[], parameters).unwrap();
+        comparison.gpu.submit(index, 0, &[], parameters, 0).unwrap();
         assert!(comparison.gpu.wait(stop).unwrap());
         assert_eq!(
             comparison.gpu.diagnostics().unwrap().0[11],
@@ -799,7 +828,7 @@ fn compare_cached_requests(
         let Acquire::Image { index, .. } = gpu.acquire().unwrap() else {
             panic!("Framebuffer changed during the request-cache comparison");
         };
-        gpu.submit(index, 0, &[], parameters).unwrap();
+        gpu.submit(index, 0, &[], parameters, 0).unwrap();
         assert!(gpu.wait(stop).unwrap());
         let feedback = gpu.feedback(parameters.page_count as usize);
         if let Some(reference) = &reference {
@@ -833,7 +862,7 @@ fn compare_cached_requests(
         let Acquire::Image { index, .. } = gpu.acquire().unwrap() else {
             panic!("Framebuffer changed during the cached rotation check");
         };
-        gpu.submit(index, 0, &[], rotated).unwrap();
+        gpu.submit(index, 0, &[], rotated, 0).unwrap();
         assert!(gpu.wait(stop).unwrap());
         assert_eq!(
             reference.as_ref().unwrap(),
@@ -859,7 +888,7 @@ fn compare_cached_requests(
             panic!("Framebuffer changed during request-cache invalidation checks");
         };
         gpu.upload(&[], &[], &[]);
-        gpu.submit(index, 0, &[], changed).unwrap();
+        gpu.submit(index, 0, &[], changed, 0).unwrap();
         assert!(gpu.wait(stop).unwrap());
         assert_eq!(fresh, gpu.feedback(changed.page_count as usize));
         assert_eq!(gpu.diagnostics().unwrap().0[11], 0);
@@ -1007,7 +1036,7 @@ fn audit_page_payloads(
             panic!("Framebuffer changed during the page-payload audit");
         };
         gpu.upload(&[], &[job], &edits);
-        gpu.submit(index, 1, &[], parameters).unwrap();
+        gpu.submit(index, 1, &[], parameters, 0).unwrap();
         gpu.wait(stop).unwrap();
         let words = gpu.diagnostics().unwrap().0;
         for z in 0..HEIGHT_GRID_EDGE {
@@ -1112,7 +1141,7 @@ fn audit_payload_relocation(
         panic!("Framebuffer changed during payload-relocation generation");
     };
     gpu.upload(&[], &jobs, &[]);
-    gpu.submit(index, jobs.len(), &[], parameters).unwrap();
+    gpu.submit(index, jobs.len(), &[], parameters, 0).unwrap();
     gpu.wait(stop).unwrap();
     let original: Vec<_> = [0, 10]
         .into_iter()
@@ -1158,7 +1187,7 @@ fn audit_payload_relocation(
         panic!("Framebuffer changed during payload relocation");
     };
     gpu.upload(&[], &overwrites, &[]);
-    gpu.submit(index, overwrites.len(), &[first, second], parameters)
+    gpu.submit(index, overwrites.len(), &[first, second], parameters, 0)
         .unwrap();
     gpu.wait(stop).unwrap();
     for (owner, expected) in original {

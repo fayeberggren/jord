@@ -12,7 +12,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
 };
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResidencyConfig {
     pub resident_page_capacity: usize,
     pub payload_slab_capacity: usize,
@@ -132,6 +132,36 @@ impl ResidencyCache {
     }
     pub fn pool_byte_budget(&self) -> usize {
         self.config.payload_slab_capacity * PAGE_BYTES
+    }
+    pub fn config(&self) -> ResidencyConfig {
+        self.config
+    }
+    pub fn used_payload_units(&self) -> usize {
+        self.payload.used_units()
+    }
+    pub fn grow(&mut self, new_config: ResidencyConfig) -> bool {
+        let Some(payload_units) = new_config
+            .payload_slab_capacity
+            .checked_mul(PACKED_PAGES_PER_SLAB)
+        else {
+            return false;
+        };
+        if new_config.resident_page_capacity < self.config.resident_page_capacity
+            || new_config.payload_slab_capacity < self.config.payload_slab_capacity
+            || new_config.request_capacity < self.config.request_capacity
+            || new_config.resident_page_capacity > payload_units
+            || new_config
+                .payload_slab_capacity
+                .checked_mul(PAGE_BYTES)
+                .is_none()
+        {
+            return false;
+        }
+        if !self.payload.grow(new_config.payload_slab_capacity) {
+            return false;
+        }
+        self.config = new_config;
+        true
     }
     pub fn capacity(&self) -> usize {
         self.config.resident_page_capacity
@@ -584,7 +614,8 @@ impl ResidencyCache {
         }
         let changes: Vec<_> = changes.into_iter().collect();
         #[cfg(test)]
-        let reference = audit_full_pool.then(|| tests::full_pool_payload_reference(self, &proposed));
+        let reference =
+            audit_full_pool.then(|| tests::full_pool_payload_reference(self, &proposed));
         // Reconciliation rejects invalid reference or capacity changes before
         // mutation. All hierarchy checks are complete, so the store can commit
         // directly without cloning allocations belonging to unchanged pages.
@@ -703,6 +734,229 @@ mod tests {
         }
         let moves = payload.reconcile(&owners.into_iter().collect::<Vec<_>>());
         (payload, moves)
+    }
+
+    #[test]
+    fn growth_preserves_compaction_links_queues_and_sparse_slot_reuse() {
+        let config = ResidencyConfig {
+            resident_page_capacity: 15,
+            payload_slab_capacity: 3,
+            request_capacity: 24,
+        };
+        let mut cache = ResidencyCache::new(config);
+        let describe = |key, parent| ResidentPageDescription {
+            key,
+            payload: PagePayload::PackedColumns,
+            revision: 1,
+            child_revisions: [1; 8],
+            parent,
+        };
+        let parent = describe(
+            PageKey {
+                lod: 1,
+                x: 0,
+                y: 0,
+                z: 0,
+            },
+            ParentLink::default(),
+        );
+        let child = describe(
+            child_page_keys(parent.key)[0],
+            ParentLink {
+                parent: Some(parent.key),
+                child_ordinal: 0,
+            },
+        );
+        let mut pages: Vec<_> = (1..14)
+            .map(|x| {
+                describe(
+                    PageKey {
+                        lod: 0,
+                        x,
+                        y: 0,
+                        z: 0,
+                    },
+                    ParentLink::default(),
+                )
+            })
+            .collect();
+        pages.extend([parent, child]);
+        assert!(cache.publish(&pages));
+        let full_child = ResidentPageDescription {
+            payload: PagePayload::ColumnMasks,
+            ..child
+        };
+        assert!(cache.publish(&[full_child]));
+        assert!(
+            !cache.payload_moves.is_empty(),
+            "Exercise outstanding compaction copies"
+        );
+        assert!(cache.resident_count() < cache.next_slot);
+        assert!(!cache.free_slots.is_empty());
+        cache.begin_frame(ResidencyFocus::default());
+        cache.touch(parent.key);
+        cache.touch(child.key);
+        let candidate = describe(
+            child_page_keys(parent.key)[4],
+            ParentLink {
+                parent: Some(parent.key),
+                child_ordinal: 4,
+            },
+        );
+        assert!(cache.rejects_entire_batch(&[candidate]));
+        for ordinal in [4, 5, 6] {
+            cache.submit_request(child_page_keys(parent.key)[ordinal]);
+        }
+        assert_eq!(cache.take_generation_jobs(1).len(), 1);
+        let snapshot = |cache: &ResidencyCache| {
+            (
+                cache
+                    .resident
+                    .iter()
+                    .map(|(key, page)| {
+                        (
+                            *key,
+                            page.description,
+                            page.resident_slot,
+                            page.parent_slot,
+                            page.last_touched,
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+                cache.payload_moves.clone(),
+                (cache.next_slot, cache.free_slots.clone()),
+                (
+                    cache.requests.clone(),
+                    cache.ordered_requests.clone(),
+                    cache.next_request,
+                ),
+                (cache.retired_touches.clone(), cache.worst_leaf),
+                (
+                    cache.focus.voxel_x.to_bits(),
+                    cache.focus.voxel_z.to_bits(),
+                    cache.frame,
+                    cache.table_revision,
+                ),
+            )
+        };
+        let previous = snapshot(&cache);
+        let offsets: Vec<_> = cache
+            .resident
+            .keys()
+            .map(|key| (*key, cache.payload_word_offset(*key)))
+            .collect();
+        let pending = cache.pending_payload_build_count();
+        let grown_config = ResidencyConfig {
+            resident_page_capacity: 25,
+            payload_slab_capacity: 5,
+            request_capacity: 40,
+        };
+        assert!(cache.grow(grown_config));
+        assert_eq!(snapshot(&cache), previous);
+        assert_eq!(cache.capacity(), 25);
+        assert_eq!(cache.pool_byte_budget(), 5 * PAGE_BYTES);
+        assert_eq!(cache.config.request_capacity, 40);
+        assert_eq!(cache.pending_payload_build_count(), pending);
+        assert!(cache.grow(grown_config));
+        assert_eq!(snapshot(&cache), previous);
+        assert_canonical_table_links(&cache);
+        let hole = *cache.free_slots.first().unwrap();
+        let newcomers = [
+            describe(
+                PageKey {
+                    lod: 0,
+                    x: -1,
+                    y: 0,
+                    z: 0,
+                },
+                ParentLink::default(),
+            ),
+            ResidentPageDescription {
+                payload: PagePayload::ColumnMasks,
+                ..describe(
+                    PageKey {
+                        lod: 0,
+                        x: 200,
+                        y: 0,
+                        z: 0,
+                    },
+                    ParentLink::default(),
+                )
+            },
+        ];
+        assert_eq!(cache.admit(&newcomers), newcomers.map(|page| page.key));
+        assert_eq!(cache.resident_slot(newcomers[0].key), Some(hole));
+        for (key, offset) in offsets {
+            assert_eq!(cache.payload_word_offset(key), offset);
+        }
+        assert_eq!(cache.payload_moves, previous.1);
+        assert_canonical_table_links(&cache);
+        assert!(cache.page_table_is_revision_consistent());
+    }
+
+    #[test]
+    fn growth_rejects_invalid_configurations_before_mutating_cache() {
+        let config = ResidencyConfig {
+            resident_page_capacity: 5,
+            payload_slab_capacity: 1,
+            request_capacity: 8,
+        };
+        let mut cache = ResidencyCache::new(config);
+        let page = ResidentPageDescription {
+            key: PageKey {
+                lod: 0,
+                x: 0,
+                y: 0,
+                z: 0,
+            },
+            payload: PagePayload::PackedColumns,
+            revision: 7,
+            child_revisions: [0; 8],
+            parent: ParentLink::default(),
+        };
+        assert!(cache.publish(&[page]));
+        cache.submit_request(PageKey { x: 1, ..page.key });
+        let previous_payload = cache.payload.clone();
+        let previous_revision = cache.table_revision();
+        let previous_requests = cache.requests.clone();
+        for rejected in [
+            ResidencyConfig {
+                resident_page_capacity: 4,
+                ..config
+            },
+            ResidencyConfig {
+                payload_slab_capacity: 0,
+                ..config
+            },
+            ResidencyConfig {
+                request_capacity: 7,
+                ..config
+            },
+            ResidencyConfig {
+                resident_page_capacity: 11,
+                payload_slab_capacity: 2,
+                ..config
+            },
+            ResidencyConfig {
+                payload_slab_capacity: usize::MAX,
+                ..config
+            },
+            ResidencyConfig {
+                payload_slab_capacity: u32::MAX as usize / crate::gpu_data::layout::PAGE_WORD_COUNT
+                    + 1,
+                ..config
+            },
+        ] {
+            assert!(!cache.grow(rejected));
+            assert_eq!(cache.payload, previous_payload);
+            assert_eq!(cache.table_revision(), previous_revision);
+            assert_eq!(cache.requests, previous_requests);
+            assert_eq!(cache.capacity(), config.resident_page_capacity);
+            assert_eq!(cache.pool_byte_budget(), PAGE_BYTES);
+            assert_eq!(cache.config.request_capacity, config.request_capacity);
+            assert_eq!(cache.resident_slot(page.key), Some(0));
+            assert_eq!(cache.revision(page.key), Some(7));
+        }
     }
 
     #[test]

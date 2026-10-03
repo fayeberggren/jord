@@ -12,6 +12,7 @@ struct Request {
     feedback: Vec<u32>,
     maximum_jobs: usize,
     feedback_is_current: bool,
+    residency_config: ResidencyConfig,
 }
 
 struct CachedTable {
@@ -44,6 +45,10 @@ pub(crate) struct PreparedScene {
     pub surface_range: [f32; 2],
     pub view: StreamingView,
     pub settled: bool,
+    pub capacity_limited: bool,
+    pub unresolved_requests: usize,
+    pub residency_config: ResidencyConfig,
+    pub used_payload_units: usize,
     pub cpu_ms: [f64; 2],
     pub audit: Option<Audit>,
     geometry: Arc<ReanchorGeometry>,
@@ -101,12 +106,41 @@ impl StreamingWorker {
                 while let Ok(request) = input.recv() {
                     let result = (|| {
                         let start = Instant::now();
+                        if !stream.residency.grow(request.residency_config) {
+                            return Err(
+                                "Terrain residency growth requires valid, nondecreasing capacities"
+                                    .into(),
+                            );
+                        }
                         let builds = stream.prepare(
                             &request.view.camera,
                             &request.feedback,
                             diagnostics,
                             request.maximum_jobs,
                         )?;
+                        // Feedback indexes the previous publication until page_table
+                        // replaces gpu_keys. Rejected admissions remain visible here
+                        // even after the bounded request queue has been exhausted.
+                        let unresolved_requests = stream
+                            .gpu_keys
+                            .iter()
+                            .zip(&request.feedback)
+                            .filter(|(parent, mask)| parent.lod > 0 && **mask & 255 != 0)
+                            .map(|(parent, mask)| {
+                                child_page_keys(*parent)
+                                    .into_iter()
+                                    .enumerate()
+                                    .filter(|(ordinal, child)| {
+                                        mask & (1 << ordinal) != 0
+                                            && !stream.residency.contains(*child)
+                                    })
+                                    .count()
+                            })
+                            .sum::<usize>();
+                        let no_progress = request.feedback_is_current
+                            && !builds.table_changed
+                            && builds.jobs.is_empty()
+                            && stream.residency.request_count() == 0;
                         let prepare_ms = start.elapsed().as_secs_f64() * 1000.0;
                         let start = Instant::now();
                         let camera = &request.view.camera;
@@ -151,10 +185,11 @@ impl StreamingWorker {
                         let table_ms = start.elapsed().as_secs_f64() * 1000.0;
                         Ok(PreparedScene {
                             table,
-                            settled: request.feedback_is_current
-                                && !builds.table_changed
-                                && builds.jobs.is_empty()
-                                && stream.residency.request_count() == 0,
+                            settled: no_progress && unresolved_requests == 0,
+                            capacity_limited: no_progress && unresolved_requests != 0,
+                            unresolved_requests,
+                            residency_config: stream.residency.config(),
+                            used_payload_units: stream.residency.used_payload_units(),
                             builds,
                             root_count: stream.roots.len(),
                             surface_range: stream.surface_elevation_range(),
@@ -191,12 +226,14 @@ impl StreamingWorker {
         self.pending
     }
 
+    /// The requested capacities must already have matching active GPU buffers.
     pub fn request(
         &mut self,
         view: StreamingView,
         feedback: Vec<u32>,
         maximum_jobs: usize,
         feedback_is_current: bool,
+        residency_config: ResidencyConfig,
     ) -> Result<()> {
         assert!(
             !self.pending,
@@ -210,6 +247,7 @@ impl StreamingWorker {
                 feedback,
                 maximum_jobs,
                 feedback_is_current,
+                residency_config,
             })
             .map_err(|_| "Terrain worker stopped before receiving feedback")?;
         self.pending = true;
@@ -260,6 +298,274 @@ mod tests {
             assert!(start.elapsed().as_secs() < 5, "Worker did not publish");
             thread::yield_now();
         }
+    }
+
+    fn full_hierarchy(camera: &Camera) -> (PageStreamer, PageKey, Vec<u32>) {
+        let mut stream = PageStreamer::new(World::default(), test_config(256), 64);
+        stream.prepare(camera, &[], false, 64).unwrap();
+        let horizontal_distance = |key| {
+            let bounds = page_bounds(key);
+            let x = camera.position[0] / VOXEL_EDGE_LENGTH;
+            let z = camera.position[2] / VOXEL_EDGE_LENGTH;
+            (x - x.clamp(bounds.minimum.x as f64, bounds.maximum.x as f64)).powi(2)
+                + (z - z.clamp(bounds.minimum.z as f64, bounds.maximum.z as f64)).powi(2)
+        };
+        let (existing, missing) = stream
+            .roots
+            .iter()
+            .filter(|upper| upper.y == 0)
+            .flat_map(|upper| {
+                let lower = PageKey { y: -1, ..*upper };
+                child_page_keys(*upper)
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(ordinal, _)| ordinal & 2 == 0)
+                    .map(move |(ordinal, existing)| (existing, child_page_keys(lower)[ordinal | 2]))
+            })
+            .filter(|(existing, missing)| {
+                stream.residency.contains(missing.parent())
+                    && matches!(
+                        stream.description(*existing, ParentLink::default()).payload,
+                        PagePayload::ProceduralHeights { .. }
+                    )
+                    && matches!(
+                        stream.description(*missing, ParentLink::default()).payload,
+                        PagePayload::ProceduralHeights { .. }
+                    )
+            })
+            .max_by(|(a, _), (b, _)| horizontal_distance(*a).total_cmp(&horizontal_distance(*b)))
+            .unwrap();
+        let missing_distance = horizontal_distance(missing);
+        assert!(missing_distance > 0.0);
+        let mut pages: Vec<_> = stream
+            .roots
+            .iter()
+            .map(|key| stream.description(*key, ParentLink::default()))
+            .collect();
+        pages.push(stream.description(
+            existing,
+            ParentLink {
+                parent: Some(existing.parent()),
+                child_ordinal: existing.child_ordinal() as u8,
+            },
+        ));
+        assert!(matches!(
+            pages.last().unwrap().payload,
+            PagePayload::ProceduralHeights { .. }
+        ));
+        assert!(matches!(
+            stream.description(missing, ParentLink::default()).payload,
+            PagePayload::ProceduralHeights { .. }
+        ));
+        let mut next_parent = 0;
+        while pages.len() < 256 {
+            assert!(
+                next_parent < pages.len(),
+                "Fixture has enough nearer descendants"
+            );
+            let parent = pages[next_parent].key;
+            next_parent += 1;
+            if parent.lod == 0 {
+                continue;
+            }
+            for (ordinal, key) in child_page_keys(parent).into_iter().enumerate() {
+                if pages.len() == 256 {
+                    break;
+                }
+                // Distance precedes touch age in eviction order. All other
+                // descendants must be nearer than this missing shared alias.
+                // Its existing alias ties on distance and LOD, then wins on age.
+                if horizontal_distance(key) >= missing_distance
+                    || pages.iter().any(|page| page.key == key)
+                {
+                    continue;
+                }
+                pages.push(stream.description(
+                    key,
+                    ParentLink {
+                        parent: Some(parent),
+                        child_ordinal: ordinal as u8,
+                    },
+                ));
+            }
+        }
+        assert!(stream.residency.publish(&pages));
+        stream.residency.take_payload_builds();
+        stream.residency.take_payload_moves();
+        stream.page_table(camera);
+        assert!(!stream.residency.contains(missing));
+        let mut feedback = vec![1 << 31; stream.gpu_keys.len()];
+        let parent_index = stream
+            .gpu_keys
+            .iter()
+            .position(|key| *key == missing.parent())
+            .unwrap();
+        feedback[parent_index] |= 1 << missing.child_ordinal();
+        (stream, missing, feedback)
+    }
+
+    #[test]
+    fn exhausted_admission_capacity_does_not_mark_generation_settled() {
+        let camera = Camera::new(40.0, 0.0);
+        let (stream, missing, feedback) = full_hierarchy(&camera);
+        let mut worker = StreamingWorker::new(stream, false).unwrap();
+        worker
+            .request(view(camera), feedback, 64, true, test_config(256))
+            .unwrap();
+        let publication = wait(&mut worker);
+        assert!(!publication.geometry.keys.contains(&missing));
+        assert!(!publication.builds.table_changed);
+        assert!(publication.builds.jobs.is_empty());
+        assert!(!publication.settled);
+        assert!(publication.capacity_limited);
+        assert_eq!(publication.unresolved_requests, 1);
+    }
+
+    #[test]
+    fn metadata_growth_admits_height_alias_without_rebuilding_live_payloads() {
+        let camera = Camera::new(40.0, 0.0);
+        let (stream, missing, feedback) = full_hierarchy(&camera);
+        let expected_units = stream.residency.used_payload_units();
+        let previous_offsets: Vec<_> = stream
+            .gpu_keys
+            .iter()
+            .map(|key| {
+                (
+                    *key,
+                    stream.residency.payload_word_offset(*key).unwrap().word(),
+                )
+            })
+            .collect();
+        let mut worker = StreamingWorker::new(stream, false).unwrap();
+        worker
+            .request(view(camera), feedback.clone(), 64, true, test_config(256))
+            .unwrap();
+        let stalled = wait(&mut worker);
+        assert!(stalled.capacity_limited);
+        let grown_config = ResidencyConfig {
+            payload_slab_capacity: 256,
+            ..test_config(512)
+        };
+        worker
+            .request(view(camera), feedback, 64, true, grown_config)
+            .unwrap();
+        let grown = wait(&mut worker);
+        assert_eq!(grown.residency_config.resident_page_capacity, 512);
+        assert_eq!(grown.residency_config.payload_slab_capacity, 256);
+        assert_eq!(grown.residency_config.request_capacity, 4096);
+        assert_eq!(grown.used_payload_units, expected_units);
+        assert_eq!(grown.table.len(), 257);
+        assert!(grown.geometry.keys.contains(&missing));
+        assert!(
+            grown.builds.jobs.is_empty(),
+            "The admitted height payload already exists"
+        );
+        assert!(grown.builds.payload_moves.is_empty());
+        assert!(grown.builds.table_changed);
+        assert!(!grown.settled);
+        assert!(!grown.capacity_limited);
+        assert_eq!(grown.unresolved_requests, 0);
+        for (key, offset) in previous_offsets {
+            let index = grown
+                .geometry
+                .keys
+                .iter()
+                .position(|candidate| *candidate == key)
+                .unwrap();
+            assert_eq!(grown.table[index].data[0], offset);
+        }
+        worker
+            .request(
+                view(camera),
+                vec![0; grown.table.len()],
+                64,
+                true,
+                grown_config,
+            )
+            .unwrap();
+        let settled = wait(&mut worker);
+        assert!(settled.settled);
+        assert!(!settled.capacity_limited);
+        assert_eq!(bytes(&settled.table), bytes(&grown.table));
+    }
+
+    #[test]
+    fn capacity_growth_preserves_an_unchanged_publication() {
+        let camera = Camera::new(40.0, 0.0);
+        let mut worker = StreamingWorker::new(
+            PageStreamer::new(World::default(), test_config(256), 64),
+            false,
+        )
+        .unwrap();
+        worker
+            .request(view(camera), vec![], 64, false, test_config(256))
+            .unwrap();
+        let first = wait(&mut worker);
+        worker
+            .request(
+                view(camera),
+                vec![0; first.table.len()],
+                64,
+                true,
+                test_config(256),
+            )
+            .unwrap();
+        let previous = wait(&mut worker);
+        worker
+            .request(
+                view(camera),
+                vec![0; previous.table.len()],
+                64,
+                true,
+                test_config(512),
+            )
+            .unwrap();
+        let grown = wait(&mut worker);
+        assert_eq!(grown.residency_config.resident_page_capacity, 512);
+        assert_eq!(grown.residency_config.payload_slab_capacity, 512);
+        assert_eq!(grown.used_payload_units, previous.used_payload_units);
+        assert!(grown.settled);
+        assert!(grown.table_matches_previous(&previous));
+        assert!(Arc::ptr_eq(&grown.geometry, &previous.geometry));
+        assert_eq!(bytes(&grown.table), bytes(&previous.table));
+        assert!(grown.builds.jobs.is_empty());
+        assert!(grown.builds.payload_moves.is_empty());
+    }
+
+    #[test]
+    fn deferred_or_stale_feedback_cannot_report_capacity_limited() {
+        let camera = Camera::new(40.0, 0.0);
+        for (maximum_jobs, feedback_is_current) in [(0, true), (64, false)] {
+            let (stream, _, feedback) = full_hierarchy(&camera);
+            let mut worker = StreamingWorker::new(stream, false).unwrap();
+            worker
+                .request(
+                    view(camera),
+                    feedback,
+                    maximum_jobs,
+                    feedback_is_current,
+                    test_config(256),
+                )
+                .unwrap();
+            let publication = wait(&mut worker);
+            assert!(!publication.settled);
+            assert!(!publication.capacity_limited);
+            assert_eq!(publication.unresolved_requests, 1);
+        }
+    }
+
+    #[test]
+    fn worker_rejects_capacity_shrink_before_preparation() {
+        let camera = Camera::new(40.0, 0.0);
+        let mut worker = StreamingWorker::new(
+            PageStreamer::new(World::default(), test_config(256), 64),
+            false,
+        )
+        .unwrap();
+        worker
+            .request(view(camera), vec![], 64, false, test_config(128))
+            .unwrap();
+        assert!(worker.results.recv().unwrap().is_err());
     }
 
     #[test]
@@ -315,7 +621,9 @@ mod tests {
             false,
         )
         .unwrap();
-        worker.request(view(camera), vec![], 64, false).unwrap();
+        worker
+            .request(view(camera), vec![], 64, false, test_config(256))
+            .unwrap();
         let mut publication = worker.results.recv().unwrap().unwrap();
         let bounds = logical_bounds_in_metres(publication.geometry.keys[0]);
         let centre = (bounds.minimum + bounds.maximum) * 0.5;
@@ -353,7 +661,9 @@ mod tests {
             false,
         )
         .unwrap();
-        worker.request(view(camera), vec![], 64, false).unwrap();
+        worker
+            .request(view(camera), vec![], 64, false, test_config(256))
+            .unwrap();
         let mut publication = wait(&mut worker);
         let original_table = publication.table.clone();
         let original_keys = Arc::clone(&publication.geometry.keys);
@@ -395,17 +705,31 @@ mod tests {
             false,
         )
         .unwrap();
-        worker.request(view(camera), vec![], 64, false).unwrap();
+        worker
+            .request(view(camera), vec![], 64, false, test_config(256))
+            .unwrap();
         let first = wait(&mut worker);
         worker
-            .request(view(camera), vec![0; first.table.len()], 64, true)
+            .request(
+                view(camera),
+                vec![0; first.table.len()],
+                64,
+                true,
+                test_config(256),
+            )
             .unwrap();
         let repeated = wait(&mut worker);
         assert!(Arc::ptr_eq(&first.geometry, &repeated.geometry));
         let mut moved = camera;
         moved.position[1] += 0.125;
         worker
-            .request(view(moved), vec![0; repeated.table.len()], 64, false)
+            .request(
+                view(moved),
+                vec![0; repeated.table.len()],
+                64,
+                false,
+                test_config(256),
+            )
             .unwrap();
         let next = wait(&mut worker);
         assert_eq!(
@@ -428,7 +752,9 @@ mod tests {
         let mut reference = stream();
         reference.prepare(&camera, &[], false, 64).unwrap();
         let mut worker = StreamingWorker::new(stream(), false).unwrap();
-        worker.request(view(camera), vec![], 64, false).unwrap();
+        worker
+            .request(view(camera), vec![], 64, false, test_config(256))
+            .unwrap();
         let mut publication = wait(&mut worker);
         assert_eq!(publication.geometry.radius, radius);
         let mut moved = camera;
@@ -482,6 +808,10 @@ mod tests {
                 surface_range: [0.0; 2],
                 view: view(camera),
                 settled: true,
+                capacity_limited: false,
+                unresolved_requests: 0,
+                residency_config: test_config(count),
+                used_payload_units: 0,
                 cpu_ms: [0.0; 2],
                 audit: None,
                 geometry,
@@ -597,6 +927,10 @@ mod tests {
             surface_range: stream.surface_elevation_range(),
             view: view(camera),
             settled: true,
+            capacity_limited: false,
+            unresolved_requests: 0,
+            residency_config: stream.residency.config(),
+            used_payload_units: stream.residency.used_payload_units(),
             cpu_ms: [0.0; 2],
             audit: None,
             geometry: Arc::new(ReanchorGeometry::new(&stream.gpu_keys, EARTH_MEAN_RADIUS)),
@@ -661,7 +995,13 @@ mod tests {
         )
         .unwrap();
         worker
-            .request(view(Camera::new(600.0, 0.0)), vec![], 64, false)
+            .request(
+                view(Camera::new(600.0, 0.0)),
+                vec![],
+                64,
+                false,
+                test_config(256),
+            )
             .unwrap();
         drop(worker);
     }
@@ -679,7 +1019,7 @@ mod tests {
         for generation in 0..20 {
             camera.position[0] += generation as f64;
             worker
-                .request(view(camera), feedback.clone(), 32, false)
+                .request(view(camera), feedback.clone(), 32, false, test_config(96))
                 .unwrap();
             assert!(worker.is_pending());
             let builds = reference.prepare(&camera, &feedback, false, 32).unwrap();
@@ -725,7 +1065,13 @@ mod tests {
             };
             let feedback_is_current = iteration != 3;
             worker
-                .request(current_view, feedback.clone(), 64, feedback_is_current)
+                .request(
+                    current_view,
+                    feedback.clone(),
+                    64,
+                    feedback_is_current,
+                    test_config(256),
+                )
                 .unwrap();
             let builds = reference.prepare(&camera, &feedback, false, 64).unwrap();
             let expected = reference.page_table(&camera);
@@ -742,6 +1088,7 @@ mod tests {
                     && !builds.table_changed
                     && builds.jobs.is_empty()
                     && reference.residency.request_count() == 0
+                    && actual.unresolved_requests == 0
             );
             if builds.table_changed {
                 changed += 1;
@@ -772,13 +1119,21 @@ mod tests {
             false,
         )
         .unwrap();
-        worker.request(view(camera), vec![], 64, false).unwrap();
+        worker
+            .request(view(camera), vec![], 64, false, test_config(256))
+            .unwrap();
         let mut previous = wait(&mut worker);
         let mut turned = camera;
         turned.yaw = std::f32::consts::PI;
         turned.pitch = 1.5;
         worker
-            .request(view(turned), vec![0; previous.table.len()], 64, true)
+            .request(
+                view(turned),
+                vec![0; previous.table.len()],
+                64,
+                true,
+                test_config(256),
+            )
             .unwrap();
         let next = wait(&mut worker);
         assert!(next.table_matches_previous(&previous));
@@ -797,7 +1152,13 @@ mod tests {
         let mut lowered = camera;
         lowered.position[1] = 0.0;
         worker
-            .request(view(lowered), vec![0; next.table.len()], 64, true)
+            .request(
+                view(lowered),
+                vec![0; next.table.len()],
+                64,
+                true,
+                test_config(256),
+            )
             .unwrap();
         let lower = wait(&mut worker);
         assert!(!lower.builds.table_changed);
@@ -860,7 +1221,7 @@ mod tests {
         stream.page_table(&camera);
         let mut worker = StreamingWorker::new(stream, false).unwrap();
         worker
-            .request(view(camera), vec![0; count], 2048, true)
+            .request(view(camera), vec![0; count], 2048, true, test_config(count))
             .unwrap();
         let first = wait(&mut worker);
         assert_eq!(bytes(&first.table), bytes(&expected));
@@ -868,7 +1229,7 @@ mod tests {
         let mut times = Vec::new();
         for _ in 0..12 {
             worker
-                .request(view(camera), vec![0; count], 2048, true)
+                .request(view(camera), vec![0; count], 2048, true, test_config(count))
                 .unwrap();
             let publication = wait(&mut worker);
             assert!(!publication.builds.table_changed);
@@ -883,7 +1244,7 @@ mod tests {
             moved.position[0] += 0.125;
             moved.position[2] -= 0.0625;
             worker
-                .request(view(moved), vec![0; count], 2048, true)
+                .request(view(moved), vec![0; count], 2048, true, test_config(count))
                 .unwrap();
             let publication = wait(&mut worker);
             assert!(!publication.builds.table_changed);
@@ -919,7 +1280,9 @@ mod tests {
             false,
         )
         .unwrap();
-        worker.request(original, vec![], 64, false).unwrap();
+        worker
+            .request(original, vec![], 64, false, test_config(256))
+            .unwrap();
         let first = wait(&mut worker);
         assert!(!first.settled);
         let mut rotated = original;
@@ -930,6 +1293,7 @@ mod tests {
                 vec![0; first.table.len()],
                 64,
                 original.same_generation(rotated),
+                test_config(256),
             )
             .unwrap();
         assert!(wait(&mut worker).settled);
@@ -943,7 +1307,9 @@ mod tests {
             false,
         )
         .unwrap();
-        worker.request(view(camera), vec![], 64, false).unwrap();
+        worker
+            .request(view(camera), vec![], 64, false, test_config(256))
+            .unwrap();
         let first = wait(&mut worker);
         assert!(!first.settled);
         let resized = StreamingView {
@@ -951,13 +1317,25 @@ mod tests {
             framebuffer_generation: 2,
         };
         worker
-            .request(resized, vec![0; first.table.len()], 64, false)
+            .request(
+                resized,
+                vec![0; first.table.len()],
+                64,
+                false,
+                test_config(256),
+            )
             .unwrap();
         let stale = wait(&mut worker);
         assert!(stale.builds.jobs.is_empty());
         assert!(!stale.settled);
         worker
-            .request(resized, vec![0; stale.table.len()], 64, true)
+            .request(
+                resized,
+                vec![0; stale.table.len()],
+                64,
+                true,
+                test_config(256),
+            )
             .unwrap();
         assert!(wait(&mut worker).settled);
     }
@@ -994,7 +1372,9 @@ mod tests {
             .unwrap();
         feedback[parent_index] = 1 << 2;
         let mut worker = StreamingWorker::new(stream, false).unwrap();
-        worker.request(view(camera), feedback, 64, true).unwrap();
+        worker
+            .request(view(camera), feedback, 64, true, test_config(256))
+            .unwrap();
         let publication = wait(&mut worker);
         assert!(publication.geometry.keys.contains(&joining));
         assert_eq!(publication.table.len(), previous.len() + 1);
@@ -1002,7 +1382,13 @@ mod tests {
         assert!(publication.builds.table_changed);
         assert!(!publication.settled);
         worker
-            .request(view(camera), vec![0; publication.table.len()], 64, true)
+            .request(
+                view(camera),
+                vec![0; publication.table.len()],
+                64,
+                true,
+                test_config(256),
+            )
             .unwrap();
         assert!(wait(&mut worker).settled);
     }

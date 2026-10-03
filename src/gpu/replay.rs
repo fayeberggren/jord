@@ -67,7 +67,7 @@ fn compare_case(
         let Acquire::Image { index, .. } = capture.gpu.acquire()? else {
             return Err("Framebuffer unavailable during page replay capture".into());
         };
-        capture.gpu.submit(index, 0, &[], parameters)?;
+        capture.gpu.submit(index, 0, &[], parameters, 0)?;
         capture.gpu.wait(&AtomicBool::new(false))?;
         if capture_marker {
             super::tests::wait_for_realm_capture(14);

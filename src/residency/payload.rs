@@ -98,6 +98,31 @@ impl PayloadAllocator {
         self.slabs.len() * PACKED_PAGES_PER_SLAB - self.used_units
     }
 
+    pub fn grow(&mut self, new_slab_count: usize) -> bool {
+        if new_slab_count < self.slabs.len()
+            || new_slab_count
+                .checked_mul(PAGE_WORD_COUNT)
+                .is_none_or(|words| u32::try_from(words).is_err())
+            || new_slab_count.checked_mul(PACKED_PAGES_PER_SLAB).is_none()
+        {
+            return false;
+        }
+        let previous_count = self.slabs.len();
+        if new_slab_count == previous_count {
+            return true;
+        }
+        if self
+            .slabs
+            .try_reserve_exact(new_slab_count - previous_count)
+            .is_err()
+        {
+            return false;
+        }
+        self.slabs.resize(new_slab_count, Slab::Empty);
+        self.empty.extend(previous_count..new_slab_count);
+        true
+    }
+
     pub fn used_units(&self) -> usize {
         self.used_units
     }
@@ -399,6 +424,55 @@ mod tests {
         }
         assert_consistent(allocator);
         result
+    }
+
+    #[test]
+    fn growth_preserves_compacted_payloads_and_admits_new_full_and_packed_pages() {
+        let mut allocator = PayloadAllocator::new(3);
+        let mut memory = vec![0; 3 * PAGE_WORD_COUNT];
+        let pages: Vec<_> = (0..15).map(|owner| (owner, PageStorage::Packed)).collect();
+        allocate_and_copy(&mut allocator, &mut memory, &pages).unwrap();
+        for owner in [0, 1, 5, 6, 10] {
+            assert!(allocator.release(owner));
+        }
+        let moves =
+            allocate_and_copy(&mut allocator, &mut memory, &[(0, PageStorage::Full)]).unwrap();
+        assert_eq!(moves.len(), 3);
+        let previous = allocator.clone();
+        let previous_memory = memory.clone();
+        assert!(allocator.grow(5));
+        assert_eq!(&allocator.slabs[..3], &previous.slabs);
+        assert_eq!(allocator.owners, previous.owners);
+        assert_eq!(allocator.partial, previous.partial);
+        assert_eq!(allocator.used_units(), previous.used_units());
+        assert_eq!(allocator.free_units(), 10);
+        assert_eq!(allocator.empty, BTreeSet::from([3, 4]));
+        memory.resize(5 * PAGE_WORD_COUNT, 0);
+        assert_eq!(&memory[..previous_memory.len()], &previous_memory);
+        allocate_and_copy(
+            &mut allocator,
+            &mut memory,
+            &[(15, PageStorage::Full), (16, PageStorage::Packed)],
+        )
+        .unwrap();
+        for owner in 0..previous.owners.len() {
+            assert_eq!(allocator.offset(owner), previous.offset(owner));
+        }
+        assert_consistent(&allocator);
+        let grown = allocator.clone();
+        assert!(allocator.grow(5));
+        assert_eq!(allocator, grown);
+    }
+
+    #[test]
+    fn growth_rejects_shrink_and_address_overflow_without_mutation() {
+        let mut allocator = PayloadAllocator::new(2);
+        allocator.allocate(&[(7, PageStorage::Packed)]).unwrap();
+        let previous = allocator.clone();
+        for count in [0, 1, usize::MAX, u32::MAX as usize / PAGE_WORD_COUNT + 1] {
+            assert!(!allocator.grow(count));
+            assert_eq!(allocator, previous);
+        }
     }
 
     #[test]

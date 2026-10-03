@@ -1,7 +1,15 @@
-use std::{collections::VecDeque, time::Duration};
+use std::{collections::VecDeque, num::NonZeroUsize, time::Duration};
 
 const HISTORY: usize = 120;
 const BASELINE_HISTORY: usize = 16;
+const COPY_PROBE_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy)]
+pub(crate) enum PayloadWork {
+    None,
+    Generation { jobs: NonZeroUsize },
+    Copy { bytes: NonZeroUsize },
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct FrameCost {
@@ -10,11 +18,11 @@ pub(crate) struct FrameCost {
     pub render_ms: f64,
     /// CPU publication and command recording plus GPU request completion latency.
     pub publication_ms: f64,
-    /// GPU payload relocation and generation, excluding fixed publication costs.
+    /// GPU payload relocation, generation, or capacity copying, excluding fixed costs.
     pub generation_ms: f64,
-    /// Whether this frame submitted a terrain-worker publication, even with no jobs.
+    /// Whether this frame submitted a terrain publication or staged capacity copy.
     pub terrain_publication: bool,
-    pub jobs: usize,
+    pub work: PayloadWork,
 }
 impl FrameCost {
     fn baseline_ms(&self) -> f64 {
@@ -29,6 +37,8 @@ impl FrameCost {
 
 pub(crate) struct GenerationBudget {
     samples: VecDeque<FrameCost>,
+    generation_ms_per_job: VecDeque<f64>,
+    copy_ms_per_byte: VecDeque<f64>,
     refresh: Option<Duration>,
     maximum_jobs: usize,
 }
@@ -38,6 +48,8 @@ impl GenerationBudget {
         assert!(maximum_jobs > 0);
         Self {
             samples: VecDeque::with_capacity(HISTORY),
+            generation_ms_per_job: VecDeque::with_capacity(HISTORY),
+            copy_ms_per_byte: VecDeque::with_capacity(HISTORY),
             refresh: None,
             maximum_jobs,
         }
@@ -57,6 +69,27 @@ impl GenerationBudget {
             .iter()
             .all(|value| value.is_finite() && *value >= 0.0)
         );
+        match sample.work {
+            PayloadWork::Copy { bytes } => {
+                if self.copy_ms_per_byte.len() == HISTORY {
+                    self.copy_ms_per_byte.pop_front();
+                }
+                self.copy_ms_per_byte
+                    .push_back(sample.generation_ms / bytes.get() as f64);
+            }
+            PayloadWork::None | PayloadWork::Generation { .. } => {
+                // Copies must not expire the generation calibration. All other
+                // frames advance its original history, including zero-job frames.
+                if self.generation_ms_per_job.len() == HISTORY {
+                    self.generation_ms_per_job.pop_front();
+                }
+                let per_job = match sample.work {
+                    PayloadWork::Generation { jobs } => sample.generation_ms / jobs.get() as f64,
+                    _ => 0.0,
+                };
+                self.generation_ms_per_job.push_back(per_job);
+            }
+        }
         if self.samples.len() == HISTORY {
             self.samples.pop_front();
         }
@@ -77,8 +110,37 @@ impl GenerationBudget {
     }
 
     pub fn job_limit(&self) -> usize {
-        if self.samples.is_empty() {
+        let Some(available_ms) = self.available_payload_ms() else {
             return 1;
+        };
+        let per_job = self
+            .generation_ms_per_job
+            .iter()
+            .copied()
+            .fold(0.0f64, f64::max);
+        if per_job == 0.0 {
+            return usize::from(available_ms > 0.0);
+        }
+        (available_ms / per_job)
+            .floor()
+            .min(self.maximum_jobs as f64) as usize
+    }
+
+    pub fn copy_limit(&self, maximum_bytes: usize) -> usize {
+        let per_byte = self.copy_ms_per_byte.iter().copied().fold(0.0f64, f64::max);
+        let limit = match self.available_payload_ms() {
+            Some(available_ms) if available_ms <= 0.0 => 0,
+            Some(available_ms) if per_byte > 0.0 => {
+                ((available_ms / per_byte).floor() as usize).min(maximum_bytes)
+            }
+            _ => maximum_bytes.min(COPY_PROBE_BYTES),
+        };
+        limit & !3
+    }
+
+    fn available_payload_ms(&self) -> Option<f64> {
+        if self.samples.is_empty() {
+            return None;
         }
         let mut baseline: Vec<_> = self.samples.iter().map(FrameCost::baseline_ms).collect();
         baseline.sort_unstable_by(f64::total_cmp);
@@ -103,21 +165,21 @@ impl GenerationBudget {
         let allowance = match self.refresh {
             Some(period) if typical < period.as_secs_f64() * 1000.0 => {
                 let period_ms = period.as_secs_f64() * 1000.0;
-                // Reserve the measured tail variation, with a 5% minimum margin.
-                (period_ms - tail - (tail - typical).max(period_ms * 0.05)).max(0.0)
+                // Reserve measured tail variation and 5% of the period where
+                // it fits. Near refresh, reserve half the remaining headroom
+                // instead of permanently refusing every affordable batch.
+                let headroom = (period_ms - tail).max(0.0);
+                let margin = (period_ms * 0.05).min(headroom * 0.5);
+                (headroom - (tail - typical).max(margin)).max(0.0)
             }
-            // generation / (render + generation) <= 0.2
+            // payload work / (render + payload work) <= 0.2
             _ => typical * 0.25,
         };
-        let mut per_job = 0.0f64;
         let mut publication = 0.0f64;
         for sample in &self.samples {
-            if sample.jobs > 0 {
-                per_job = per_job.max(sample.generation_ms / sample.jobs as f64);
-            }
             if sample.terrain_publication {
                 let fixed_cost = sample.publication_ms
-                    + if sample.jobs == 0 {
+                    + if matches!(sample.work, PayloadWork::None) {
                         sample.generation_ms
                     } else {
                         0.0
@@ -125,12 +187,7 @@ impl GenerationBudget {
                 publication = publication.max(fixed_cost);
             }
         }
-        if per_job == 0.0 {
-            return usize::from(allowance > publication);
-        }
-        ((allowance - publication).max(0.0) / per_job)
-            .floor()
-            .min(self.maximum_jobs as f64) as usize
+        Some((allowance - publication).max(0.0))
     }
 }
 
@@ -147,7 +204,9 @@ mod tests {
                 generation_ms,
                 publication_ms: 0.1,
                 terrain_publication: true,
-                jobs: 100,
+                work: PayloadWork::Generation {
+                    jobs: NonZeroUsize::new(100).unwrap(),
+                },
             });
         }
         budget
@@ -159,6 +218,37 @@ mod tests {
         let generation = 0.1 + budget.job_limit() as f64 * 0.01;
         assert!(generation / (8.0 + generation) <= 0.2);
         assert_eq!(budget.job_limit(), 190);
+    }
+
+    #[test]
+    fn stable_near_refresh_frames_allow_work_without_crossing_refresh() {
+        let mut budget = GenerationBudget::new(2048);
+        budget.set_refresh_period(Some(Duration::from_secs_f64(1.0 / 300.0)));
+        for _ in 0..HISTORY {
+            budget.observe(FrameCost {
+                render_ms: 3.2,
+                generation_ms: 0.01,
+                publication_ms: 0.005,
+                terrain_publication: true,
+                work: PayloadWork::Generation {
+                    jobs: NonZeroUsize::new(1).unwrap(),
+                },
+            });
+        }
+        budget.observe(FrameCost {
+            render_ms: 3.2,
+            generation_ms: 0.01,
+            publication_ms: 0.005,
+            terrain_publication: true,
+            work: PayloadWork::Copy {
+                bytes: NonZeroUsize::new(1024).unwrap(),
+            },
+        });
+        let jobs = budget.job_limit();
+        let bytes = budget.copy_limit(1024 * 1024);
+        assert!(jobs > 0 && bytes > 0);
+        assert!(3.2 + 0.005 + jobs as f64 * 0.01 < 1000.0 / 300.0);
+        assert!(3.2 + 0.005 + bytes as f64 * 0.01 / 1024.0 < 1000.0 / 300.0);
     }
 
     #[test]
@@ -178,7 +268,7 @@ mod tests {
                     generation_ms: 0.0,
                     publication_ms: 0.0,
                     terrain_publication: false,
-                    jobs: 0,
+                    work: PayloadWork::None,
                 });
             }
             assert_eq!(budget.job_limit(), 0);
@@ -188,7 +278,7 @@ mod tests {
                     generation_ms: 0.0,
                     publication_ms: 0.0,
                     terrain_publication: false,
-                    jobs: 0,
+                    work: PayloadWork::None,
                 });
             }
             assert!(budget.job_limit() > 0);
@@ -219,7 +309,7 @@ mod tests {
                 generation_ms: 0.0,
                 publication_ms: 0.0,
                 terrain_publication: false,
-                jobs: 0,
+                work: PayloadWork::None,
             });
         }
         assert_eq!(budget.job_limit(), 190);
@@ -233,7 +323,9 @@ mod tests {
             generation_ms: 0.01,
             publication_ms: 1.0,
             terrain_publication: true,
-            jobs: 1,
+            work: PayloadWork::Generation {
+                jobs: NonZeroUsize::new(1).unwrap(),
+            },
         });
         assert_eq!(budget.job_limit(), 100);
     }
@@ -246,7 +338,7 @@ mod tests {
             publication_ms: 1.5,
             generation_ms: 0.75,
             terrain_publication: true,
-            jobs: 0,
+            work: PayloadWork::None,
         });
         assert_eq!(budget.job_limit(), 0);
     }
@@ -259,7 +351,7 @@ mod tests {
             publication_ms: 1.5,
             generation_ms: 0.75,
             terrain_publication: false,
-            jobs: 0,
+            work: PayloadWork::None,
         };
         assert_eq!(sample.baseline_ms(), 10.25);
         budget.observe(sample);
@@ -276,10 +368,165 @@ mod tests {
                 generation_ms: 10.0,
                 publication_ms: 0.1,
                 terrain_publication: true,
-                jobs: 100,
+                work: PayloadWork::Generation {
+                    jobs: NonZeroUsize::new(100).unwrap(),
+                },
             });
         }
         assert!(budget.job_limit() < before / 5);
         assert_eq!(budget.work_percentiles_ms(), [2.1, 11.1]);
+    }
+
+    fn copy_sample(render_ms: f64, generation_ms: f64) -> FrameCost {
+        FrameCost {
+            render_ms,
+            generation_ms,
+            publication_ms: 0.1,
+            terrain_publication: true,
+            work: PayloadWork::Copy {
+                bytes: NonZeroUsize::new(1024).unwrap(),
+            },
+        }
+    }
+
+    fn copy_budget(render_ms: f64) -> GenerationBudget {
+        let mut budget = GenerationBudget::new(2048);
+        budget.set_refresh_period(Some(Duration::from_secs_f64(1.0 / 300.0)));
+        for _ in 0..HISTORY {
+            budget.observe(copy_sample(render_ms, 1.0));
+        }
+        budget
+    }
+
+    #[test]
+    fn copy_below_refresh_is_at_most_twenty_percent_of_total_work() {
+        let budget = copy_budget(8.0);
+        let limit = budget.copy_limit(usize::MAX);
+        let copy = 0.1 + limit as f64 / 1024.0;
+        assert_eq!(limit, 1944);
+        assert!(copy / (8.0 + copy) <= 0.2);
+    }
+
+    #[test]
+    fn copy_above_refresh_uses_headroom_with_the_same_safety_margin() {
+        let budget = copy_budget(1.0);
+        let limit = budget.copy_limit(usize::MAX);
+        let period_ms = 1000.0 / 300.0;
+        assert!(limit > 1024);
+        assert!(1.0 + 0.1 + limit as f64 / 1024.0 <= period_ms * 0.95);
+    }
+
+    #[test]
+    fn copy_probe_and_calibrated_limits_are_bounded_and_word_aligned() {
+        let mut budget = GenerationBudget::new(2048);
+        assert_eq!(budget.copy_limit(usize::MAX), COPY_PROBE_BYTES);
+        assert_eq!(
+            budget.copy_limit(COPY_PROBE_BYTES - 1),
+            COPY_PROBE_BYTES - 4
+        );
+        for maximum in [0, 1, 3, 4, 7, 31] {
+            assert_eq!(budget.copy_limit(maximum), maximum & !3);
+        }
+        budget.observe(FrameCost {
+            render_ms: 8.0,
+            generation_ms: 0.0,
+            publication_ms: 0.0,
+            terrain_publication: false,
+            work: PayloadWork::None,
+        });
+        assert_eq!(budget.copy_limit(usize::MAX), COPY_PROBE_BYTES);
+        budget.observe(copy_sample(8.0, 0.0));
+        assert_eq!(budget.copy_limit(usize::MAX), COPY_PROBE_BYTES);
+        budget.observe(copy_sample(8.0, 1.0));
+        assert_eq!(budget.copy_limit(11), 8);
+        assert_eq!(budget.copy_limit(usize::MAX), 1944);
+
+        let mut budget = GenerationBudget::new(2048);
+        budget.observe(copy_sample(8.0, 1e-30));
+        let maximum = usize::MAX / 2 + 4;
+        assert_eq!(budget.copy_limit(maximum), maximum & !3);
+    }
+
+    #[test]
+    fn copy_spikes_reduce_limits_and_recover_without_hiding_total_work() {
+        let mut budget = copy_budget(1.0);
+        let before = budget.copy_limit(usize::MAX);
+        for _ in 0..2 {
+            budget.observe(copy_sample(1.0, 10.0));
+        }
+        assert!(budget.copy_limit(usize::MAX) < before / 5);
+        assert_eq!(budget.work_percentiles_ms(), [2.1, 11.1]);
+        for _ in 0..HISTORY {
+            budget.observe(copy_sample(1.0, 1.0));
+        }
+        assert_eq!(budget.copy_limit(usize::MAX), before);
+    }
+
+    #[test]
+    fn copy_render_tail_spikes_stop_calibrated_batches_and_uncalibrated_probes() {
+        for spikes in [1, 2, 8] {
+            for mut budget in [copy_budget(1.0), budget(1.0, 1.0)] {
+                for _ in 0..spikes {
+                    budget.observe(FrameCost {
+                        render_ms: 4.0,
+                        generation_ms: 0.0,
+                        publication_ms: 0.0,
+                        terrain_publication: false,
+                        work: PayloadWork::None,
+                    });
+                }
+                assert_eq!(budget.copy_limit(usize::MAX), 0);
+                for _ in 0..HISTORY {
+                    budget.observe(FrameCost {
+                        render_ms: 1.0,
+                        generation_ms: 0.0,
+                        publication_ms: 0.0,
+                        terrain_publication: false,
+                        work: PayloadWork::None,
+                    });
+                }
+                assert!(budget.copy_limit(usize::MAX) > 0);
+            }
+        }
+    }
+
+    #[test]
+    fn copy_fixed_publication_and_none_timestamp_overhead_are_paid_once() {
+        let mut budget = copy_budget(8.0);
+        budget.observe(FrameCost {
+            publication_ms: 1.0,
+            ..copy_sample(8.0, 1.0)
+        });
+        assert_eq!(budget.copy_limit(usize::MAX), 1024);
+        budget.observe(FrameCost {
+            render_ms: 8.0,
+            publication_ms: 1.5,
+            generation_ms: 0.75,
+            terrain_publication: true,
+            work: PayloadWork::None,
+        });
+        assert_eq!(budget.copy_limit(usize::MAX), 0);
+    }
+
+    #[test]
+    fn copy_samples_do_not_inflate_or_erase_generation_calibration() {
+        let mut budget = budget(8.0, 1.0);
+        let before = budget.job_limit();
+        for _ in 0..HISTORY * 2 {
+            budget.observe(copy_sample(8.0, 100.0));
+            assert_eq!(budget.job_limit(), before);
+        }
+        assert_eq!(budget.copy_limit(usize::MAX), 16);
+        for _ in 0..HISTORY {
+            budget.observe(FrameCost {
+                render_ms: 8.0,
+                generation_ms: 0.0,
+                publication_ms: 0.0,
+                terrain_publication: false,
+                work: PayloadWork::None,
+            });
+        }
+        // Legacy non-copy history still expires generation calibration as before.
+        assert_eq!(budget.job_limit(), 1);
     }
 }

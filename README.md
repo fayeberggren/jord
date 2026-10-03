@@ -25,8 +25,12 @@ each distinct payload once; logical page identities, revisions, and links stay
 independent. Edits detach affected pages to private occupancy masks; reverting
 the edits rejoins the shared heights. Admission accounts for distinct payload
 size and page-table capacity. Compaction moves packed pages before publishing
-their new addresses. The payload
-pool keeps its existing byte budget, while page tables can retain more entries.
+their new addresses. The pool starts at at most 256 MiB and grows in 50% steps
+when unresolved demand approaches capacity. Replacement storage is allocated on
+a background thread against the selected heaps' current Vulkan memory budgets,
+including both old and new allocations and a 10% reserve. Payloads are copied in
+frame-budgeted batches; existing addresses and terrain stay active until every
+copy completes. Growth remains bounded by each storage buffer's device limit.
 No height precision or voxel occupancy is discarded. Loading children
 does not change an existing parent's heightfield.
 Fragment rays trace the loaded page data while applying Earth curvature.
@@ -45,8 +49,9 @@ remains available as a reference path.
 
 The swapchain uses FIFO presentation so rendering is paced by the display
 refresh cycle. Rendering uses the native framebuffer resolution. Once a stationary
-view finishes loading the pages its budget can retain, GPU submissions stop until
-the camera or framebuffer changes. Minimized windows also pause rendering.
+view has no unresolved requests, GPU submissions stop until the camera or
+framebuffer changes. Capacity-limited views also pause after growth is denied;
+that state is not reported as fully loaded. Minimized windows pause rendering.
 
 Cache admission and page-table construction run on one background worker. The
 renderer keeps drawing the last published terrain until the next table, payload

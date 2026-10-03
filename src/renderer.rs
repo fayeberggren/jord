@@ -4,13 +4,14 @@ use crate::{
     gpu_data::RenderParameters,
     lod_policy::MAXIMUM_ERROR_PIXELS,
     streaming::{
-        FrameCost, GenerationBudget, PageStreamer, PreparedScene, StreamingView, StreamingWorker,
-        audit_voxels,
+        FrameCost, GenerationBudget, PageStreamer, PayloadWork, PreparedScene, StreamingView,
+        StreamingWorker, audit_voxels,
     },
     world::{Voxel, VoxelCoordinate, World},
 };
 use glfw::{Action, Key, WindowEvent};
 use std::{
+    num::NonZeroUsize,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -401,9 +402,13 @@ fn render(
     let mut submitted = None;
     let mut configured = 0;
     let mut settled = None;
+    let mut capacity_limited_view = None;
+    let mut growth_denied = false;
     let mut previous_time = Instant::now();
     let mut generated = 0;
+    let mut payload_work = PayloadWork::None;
     let mut terrain_publication = false;
+    let mut worker_publication = false;
     let mut cpu = [0.0; 2];
     let mut reported = 0;
     while !stop.load(Ordering::Relaxed) {
@@ -434,7 +439,11 @@ fn render(
             camera,
             framebuffer_generation: generation,
         };
-        if settled == Some(view) && options.frames.is_none() && generation == configured {
+        if (settled == Some(view) || capacity_limited_view == Some(view))
+            && !gpu.is_growing()
+            && options.frames.is_none()
+            && generation == configured
+        {
             thread::sleep(Duration::from_millis(8));
             continue;
         }
@@ -443,21 +452,21 @@ fn render(
         }
         if frame != measured_frame {
             let times = gpu.timings()?;
-            budget.observe(measured_frame_cost(
+            let cost = measured_frame_cost(
                 times,
                 frame_cpu_ms,
                 publication_cpu_ms,
-                generated,
+                payload_work,
                 terrain_publication,
-            ));
+            );
+            budget.observe(cost);
             if options.diagnostics == Diagnostics::Timing {
                 report_frame_work(
                     scene.as_ref(),
                     frame,
                     times,
-                    frame_cpu_ms,
-                    publication_cpu_ms,
-                    terrain_publication,
+                    cost,
+                    worker_publication,
                     budget.job_limit(),
                 );
             }
@@ -498,20 +507,63 @@ fn render(
             }
         }
         let frame_start = Instant::now();
+        let activated = match gpu.poll_growth() {
+            Ok(activated) => activated,
+            Err(error) => {
+                eprintln!(
+                    "Jord: {error}; retaining loaded terrain, generation remains capacity-limited"
+                );
+                growth_denied = true;
+                false
+            }
+        };
+        if activated {
+            eprintln!(
+                "Jord: terrain storage grew to {} logical pages and {} payload slabs",
+                gpu.capacity, gpu.payload_slab_capacity
+            );
+            settled = None;
+            capacity_limited_view = None;
+        }
         let maximum_jobs = budget.job_limit();
         let mut published = false;
-        let mut table_changed = false;
+        let mut table_changed = activated;
         if worker.is_pending() {
             if let Some(next) = worker.poll()? {
                 cpu = next.cpu_ms;
                 settled = next.settled.then_some(next.view);
-                table_changed = scene
+                table_changed |= scene
                     .as_ref()
                     .is_none_or(|previous| !next.table_matches_previous(previous));
                 scene = Some(next);
                 published = true;
             }
-        } else if maximum_jobs > 0 && !settled.is_some_and(|s| s.same_generation(view)) {
+        } else if !activated
+            && !gpu.is_growing()
+            && !growth_denied
+            && budget.copy_limit(32 * 1024 * 1024) > 0
+            && scene.as_ref().is_some_and(|scene| {
+                scene.residency_config == gpu.residency_config() && needs_capacity_growth(scene)
+            })
+        {
+            match gpu.begin_growth() {
+                Ok(()) => {
+                    settled = None;
+                    capacity_limited_view = None;
+                }
+                Err(error) => {
+                    eprintln!(
+                        "Jord: {error}; retaining loaded terrain, generation remains capacity-limited"
+                    );
+                    growth_denied = true;
+                }
+            }
+        } else if !activated
+            && !gpu.is_growing()
+            && maximum_jobs > 0
+            && !settled.is_some_and(|s| s.same_generation(view))
+            && !capacity_limited_view.is_some_and(|s: StreamingView| s.same_generation(view))
+        {
             // Feedback indexes the last completed publication. Do not send it
             // after replacing that table until the replacement has rendered.
             let feedback = gpu.feedback(scene.as_ref().map_or(0, |s| s.table.len()));
@@ -520,8 +572,13 @@ fn render(
                 feedback,
                 maximum_jobs,
                 submitted.is_some_and(|s: StreamingView| s.same_generation(view)),
+                gpu.residency_config(),
             )?;
             settled = None;
+            capacity_limited_view = None;
+        }
+        if growth_denied && scene.as_ref().is_some_and(|scene| scene.capacity_limited) {
+            capacity_limited_view = scene.as_ref().map(|scene| scene.view);
         }
         if let Some(scene) = scene.as_mut() {
             table_changed |= scene.reanchor(&camera);
@@ -545,7 +602,7 @@ fn render(
             .map_or(&[][..], |s| &s.builds.payload_moves);
         let upload_start = Instant::now();
         gpu.upload(if table_changed { table } else { &[] }, jobs, edits);
-        publication_cpu_ms = if published {
+        publication_cpu_ms = if published || activated {
             upload_start.elapsed().as_secs_f64() * 1000.0
         } else {
             0.0
@@ -569,17 +626,31 @@ fn render(
             minimum_surface_elevation: range[0],
             maximum_surface_elevation: range[1],
         };
-        let submission = gpu.submit(index, generated, payload_moves, parameters)?;
+        let submission = gpu.submit(
+            index,
+            generated,
+            payload_moves,
+            parameters,
+            budget.copy_limit(32 * 1024 * 1024),
+        )?;
         submitted = Some(view);
         settled = settled_after_render(settled, view);
-        terrain_publication = published;
+        capacity_limited_view = settled_after_render(capacity_limited_view, view);
+        terrain_publication = published || activated || submission.growth_copy_bytes > 0;
+        worker_publication = published;
+        payload_work = if let Some(bytes) = NonZeroUsize::new(submission.growth_copy_bytes) {
+            PayloadWork::Copy { bytes }
+        } else {
+            NonZeroUsize::new(generated)
+                .map_or(PayloadWork::None, |jobs| PayloadWork::Generation { jobs })
+        };
         if submission.suboptimal || suboptimal {
             configured = 0;
         }
         let [render_commands, publication_commands] = command_cpu_cost(
             submission.command_cpu_ms,
             submission.terrain_command_cpu_ms,
-            published,
+            terrain_publication,
         );
         frame_cpu_ms += render_commands;
         publication_cpu_ms += publication_commands;
@@ -596,6 +667,18 @@ fn render(
         report_budget(&budget);
     }
     Ok(())
+}
+
+fn needs_capacity_growth(scene: &PreparedScene) -> bool {
+    let config = scene.residency_config;
+    // Start before rejection leaves holes, but only while demand is unresolved.
+    scene.unresolved_requests > 0
+        && (scene.capacity_limited
+            || scene.table.len()
+                >= config.resident_page_capacity - config.resident_page_capacity / 5
+            || scene.used_payload_units
+                >= config.payload_slab_capacity * crate::gpu_data::layout::PACKED_PAGES_PER_SLAB
+                    - config.payload_slab_capacity)
 }
 
 fn report_budget(budget: &GenerationBudget) {
@@ -615,7 +698,10 @@ fn command_cpu_cost(
 ) -> [f64; 2] {
     assert!(terrain_command_cpu_ms >= 0.0 && terrain_command_cpu_ms <= command_cpu_ms);
     if terrain_publication {
-        [command_cpu_ms - terrain_command_cpu_ms, terrain_command_cpu_ms]
+        [
+            command_cpu_ms - terrain_command_cpu_ms,
+            terrain_command_cpu_ms,
+        ]
     } else {
         [command_cpu_ms, 0.0]
     }
@@ -625,7 +711,7 @@ fn measured_frame_cost(
     times: [f64; 3],
     frame_cpu_ms: f64,
     publication_cpu_ms: f64,
-    jobs: usize,
+    work: PayloadWork,
     terrain_publication: bool,
 ) -> FrameCost {
     // Requests and drawing overlap. Charging all request completion latency to
@@ -635,7 +721,7 @@ fn measured_frame_cost(
         render_ms: frame_cpu_ms + (times[0] - times[1]).max(0.0),
         publication_ms: publication_cpu_ms + (times[1] - times[2]).max(0.0),
         generation_ms: times[2],
-        jobs,
+        work,
         terrain_publication,
     }
 }
@@ -644,16 +730,15 @@ fn report_frame_work(
     scene: Option<&PreparedScene>,
     frame: u64,
     times: [f64; 3],
-    frame_cpu_ms: f64,
-    publication_cpu_ms: f64,
-    terrain_publication: bool,
+    cost: FrameCost,
+    worker_publication: bool,
     next_limit: usize,
 ) {
     use crate::gpu_data::layout;
     let mut payloads = [0; 3];
     let mut lods: Option<[u32; 2]> = None;
     let mut moved_words = 0u64;
-    if terrain_publication && let Some(scene) = scene {
+    if worker_publication && let Some(scene) = scene {
         for job in &scene.builds.jobs {
             let kind = if job.page[0] & layout::PAGE_FLAG_HEIGHT_SAMPLES as u32 != 0 {
                 0
@@ -675,8 +760,15 @@ fn report_frame_work(
             .map(|movement| u64::from(movement.word_count))
             .sum();
     }
+    let terrain_publication = cost.terrain_publication;
+    let frame_cpu_ms = cost.render_ms - (times[0] - times[1]).max(0.0);
+    let publication_cpu_ms = cost.publication_ms - (times[1] - times[2]).max(0.0);
+    let copied_bytes = match cost.work {
+        PayloadWork::Copy { bytes } => bytes.get(),
+        _ => 0,
+    };
     eprintln!(
-        "Jord frame work: frame {frame}, publication {terrain_publication}, payloads height/packed/full {payloads:?}, LOD range {lods:?}, relocated words {moved_words}, CPU render {frame_cpu_ms:.6} ms, CPU publication {publication_cpu_ms:.6} ms, GPU total {:.6} ms, GPU generation+relocation {:.6} ms, GPU request completion latency {:.6} ms, next limit {next_limit}",
+        "Jord frame work: frame {frame}, publication {terrain_publication}, payloads height/packed/full {payloads:?}, LOD range {lods:?}, relocated words {moved_words}, capacity-copied bytes {copied_bytes}, CPU render {frame_cpu_ms:.6} ms, CPU publication {publication_cpu_ms:.6} ms, GPU total {:.6} ms, GPU generation+relocation+copy {:.6} ms, GPU request completion latency {:.6} ms, next limit {next_limit}",
         times[0],
         times[2],
         (times[1] - times[2]).max(0.0),
@@ -703,14 +795,23 @@ mod tests {
             [1.68764, 0.319, 0.3118],
             0.007074 + render_commands,
             publication_commands,
-            6,
+            PayloadWork::Generation {
+                jobs: NonZeroUsize::new(6).unwrap(),
+            },
             true,
         );
         let mut budget = GenerationBudget::new(2048);
         budget.observe(cost);
         let jobs = budget.job_limit();
         assert!(jobs > 0);
-        let publication = cost.publication_ms + jobs as f64 * cost.generation_ms / cost.jobs as f64;
+        let PayloadWork::Generation {
+            jobs: measured_jobs,
+        } = cost.work
+        else {
+            panic!("Expected generation sample")
+        };
+        let publication =
+            cost.publication_ms + jobs as f64 * cost.generation_ms / measured_jobs.get() as f64;
         assert!(publication / (cost.render_ms + publication) <= 0.2);
         assert!(
             (cost.render_ms + cost.publication_ms + cost.generation_ms - 2.174714).abs() < 1e-12
@@ -727,7 +828,15 @@ mod tests {
     fn frame_cost_conserves_total_work_and_charges_overlap_conservatively() {
         for request_end in [1.0, 3.0, 10.0, 12.0] {
             for publication in [false, true] {
-                let cost = measured_frame_cost([12.0, request_end, 1.0], 2.0, 0.5, 7, publication);
+                let cost = measured_frame_cost(
+                    [12.0, request_end, 1.0],
+                    2.0,
+                    0.5,
+                    PayloadWork::Generation {
+                        jobs: NonZeroUsize::new(7).unwrap(),
+                    },
+                    publication,
+                );
                 assert_eq!(
                     cost.render_ms + cost.publication_ms + cost.generation_ms,
                     14.5
@@ -735,7 +844,7 @@ mod tests {
                 assert_eq!(cost.render_ms, 14.0 - request_end);
                 assert_eq!(cost.publication_ms, request_end - 0.5);
                 assert_eq!(cost.generation_ms, 1.0);
-                assert_eq!(cost.jobs, 7);
+                assert!(matches!(cost.work, PayloadWork::Generation { jobs } if jobs.get() == 7));
                 assert_eq!(cost.terrain_publication, publication);
             }
         }

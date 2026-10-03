@@ -12,7 +12,7 @@ use crate::{
 use std::{collections::BTreeSet, sync::Arc};
 mod budget;
 mod worker;
-pub(crate) use budget::{FrameCost, GenerationBudget};
+pub(crate) use budget::{FrameCost, GenerationBudget, PayloadWork};
 pub(crate) use worker::{PreparedScene, StreamingView, StreamingWorker};
 struct CachedGeometry {
     key: PageKey,

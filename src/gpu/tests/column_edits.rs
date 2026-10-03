@@ -213,7 +213,7 @@ fn generate(
         panic!("Framebuffer changed during the column-edit comparison");
     };
     gpu.upload(&[], jobs, edits);
-    gpu.submit(index, jobs.len(), &[], parameters).unwrap();
+    gpu.submit(index, jobs.len(), &[], parameters, 0).unwrap();
     assert!(
         gpu.wait(stop).unwrap(),
         "Column-edit comparison interrupted"
