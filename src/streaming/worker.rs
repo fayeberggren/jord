@@ -24,6 +24,15 @@ pub(crate) struct StreamingView {
     pub framebuffer_generation: u64,
 }
 
+impl StreamingView {
+    /// Terrain requests cover every viewing direction at a fixed position and projection.
+    pub fn same_generation(self, other: Self) -> bool {
+        self.camera.position.map(f64::to_bits) == other.camera.position.map(f64::to_bits)
+            && self.camera.fov.to_bits() == other.camera.fov.to_bits()
+            && self.framebuffer_generation == other.framebuffer_generation
+    }
+}
+
 /// A table, payload moves, and builds are published together.
 /// Preparing the next table never writes GPU-visible memory.
 pub(crate) struct PreparedScene {
@@ -266,6 +275,48 @@ mod tests {
             assert!(start.elapsed().as_secs() < 5, "Worker did not publish");
             thread::yield_now();
         }
+    }
+
+    #[test]
+    fn generation_view_ignores_rotation_but_rendered_view_does_not() {
+        let original = view(Camera::new(40.0, 0.0));
+        for [yaw, pitch] in [[1.0, 0.0], [0.0, 0.5], [1.0, 0.5]] {
+            let mut rotated = original;
+            rotated.camera.yaw = yaw;
+            rotated.camera.pitch = pitch;
+            assert!(original != rotated);
+            assert!(original.same_generation(rotated));
+            assert!(rotated.same_generation(original));
+        }
+    }
+
+    #[test]
+    fn generation_view_invalidates_each_position_fov_and_resize_change() {
+        let original = view(Camera::new(40.0, 0.0));
+        assert!(original.same_generation(original));
+        for axis in 0..3 {
+            let mut moved = original;
+            moved.camera.position[axis] = f64::from_bits(moved.camera.position[axis].to_bits() + 1);
+            assert!(!original.same_generation(moved), "Position axis {axis}");
+        }
+        let mut changed_fov = original;
+        changed_fov.camera.fov = f32::from_bits(changed_fov.camera.fov.to_bits() + 1);
+        assert!(!original.same_generation(changed_fov));
+        let mut resized = original;
+        resized.framebuffer_generation += 1;
+        assert!(!original.same_generation(resized));
+
+        let mut zero = original;
+        zero.camera.position = [0.0; 3];
+        zero.camera.fov = 0.0;
+        for axis in 0..3 {
+            let mut negative_zero = zero;
+            negative_zero.camera.position[axis] = -0.0;
+            assert!(!zero.same_generation(negative_zero));
+        }
+        let mut negative_zero_fov = zero;
+        negative_zero_fov.camera.fov = -0.0;
+        assert!(!zero.same_generation(negative_zero_fov));
     }
 
     #[test]
@@ -708,6 +759,30 @@ mod tests {
             (moving_rebuild_times[5] + moving_rebuild_times[6]) * 0.5,
             count
         );
+    }
+
+    #[test]
+    fn rotated_view_feedback_can_mark_generation_settled() {
+        let original = view(Camera::new(600.0, 0.0));
+        let mut worker = StreamingWorker::new(
+            PageStreamer::new(World::default(), test_config(256), 64),
+            false,
+        )
+        .unwrap();
+        worker.request(original, vec![], 64, false).unwrap();
+        let first = wait(&mut worker);
+        assert!(!first.settled);
+        let mut rotated = original;
+        rotated.camera.look(100.0, 50.0);
+        worker
+            .request(
+                rotated,
+                vec![0; first.table.len()],
+                64,
+                original.same_generation(rotated),
+            )
+            .unwrap();
+        assert!(wait(&mut worker).settled);
     }
 
     #[test]

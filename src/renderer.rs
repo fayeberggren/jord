@@ -357,6 +357,19 @@ pub(crate) fn initial_camera(world: &World, height: Option<f64>, pitch: f32) -> 
     camera
 }
 
+fn settled_after_render(
+    settled: Option<StreamingView>,
+    rendered: StreamingView,
+) -> Option<StreamingView> {
+    settled.map(|previous| {
+        if previous.same_generation(rendered) {
+            rendered
+        } else {
+            previous
+        }
+    })
+}
+
 fn render(
     surface: SurfaceContext,
     options: Options,
@@ -487,17 +500,21 @@ fn render(
                 scene = Some(next);
                 published = true;
             }
-        } else if maximum_jobs > 0 {
+        } else if maximum_jobs > 0 && !settled.is_some_and(|s| s.same_generation(view)) {
             // Feedback indexes the last completed publication. Do not send it
             // after replacing that table until the replacement has rendered.
             let feedback = gpu.feedback(scene.as_ref().map_or(0, |s| s.table.len()));
-            worker.request(view, feedback, maximum_jobs, submitted == Some(view))?;
+            worker.request(
+                view,
+                feedback,
+                maximum_jobs,
+                submitted.is_some_and(|s: StreamingView| s.same_generation(view)),
+            )?;
             settled = None;
         }
         if let Some(scene) = scene.as_mut() {
             table_changed |= scene.reanchor(&camera);
         }
-        submitted = Some(view);
         generated = scene
             .as_ref()
             .filter(|_| published)
@@ -542,6 +559,8 @@ fn render(
             maximum_surface_elevation: range[1],
         };
         let submission = gpu.submit(index, generated, payload_moves, parameters)?;
+        submitted = Some(view);
+        settled = settled_after_render(settled, view);
         terrain_publication = published;
         if submission.suboptimal || suboptimal {
             configured = 0;
@@ -579,6 +598,48 @@ fn report_budget(budget: &GenerationBudget) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settled_generation_tracks_rotation_only_after_rendering() {
+        let previous = StreamingView {
+            camera: Camera::new(40.0, 0.0),
+            framebuffer_generation: 1,
+        };
+        let mut rotated = previous;
+        rotated.camera.look(100.0, 50.0);
+        assert!(Some(previous) != Some(rotated));
+        assert!(previous.same_generation(rotated));
+        assert!(settled_after_render(Some(previous), rotated) == Some(rotated));
+        assert!(settled_after_render(Some(rotated), rotated) == Some(rotated));
+        assert!(settled_after_render(None, rotated).is_none());
+    }
+
+    #[test]
+    fn outdated_settled_publication_cannot_settle_current_rendered_generation() {
+        let published = StreamingView {
+            camera: Camera::new(40.0, 0.0),
+            framebuffer_generation: 1,
+        };
+        let mut changed_views = Vec::new();
+        for axis in 0..3 {
+            let mut moved = published;
+            moved.camera.position[axis] += 1.0;
+            changed_views.push(moved);
+        }
+        let mut changed_fov = published;
+        changed_fov.camera.fov += 1.0;
+        changed_views.push(changed_fov);
+        let mut resized = published;
+        resized.framebuffer_generation += 1;
+        changed_views.push(resized);
+        for rendered in changed_views {
+            let settled = settled_after_render(Some(published), rendered);
+            assert!(settled == Some(published));
+            assert!(settled != Some(rendered));
+            assert!(!settled.unwrap().same_generation(rendered));
+        }
+    }
+
     #[test]
     fn diagnostic_camera_path_clears_generated_terrain_and_holds_its_final_view() {
         let world = World::default();
