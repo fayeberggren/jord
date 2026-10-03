@@ -1137,6 +1137,7 @@ impl Gpu {
                 &[],
                 &[],
             );
+            let terrain_recording_start = std::time::Instant::now();
             if !payload_moves.is_empty() {
                 let before = [vk::MemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
@@ -1285,6 +1286,7 @@ impl Gpu {
                     2,
                 );
             }
+            let terrain_command_cpu_ms = terrain_recording_start.elapsed().as_secs_f64() * 1000.0;
             let area = vk::Rect2D {
                 offset: vk::Offset2D { x: 0, y: 0 },
                 extent: self.extent,
@@ -1395,10 +1397,12 @@ impl Gpu {
                 Ok(suboptimal) => Ok(Submission {
                     suboptimal,
                     command_cpu_ms,
+                    terrain_command_cpu_ms,
                 }),
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Ok(Submission {
                     suboptimal: true,
                     command_cpu_ms,
+                    terrain_command_cpu_ms,
                 }),
                 Err(e) => Err(e.into()),
             }
@@ -1409,6 +1413,8 @@ pub struct Submission {
     pub suboptimal: bool,
     /// CPU command recording and queue submission, excluding presentation waits.
     pub command_cpu_ms: f64,
+    /// CPU recording of payload relocation, generation, and request commands.
+    pub terrain_command_cpu_ms: f64,
 }
 pub enum Acquire {
     Image { index: u32, suboptimal: bool },

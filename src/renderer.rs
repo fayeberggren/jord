@@ -576,11 +576,13 @@ fn render(
         if submission.suboptimal || suboptimal {
             configured = 0;
         }
-        if published {
-            publication_cpu_ms += submission.command_cpu_ms;
-        } else {
-            frame_cpu_ms += submission.command_cpu_ms;
-        }
+        let [render_commands, publication_commands] = command_cpu_cost(
+            submission.command_cpu_ms,
+            submission.terrain_command_cpu_ms,
+            published,
+        );
+        frame_cpu_ms += render_commands;
+        publication_cpu_ms += publication_commands;
         if options.frames.is_some_and(|n| frame >= n) {
             break;
         }
@@ -604,6 +606,19 @@ fn report_budget(budget: &GenerationBudget) {
         p95,
         p99
     );
+}
+
+fn command_cpu_cost(
+    command_cpu_ms: f64,
+    terrain_command_cpu_ms: f64,
+    terrain_publication: bool,
+) -> [f64; 2] {
+    assert!(terrain_command_cpu_ms >= 0.0 && terrain_command_cpu_ms <= command_cpu_ms);
+    if terrain_publication {
+        [command_cpu_ms - terrain_command_cpu_ms, terrain_command_cpu_ms]
+    } else {
+        [command_cpu_ms, 0.0]
+    }
 }
 
 fn measured_frame_cost(
@@ -671,6 +686,42 @@ fn report_frame_work(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn common_commands_remain_render_work_during_terrain_publication() {
+        for (publication, expected) in [(true, [8.0, 2.0]), (false, [10.0, 0.0])] {
+            let costs = command_cpu_cost(10.0, 2.0, publication);
+            assert_eq!(costs, expected);
+            assert_eq!(costs.into_iter().sum::<f64>(), 10.0);
+        }
+    }
+
+    #[test]
+    fn common_command_cost_cannot_block_an_affordable_terrain_batch() {
+        let [render_commands, publication_commands] = command_cpu_cost(0.48, 0.01, true);
+        let cost = measured_frame_cost(
+            [1.68764, 0.319, 0.3118],
+            0.007074 + render_commands,
+            publication_commands,
+            6,
+            true,
+        );
+        let mut budget = GenerationBudget::new(2048);
+        budget.observe(cost);
+        let jobs = budget.job_limit();
+        assert!(jobs > 0);
+        let publication = cost.publication_ms + jobs as f64 * cost.generation_ms / cost.jobs as f64;
+        assert!(publication / (cost.render_ms + publication) <= 0.2);
+        assert!(
+            (cost.render_ms + cost.publication_ms + cost.generation_ms - 2.174714).abs() < 1e-12
+        );
+    }
+
+    #[test]
+    #[should_panic]
+    fn terrain_command_time_cannot_exceed_total_command_time() {
+        command_cpu_cost(10.0, 11.0, true);
+    }
 
     #[test]
     fn frame_cost_conserves_total_work_and_charges_overlap_conservatively() {
