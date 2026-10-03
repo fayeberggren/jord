@@ -1,4 +1,6 @@
 use super::*;
+mod geometry;
+use geometry::ReanchorGeometry;
 use std::{
     sync::mpsc::{self, Receiver, SyncSender, TryRecvError},
     thread::{self, JoinHandle},
@@ -44,7 +46,7 @@ pub(crate) struct PreparedScene {
     pub settled: bool,
     pub cpu_ms: [f64; 2],
     pub audit: Option<Audit>,
-    keys: Vec<PageKey>,
+    geometry: Arc<ReanchorGeometry>,
     anchor: HorizontalAnchor,
 }
 
@@ -72,39 +74,7 @@ impl PreparedScene {
         if self.anchor == anchor {
             return false;
         }
-        let coordinates = WorldCoordinateSystem::default();
-        const MINIMUM_PAGES_PER_WORKER: usize = 16_384;
-        let maximum_workers = if self.table.len() < 2 * MINIMUM_PAGES_PER_WORKER {
-            1
-        } else {
-            thread::available_parallelism().map_or(1, |count| count.get().min(4))
-        };
-        let workers = (self.table.len() / MINIMUM_PAGES_PER_WORKER).clamp(1, maximum_workers);
-        if workers == 1 {
-            for (entry, key) in self.table.iter_mut().zip(&self.keys) {
-                reanchor_page(entry, *key, &coordinates, anchor);
-            }
-        } else {
-            let chunk_size = self.table.len().div_ceil(workers);
-            thread::scope(|scope| {
-                let mut chunks = self
-                    .table
-                    .chunks_mut(chunk_size)
-                    .zip(self.keys.chunks(chunk_size));
-                let (caller_entries, caller_keys) = chunks.next().unwrap();
-                for (entries, keys) in chunks {
-                    let coordinates = &coordinates;
-                    scope.spawn(move || {
-                        for (entry, key) in entries.iter_mut().zip(keys) {
-                            reanchor_page(entry, *key, coordinates, anchor);
-                        }
-                    });
-                }
-                for (entry, key) in caller_entries.iter_mut().zip(caller_keys) {
-                    reanchor_page(entry, *key, &coordinates, anchor);
-                }
-            });
-        }
+        self.geometry.reanchor(&mut self.table, anchor);
         self.anchor = anchor;
         true
     }
@@ -127,6 +97,7 @@ impl StreamingWorker {
             .name("terrain-streaming".into())
             .spawn(move || {
                 let mut cached_table: Option<CachedTable> = None;
+                let mut cached_geometry: Option<Arc<ReanchorGeometry>> = None;
                 while let Ok(request) = input.recv() {
                     let result = (|| {
                         let start = Instant::now();
@@ -163,6 +134,20 @@ impl StreamingWorker {
                                 table
                             }
                         };
+                        let geometry = match cached_geometry
+                            .as_ref()
+                            .filter(|geometry| geometry.matches(&stream.gpu_keys, planet_radius))
+                        {
+                            Some(geometry) => Arc::clone(geometry),
+                            None => {
+                                let geometry = Arc::new(ReanchorGeometry::new(
+                                    &stream.gpu_keys,
+                                    planet_radius,
+                                ));
+                                cached_geometry = Some(Arc::clone(&geometry));
+                                geometry
+                            }
+                        };
                         let table_ms = start.elapsed().as_secs_f64() * 1000.0;
                         Ok(PreparedScene {
                             table,
@@ -175,7 +160,7 @@ impl StreamingWorker {
                             surface_range: stream.surface_elevation_range(),
                             view: request.view,
                             cpu_ms: [prepare_ms, table_ms],
-                            keys: stream.gpu_keys.clone(),
+                            geometry,
                             anchor: HorizontalAnchor {
                                 x: request.view.camera.position[0],
                                 z: request.view.camera.position[2],
@@ -332,7 +317,7 @@ mod tests {
         .unwrap();
         worker.request(view(camera), vec![], 64, false).unwrap();
         let mut publication = worker.results.recv().unwrap().unwrap();
-        let bounds = logical_bounds_in_metres(publication.keys[0]);
+        let bounds = logical_bounds_in_metres(publication.geometry.keys[0]);
         let centre = (bounds.minimum + bounds.maximum) * 0.5;
         let mut moved = camera;
         for [x, z] in [
@@ -350,7 +335,7 @@ mod tests {
             assert!(publication.reanchor(&moved));
             let expected = reference.page_table(&moved);
             // The worker's root order is fixed at preparation time. Compare by key.
-            for (i, key) in publication.keys.iter().enumerate() {
+            for (i, key) in publication.geometry.keys.iter().enumerate() {
                 let j = reference.gpu_keys.iter().position(|k| k == key).unwrap();
                 let mut actual = publication.table[i];
                 actual.data[3] = expected[j].data[3];
@@ -371,14 +356,15 @@ mod tests {
         worker.request(view(camera), vec![], 64, false).unwrap();
         let mut publication = wait(&mut worker);
         let original_table = publication.table.clone();
-        let original_keys = publication.keys.clone();
+        let original_keys = Arc::clone(&publication.geometry.keys);
         publication.table = original_table
             .iter()
             .copied()
             .cycle()
             .take(65_537)
             .collect();
-        publication.keys = original_keys.iter().copied().cycle().take(65_537).collect();
+        let keys: Vec<_> = original_keys.iter().copied().cycle().take(65_537).collect();
+        publication.geometry = Arc::new(ReanchorGeometry::new(&keys, EARTH_MEAN_RADIUS));
         let mut serial = publication.table.clone();
         let coordinates = WorldCoordinateSystem::default();
         let mut moved = camera;
@@ -391,13 +377,170 @@ mod tests {
             moved.position[0] = x;
             moved.position[2] = z;
             let anchor = HorizontalAnchor { x, z };
-            for (entry, key) in serial.iter_mut().zip(&publication.keys) {
+            for (entry, key) in serial.iter_mut().zip(publication.geometry.keys.iter()) {
                 reanchor_page(entry, *key, &coordinates, anchor);
             }
             assert!(publication.reanchor(&moved));
             assert_eq!(bytes(&publication.table), bytes(&serial));
             assert_eq!(publication.anchor, anchor);
             assert!(!publication.reanchor(&moved));
+        }
+    }
+
+    #[test]
+    fn publications_reuse_geometry_for_identical_ordered_keys() {
+        let camera = Camera::new(40.0, 0.0);
+        let mut worker = StreamingWorker::new(
+            PageStreamer::new(World::default(), test_config(256), 64),
+            false,
+        )
+        .unwrap();
+        worker.request(view(camera), vec![], 64, false).unwrap();
+        let first = wait(&mut worker);
+        worker
+            .request(view(camera), vec![0; first.table.len()], 64, true)
+            .unwrap();
+        let repeated = wait(&mut worker);
+        assert!(Arc::ptr_eq(&first.geometry, &repeated.geometry));
+        let mut moved = camera;
+        moved.position[1] += 0.125;
+        worker
+            .request(view(moved), vec![0; repeated.table.len()], 64, false)
+            .unwrap();
+        let next = wait(&mut worker);
+        assert_eq!(
+            Arc::ptr_eq(&repeated.geometry, &next.geometry),
+            repeated
+                .geometry
+                .matches(&next.geometry.keys, next.geometry.radius)
+        );
+    }
+
+    #[test]
+    fn publication_reanchoring_retains_the_prepared_planet_radius() {
+        let radius = 97.25;
+        let camera = Camera::new(40.0, 0.0);
+        let stream = || {
+            let mut stream = PageStreamer::new(World::default(), test_config(256), 64);
+            stream.coordinates = WorldCoordinateSystem::new(radius);
+            stream
+        };
+        let mut reference = stream();
+        reference.prepare(&camera, &[], false, 64).unwrap();
+        let mut worker = StreamingWorker::new(stream(), false).unwrap();
+        worker.request(view(camera), vec![], 64, false).unwrap();
+        let mut publication = wait(&mut worker);
+        assert_eq!(publication.geometry.radius, radius);
+        let mut moved = camera;
+        moved.position[0] += 0.125;
+        moved.position[2] -= 0.0625;
+        assert!(publication.reanchor(&moved));
+        let expected = reference.page_table(&moved);
+        for (i, key) in publication.geometry.keys.iter().enumerate() {
+            let index = reference.gpu_keys.iter().position(|p| p == key).unwrap();
+            assert_eq!(
+                bytes(&publication.table[i..i + 1]),
+                bytes(&expected[index..index + 1])
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "bounded grouped publication CPU timing; run with --release --ignored --nocapture"]
+    fn grouped_publication_reanchoring_cost() {
+        for count in [101_800, 300_000] {
+            let camera = Camera::new(40.0, 0.0);
+            let mut stream = PageStreamer::new(World::default(), test_config(count), 2048);
+            stream.prepare(&camera, &[], false, 2048).unwrap();
+            let mut keys = stream.roots.clone();
+            let mut parent = 0;
+            while keys.len() < count {
+                for child in child_page_keys(keys[parent]) {
+                    if keys.len() == count {
+                        break;
+                    }
+                    keys.push(child);
+                }
+                parent += 1;
+            }
+            keys.sort_unstable();
+            drop(stream);
+            let start = Instant::now();
+            let geometry = Arc::new(ReanchorGeometry::new(&keys, EARTH_MEAN_RADIUS));
+            let build_ms = start.elapsed().as_secs_f64() * 1000.0;
+            assert!(geometry.plan_bytes() > 0);
+            let scalar = geometry.without_groups();
+            let mut publication = PreparedScene {
+                table: vec![GpuPageEntry::default(); count],
+                builds: PageBuilds {
+                    jobs: vec![],
+                    edits: vec![],
+                    payload_moves: vec![],
+                    table_changed: false,
+                },
+                root_count: 0,
+                surface_range: [0.0; 2],
+                view: view(camera),
+                settled: true,
+                cpu_ms: [0.0; 2],
+                audit: None,
+                geometry,
+                anchor: HorizontalAnchor {
+                    x: camera.position[0],
+                    z: camera.position[2],
+                },
+            };
+            let mut reference = publication.table.clone();
+            let mut serial = reference.clone();
+            let coordinates = WorldCoordinateSystem::default();
+            let mut scalar_times = Vec::new();
+            let mut serial_times = Vec::new();
+            let mut grouped_times = Vec::new();
+            let mut moved = camera;
+            for iteration in 0..18 {
+                moved.position[0] += 0.125;
+                moved.position[2] -= 0.0625;
+                let anchor = HorizontalAnchor {
+                    x: moved.position[0],
+                    z: moved.position[2],
+                };
+                for grouped in [iteration % 2 == 0, iteration % 2 != 0] {
+                    let start = Instant::now();
+                    if grouped {
+                        publication.reanchor(&moved);
+                        if iteration >= 3 {
+                            grouped_times.push(start.elapsed().as_secs_f64() * 1000.0);
+                        }
+                    } else {
+                        scalar.reanchor(&mut reference, anchor);
+                        if iteration >= 3 {
+                            scalar_times.push(start.elapsed().as_secs_f64() * 1000.0);
+                        }
+                    }
+                }
+                let start = Instant::now();
+                for (entry, key) in serial.iter_mut().zip(&keys) {
+                    reanchor_page(entry, *key, &coordinates, anchor);
+                }
+                if iteration >= 3 {
+                    serial_times.push(start.elapsed().as_secs_f64() * 1000.0);
+                }
+                assert_eq!(bytes(&publication.table), bytes(&reference));
+                assert_eq!(bytes(&publication.table), bytes(&serial));
+            }
+            for times in [&mut scalar_times, &mut grouped_times, &mut serial_times] {
+                times.sort_by(f64::total_cmp);
+            }
+            eprintln!(
+                "Grouped publication: {} pages, plan {:.3} ms, plan {} bytes, scratch {} bytes, serial {:.3} ms, current threads {:.3} ms, grouped {:.3} ms, full-byte equality at 18 anchors",
+                count,
+                build_ms,
+                publication.geometry.plan_bytes(),
+                publication.geometry.scratch_bytes(),
+                serial_times[7],
+                scalar_times[7],
+                grouped_times[7]
+            );
         }
     }
 
@@ -456,17 +599,20 @@ mod tests {
             settled: true,
             cpu_ms: [0.0; 2],
             audit: None,
-            keys: stream.gpu_keys.clone(),
+            geometry: Arc::new(ReanchorGeometry::new(&stream.gpu_keys, EARTH_MEAN_RADIUS)),
             anchor: HorizontalAnchor {
                 x: camera.position[0],
                 z: camera.position[2],
             },
         };
         let full_table = publication.table.clone();
-        let full_keys = publication.keys.clone();
+        let full_keys = Arc::clone(&publication.geometry.keys);
         for count in [8192, 32_768, 65_537, count] {
             publication.table = full_table[..count].to_vec();
-            publication.keys = full_keys[..count].to_vec();
+            publication.geometry = Arc::new(ReanchorGeometry::new(
+                &full_keys[..count],
+                EARTH_MEAN_RADIUS,
+            ));
             let mut times = Vec::new();
             let mut serial_times = Vec::new();
             let mut serial = publication.table.clone();
@@ -486,7 +632,8 @@ mod tests {
                         std::hint::black_box(&publication.table);
                         times.push(start.elapsed().as_secs_f64() * 1000.0);
                     } else {
-                        for (entry, key) in serial.iter_mut().zip(&publication.keys) {
+                        for (entry, key) in serial.iter_mut().zip(publication.geometry.keys.iter())
+                        {
                             reanchor_page(entry, *key, &coordinates, anchor);
                         }
                         std::hint::black_box(&serial);
@@ -584,7 +731,7 @@ mod tests {
             let expected = reference.page_table(&camera);
             let actual = wait(&mut worker);
             assert_eq!(bytes(&actual.table), bytes(&expected));
-            assert_eq!(actual.keys, reference.gpu_keys);
+            assert_eq!(actual.geometry.keys.as_ref(), reference.gpu_keys);
             assert!(actual.view == current_view);
             assert_eq!(actual.builds.table_changed, builds.table_changed);
             assert_eq!(bytes(&actual.builds.jobs), bytes(&builds.jobs));
@@ -655,7 +802,10 @@ mod tests {
         let lower = wait(&mut worker);
         assert!(!lower.builds.table_changed);
         assert!(!lower.table_matches_previous(&next));
-        assert_ne!(lower.keys, next.keys, "Height changes root ordering");
+        assert_ne!(
+            lower.geometry.keys, next.geometry.keys,
+            "Height changes root ordering"
+        );
     }
 
     #[test]
@@ -846,7 +996,7 @@ mod tests {
         let mut worker = StreamingWorker::new(stream, false).unwrap();
         worker.request(view(camera), feedback, 64, true).unwrap();
         let publication = wait(&mut worker);
-        assert!(publication.keys.contains(&joining));
+        assert!(publication.geometry.keys.contains(&joining));
         assert_eq!(publication.table.len(), previous.len() + 1);
         assert!(publication.builds.jobs.is_empty());
         assert!(publication.builds.table_changed);

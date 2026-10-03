@@ -58,6 +58,62 @@ pub struct TangentFrame {
     pub y_axis: Vec3d,
     pub z_axis: Vec3d,
 }
+#[derive(Clone, Copy)]
+struct HorizontalMapping {
+    radius: f64,
+    x: f64,
+    z: f64,
+    sine: f64,
+    cosine: f64,
+    sag: f64,
+    at_anchor: bool,
+}
+impl HorizontalMapping {
+    fn new(radius: f64, x: f64, z: f64, distance: f64) -> Self {
+        let at_anchor = distance == 0.0;
+        let theta = distance / radius;
+        Self {
+            radius,
+            x: if at_anchor { 0.0 } else { x / distance },
+            z: if at_anchor { 0.0 } else { z / distance },
+            sine: theta.sin(),
+            cosine: theta.cos(),
+            sag: -2.0 * radius * (theta * 0.5).sin().powi(2),
+            at_anchor,
+        }
+    }
+    fn at_elevation(self, elevation: f64) -> Vec3d {
+        if self.at_anchor {
+            return Vec3d::new(0.0, elevation, 0.0);
+        }
+        let horizontal = (self.radius + elevation) * self.sine;
+        Vec3d::new(
+            self.x * horizontal,
+            self.sag + elevation * self.cosine,
+            self.z * horizontal,
+        )
+    }
+}
+#[derive(Clone, Copy)]
+pub(crate) struct HorizontalTangentFrame {
+    mapping: HorizontalMapping,
+    pub x_axis: Vec3d,
+    pub y_axis: Vec3d,
+    pub z_axis: Vec3d,
+}
+impl HorizontalTangentFrame {
+    pub(crate) fn centre_at_elevation(self, elevation: f64) -> Vec3d {
+        self.mapping.at_elevation(elevation)
+    }
+    fn at_elevation(self, elevation: f64) -> TangentFrame {
+        TangentFrame {
+            centre: self.centre_at_elevation(elevation),
+            x_axis: self.x_axis,
+            y_axis: self.y_axis,
+            z_axis: self.z_axis,
+        }
+    }
+}
 #[derive(Clone, Copy, Debug)]
 pub struct OrientedBrick {
     pub frame: TangentFrame,
@@ -86,34 +142,34 @@ impl WorldCoordinateSystem {
     pub fn map(&self, a: HorizontalAnchor, p: Vec3d) -> Vec3d {
         let (x, z) = (p.x - a.x, p.z - a.z);
         let distance = x.hypot(z);
-        if distance == 0.0 {
-            return Vec3d::new(0.0, p.y, 0.0);
-        }
-        let theta = distance / self.radius;
-        let horizontal = (self.radius + p.y) * theta.sin();
-        Vec3d::new(
-            x / distance * horizontal,
-            -2.0 * self.radius * (theta * 0.5).sin().powi(2) + p.y * theta.cos(),
-            z / distance * horizontal,
-        )
+        HorizontalMapping::new(self.radius, x, z, distance).at_elevation(p.y)
     }
     pub fn tangent_frame(&self, a: HorizontalAnchor, p: Vec3d) -> TangentFrame {
-        let (x, z) = (p.x - a.x, p.z - a.z);
+        self.horizontal_tangent_frame(a, p.x, p.z).at_elevation(p.y)
+    }
+    pub(crate) fn horizontal_tangent_frame(
+        &self,
+        a: HorizontalAnchor,
+        x: f64,
+        z: f64,
+    ) -> HorizontalTangentFrame {
+        let (x, z) = (x - a.x, z - a.z);
         let d = x.hypot(z);
+        let mapping = HorizontalMapping::new(self.radius, x, z, d);
         if d == 0.0 {
-            return TangentFrame {
-                centre: self.map(a, p),
+            return HorizontalTangentFrame {
+                mapping,
                 x_axis: Vec3d::new(1.0, 0.0, 0.0),
                 y_axis: Vec3d::new(0.0, 1.0, 0.0),
                 z_axis: Vec3d::new(0.0, 0.0, 1.0),
             };
         }
-        let (x, z) = (x / d, z / d);
+        let (x, z) = (mapping.x, mapping.z);
         let (s, c) = (d / self.radius).sin_cos();
         let radial = Vec3d::new(x * c, -s, z * c);
         let circum = Vec3d::new(-z, 0.0, x);
-        TangentFrame {
-            centre: self.map(a, p),
+        HorizontalTangentFrame {
+            mapping,
             x_axis: radial * x - circum * z,
             y_axis: Vec3d::new(x * s, c, z * s),
             z_axis: radial * z + circum * x,
@@ -171,5 +227,86 @@ impl WorldCoordinateSystem {
         let visible = self.visible_surface_radius(h, b.maximum.y.min(ceiling), floor);
         let rounding = 8.0 * f64::EPSILON * a.x.abs().max(a.z.abs()).max(visible);
         dx.hypot(dz) <= visible + VOXEL_EDGE_LENGTH + rounding
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn original_frame(radius: f64, anchor: HorizontalAnchor, p: Vec3d) -> TangentFrame {
+        let (dx, dz) = (p.x - anchor.x, p.z - anchor.z);
+        let distance = dx.hypot(dz);
+        if distance == 0.0 {
+            return TangentFrame {
+                centre: Vec3d::new(0.0, p.y, 0.0),
+                x_axis: Vec3d::new(1.0, 0.0, 0.0),
+                y_axis: Vec3d::new(0.0, 1.0, 0.0),
+                z_axis: Vec3d::new(0.0, 0.0, 1.0),
+            };
+        }
+        let theta = distance / radius;
+        let horizontal = (radius + p.y) * theta.sin();
+        let centre = Vec3d::new(
+            dx / distance * horizontal,
+            -2.0 * radius * (theta * 0.5).sin().powi(2) + p.y * theta.cos(),
+            dz / distance * horizontal,
+        );
+        let (x, z) = (dx / distance, dz / distance);
+        let (s, c) = theta.sin_cos();
+        let radial = Vec3d::new(x * c, -s, z * c);
+        let circum = Vec3d::new(-z, 0.0, x);
+        TangentFrame {
+            centre,
+            x_axis: radial * x - circum * z,
+            y_axis: Vec3d::new(x * s, c, z * s),
+            z_axis: radial * z + circum * x,
+        }
+    }
+
+    #[test]
+    fn shared_horizontal_mapping_preserves_original_float_bits() {
+        let bits = |v: Vec3d| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
+        for radius in [0.125, 1.0, 97.25, EARTH_MEAN_RADIUS, 1e15] {
+            let coordinates = WorldCoordinateSystem::new(radius);
+            for anchor in [
+                HorizontalAnchor::default(),
+                HorizontalAnchor { x: -0.0, z: 0.0 },
+                HorizontalAnchor {
+                    x: 123.456,
+                    z: -78.901,
+                },
+                HorizontalAnchor { x: -1e12, z: 1e12 },
+            ] {
+                for [x, z] in [
+                    [anchor.x, anchor.z],
+                    [anchor.x + 0.0625, anchor.z],
+                    [anchor.x, anchor.z - 0.0625],
+                    [-1e12, 1e12],
+                    [1e12, -1e12],
+                    [
+                        i64::MIN as f64 * VOXEL_EDGE_LENGTH,
+                        i64::MAX as f64 * VOXEL_EDGE_LENGTH,
+                    ],
+                    [
+                        i64::MAX as f64 * VOXEL_EDGE_LENGTH,
+                        i64::MIN as f64 * VOXEL_EDGE_LENGTH,
+                    ],
+                    [-0.000001, 0.0000001],
+                ] {
+                    let shared = coordinates.horizontal_tangent_frame(anchor, x, z);
+                    for elevation in [-1e12, -radius, -0.0, 0.0, 123.456, 1e12] {
+                        let p = Vec3d::new(x, elevation, z);
+                        let expected = original_frame(radius, anchor, p);
+                        let actual = shared.at_elevation(elevation);
+                        assert_eq!(bits(actual.centre), bits(expected.centre));
+                        assert_eq!(bits(actual.x_axis), bits(expected.x_axis));
+                        assert_eq!(bits(actual.y_axis), bits(expected.y_axis));
+                        assert_eq!(bits(actual.z_axis), bits(expected.z_axis));
+                        assert_eq!(bits(coordinates.map(anchor, p)), bits(expected.centre));
+                    }
+                }
+            }
+        }
     }
 }
