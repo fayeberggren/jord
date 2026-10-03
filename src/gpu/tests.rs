@@ -274,8 +274,18 @@ fn generation_feedback_is_identical_when_looking_behind_and_up() {
             gpu.extent.width,
             gpu.extent.height
         );
-        wait_for_realm_capture(comparison);
+        if mode != 6 {
+            wait_for_realm_capture(comparison);
+        }
     }
+    compare_interval_reuse(
+        &mut gpu,
+        &mut glfw,
+        &mut window,
+        &packed_table,
+        parameters,
+        &stop,
+    );
     // Keep the loaded pages fixed while testing other directions and a new
     // camera-relative anchor. Mode 6 also checks 15,625 synthetic box rays and
     // horizontal bounds and quadrant masks, including parallel directions and
@@ -323,7 +333,7 @@ fn wait_for_realm_capture(comparison: usize) {
     };
     // Hold one completed fixed-scene frame for each representation/search path.
     // The realm runner captures it before allowing the next submission.
-    if ![0, 1, 4, 8].contains(&comparison) {
+    if ![0, 1, 4, 8, 12].contains(&comparison) {
         return;
     }
     let directory = std::path::PathBuf::from(directory);
@@ -337,6 +347,115 @@ fn wait_for_realm_capture(comparison: usize) {
         );
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
+}
+
+fn compare_interval_reuse(
+    gpu: &mut Gpu,
+    glfw: &mut glfw::Glfw,
+    window: &mut glfw::PWindow,
+    table: &[crate::gpu_data::GpuPageEntry],
+    parameters: RenderParameters,
+    stop: &AtomicBool,
+) {
+    use ash::vk;
+
+    struct TimingPipelines<'a> {
+        gpu: &'a mut Gpu,
+        original_graphics: vk::Pipeline,
+        original_mode: u32,
+        original_diagnostics: super::Diagnostics,
+        temporary: [vk::Pipeline; 2],
+    }
+    impl Drop for TimingPipelines<'_> {
+        fn drop(&mut self) {
+            if self.gpu.in_flight {
+                let _ = self.gpu.wait_idle();
+            }
+            self.gpu.graphics = self.original_graphics;
+            self.gpu.mode = self.original_mode;
+            self.gpu.diagnostics = self.original_diagnostics;
+            // SAFETY: Every measured frame has completed, or cleanup waited
+            // for idle. Only this guard owns the two temporary pipelines.
+            unsafe {
+                for pipeline in self.temporary {
+                    self.gpu.context.device.destroy_pipeline(pipeline, None);
+                }
+            }
+        }
+    }
+
+    assert!(!gpu.in_flight && gpu.mode == 6);
+    let original_graphics = gpu.graphics;
+    let original_mode = gpu.mode;
+    let original_diagnostics = gpu.diagnostics;
+    let mut comparison = TimingPipelines {
+        gpu,
+        original_graphics,
+        original_mode,
+        original_diagnostics,
+        temporary: [vk::Pipeline::null(); 2],
+    };
+    for (index, mode) in [14, 0].into_iter().enumerate() {
+        comparison.gpu.mode = mode;
+        comparison.gpu.diagnostics = super::Diagnostics::Timing;
+        comparison.gpu.graphics = vk::Pipeline::null();
+        comparison.gpu.create_graphics_pipeline().unwrap();
+        comparison.temporary[index] = comparison.gpu.graphics;
+    }
+
+    let mut reference = Vec::with_capacity(24);
+    let mut production = Vec::with_capacity(24);
+    let mut paired_difference = Vec::with_capacity(12);
+    let mut quartet = [0.0; 4];
+    // Two warmup quartets give each pipeline four frames. Twelve measured
+    // quartets keep both paths adjacent throughout the same loaded scene.
+    for frame in 0..56 {
+        let position = frame % 4;
+        let pipeline = [0, 1, 1, 0][position];
+        comparison.gpu.mode = [14, 0][pipeline];
+        comparison.gpu.graphics = comparison.temporary[pipeline];
+        glfw.poll_events();
+        assert!(!window.should_close());
+        let Acquire::Image { index, .. } = comparison.gpu.acquire().unwrap() else {
+            panic!("Framebuffer changed during the interleaved interval comparison");
+        };
+        comparison.gpu.upload(table, &[], &[]);
+        comparison.gpu.submit(index, 0, &[], parameters).unwrap();
+        assert!(
+            comparison.gpu.wait(stop).unwrap(),
+            "Interleaved interval comparison was interrupted"
+        );
+        if frame < 8 {
+            continue;
+        }
+        let elapsed = comparison.gpu.timings().unwrap()[0];
+        assert!(elapsed.is_finite() && elapsed > 0.0);
+        quartet[position] = elapsed;
+        if pipeline == 0 {
+            reference.push(elapsed);
+        } else {
+            production.push(elapsed);
+        }
+        if frame == 8 {
+            wait_for_realm_capture(12);
+        }
+        if position == 3 {
+            paired_difference.push((quartet[1] + quartet[2]) / (quartet[0] + quartet[3]) - 1.0);
+        }
+    }
+    let median = |values: &mut [f64]| {
+        values.sort_by(f64::total_cmp);
+        let middle = values.len() / 2;
+        (values[middle - 1] + values[middle]) * 0.5
+    };
+    eprintln!(
+        "GPU interval reuse: reference median {:.3} ms, production median {:.3} ms, paired ABBA relative difference {:+.2}%, 24 frames per mode, native {}x{}",
+        median(&mut reference),
+        median(&mut production),
+        median(&mut paired_difference) * 100.0,
+        comparison.gpu.extent.width,
+        comparison.gpu.extent.height
+    );
 }
 
 fn audit_page_payloads(
