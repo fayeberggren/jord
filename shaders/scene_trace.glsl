@@ -1,0 +1,374 @@
+TraversalResult trace_hierarchy_impl(Ray ray, bool exact_mode, bool optimized_search)
+{
+    ray.reference_search = !optimized_search;
+    bool cached_parent_ordinal = optimized_search || selected_render_mode == 7u;
+    record_traced_ray();
+    Hit empty = empty_hit(0u);
+    TraversalResult result = TraversalResult(
+        empty, empty, invalid_page, invalid_page, true);
+    if (ray.maximum_distance < ray.minimum_distance) {
+        return result;
+    }
+    float nearest_missing_entry = maximum_float;
+    for (uint root = 0u; root < render_parameters.root_count; ++root) {
+        if ((page_table.pages[root].data.z & page_flag_empty) != 0u) {
+            continue;
+        }
+        uint current = root;
+        uint completed_child = invalid_page;
+        while (current != invalid_page) {
+            PageEntry page = page_table.pages[current];
+            LocalRay local = local_ray(page, ray);
+            uint near_mask = (local.direction.x < 0.0 ? 1u : 0u)
+                | (local.direction.y < 0.0 ? 2u : 0u)
+                | (local.direction.z < 0.0 ? 4u : 0u);
+            uint next_child = 0u;
+            bool refine = true;
+            if (completed_child == invalid_page) {
+                record_reached_lod(page.data.y);
+                float entry;
+                float exit;
+                if (!intersect_page_interval(page, ray,
+                        result.fine.distance + result.fine.error_radius, entry, exit)) {
+                    refine = false;
+                } else {
+                    bool exact_representation = page.data.y == 0u
+                        || (page.data.z & (page_flag_uniform | page_flag_curved_top_only)) != 0u;
+                    float footprint = jord_shared_pixel_footprint(
+                        entry, render_parameters.vertical_fov_degrees,
+                        render_parameters.framebuffer_height, voxel_edge_length);
+                    uint coarser = jord_shared_coarser_lod(
+                        jord_shared_continuous_lod(footprint, voxel_edge_length, 30u), 30u);
+                    bool requires_descendants = !exact_representation
+                        && (exact_mode || page.data.y > coarser
+                            || (page.data.z & page_flag_unbounded_error) != 0u
+                            || page.metrics.x + page.centre_and_curvature_error.w
+                                > footprint * render_parameters.maximum_projected_error_pixels);
+                    if (!requires_descendants) {
+                        Hit candidate = trace_page(page, ray, entry, exit);
+                        candidate.page_index = current;
+                        if (!candidate.hit) {
+                            refine = false;
+                        } else {
+                            float continuous_level;
+                            uint finer_level;
+                            uint coarser_level;
+                            float blend;
+                            bool bounded;
+                            page_lod_decision(page, candidate, entry, continuous_level,
+                                              finer_level, coarser_level, blend, bounded, refine);
+                            if (exact_mode) {
+                                refine = !exact_representation;
+                            }
+                            if (!exact_mode && bounded && page.data.y == coarser_level
+                                && candidate.distance < result.coarse.distance) {
+                                result.coarse = candidate;
+                                result.coarse_page = current;
+
+                            }
+                            if (!refine
+                                && (candidate.distance < result.fine.distance
+                                    || (candidate.distance == result.fine.distance
+                                        && current < result.fine.page_index))) {
+                                result.fine = candidate;
+
+                            }
+                        }
+                    }
+                    if (refine) {
+                        record_hierarchy_descent();
+                    }
+                }
+            } else if (cached_parent_ordinal) {
+                next_child = (completed_child ^ near_mask) + 1u;
+            } else {
+                for (uint position = 0u; position < 8u; ++position) {
+                    if (child_index(page, position ^ near_mask) == completed_child) {
+                        next_child = position + 1u;
+                        break;
+                    }
+                }
+            }
+
+            uint next = invalid_page;
+            if (refine && (selected_render_mode == 16u || next_child < 8u)) {
+                uint horizontal_mask = ray.reference_search
+                    || selected_render_mode == 8u || selected_render_mode == 9u ? 15u
+                    : horizontal_quadrant_mask(page.logical_bounds.xy, page.logical_bounds.z, ray);
+                for (uint position = next_child; position < 8u; ++position) {
+                    uint ordinal = position ^ near_mask;
+                    float entry;
+                    if (!intersect_parent_octant(page, ray, ordinal, horizontal_mask,
+                                                 result.fine.distance + result.fine.error_radius,
+                                                 page.centre_and_curvature_error.w, entry)) {
+                        continue;
+                    }
+                    uint child = child_index(page, ordinal);
+                    if (child == invalid_page) {
+                        nearest_missing_entry = min(nearest_missing_entry, entry);
+                        record_refinement_request();
+                        continue;
+                    }
+                    if ((page_table.pages[child].data.z & page_flag_empty) == 0u) {
+                        next = child;
+                        break;
+                    }
+                }
+            }
+            if (next != invalid_page) {
+                current = next;
+                completed_child = invalid_page;
+            } else {
+                completed_child = cached_parent_ordinal ? floatBitsToUint(page.metrics.w) : current;
+                current = current == root ? invalid_page : page.data.w;
+            }
+        }
+    }
+    result.fine_complete = nearest_missing_entry == maximum_float
+        || (result.fine.hit
+            && result.fine.distance + result.fine.error_radius < nearest_missing_entry);
+    result.fine.incomplete = !result.fine_complete;
+    if (result.fine.hit && result.coarse_page != invalid_page) {
+        for (uint ancestor = result.fine.page_index; ancestor != invalid_page;
+             ancestor = page_table.pages[ancestor].data.w) {
+            if (ancestor == result.coarse_page) {
+                result.fine_lineage = ancestor;
+                break;
+            }
+        }
+    }
+    return result;
+}
+
+TraversalResult trace_hierarchy(Ray ray, bool exact_mode)
+{
+    // GPU-test references: mode 5 also scans parent links; mode 7 keeps cached
+    // parent links with scalar intersections; mode 8 only uses scalar horizontal
+    // bounds, isolating their cost from the three-axis box intersection. Mode 9
+    // checks each child horizontally instead of sharing a four-quadrant mask.
+    // Mode 10 isolates the general quadrant-mask bounds loop. Mode 11 keeps
+    // unspecified intersection outputs on misses to compare their live-state cost.
+    return trace_hierarchy_impl(ray, exact_mode,
+        selected_render_mode != 5u && selected_render_mode != 7u);
+}
+
+bool curved_sphere_interval(Ray ray, float elevation, out float entry, out float exit)
+{
+    float radius = render_parameters.planet_radius;
+    float half_b = dot(ray.origin, ray.direction) + radius * ray.direction.y;
+    float constant = dot(ray.origin, ray.origin)
+        + 2.0 * radius * (ray.origin.y - elevation) - elevation * elevation;
+    float discriminant = half_b * half_b - constant;
+    if (discriminant < 0.0) {
+        return false;
+    }
+    float root = sqrt(discriminant);
+    float first = -half_b - (half_b >= 0.0 ? root : -root);
+    float second = abs(first) > 1.0e-8 ? constant / first : -half_b;
+    entry = max(0.0, min(first, second));
+    exit = max(first, second);
+    return entry <= exit;
+}
+
+
+Ray make_ray(vec2 position)
+{
+    float yaw_sine = sin(render_parameters.camera_yaw_radians);
+    float yaw_cosine = cos(render_parameters.camera_yaw_radians);
+    float pitch_sine = sin(render_parameters.camera_pitch_radians);
+    float pitch_cosine = cos(render_parameters.camera_pitch_radians);
+    vec3 camera_right = vec3(yaw_cosine, 0.0, -yaw_sine);
+    vec3 camera_forward = vec3(
+        yaw_sine * pitch_cosine,
+        pitch_sine,
+        yaw_cosine * pitch_cosine
+    );
+    vec3 camera_down = cross(camera_right, camera_forward);
+    float projection_scale = tan(radians(render_parameters.vertical_fov_degrees) * 0.5);
+    Ray ray = Ray(
+        render_parameters.camera_position.xyz,
+        normalize(camera_forward
+                  + position.x * render_parameters.aspect_ratio * projection_scale * camera_right
+                  + position.y * projection_scale * camera_down),
+        0.0, maximum_float, vec2(0.0, maximum_float), false
+    );
+    float entry;
+    float exit;
+    if (!curved_sphere_interval(ray, render_parameters.maximum_surface_elevation, entry, exit)) {
+        ray.maximum_distance = -1.0;
+        return ray;
+    }
+    ray.minimum_distance = entry;
+    ray.maximum_distance = exit;
+    float minimum_elevation = render_parameters.minimum_surface_elevation;
+    if (minimum_elevation > -render_parameters.planet_radius
+        && ray.origin.y >= minimum_elevation
+        && curved_sphere_interval(ray, minimum_elevation, entry, exit)) {
+        ray.maximum_distance = min(ray.maximum_distance, entry);
+    }
+    float horizontal_speed = length(ray.direction.xz);
+    if (horizontal_speed > 1.0e-8) {
+        float radius = render_parameters.planet_radius;
+        vec2 distances = vec2(ray.minimum_distance, ray.maximum_distance);
+        ray.logical_interval = radius / horizontal_speed
+            * atan(horizontal_speed * distances,
+                   vec2(radius + ray.origin.y) + ray.direction.y * distances);
+    }
+    return ray;
+}
+
+vec4 shade(Hit hit)
+{
+    if (!hit.hit) {
+        return vec4(0.0, 0.0, 0.0, 1.0);
+    }
+    const vec3 direction_to_light = normalize(vec3(-0.6, 0.8, -1.0));
+    const float ambient_light = 0.18;
+    float diffuse_light = max(dot(hit.normal, direction_to_light), 0.0);
+    float brightness = ambient_light + (1.0 - ambient_light) * diffuse_light;
+    return vec4(vec3(brightness), 1.0);
+}
+
+Hit blend_loaded_lods(TraversalResult traversal)
+{
+    if (!traversal.fine_complete) {
+        return traversal.fine;
+    }
+    if (!traversal.fine.hit || !traversal.coarse.hit
+        || traversal.fine_lineage != traversal.coarse_page) {
+        return traversal.fine;
+    }
+
+    float footprint = jord_shared_pixel_footprint(
+        traversal.fine.distance,
+        render_parameters.vertical_fov_degrees,
+        render_parameters.framebuffer_height,
+        voxel_edge_length);
+    float continuous_level = jord_shared_continuous_lod(footprint, voxel_edge_length, 30u);
+    uint coarser_level = jord_shared_coarser_lod(continuous_level, 30u);
+    float blend = jord_shared_level_blend(continuous_level);
+    bool same_surface_interval = traversal.coarse.lod == coarser_level
+        && !traversal.fine.unsafe_approximation
+        && !traversal.coarse.unsafe_approximation
+        && jord_shared_surface_intervals_overlap(
+            traversal.fine.distance,
+            traversal.fine.error_radius,
+            traversal.coarse.distance,
+            traversal.coarse.error_radius);
+    if (!same_surface_interval || blend == 0.0) {
+        return traversal.fine;
+    }
+
+    Hit blended = traversal.fine;
+    blended.distance = mix(traversal.fine.distance, traversal.coarse.distance, blend);
+    blended.coverage = mix(traversal.fine.coverage, traversal.coarse.coverage, blend);
+    blended.error_radius = mix(
+        traversal.fine.error_radius, traversal.coarse.error_radius, blend);
+    blended.normal = normalize(mix(traversal.fine.normal, traversal.coarse.normal, blend));
+    blended.lod = blend < 0.5 ? traversal.fine.lod : traversal.coarse.lod;
+    return blended;
+}
+
+bool same_hit(Hit left, Hit right)
+{
+    return left.hit == right.hit && left.incomplete == right.incomplete
+        && left.unsafe_approximation == right.unsafe_approximation
+        && left.distance == right.distance && left.coverage == right.coverage
+        && left.error_radius == right.error_radius
+        && all(equal(left.normal, right.normal))
+        && left.lod == right.lod && left.page_index == right.page_index;
+}
+
+Hit perceptual_hit(Ray ray)
+{
+    TraversalResult traversal = trace_hierarchy(ray, false);
+    Hit result = blend_loaded_lods(traversal);
+    // Mode 6 compares every pixel during the GPU regression without changing
+    // the displayed view. Production diagnostics compare their usual samples.
+    if (selected_render_mode == 6u || diagnostic_sample()) {
+        TraversalResult reference = trace_hierarchy_impl(ray, false, false);
+        if (!same_hit(traversal.fine, reference.fine)
+            || !same_hit(traversal.coarse, reference.coarse)
+            || traversal.fine_lineage != reference.fine_lineage
+            || traversal.coarse_page != reference.coarse_page
+            || traversal.fine_complete != reference.fine_complete
+            || !same_hit(result, blend_loaded_lods(reference))) {
+            atomicAdd(traversal_diagnostics.page_search_mismatches, 1u);
+        }
+    }
+    return result;
+}
+
+void record_projected_error(Hit hit)
+{
+    if (diagnostics_enabled == 0u || !hit.hit
+        || hit.incomplete || hit.unsafe_approximation) {
+        return;
+    }
+    float footprint = jord_shared_pixel_footprint(
+        hit.distance,
+        render_parameters.vertical_fov_degrees,
+        render_parameters.framebuffer_height,
+        voxel_edge_length);
+    float projected_error = hit.error_radius / footprint;
+    if (diagnostic_sample()) {
+        atomicMax(traversal_diagnostics.maximum_projected_error_bits,
+                  floatBitsToUint(projected_error));
+    }
+    if (projected_error > render_parameters.maximum_projected_error_pixels) {
+        atomicAdd(traversal_diagnostics.projected_error_violations, 1u);
+    }
+}
+
+void record_surface_residual(Ray ray, Hit hit)
+{
+    if (!diagnostic_sample() || !hit.hit || hit.lod == 0u
+        || hit.page_index == invalid_page) {
+        return;
+    }
+    PageEntry page = page_table.pages[hit.page_index];
+    if ((page.data.z & page_flag_height_samples) == 0u) {
+        return;
+    }
+    vec3 position = ray.origin + ray.direction * hit.distance;
+    float horizontal = length(position.xz);
+    float theta = atan(horizontal, position.y + render_parameters.planet_radius);
+    vec2 logical_horizontal = horizontal > 0.0
+        ? position.xz * (render_parameters.planet_radius * theta / horizontal)
+        : vec2(0.0);
+    float height;
+    float coverage;
+    vec2 gradient;
+    coarse_surface_sample(page, logical_horizontal, height, coverage, gradient);
+    float residual = abs(curved_elevation(position) - height);
+    atomicMax(traversal_diagnostics.maximum_surface_residual_bits, floatBitsToUint(residual));
+    if (residual > surface_intersection_tolerance(hit.distance)) {
+        atomicAdd(traversal_diagnostics.surface_residual_violations, 1u);
+    }
+}
+
+ExactReference supersampled_exact_reference(vec2 position)
+{
+    vec2 pixel_size = vec2(2.0 / (render_parameters.framebuffer_height
+                                 * render_parameters.aspect_ratio),
+                           2.0 / render_parameters.framebuffer_height);
+    const vec2 offsets[4] = vec2[](
+        vec2(-0.25, -0.25), vec2(0.25, -0.25),
+        vec2(-0.25, 0.25), vec2(0.25, 0.25)
+    );
+    ExactReference reference = ExactReference(
+        vec4(0.0), vec3(0.0), 0.0, 0.0, false);
+    for (uint sample_index = 0u; sample_index < 4u; ++sample_index) {
+        TraversalResult traversal = trace_hierarchy(
+            make_ray(position + offsets[sample_index] * pixel_size), true);
+        Hit hit_sample = traversal.fine;
+        reference.colour += shade(hit_sample) * 0.25;
+        if (hit_sample.hit) {
+            reference.encoded_normal += (hit_sample.normal * 0.5 + 0.5) * 0.25;
+            reference.depth += 1.0 / (1.0 + hit_sample.distance * 0.01) * 0.25;
+            reference.coverage += hit_sample.coverage * 0.25;
+        }
+        reference.incomplete = reference.incomplete || hit_sample.incomplete;
+    }
+    return reference;
+}

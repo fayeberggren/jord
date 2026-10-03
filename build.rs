@@ -85,6 +85,9 @@ fn main() {
         "terrain.constants",
         "shaders/lod_policy.glsl",
         "shaders/page_scene.glsl",
+        "shaders/trace_state.glsl",
+        "shaders/page_trace.glsl",
+        "shaders/scene_trace.glsl",
     ] {
         println!("cargo:rerun-if-changed={source}");
     }

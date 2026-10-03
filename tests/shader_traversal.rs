@@ -1,4 +1,9 @@
-const SCENE: &str = include_str!("../shaders/scene.frag");
+const SCENE: &str = concat!(
+    include_str!("../shaders/trace_state.glsl"),
+    include_str!("../shaders/page_trace.glsl"),
+    include_str!("../shaders/scene_trace.glsl"),
+    include_str!("../shaders/scene.frag"),
+);
 const BUILD: &str = include_str!("../shaders/page_build.comp");
 #[test]
 fn rendering_does_not_control_terrain_generation() {
