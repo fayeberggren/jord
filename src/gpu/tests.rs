@@ -8,6 +8,8 @@ use crate::{
 };
 use std::{collections::BTreeMap, sync::atomic::AtomicBool, time::Instant};
 
+mod column_edits;
+
 #[test]
 fn buffer_placement_matches_gpu_upload_and_cpu_readback_access() {
     use super::{BufferMemory, buffer_memory_type};

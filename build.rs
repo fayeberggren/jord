@@ -67,6 +67,11 @@ fn main() {
         ("scene.vert", "scene.vert", &[][..]),
         ("scene.frag", "scene.frag", &[][..]),
         ("page_build.comp", "page_build.comp", &[][..]),
+        (
+            "page_build.comp",
+            "page_build.reference.comp",
+            &["-DJORD_INDEPENDENT_COLUMN_EDITS"][..],
+        ),
         ("page_requests.comp", "page_requests.comp", &[][..]),
         (
             "trace_record.frag",

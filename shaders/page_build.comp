@@ -245,6 +245,7 @@ float terrain_height(uvec2 x, uvec2 z, uint seed, uint lod)
     return result;
 }
 
+#ifdef JORD_INDEPENDENT_COLUMN_EDITS
 bool edit_at(GenerationJob job,
              uvec2 x,
              uvec2 y,
@@ -262,6 +263,7 @@ bool edit_at(GenerationJob job,
     }
     return false;
 }
+#endif
 
 bool generated_solid(GenerationJob job, uvec2 y, float height)
 {
@@ -272,6 +274,7 @@ bool generated_solid(GenerationJob job, uvec2 y, float height)
     return split_less_equal(y, split_from_int(highest_solid));
 }
 
+#ifdef JORD_INDEPENDENT_COLUMN_EDITS
 bool voxel_solid(GenerationJob job,
                  uvec2 x,
                  uvec2 y,
@@ -283,6 +286,38 @@ bool voxel_solid(GenerationJob job,
         ? edited_solid
         : generated_solid(job, y, height);
 }
+#else
+uint edited_column_mask(GenerationJob job, uvec2 x, uvec2 z, float height)
+{
+    uint mask = 0u;
+    for (uint row = 0u; row < height_grid_edge; ++row) {
+        uvec2 y = add_cell_offset(job.origin_y_revision.xy, int(row) - 1, job.page.z);
+        if (generated_solid(job, y, height)) {
+            mask |= 1u << row;
+        }
+    }
+    uint edited_rows = 0u;
+    for (uint index = 0u; index < job.edits.y; ++index) {
+        SparseEdit edit = generation_queue.records[job.edits.x + index];
+        if (!split_equal(edit.x_y.xy, x) || !split_equal(edit.z_value.xy, z)) {
+            continue;
+        }
+        for (uint row = 0u; row < height_grid_edge; ++row) {
+            uint bit = 1u << row;
+            if ((edited_rows & bit) != 0u) {
+                continue;
+            }
+            uvec2 y = add_cell_offset(job.origin_y_revision.xy, int(row) - 1, job.page.z);
+            if (split_equal(edit.x_y.zw, y)) {
+                // Preserve the first matching edit even if later records repeat it.
+                edited_rows |= bit;
+                mask = edit.z_value.z != 0u ? mask | bit : mask & ~bit;
+            }
+        }
+    }
+    return mask;
+}
+#endif
 
 void write_column(GenerationJob job, ivec2 position, uvec2 tile)
 {
@@ -291,6 +326,7 @@ void write_column(GenerationJob job, ivec2 position, uvec2 tile)
     uvec2 z = add_cell_offset(job.origin_xz.zw, position.y, job.page.z);
     uint payload = floatBitsToUint(height);
     if ((job.page.x & page_flag_height_samples) == 0u) {
+#ifdef JORD_INDEPENDENT_COLUMN_EDITS
         payload = 0u;
         for (uint row = 0u; row < height_grid_edge; ++row) {
             uvec2 y = add_cell_offset(job.origin_y_revision.xy, int(row) - 1, job.page.z);
@@ -298,6 +334,9 @@ void write_column(GenerationJob job, ivec2 position, uvec2 tile)
                 payload |= 1u << row;
             }
         }
+#else
+        payload = edited_column_mask(job, x, z, height);
+#endif
     }
     uint column = uint(position.x + 1) + uint(position.y + 1) * height_grid_edge;
     uint base = job.page.y;

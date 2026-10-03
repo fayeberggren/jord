@@ -620,29 +620,10 @@ impl Gpu {
                     }]),
                 None,
             )?;
-            let shader = Shader::new(
-                self.context.clone(),
-                include_bytes!(concat!(env!("OUT_DIR"), "/page_build.comp.spv")),
-            )?;
-            let stage = vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::COMPUTE)
-                .module(shader.handle)
-                .name(c"main");
-            self.compute = match d.create_compute_pipelines(
-                vk::PipelineCache::null(),
-                &[vk::ComputePipelineCreateInfo::default()
-                    .stage(stage)
-                    .layout(self.compute_layout)],
-                None,
-            ) {
-                Ok(p) => p[0],
-                Err((pipelines, e)) => {
-                    for p in pipelines {
-                        d.destroy_pipeline(p, None);
-                    }
-                    return Err(e.into());
-                }
-            };
+            self.compute = self.create_generation_pipeline_from(include_bytes!(concat!(
+                env!("OUT_DIR"),
+                "/page_build.comp.spv"
+            )))?;
             let shader = Shader::new(
                 self.context.clone(),
                 include_bytes!(concat!(env!("OUT_DIR"), "/page_requests.comp.spv")),
@@ -712,6 +693,33 @@ impl Gpu {
             );
         }
         Ok(())
+    }
+    fn create_generation_pipeline_from(&self, shader_bytes: &[u8]) -> Result<vk::Pipeline> {
+        let shader = Shader::new(self.context.clone(), shader_bytes)?;
+        let stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(shader.handle)
+            .name(c"main");
+        // SAFETY: The module and generation layout belong to this device. On
+        // failure, destroy any partial pipeline handles before returning.
+        unsafe {
+            let d = &self.context.device;
+            match d.create_compute_pipelines(
+                vk::PipelineCache::null(),
+                &[vk::ComputePipelineCreateInfo::default()
+                    .stage(stage)
+                    .layout(self.compute_layout)],
+                None,
+            ) {
+                Ok(pipelines) => Ok(pipelines[0]),
+                Err((pipelines, error)) => {
+                    for pipeline in pipelines {
+                        d.destroy_pipeline(pipeline, None);
+                    }
+                    Err(error.into())
+                }
+            }
+        }
     }
     fn clear_swapchain(&mut self) {
         // SAFETY: Caller waits for device idle. Null handles are valid to destroy.
