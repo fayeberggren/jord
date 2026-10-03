@@ -219,11 +219,14 @@ impl PageStreamer {
         }
         let roots_changed = self.roots != roots;
         self.roots = roots;
-        let budget = maximum_jobs
-            .min(self.job_budget)
-            .saturating_sub(self.residency.pending_payload_build_count());
-        let mut admitted = false;
-        while budget > 0 && self.residency.request_count() > 0 && !admitted {
+        let maximum_jobs = maximum_jobs.min(self.job_budget);
+        // Each batch consumes queued requests once, including aliases and
+        // rejected pages. Shared payloads leave generation allowance for later batches.
+        while self.residency.request_count() > 0 {
+            let budget = maximum_jobs.saturating_sub(self.residency.pending_payload_build_count());
+            if budget == 0 {
+                break;
+            }
             let requests = self.residency.take_generation_jobs(budget);
             let descriptions: Vec<_> = requests
                 .into_iter()
@@ -238,7 +241,7 @@ impl PageStreamer {
                     )
                 })
                 .collect();
-            admitted = !self.residency.admit(&descriptions).is_empty();
+            self.residency.admit(&descriptions);
         }
         self.audited_page = None;
         let payload_builds = self.residency.take_payload_builds();
@@ -558,6 +561,115 @@ fn test_config(capacity: usize) -> ResidencyConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn height_refinement_feedback(stream: &mut PageStreamer, camera: &Camera) -> Vec<u32> {
+        stream.page_table(camera);
+        stream
+            .gpu_keys
+            .iter()
+            .map(|&parent| {
+                if !stream.roots.contains(&parent) {
+                    return 1 << 31;
+                }
+                child_page_keys(parent)
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(_, child)| {
+                        stream.page_flags(*child, false) & layout::PAGE_FLAG_HEIGHT_SAMPLES as u32
+                            != 0
+                    })
+                    .fold(1 << 31, |mask, (ordinal, _)| mask | (1 << ordinal))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn shared_height_refinement_fills_the_unique_payload_budget() {
+        let camera = Camera::new(40.0, 0.0);
+        let mut stream = PageStreamer::new(World::default(), test_config(512), 64);
+        stream.prepare(&camera, &[], false, 64).unwrap();
+        let feedback = height_refinement_feedback(&mut stream, &camera);
+        let before = stream.residency.resident_count();
+        let builds = stream.prepare(&camera, &feedback, false, 8).unwrap();
+        assert_eq!(builds.jobs.len(), 8);
+        let offsets: BTreeSet<_> = builds.jobs.iter().map(|job| job.page[1]).collect();
+        assert_eq!(offsets.len(), 8, "Each payload has one generation job");
+        assert!(stream.residency.resident_count() - before > 8);
+        assert!(stream.residency.page_table_is_revision_consistent());
+    }
+
+    #[test]
+    fn cached_height_aliases_drain_the_finite_refinement_queue() {
+        let camera = Camera::new(40.0, 0.0);
+        let mut stream = PageStreamer::new(World::default(), test_config(512), 64);
+        stream.prepare(&camera, &[], false, 64).unwrap();
+        let cached: Vec<_> = stream
+            .roots
+            .iter()
+            .flat_map(|&parent| child_page_keys(parent))
+            .filter(|child| {
+                child.y < 0
+                    && stream.page_flags(*child, false) & layout::PAGE_FLAG_HEIGHT_SAMPLES as u32
+                        != 0
+            })
+            .map(|key| {
+                stream.description(
+                    key,
+                    ParentLink {
+                        parent: Some(key.parent()),
+                        child_ordinal: key.child_ordinal() as u8,
+                    },
+                )
+            })
+            .collect();
+        assert!(cached.len() > 8);
+        assert_eq!(stream.residency.admit(&cached).len(), cached.len());
+        assert_eq!(stream.residency.take_payload_builds().len(), cached.len());
+        let feedback = height_refinement_feedback(&mut stream, &camera);
+        let before = stream.residency.resident_count();
+        let builds = stream.prepare(&camera, &feedback, false, 1).unwrap();
+        assert!(builds.jobs.is_empty());
+        assert_eq!(stream.residency.resident_count() - before, cached.len());
+        assert_eq!(stream.residency.request_count(), 0);
+        assert!(stream.residency.page_table_is_revision_consistent());
+    }
+
+    #[test]
+    fn unshared_refinement_respects_both_job_limits() {
+        let camera = Camera::new(40.0, 0.0);
+        for (job_budget, maximum_jobs) in [(8, 64), (64, 8)] {
+            let mut stream = PageStreamer::new(
+                World::new(TerrainGeneration::Empty, 0),
+                test_config(512),
+                job_budget,
+            );
+            stream.prepare(&camera, &[], false, 0).unwrap();
+            stream.page_table(&camera);
+            let feedback = vec![(1 << 31) | 255; stream.gpu_keys.len()];
+            let before = stream.residency.resident_count();
+            let builds = stream
+                .prepare(&camera, &feedback, false, maximum_jobs)
+                .unwrap();
+            assert_eq!(builds.jobs.len(), 8);
+            assert_eq!(stream.residency.resident_count() - before, 8);
+            assert!(stream.residency.page_table_is_revision_consistent());
+        }
+    }
+
+    #[test]
+    fn visible_roots_publish_atomically_with_no_refinement_budget() {
+        let camera = Camera::new(40.0, 0.0);
+        let mut stream = PageStreamer::new(World::default(), test_config(512), 64);
+        let builds = stream.prepare(&camera, &[], false, 0).unwrap();
+        assert_eq!(stream.roots.len(), 8);
+        assert_eq!(builds.jobs.len(), 4);
+        assert!(
+            stream
+                .roots
+                .iter()
+                .all(|key| stream.residency.contains(*key))
+        );
+    }
 
     fn reference_page_table(
         stream: &PageStreamer,
