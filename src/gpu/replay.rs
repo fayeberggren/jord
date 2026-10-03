@@ -67,7 +67,7 @@ fn compare_case(
         let Acquire::Image { index, .. } = capture.gpu.acquire()? else {
             return Err("Framebuffer unavailable during page replay capture".into());
         };
-        capture.gpu.submit(index, 0, &[], parameters, 0)?;
+        capture.gpu.submit(index, 0, &[], parameters)?;
         capture.gpu.wait(&AtomicBool::new(false))?;
         if capture_marker {
             super::tests::wait_for_realm_capture(14);
@@ -89,7 +89,7 @@ fn compare_case(
     }
     replay.read_capture(count)?;
     let records = replay.records_readback.words(count * RECORD_WORDS);
-    let pages = gpu.buffers[1].words(parameters.page_count as usize * 36);
+    let pages = gpu.buffers.table.words(parameters.page_count as usize * 36);
     let mut histogram = [0u32; 3];
     for record in records.as_chunks::<RECORD_WORDS>().0 {
         let page = record[12] as usize;
@@ -210,8 +210,9 @@ impl Replay {
             );
         }
         let limits = context.properties.limits;
-        if limits.max_per_stage_descriptor_storage_buffers < 9
-            || limits.max_descriptor_set_storage_buffers < 9
+        if limits.max_per_stage_descriptor_storage_buffers < 25
+            || limits.max_descriptor_set_storage_buffers < 25
+            || limits.max_per_stage_resources < 25
         {
             return Err(
                 "Device storage descriptor limits cannot hold the page replay bindings".into(),
@@ -259,9 +260,9 @@ impl Replay {
         // object, including when any later initialization step fails.
         unsafe {
             let d = &replay.context.device;
-            let bindings: Vec<_> = (0..9)
+            let bindings: Vec<_> = (0..10)
                 .map(|binding| {
-                    let stages = if matches!(binding, 0 | 1 | 4 | 5 | 6) {
+                    let stages = if matches!(binding, 0 | 1 | 4 | 5 | 6 | 9) {
                         vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE
                     } else {
                         vk::ShaderStageFlags::COMPUTE
@@ -269,7 +270,11 @@ impl Replay {
                     vk::DescriptorSetLayoutBinding::default()
                         .binding(binding)
                         .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                        .descriptor_count(1)
+                        .descriptor_count(if binding == 0 {
+                            payload_pool::BANK_COUNT as u32
+                        } else {
+                            1
+                        })
                         .stage_flags(stages)
                 })
                 .collect();
@@ -282,7 +287,7 @@ impl Replay {
                     .max_sets(1)
                     .pool_sizes(&[vk::DescriptorPoolSize {
                         ty: vk::DescriptorType::STORAGE_BUFFER,
-                        descriptor_count: 9,
+                        descriptor_count: 25,
                     }]),
                 None,
             )?;
@@ -291,32 +296,35 @@ impl Replay {
                     .descriptor_pool(replay.descriptor_pool)
                     .set_layouts(&[replay.descriptor_layout]),
             )?[0];
-            let infos: Vec<_> = gpu
-                .buffers
-                .iter()
-                .chain([
-                    &replay.records,
-                    &replay.control,
-                    &replay.ids,
-                    &replay.output,
-                ])
-                .map(|buffer| {
-                    [vk::DescriptorBufferInfo::default()
-                        .buffer(buffer.handle)
-                        .range(buffer.size as u64)]
-                })
-                .collect();
-            let writes: Vec<_> = infos
-                .iter()
-                .enumerate()
-                .map(|(binding, info)| {
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(replay.set)
-                        .dst_binding(binding as u32)
-                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                        .buffer_info(info)
-                })
-                .collect();
+            let banks = gpu.payload.descriptors();
+            let table = [gpu.buffers.table.descriptor()];
+            let feedback = [gpu.buffers.feedback.descriptor()];
+            let jobs = [gpu.buffers.jobs.descriptor()];
+            let diagnostics = [gpu.buffers.diagnostics.descriptor()];
+            let records = [replay.records.descriptor()];
+            let control = [replay.control.descriptor()];
+            let ids = [replay.ids.descriptor()];
+            let output = [replay.output.descriptor()];
+            let starts = [gpu.payload.starts_descriptor()];
+            let writes = [
+                (0, &banks[..]),
+                (1, &table[..]),
+                (2, &feedback[..]),
+                (3, &jobs[..]),
+                (4, &diagnostics[..]),
+                (5, &records[..]),
+                (6, &control[..]),
+                (7, &ids[..]),
+                (8, &output[..]),
+                (9, &starts[..]),
+            ]
+            .map(|(binding, info)| {
+                vk::WriteDescriptorSet::default()
+                    .dst_set(replay.set)
+                    .dst_binding(binding)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(info)
+            });
             d.update_descriptor_sets(&writes, &[]);
             replay.layout = d.create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default()

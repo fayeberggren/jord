@@ -1,4 +1,6 @@
-use super::{Buffer, BufferMemory, DeviceContext, Result, buffer_memory_type};
+use super::{
+    Buffer, BufferMemory, DeviceContext, Result, buffer_memory_type, payload_pool::BANK_COUNT,
+};
 use crate::{
     gpu_data::{GpuPageEntry, PAGE_BYTES, layout},
     residency::ResidencyConfig,
@@ -29,17 +31,42 @@ impl BufferMemory {
 // DeviceContext remains alive through Arc. Buffer is deliberately not Sync.
 unsafe impl Send for Buffer {}
 
-type Replacement = ([Buffer; 3], ResidencyConfig);
+pub(super) struct AllocatedAppend {
+    pub(super) bank: Buffer,
+    pub(super) metadata: Option<[Buffer; 2]>,
+    pub(super) target: ResidencyConfig,
+}
 
-pub(super) fn next_config(current: ResidencyConfig, storage_limit: u32) -> Option<ResidencyConfig> {
-    let maximum_slabs = storage_limit as usize / PAGE_BYTES;
-    if current.payload_slab_capacity >= maximum_slabs {
+#[derive(Debug, PartialEq, Eq)]
+struct AppendPlan {
+    bank_bytes: usize,
+    metadata_bytes: Option<[usize; 2]>,
+}
+
+pub(super) const MAX_PAYLOAD_BANK_BYTES: usize = 1024 * 1024 * 1024;
+
+pub(super) fn next_config(
+    current: ResidencyConfig,
+    storage_limit: u32,
+    bank_count: usize,
+) -> Option<ResidencyConfig> {
+    if bank_count >= BANK_COUNT {
+        return None;
+    }
+    let maximum_bank_slabs = (storage_limit as usize).min(MAX_PAYLOAD_BANK_BYTES) / PAGE_BYTES;
+    let maximum_pool_slabs = u32::MAX as usize / layout::PAGE_WORD_COUNT;
+    let additional_slabs = current
+        .payload_slab_capacity
+        .div_ceil(2)
+        .max(1)
+        .min(maximum_bank_slabs)
+        .min(maximum_pool_slabs.checked_sub(current.payload_slab_capacity)?);
+    if additional_slabs == 0 {
         return None;
     }
     let payload_slab_capacity = current
         .payload_slab_capacity
-        .checked_add(current.payload_slab_capacity.div_ceil(2).max(1))?
-        .min(maximum_slabs);
+        .checked_add(additional_slabs)?;
     let resident_page_capacity = current
         .resident_page_capacity
         .checked_add(current.resident_page_capacity.div_ceil(2).max(1))?
@@ -55,55 +82,47 @@ pub(super) fn next_config(current: ResidencyConfig, storage_limit: u32) -> Optio
             .request_capacity
             .max(resident_page_capacity.checked_mul(8)?),
     };
-    replacement_sizes(target, storage_limit).ok()?;
+    replacement_sizes(current, target, storage_limit).ok()?;
     Some(target)
 }
 
 enum State {
-    Allocating(JoinHandle<Result<Replacement>>),
-    Copying {
-        replacement: Replacement,
-        progress: CopyProgress,
-    },
+    Allocating(JoinHandle<Result<AllocatedAppend>>),
+    Ready(AllocatedAppend),
     Failed,
 }
 
 pub(super) struct Growth {
     state: State,
-    old_pool_bytes: usize,
 }
 
 impl Growth {
-    /// `old_pool_bytes` must be the active payload buffer's valid byte size.
-    /// The caller retains that buffer until every reserved copy has completed.
     pub(super) fn start(
         context: Arc<DeviceContext>,
-        old_pool_bytes: usize,
+        current: ResidencyConfig,
         target: ResidencyConfig,
         supports_budget: bool,
     ) -> Result<Self> {
         if !supports_budget {
             return Err("Capacity growth denied: VK_EXT_memory_budget is unavailable".into());
         }
-        let sizes = replacement_sizes(target, context.properties.limits.max_storage_buffer_range)?;
-        if old_pool_bytes == 0 || !old_pool_bytes.is_multiple_of(4) || sizes[0] <= old_pool_bytes {
-            return Err(
-                "Capacity growth denied: replacement pool must grow the aligned old pool".into(),
-            );
-        }
+        let plan = replacement_sizes(
+            current,
+            target,
+            context.properties.limits.max_storage_buffer_range,
+        )?;
         let allocation = thread::Builder::new()
             .name("jord-pool-allocation".into())
-            .spawn(move || allocate(context, sizes).map(|buffers| (buffers, target)))?;
+            .spawn(move || allocate(context, plan, target))?;
         Ok(Self {
             state: State::Allocating(allocation),
-            old_pool_bytes,
         })
     }
 
     pub(super) fn poll_allocation(&mut self) -> Result<bool> {
         match &self.state {
             State::Allocating(allocation) if !allocation.is_finished() => return Ok(false),
-            State::Copying { .. } => return Ok(true),
+            State::Ready(_) => return Ok(true),
             State::Failed => return Err("Capacity growth allocation has failed".into()),
             State::Allocating(_) => {}
         }
@@ -114,51 +133,18 @@ impl Growth {
         let replacement = allocation
             .join()
             .map_err(|_| "Capacity growth allocation worker panicked")??;
-        self.state = State::Copying {
-            replacement,
-            progress: CopyProgress::new(self.old_pool_bytes),
-        };
+        self.state = State::Ready(replacement);
         Ok(true)
     }
 
-    /// Reserve one copy. Complete it only after the containing submission's fence.
-    /// A pending copy keeps the replacement allocation in GPU use: do not drop
-    /// this Growth, including on a submission error, until that use has ended.
-    pub(super) fn copy_region(
-        &mut self,
-        maximum_bytes: usize,
-    ) -> Option<(vk::Buffer, vk::BufferCopy)> {
-        let State::Copying {
-            replacement,
-            progress,
-        } = &mut self.state
-        else {
-            return None;
-        };
-        progress
-            .reserve(maximum_bytes)
-            .map(|region| (replacement.0[0].handle, region))
-    }
-
-    pub(super) fn complete_copy(&mut self, bytes: usize) -> Result<()> {
-        let State::Copying { progress, .. } = &mut self.state else {
-            return Err("Capacity growth copy has not started".into());
-        };
-        progress.complete(bytes)
-    }
-
-    pub(super) fn is_complete(&self) -> bool {
-        matches!(&self.state, State::Copying { progress, .. } if progress.is_complete())
-    }
-
-    /// The caller must have acknowledged the final copy after its fence signaled.
-    pub(super) fn into_buffers(mut self) -> Result<Replacement> {
+    pub(super) fn into_buffers(mut self) -> Result<AllocatedAppend> {
         match std::mem::replace(&mut self.state, State::Failed) {
-            State::Copying {
-                replacement,
-                progress,
-            } if progress.is_complete() => Ok(replacement),
-            _ => Err("Capacity growth copy is incomplete".into()),
+            State::Ready(replacement) => Ok(replacement),
+            State::Allocating(allocation) => {
+                let _ = allocation.join();
+                Err("Capacity growth allocation is not ready".into())
+            }
+            State::Failed => Err("Capacity growth allocation has failed".into()),
         }
     }
 }
@@ -173,57 +159,22 @@ impl Drop for Growth {
     }
 }
 
-struct CopyProgress {
-    total: usize,
-    completed: usize,
-    pending: Option<vk::BufferCopy>,
-}
-
-impl CopyProgress {
-    fn new(total: usize) -> Self {
-        assert!(total > 0 && total.is_multiple_of(4));
-        Self {
-            total,
-            completed: 0,
-            pending: None,
-        }
+fn replacement_sizes(
+    current: ResidencyConfig,
+    target: ResidencyConfig,
+    storage_limit: u32,
+) -> Result<AppendPlan> {
+    if target.payload_slab_capacity <= current.payload_slab_capacity
+        || target.resident_page_capacity < current.resident_page_capacity
+        || target.request_capacity < current.request_capacity
+    {
+        return Err("Capacity growth denied: append cannot shrink existing capacities".into());
     }
-
-    fn reserve(&mut self, maximum_bytes: usize) -> Option<vk::BufferCopy> {
-        if self.pending.is_some() || self.is_complete() {
-            return None;
-        }
-        let bytes = (maximum_bytes - maximum_bytes % 4).min(self.total - self.completed);
-        if bytes == 0 {
-            return None;
-        }
-        let region = vk::BufferCopy {
-            src_offset: self.completed as u64,
-            dst_offset: self.completed as u64,
-            size: bytes as u64,
-        };
-        self.pending = Some(region);
-        Some(region)
-    }
-
-    fn complete(&mut self, bytes: usize) -> Result<()> {
-        let region = self.pending.ok_or("Capacity growth has no pending copy")?;
-        if bytes as u64 != region.size {
-            return Err("Capacity growth copy completion size differs from its reservation".into());
-        }
-        self.completed += bytes;
-        self.pending = None;
-        Ok(())
-    }
-
-    fn is_complete(&self) -> bool {
-        self.completed == self.total && self.pending.is_none()
-    }
-}
-
-fn replacement_sizes(target: ResidencyConfig, storage_limit: u32) -> Result<[usize; 3]> {
     let sizes = [
-        target.payload_slab_capacity.checked_mul(PAGE_BYTES),
+        target
+            .payload_slab_capacity
+            .checked_sub(current.payload_slab_capacity)
+            .and_then(|slabs| slabs.checked_mul(PAGE_BYTES)),
         target
             .resident_page_capacity
             .checked_mul(size_of::<GpuPageEntry>()),
@@ -233,7 +184,12 @@ fn replacement_sizes(target: ResidencyConfig, storage_limit: u32) -> Result<[usi
         .payload_slab_capacity
         .checked_mul(layout::PACKED_PAGES_PER_SLAB);
     let minimum_requests = target.resident_page_capacity.checked_mul(8);
-    if u32::try_from(target.resident_page_capacity).is_err()
+    let payload_words = target
+        .payload_slab_capacity
+        .checked_mul(layout::PAGE_WORD_COUNT);
+    if payload_words.is_none_or(|words| words > u32::MAX as usize)
+        || sizes[0].is_none_or(|bytes| bytes > MAX_PAYLOAD_BANK_BYTES)
+        || u32::try_from(target.resident_page_capacity).is_err()
         || minimum_requests.is_none_or(|minimum| target.request_capacity < minimum)
         || payload_units.is_none_or(|units| target.resident_page_capacity > units)
         || sizes
@@ -244,7 +200,12 @@ fn replacement_sizes(target: ResidencyConfig, storage_limit: u32) -> Result<[usi
             "Capacity growth denied: target exceeds the current storage-buffer layout".into(),
         );
     }
-    Ok(sizes.map(Option::unwrap))
+    let [bank_bytes, table_bytes, feedback_bytes] = sizes.map(Option::unwrap);
+    Ok(AppendPlan {
+        bank_bytes,
+        metadata_bytes: (target.resident_page_capacity > current.resident_page_capacity)
+            .then_some([table_bytes, feedback_bytes]),
+    })
 }
 
 struct PendingBuffer {
@@ -326,12 +287,29 @@ fn heap_fits(budget: u64, usage: u64, replacement_bytes: u64) -> bool {
             .is_some_and(|total| total <= budget - budget.div_ceil(10))
 }
 
-fn allocate(context: Arc<DeviceContext>, sizes: [usize; 3]) -> Result<[Buffer; 3]> {
-    let pending = [
-        PendingBuffer::new(context.clone(), sizes[0], BufferMemory::Device)?,
-        PendingBuffer::new(context.clone(), sizes[1], BufferMemory::Upload)?,
-        PendingBuffer::new(context.clone(), sizes[2], BufferMemory::Readback)?,
-    ];
+fn allocate(
+    context: Arc<DeviceContext>,
+    plan: AppendPlan,
+    target: ResidencyConfig,
+) -> Result<AllocatedAppend> {
+    let mut pending = Vec::with_capacity(if plan.metadata_bytes.is_some() { 3 } else { 1 });
+    pending.push(PendingBuffer::new(
+        context.clone(),
+        plan.bank_bytes,
+        BufferMemory::Device,
+    )?);
+    if let Some([table_bytes, feedback_bytes]) = plan.metadata_bytes {
+        pending.push(PendingBuffer::new(
+            context.clone(),
+            table_bytes,
+            BufferMemory::Upload,
+        )?);
+        pending.push(PendingBuffer::new(
+            context.clone(),
+            feedback_bytes,
+            BufferMemory::Readback,
+        )?);
+    }
     let mut maintenance = vk::PhysicalDeviceMaintenance3Properties::default();
     let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut maintenance);
     // SAFETY: Vulkan 1.1 provides this properties query; the output chain lives
@@ -370,7 +348,7 @@ fn allocate(context: Arc<DeviceContext>, sizes: [usize; 3]) -> Result<[Buffer; 3
     };
     let initial = query();
     let mut allocated = [0u64; vk::MAX_MEMORY_HEAPS];
-    let mut buffers = Vec::with_capacity(3);
+    let mut buffers = Vec::with_capacity(pending.len());
     for buffer in pending {
         let current = query();
         for heap in 0..context.memory.memory_heap_count as usize {
@@ -394,7 +372,16 @@ fn allocate(context: Arc<DeviceContext>, sizes: [usize; 3]) -> Result<[Buffer; 3
         buffers.push(buffer.allocate()?);
         allocated[heap] += size;
     }
-    Ok(buffers.try_into().unwrap_or_else(|_| unreachable!()))
+    let mut buffers = buffers.into_iter();
+    let bank = buffers.next().unwrap();
+    let metadata = plan
+        .metadata_bytes
+        .map(|_| [buffers.next().unwrap(), buffers.next().unwrap()]);
+    Ok(AllocatedAppend {
+        bank,
+        metadata,
+        target,
+    })
 }
 
 #[cfg(test)]
@@ -411,7 +398,6 @@ mod tests {
         });
         let growth = Growth {
             state: State::Allocating(worker),
-            old_pool_bytes: 4,
         };
         let (started, waiting) = mpsc::channel();
         let (finished, result) = mpsc::channel();
@@ -435,11 +421,11 @@ mod tests {
             payload_slab_capacity: 1_024,
             request_capacity: 40_960,
         };
-        let target = next_config(current, u32::MAX).unwrap();
+        let target = next_config(current, u32::MAX, 1).unwrap();
         assert_eq!(target.payload_slab_capacity, 1_536);
         assert_eq!(target.resident_page_capacity, 7_680);
         assert_eq!(target.request_capacity, 61_440);
-        assert!(replacement_sizes(target, u32::MAX).is_ok());
+        assert!(replacement_sizes(current, target, u32::MAX).is_ok());
         let tiny = next_config(
             ResidencyConfig {
                 resident_page_capacity: 1,
@@ -447,6 +433,7 @@ mod tests {
                 request_capacity: 8,
             },
             u32::MAX,
+            1,
         )
         .unwrap();
         assert_eq!(tiny.payload_slab_capacity, 2);
@@ -455,23 +442,25 @@ mod tests {
     }
 
     #[test]
-    fn next_config_clamps_near_the_payload_ceiling_without_shrinking() {
+    fn next_config_clamps_the_appended_bank_without_shrinking_existing_storage() {
         let current = ResidencyConfig {
-            resident_page_capacity: 6 * layout::PACKED_PAGES_PER_SLAB,
-            payload_slab_capacity: 6,
+            resident_page_capacity: 20,
+            payload_slab_capacity: 20,
             request_capacity: 1_000,
         };
         let limit = (7 * PAGE_BYTES) as u32;
-        let target = next_config(current, limit).unwrap();
-        assert_eq!(target.payload_slab_capacity, 7);
-        assert_eq!(
-            target.resident_page_capacity,
-            7 * layout::PACKED_PAGES_PER_SLAB
-        );
+        let target = next_config(current, limit, 1).unwrap();
+        assert_eq!(target.payload_slab_capacity, 27);
+        assert_eq!(target.resident_page_capacity, 30);
         assert_eq!(target.request_capacity, 1_000);
-        assert!(replacement_sizes(target, limit).is_ok());
-        assert!(next_config(target, limit).is_none());
-        assert!(next_config(current, (5 * PAGE_BYTES) as u32).is_none());
+        assert_eq!(
+            replacement_sizes(current, target, limit)
+                .unwrap()
+                .bank_bytes,
+            7 * PAGE_BYTES
+        );
+        assert!(next_config(target, limit, 1).is_some());
+        assert!(next_config(target, limit, BANK_COUNT).is_none());
         assert!(
             next_config(
                 ResidencyConfig {
@@ -479,42 +468,116 @@ mod tests {
                     ..current
                 },
                 u32::MAX,
+                1,
             )
             .is_none()
         );
     }
 
     #[test]
-    fn copy_progress_only_advances_after_the_exact_reserved_completion() {
-        let mut progress = CopyProgress::new(20);
-        assert!(progress.reserve(3).is_none());
-        let first = progress.reserve(11).unwrap();
-        assert_eq!((first.src_offset, first.dst_offset, first.size), (0, 0, 8));
-        assert!(progress.reserve(8).is_none());
-        assert!(progress.complete(4).is_err());
-        assert!(progress.reserve(8).is_none());
-        assert!(!progress.is_complete());
-        progress.complete(8).unwrap();
-        let second = progress.reserve(8).unwrap();
+    fn bank_append_accepts_more_than_four_gib_total_with_bounded_buffers() {
+        let limit = 1024 * 1024 * 1024;
+        let bank_slabs = limit as usize / PAGE_BYTES;
+        let current = ResidencyConfig {
+            resident_page_capacity: 1_000_000,
+            payload_slab_capacity: 4 * bank_slabs,
+            request_capacity: 8_000_000,
+        };
+        let target = next_config(current, limit, 4).expect("a fifth bank fits the layout");
+        let added_bytes =
+            (target.payload_slab_capacity - current.payload_slab_capacity) * PAGE_BYTES;
+        assert_eq!(target.payload_slab_capacity, 5 * bank_slabs);
+        assert!(added_bytes <= limit as usize);
+        assert!(target.payload_slab_capacity as u64 * PAGE_BYTES as u64 > 4 * 1024 * 1024 * 1024);
+        assert!(target.resident_page_capacity * size_of::<GpuPageEntry>() <= limit as usize);
+        assert!(target.resident_page_capacity * 4 <= limit as usize);
+        assert_eq!(target.resident_page_capacity, 1_500_000);
+        assert_eq!(target.request_capacity, 12_000_000);
+        let plan = replacement_sizes(current, target, limit).unwrap();
         assert_eq!(
-            (second.src_offset, second.dst_offset, second.size),
-            (8, 8, 8)
+            plan,
+            AppendPlan {
+                bank_bytes: added_bytes,
+                metadata_bytes: Some([1_500_000 * size_of::<GpuPageEntry>(), 6_000_000]),
+            },
         );
-        progress.complete(8).unwrap();
-        let final_region = progress.reserve(8).unwrap();
+    }
+
+    #[test]
+    fn bank_append_preserves_existing_metadata_when_logical_capacity_is_unchanged() {
+        let limit = (7 * PAGE_BYTES) as u32;
+        let capacity = limit as usize / size_of::<GpuPageEntry>();
+        let current = ResidencyConfig {
+            resident_page_capacity: capacity,
+            payload_slab_capacity: 20,
+            request_capacity: capacity * 8,
+        };
+        let target = next_config(current, limit, 1).unwrap();
         assert_eq!(
-            (
-                final_region.src_offset,
-                final_region.dst_offset,
-                final_region.size
-            ),
-            (16, 16, 4)
+            target.resident_page_capacity,
+            current.resident_page_capacity
         );
-        assert!(!progress.is_complete());
-        progress.complete(4).unwrap();
-        assert!(progress.is_complete());
-        assert!(progress.reserve(8).is_none());
-        assert!(progress.complete(4).is_err());
+        assert_eq!(target.request_capacity, current.request_capacity);
+        assert!(target.payload_slab_capacity > current.payload_slab_capacity);
+        assert_eq!(
+            replacement_sizes(current, target, limit).unwrap(),
+            AppendPlan {
+                bank_bytes: 7 * PAGE_BYTES,
+                metadata_bytes: None,
+            },
+        );
+    }
+
+    #[test]
+    fn bank_append_rejects_full_descriptor_arrays() {
+        let current = ResidencyConfig {
+            resident_page_capacity: 10,
+            payload_slab_capacity: 2,
+            request_capacity: 80,
+        };
+        for count in [16, 17, usize::MAX] {
+            assert!(next_config(current, u32::MAX, count).is_none());
+        }
+    }
+
+    #[test]
+    fn bank_append_clamps_the_total_word_offset_and_then_stops() {
+        let maximum_slabs = u32::MAX as usize / (PAGE_BYTES / 4);
+        let current = ResidencyConfig {
+            resident_page_capacity: 1_000_000,
+            payload_slab_capacity: maximum_slabs - 1,
+            request_capacity: 8_000_000,
+        };
+        let target = next_config(current, u32::MAX, 15).expect("the last whole slab fits");
+        assert_eq!(target.payload_slab_capacity, maximum_slabs);
+        assert!(target.payload_slab_capacity * (PAGE_BYTES / 4) <= u32::MAX as usize);
+        assert!(next_config(target, u32::MAX, 15).is_none());
+    }
+
+    #[test]
+    fn bank_append_rejects_overflow_and_never_shrinks_existing_capacities() {
+        let current = ResidencyConfig {
+            resident_page_capacity: 10,
+            payload_slab_capacity: 2,
+            request_capacity: 1_000,
+        };
+        let target = next_config(current, u32::MAX, 1).unwrap();
+        assert!(target.resident_page_capacity >= current.resident_page_capacity);
+        assert!(target.payload_slab_capacity > current.payload_slab_capacity);
+        assert_eq!(target.request_capacity, current.request_capacity);
+        for invalid in [
+            ResidencyConfig {
+                payload_slab_capacity: usize::MAX,
+                ..current
+            },
+            ResidencyConfig {
+                resident_page_capacity: usize::MAX,
+                ..current
+            },
+        ] {
+            assert!(next_config(invalid, u32::MAX, 1).is_none());
+        }
+        assert!(next_config(current, size_of::<GpuPageEntry>() as u32, 1).is_none());
     }
 
     #[test]
@@ -534,9 +597,20 @@ mod tests {
             payload_slab_capacity: 2,
             request_capacity: 64,
         };
-        let sizes = replacement_sizes(target, u32::MAX).unwrap();
-        assert_eq!(sizes, [2 * PAGE_BYTES, 8 * size_of::<GpuPageEntry>(), 32]);
-        assert!(replacement_sizes(target, 31).is_err());
+        let current = ResidencyConfig {
+            resident_page_capacity: 4,
+            payload_slab_capacity: 1,
+            request_capacity: 32,
+        };
+        let plan = replacement_sizes(current, target, u32::MAX).unwrap();
+        assert_eq!(
+            plan,
+            AppendPlan {
+                bank_bytes: PAGE_BYTES,
+                metadata_bytes: Some([8 * size_of::<GpuPageEntry>(), 32]),
+            },
+        );
+        assert!(replacement_sizes(current, target, 31).is_err());
         for invalid in [
             ResidencyConfig {
                 resident_page_capacity: 0,
@@ -554,11 +628,18 @@ mod tests {
                 request_capacity: 63,
                 ..target
             },
+            ResidencyConfig {
+                payload_slab_capacity: current.payload_slab_capacity
+                    + MAX_PAYLOAD_BANK_BYTES / PAGE_BYTES
+                    + 1,
+                ..target
+            },
         ] {
-            assert!(replacement_sizes(invalid, u32::MAX).is_err());
+            assert!(replacement_sizes(current, invalid, u32::MAX).is_err());
         }
         assert!(
             replacement_sizes(
+                current,
                 ResidencyConfig {
                     payload_slab_capacity: usize::MAX,
                     ..target
@@ -567,5 +648,18 @@ mod tests {
             )
             .is_err()
         );
+        for invalid in [
+            current,
+            ResidencyConfig {
+                resident_page_capacity: current.resident_page_capacity - 1,
+                ..target
+            },
+            ResidencyConfig {
+                request_capacity: current.request_capacity - 1,
+                ..target
+            },
+        ] {
+            assert!(replacement_sizes(current, invalid, u32::MAX).is_err());
+        }
     }
 }

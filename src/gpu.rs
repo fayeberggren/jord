@@ -14,6 +14,7 @@ use std::{
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 mod dispatch;
 mod growth;
+mod payload_pool;
 mod present_timing;
 #[cfg(test)]
 mod replay;
@@ -101,8 +102,6 @@ struct DeviceContext {
     present_queue: vk::Queue,
     timestamp_bits: u32,
     memory_budget: bool,
-    #[cfg(test)]
-    descriptor_indexing: bool,
     present_timing: Option<present_timing::PresentTiming>,
     surface: SurfaceContext,
 }
@@ -143,6 +142,19 @@ impl DeviceContext {
                 {
                     continue;
                 }
+                if !extensions.iter().any(|e| {
+                    CStr::from_ptr(e.extension_name.as_ptr()) == ash::ext::descriptor_indexing::NAME
+                }) {
+                    continue;
+                }
+                let mut indexing = vk::PhysicalDeviceDescriptorIndexingFeatures::default();
+                surface.instance.get_physical_device_features2(
+                    physical,
+                    &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut indexing),
+                );
+                if indexing.shader_storage_buffer_array_non_uniform_indexing == 0 {
+                    continue;
+                }
                 if surface
                     .instance
                     .get_physical_device_features(physical)
@@ -172,6 +184,9 @@ impl DeviceContext {
                     || limits.max_compute_shared_memory_size < 1600
                     || limits.max_push_constants_size < 68
                     || limits.max_storage_buffer_range < PAGE_BYTES as u32
+                    || limits.max_per_stage_descriptor_storage_buffers < 25
+                    || limits.max_descriptor_set_storage_buffers < 25
+                    || limits.max_per_stage_resources < 25
                 {
                     continue;
                 }
@@ -206,7 +221,7 @@ impl DeviceContext {
                     ));
                 }
             }
-            let (_,physical,properties,graphics_family,present_family,timestamp_bits)=selected.ok_or("No Vulkan 1.1 device supports fragment subgroup arithmetic, page generation, and presentation")?;
+            let (_,physical,properties,graphics_family,present_family,timestamp_bits)=selected.ok_or("No Vulkan 1.1 device supports fragment subgroup arithmetic, page generation, presentation, and 16 payload banks with VK_EXT_descriptor_indexing nonuniform storage-buffer indexing and 25 storage descriptors")?;
             let mut families = vec![graphics_family, present_family];
             families.sort_unstable();
             families.dedup();
@@ -239,7 +254,10 @@ impl DeviceContext {
             // Scheduling stays FIFO. Enable feedback, not target presentation times.
             timing_features = present_timing::Features::default();
             timing_features.present_timing = u32::from(present_timing);
-            let mut extensions = vec![ash::khr::swapchain::NAME.as_ptr()];
+            let mut extensions = vec![
+                ash::khr::swapchain::NAME.as_ptr(),
+                ash::ext::descriptor_indexing::NAME.as_ptr(),
+            ];
             let memory_budget = available.iter().any(|extension| {
                 CStr::from_ptr(extension.extension_name.as_ptr()) == ash::ext::memory_budget::NAME
             });
@@ -249,42 +267,8 @@ impl DeviceContext {
             if present_timing {
                 extensions.extend(present_timing::EXTENSIONS.iter().map(|name| name.as_ptr()));
             }
-            #[cfg(test)]
-            let mut indexing_features = vk::PhysicalDeviceDescriptorIndexingFeatures::default();
-            #[cfg(test)]
-            let descriptor_indexing = {
-                let available = available.iter().any(|extension| {
-                    CStr::from_ptr(extension.extension_name.as_ptr())
-                        == ash::ext::descriptor_indexing::NAME
-                });
-                if available {
-                    surface.instance.get_physical_device_features2(
-                        physical,
-                        &mut vk::PhysicalDeviceFeatures2::default()
-                            .push_next(&mut indexing_features),
-                    );
-                }
-                let supported =
-                    indexing_features.shader_storage_buffer_array_non_uniform_indexing != 0;
-                indexing_features = vk::PhysicalDeviceDescriptorIndexingFeatures::default()
-                    .shader_storage_buffer_array_non_uniform_indexing(supported);
-                if supported {
-                    extensions.push(ash::ext::descriptor_indexing::NAME.as_ptr());
-                    let mut indexing_properties =
-                        vk::PhysicalDeviceDescriptorIndexingProperties::default();
-                    surface.instance.get_physical_device_properties2(
-                        physical,
-                        &mut vk::PhysicalDeviceProperties2::default()
-                            .push_next(&mut indexing_properties),
-                    );
-                    eprintln!(
-                        "GPU bank nonuniform storage indexing: supported, native {}",
-                        indexing_properties.shader_storage_buffer_array_non_uniform_indexing_native
-                            != 0
-                    );
-                }
-                supported
-            };
+            let mut indexing_features = vk::PhysicalDeviceDescriptorIndexingFeatures::default()
+                .shader_storage_buffer_array_non_uniform_indexing(true);
             let features = vk::PhysicalDeviceFeatures::default().fragment_stores_and_atomics(true);
             let mut create_info = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&queues)
@@ -293,10 +277,7 @@ impl DeviceContext {
             if present_timing {
                 create_info = create_info.push_next(&mut timing_features);
             }
-            #[cfg(test)]
-            if descriptor_indexing {
-                create_info = create_info.push_next(&mut indexing_features);
-            }
+            create_info = create_info.push_next(&mut indexing_features);
             let device = surface
                 .instance
                 .create_device(physical, &create_info, None)?;
@@ -316,8 +297,6 @@ impl DeviceContext {
                 present_queue,
                 timestamp_bits,
                 memory_budget,
-                #[cfg(test)]
-                descriptor_indexing,
                 present_timing: None,
                 surface,
             };
@@ -371,6 +350,11 @@ fn buffer_memory_type(types: &[vk::MemoryType], allowed: u32, usage: BufferMemor
         .map(|(i, _)| i as u32)
 }
 impl Buffer {
+    fn descriptor(&self) -> vk::DescriptorBufferInfo {
+        vk::DescriptorBufferInfo::default()
+            .buffer(self.handle)
+            .range(self.size as u64)
+    }
     fn new(context: Arc<DeviceContext>, size: usize, usage: BufferMemory) -> Result<Self> {
         // SAFETY: Allocation, binding, and mapping use queried memory requirements.
         // This owner cleans up every successfully created handle on failure.
@@ -474,8 +458,40 @@ pub enum Diagnostics {
     Traversal,
 }
 
+struct GpuBuffers {
+    table: Buffer,
+    feedback: Buffer,
+    jobs: Buffer,
+    diagnostics: Buffer,
+}
+
+impl GpuBuffers {
+    fn new(context: &Arc<DeviceContext>, capacity: usize) -> Result<Self> {
+        Ok(Self {
+            table: Buffer::new(
+                context.clone(),
+                capacity * size_of::<GpuPageEntry>(),
+                BufferMemory::Upload,
+            )?,
+            feedback: Buffer::new(context.clone(), capacity * 4, BufferMemory::Readback)?,
+            jobs: Buffer::new(
+                context.clone(),
+                JOB_CAPACITY * size_of::<GpuGenerationJob>()
+                    + EDIT_CAPACITY * size_of::<GpuSparseEdit>(),
+                BufferMemory::Upload,
+            )?,
+            diagnostics: Buffer::new(
+                context.clone(),
+                DIAGNOSTIC_WORDS * 4 + PAGE_BYTES,
+                BufferMemory::Readback,
+            )?,
+        })
+    }
+}
+
 pub struct Gpu {
-    buffers: Vec<Buffer>,
+    payload: payload_pool::PayloadPool,
+    buffers: GpuBuffers,
     context: Arc<DeviceContext>,
     swap_loader: ash::khr::swapchain::Device,
     swapchain: vk::SwapchainKHR,
@@ -506,7 +522,6 @@ pub struct Gpu {
     diagnostics: Diagnostics,
     in_flight: bool,
     growth: Option<growth::Growth>,
-    submitted_copy_bytes: usize,
 }
 impl Gpu {
     pub fn new(surface: SurfaceContext, mode: u32, diagnostics: Diagnostics) -> Result<Self> {
@@ -530,8 +545,11 @@ impl Gpu {
             .clamp(64, JOB_CAPACITY)
             .min(capacity)
             .min(context.properties.limits.max_compute_work_group_count[2] as usize);
+        let payload = payload_pool::PayloadPool::new(context.clone(), payload_slab_capacity)?;
+        let buffers = GpuBuffers::new(&context, capacity)?;
         let mut gpu = Self {
-            buffers: Vec::new(),
+            payload,
+            buffers,
             context,
             swap_loader,
             swapchain: vk::SwapchainKHR::null(),
@@ -562,7 +580,6 @@ impl Gpu {
             diagnostics,
             in_flight: false,
             growth: None,
-            submitted_copy_bytes: 0,
         };
         gpu.initialize()?;
         Ok(gpu)
@@ -570,7 +587,7 @@ impl Gpu {
     pub fn residency_config(&self) -> ResidencyConfig {
         ResidencyConfig {
             resident_page_capacity: self.capacity,
-            payload_slab_capacity: self.payload_slab_capacity,
+            payload_slab_capacity: self.payload.slab_capacity(),
             request_capacity: self.capacity * 8,
         }
     }
@@ -582,33 +599,41 @@ impl Gpu {
         let target = growth::next_config(
             self.residency_config(),
             self.context.properties.limits.max_storage_buffer_range,
+            self.payload.bank_count(),
         )
-        .ok_or("Capacity growth denied: single-buffer storage limit reached")?;
+        .ok_or("Capacity growth denied: payload bank or metadata storage limit reached")?;
         self.growth = Some(growth::Growth::start(
             Arc::clone(&self.context),
-            self.buffers[0].size,
+            self.residency_config(),
             target,
             self.context.memory_budget,
         )?);
         Ok(())
     }
-    /// Activate replacement storage only after the last copy fence. The caller
+    /// Append storage only after the preceding submission's fence. The caller
     /// must upload the current table and render before consuming fresh feedback.
     pub fn poll_growth(&mut self) -> Result<bool> {
         assert!(!self.in_flight);
         let Some(growth) = self.growth.as_mut() else {
             return Ok(false);
         };
-        if let Err(error) = growth.poll_allocation() {
-            self.growth = None;
-            return Err(error);
+        match growth.poll_allocation() {
+            Ok(false) => return Ok(false),
+            Ok(true) => {}
+            Err(error) => {
+                self.growth = None;
+                return Err(error);
+            }
         }
-        if !growth.is_complete() {
-            return Ok(false);
-        }
-        let (buffers, target) = self.growth.take().unwrap().into_buffers()?;
-        for (active, replacement) in self.buffers.iter_mut().zip(buffers) {
-            *active = replacement;
+        let growth::AllocatedAppend {
+            bank,
+            metadata,
+            target,
+        } = self.growth.take().unwrap().into_buffers()?;
+        self.payload.append(bank)?;
+        if let Some([table, feedback]) = metadata {
+            self.buffers.table = table;
+            self.buffers.feedback = feedback;
         }
         self.capacity = target.resident_page_capacity;
         self.payload_slab_capacity = target.payload_slab_capacity;
@@ -616,55 +641,33 @@ impl Gpu {
         self.request_cache.invalidate();
         Ok(true)
     }
-    fn finish_growth_copy(&mut self) -> Result<()> {
-        if self.submitted_copy_bytes != 0 {
-            self.growth
-                .as_mut()
-                .expect("Submitted capacity copy retains its replacement buffer")
-                .complete_copy(self.submitted_copy_bytes)?;
-            self.submitted_copy_bytes = 0;
-        }
-        Ok(())
-    }
     fn update_buffer_descriptors(&self) {
-        let infos: Vec<_> = self
-            .buffers
-            .iter()
-            .map(|buffer| {
-                [vk::DescriptorBufferInfo::default()
-                    .buffer(buffer.handle)
-                    .range(buffer.size as u64)]
-            })
-            .collect();
-        let writes: Vec<_> = infos
-            .iter()
-            .enumerate()
-            .map(|(index, info)| {
-                vk::WriteDescriptorSet::default()
-                    .dst_set(self.descriptor_set)
-                    .dst_binding(index as u32)
-                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .buffer_info(info)
-            })
-            .collect();
+        let banks = self.payload.descriptors();
+        let table = [self.buffers.table.descriptor()];
+        let feedback = [self.buffers.feedback.descriptor()];
+        let jobs = [self.buffers.jobs.descriptor()];
+        let diagnostics = [self.buffers.diagnostics.descriptor()];
+        let starts = [self.payload.starts_descriptor()];
+        let writes = [
+            (0, &banks[..]),
+            (1, &table[..]),
+            (2, &feedback[..]),
+            (3, &jobs[..]),
+            (4, &diagnostics[..]),
+            (9, &starts[..]),
+        ]
+        .map(|(binding, info)| {
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.descriptor_set)
+                .dst_binding(binding)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(info)
+        });
         // SAFETY: No submission references this set while it is updated. Every
         // buffer range is live, storage-compatible, and owned by this Gpu.
         unsafe { self.context.device.update_descriptor_sets(&writes, &[]) };
     }
     fn initialize(&mut self) -> Result<()> {
-        for (size, usage) in [
-            (
-                self.payload_slab_capacity * PAGE_BYTES,
-                BufferMemory::Device,
-            ),
-            (self.capacity * 144, BufferMemory::Upload),
-            (self.capacity * 4, BufferMemory::Readback),
-            (JOB_CAPACITY * 64 + EDIT_CAPACITY * 32, BufferMemory::Upload),
-            (DIAGNOSTIC_WORDS * 4 + PAGE_BYTES, BufferMemory::Readback),
-        ] {
-            self.buffers
-                .push(Buffer::new(self.context.clone(), size, usage)?);
-        }
         // SAFETY: All handles belong to the same device and remain owned by Gpu.
         unsafe {
             let d = &self.context.device;
@@ -674,16 +677,21 @@ impl Gpu {
                 vk::ShaderStageFlags::COMPUTE,
                 vk::ShaderStageFlags::COMPUTE,
                 vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE,
+                vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE,
             ];
-            let bindings: Vec<_> = stages
-                .iter()
-                .enumerate()
-                .map(|(i, s)| {
+            let bindings: Vec<_> = [0, 1, 2, 3, 4, 9]
+                .into_iter()
+                .zip(stages)
+                .map(|(binding, stages)| {
                     vk::DescriptorSetLayoutBinding::default()
-                        .binding(i as u32)
+                        .binding(binding)
                         .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                        .descriptor_count(1)
-                        .stage_flags(*s)
+                        .descriptor_count(if binding == 0 {
+                            payload_pool::BANK_COUNT as u32
+                        } else {
+                            1
+                        })
+                        .stage_flags(stages)
                 })
                 .collect();
             self.descriptor_layout = d.create_descriptor_set_layout(
@@ -695,7 +703,7 @@ impl Gpu {
                     .max_sets(1)
                     .pool_sizes(&[vk::DescriptorPoolSize {
                         ty: vk::DescriptorType::STORAGE_BUFFER,
-                        descriptor_count: 5,
+                        descriptor_count: 21,
                     }]),
                 None,
             )?;
@@ -765,7 +773,7 @@ impl Gpu {
                 "Jord: {}, up to {} resident pages, {} MiB payload pool",
                 CStr::from_ptr(self.context.properties.device_name.as_ptr()).to_string_lossy(),
                 self.capacity,
-                self.payload_slab_capacity * PAGE_BYTES / (1024 * 1024)
+                self.payload.byte_len() / (1024 * 1024)
             );
         }
         Ok(())
@@ -1103,7 +1111,6 @@ impl Gpu {
             } {
                 Ok(()) => {
                     self.in_flight = false;
-                    self.finish_growth_copy()?;
                     return Ok(true);
                 }
                 Err(vk::Result::TIMEOUT) => {
@@ -1121,7 +1128,6 @@ impl Gpu {
             self.context.device.device_wait_idle()?;
         }
         self.in_flight = false;
-        self.finish_growth_copy()?;
         Ok(())
     }
     pub fn acquire(&self) -> Result<Acquire> {
@@ -1144,30 +1150,54 @@ impl Gpu {
     pub fn feedback(&mut self, count: usize) -> Vec<u32> {
         assert!(!self.in_flight);
         // Request masks persist until their input parameters, table, or pool change.
-        self.buffers[2].words(count)
+        self.buffers.feedback.words(count)
     }
     pub fn upload(
         &mut self,
         table: &[GpuPageEntry],
         jobs: &[GpuGenerationJob],
         edits: &[GpuSparseEdit],
-    ) {
+    ) -> Result<()> {
         assert!(!self.in_flight && jobs.len() <= JOB_CAPACITY && edits.len() <= EDIT_CAPACITY);
+        assert!(table.len() <= self.capacity);
         assert!(!self.is_growing() || jobs.is_empty());
         if !table.is_empty() || !jobs.is_empty() || !edits.is_empty() {
             self.request_cache.invalidate();
         }
-        self.buffers[1].write(0, table);
-        self.buffers[3].write(0, jobs);
-        self.buffers[3].write(JOB_CAPACITY * 64, edits);
+        // Encode from CPU-owned records. Upload mappings may be write-combined
+        // device memory: reading them back per page introduces PCIe latency.
+        for (index, &source) in table.iter().enumerate() {
+            let mut entry = source;
+            entry.data[2] = self.payload.encode_flags(entry.data[0], entry.data[2])?;
+            self.buffers.table.write(
+                index * size_of::<GpuPageEntry>(),
+                std::slice::from_ref(&entry),
+            );
+        }
+        for (index, &source) in jobs.iter().enumerate() {
+            let mut job = source;
+            if job.page[1] != INVALID_PAGE {
+                job.page[0] = self
+                    .payload
+                    .encode_generation_flags(job.page[1], job.page[0])?;
+            }
+            self.buffers.jobs.write(
+                index * size_of::<GpuGenerationJob>(),
+                std::slice::from_ref(&job),
+            );
+        }
+        self.buffers.jobs.write(JOB_CAPACITY * 64, edits);
         let mut counters = [0u32; DIAGNOSTIC_WORDS];
         counters[5] = 30;
-        self.buffers[4].write(0, &counters);
+        self.buffers.diagnostics.write(0, &counters);
+        Ok(())
     }
     pub fn diagnostics(&self) -> Result<(Vec<u32>, [f64; 3])> {
         assert!(!self.in_flight && self.diagnostics != Diagnostics::Disabled);
         Ok((
-            self.buffers[4].words(DIAGNOSTIC_WORDS + PAGE_BYTES / 4),
+            self.buffers
+                .diagnostics
+                .words(DIAGNOSTIC_WORDS + PAGE_BYTES / 4),
             self.timings()?,
         ))
     }
@@ -1207,15 +1237,9 @@ impl Gpu {
         build_count: usize,
         payload_moves: &[Vec<PayloadMove>],
         parameters: RenderParameters,
-        maximum_copy_bytes: usize,
     ) -> Result<Submission> {
         assert!(!self.in_flight);
         assert!(!self.is_growing() || (build_count == 0 && payload_moves.is_empty()));
-        let growth_copy = self
-            .growth
-            .as_mut()
-            .and_then(|growth| growth.copy_region(maximum_copy_bytes));
-        let growth_copy_bytes = growth_copy.map_or(0, |(_, region)| region.size as usize);
         let recording_start = std::time::Instant::now();
         if build_count > 0 || !payload_moves.is_empty() {
             self.request_cache.invalidate();
@@ -1257,36 +1281,6 @@ impl Gpu {
                 &[],
             );
             let terrain_recording_start = std::time::Instant::now();
-            if let Some((destination, region)) = growth_copy {
-                let before = [vk::MemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ)];
-                d.cmd_pipeline_barrier(
-                    command,
-                    vk::PipelineStageFlags::COMPUTE_SHADER,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::DependencyFlags::empty(),
-                    &before,
-                    &[],
-                    &[],
-                );
-                d.cmd_copy_buffer(command, self.buffers[0].handle, destination, &[region]);
-                // The destination remains hidden until activation. This scope
-                // makes all copied bytes visible to its eventual shader reads.
-                let after = [vk::MemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                    .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
-                d.cmd_pipeline_barrier(
-                    command,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::COMPUTE_SHADER
-                        | vk::PipelineStageFlags::FRAGMENT_SHADER,
-                    vk::DependencyFlags::empty(),
-                    &after,
-                    &[],
-                    &[],
-                );
-            }
             if !payload_moves.is_empty() {
                 let before = [vk::MemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
@@ -1306,23 +1300,27 @@ impl Gpu {
                 for batch in payload_moves {
                     // Each allocator transaction selects all source slabs before
                     // choosing destinations, so regions in one batch never overlap.
-                    let regions: Vec<_> = batch
-                        .iter()
-                        .map(|movement| vk::BufferCopy {
-                            src_offset: u64::from(movement.source_word) * 4,
-                            dst_offset: u64::from(movement.destination_word) * 4,
-                            size: u64::from(movement.word_count) * 4,
-                        })
-                        .collect();
-                    if regions.is_empty() {
+                    if batch.is_empty() {
                         continue;
                     }
-                    d.cmd_copy_buffer(
-                        command,
-                        self.buffers[0].handle,
-                        self.buffers[0].handle,
-                        &regions,
-                    );
+                    for movement in batch {
+                        let (source, source_offset) = self
+                            .payload
+                            .resolve(movement.source_word, movement.word_count as usize)?;
+                        let (destination, destination_offset) = self
+                            .payload
+                            .resolve(movement.destination_word, movement.word_count as usize)?;
+                        d.cmd_copy_buffer(
+                            command,
+                            source,
+                            destination,
+                            &[vk::BufferCopy {
+                                src_offset: source_offset,
+                                dst_offset: destination_offset,
+                                size: u64::from(movement.word_count) * 4,
+                            }],
+                        );
+                    }
                     // A later transaction may move the destination of an earlier one.
                     let between = [vk::MemoryBarrier::default()
                         .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
@@ -1523,7 +1521,6 @@ impl Gpu {
                 self.fence,
             )?;
             self.in_flight = true;
-            self.submitted_copy_bytes = growth_copy_bytes;
             if dispatch_requests {
                 // Cache hits are only considered after this submission's fence
                 // completes, as required by submit's !in_flight assertion.
@@ -1553,13 +1550,11 @@ impl Gpu {
                     suboptimal,
                     command_cpu_ms,
                     terrain_command_cpu_ms,
-                    growth_copy_bytes,
                 }),
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => Ok(Submission {
                     suboptimal: true,
                     command_cpu_ms,
                     terrain_command_cpu_ms,
-                    growth_copy_bytes,
                 }),
                 Err(e) => Err(e.into()),
             }
@@ -1572,8 +1567,6 @@ pub struct Submission {
     pub command_cpu_ms: f64,
     /// CPU recording of payload relocation, generation, and request commands.
     pub terrain_command_cpu_ms: f64,
-    /// Payload bytes staged into hidden replacement storage by this submission.
-    pub growth_copy_bytes: usize,
 }
 pub enum Acquire {
     Image { index: u32, suboptimal: bool },

@@ -10,43 +10,12 @@ const BANK_COUNT: usize = 16;
 const BANK_SHIFT: u32 = 16;
 const BANK_MASK: u32 = 15 << BANK_SHIFT;
 
-#[derive(Clone, Copy, Debug)]
-enum Storage {
-    Static,
-    Array,
-}
-
-impl Storage {
-    fn scene(self) -> &'static [u8] {
-        match self {
-            Self::Static => {
-                include_bytes!(concat!(env!("OUT_DIR"), "/scene.banked-static.frag.spv"))
-            }
-            Self::Array => include_bytes!(concat!(env!("OUT_DIR"), "/scene.banked-array.frag.spv")),
-        }
-    }
-
-    fn requests(self) -> &'static [u8] {
-        match self {
-            Self::Static => include_bytes!(concat!(
-                env!("OUT_DIR"),
-                "/page_requests.banked-static.comp.spv"
-            )),
-            Self::Array => include_bytes!(concat!(
-                env!("OUT_DIR"),
-                "/page_requests.banked-array.comp.spv"
-            )),
-        }
-    }
-}
-
 struct Bank {
     start_word: u32,
     buffer: Buffer,
 }
 
 struct Candidate {
-    storage: Storage,
     context: Arc<DeviceContext>,
     descriptor_layout: vk::DescriptorSetLayout,
     descriptor_pool: vk::DescriptorPool,
@@ -92,6 +61,7 @@ struct Comparison<'a> {
     starts: Option<Buffer>,
     candidates: Vec<Candidate>,
     reference_graphics: [vk::Pipeline; 2],
+    reference_requests: vk::Pipeline,
 }
 
 impl Drop for Comparison<'_> {
@@ -104,12 +74,16 @@ impl Drop for Comparison<'_> {
         self.gpu.requests = self.original.requests;
         self.gpu.mode = self.original.mode;
         self.gpu.diagnostics = self.original.diagnostics;
-        self.gpu.upload(self.table, &[], &[]);
+        self.gpu.upload(self.table, &[], &[]).unwrap();
         // SAFETY: The device is idle and only this guard owns these pipelines.
         unsafe {
             for pipeline in self.reference_graphics {
                 self.gpu.context.device.destroy_pipeline(pipeline, None);
             }
+            self.gpu
+                .context
+                .device
+                .destroy_pipeline(self.reference_requests, None);
         }
         // Drop descriptors before the bank buffers they reference.
         self.candidates.clear();
@@ -124,6 +98,11 @@ pub(super) fn compare(
 ) {
     let started = Instant::now();
     assert!(!gpu.in_flight && !gpu.is_growing() && gpu.mode == 0);
+    assert_eq!(
+        gpu.payload.bank_count(),
+        1,
+        "The unbanked oracle requires the initial single-bank pool"
+    );
     assert_eq!(table.len(), 101_800);
     assert!(gpu.extent.width >= 1280 && gpu.extent.height >= 720);
     assert!(table.iter().any(|page| page.data[2] & (1 << 3) != 0));
@@ -142,16 +121,16 @@ pub(super) fn compare(
         banked_table: table.to_vec(),
         banks: Vec::with_capacity(BANK_COUNT),
         starts: None,
-        candidates: Vec::with_capacity(2),
+        candidates: Vec::with_capacity(1),
         reference_graphics: [vk::Pipeline::null(); 2],
+        reference_requests: vk::Pipeline::null(),
     };
     let limits = comparison.gpu.context.properties.limits;
     eprintln!(
-        "GPU bank limits: per-stage buffers {}, set buffers {}, per-stage resources {}, descriptor indexing {}",
+        "GPU bank limits: per-stage buffers {}, set buffers {}, per-stage resources {}",
         limits.max_per_stage_descriptor_storage_buffers,
         limits.max_descriptor_set_storage_buffers,
         limits.max_per_stage_resources,
-        comparison.gpu.context.descriptor_indexing,
     );
     assert!(limits.max_per_stage_descriptor_storage_buffers >= 22);
     assert!(limits.max_descriptor_set_storage_buffers >= 22);
@@ -161,14 +140,7 @@ pub(super) fn compare(
     comparison.encode_table();
     let sample_count = comparison.check_samples(stop);
     comparison.create_reference_pipelines();
-    comparison.create_candidate(Storage::Static);
-    if comparison.gpu.context.descriptor_indexing {
-        comparison.create_candidate(Storage::Array);
-    } else {
-        eprintln!(
-            "GPU bank Array skipped: storage-buffer nonuniform descriptor indexing unsupported"
-        );
-    }
+    comparison.create_candidate();
 
     let views = [
         (
@@ -187,7 +159,7 @@ pub(super) fn compare(
         changed.camera_yaw_radians = yaw;
         changed.camera_pitch_radians = pitch;
         comparison.install(None, 1);
-        comparison.gpu.upload(table, &[], &[]);
+        comparison.upload(false);
         let expected_masks = request_without_presenting(comparison.gpu, changed);
         comparison.draw(changed, stop);
         assert_eq!(
@@ -198,40 +170,31 @@ pub(super) fn compare(
         for candidate in 0..comparison.candidates.len() {
             check_deadline(started);
             comparison.install(Some(candidate), 1);
-            comparison.gpu.upload(&comparison.banked_table, &[], &[]);
+            comparison.upload(true);
             let masks = request_without_presenting(comparison.gpu, changed);
             assert_eq!(
                 masks, expected_masks,
-                "Banked request masks differ for {:?} view {view}",
-                comparison.candidates[candidate].storage
+                "Banked array request masks differ in view {view}"
             );
             comparison.draw(changed, stop);
             assert_eq!(
                 comparison.gpu.diagnostics().unwrap().0[11],
                 0,
-                "Banked fine/coarse/blended Hit words, lineage or completion differ for {:?} view {view}",
-                comparison.candidates[candidate].storage
+                "Banked array fine/coarse/blended Hit words, lineage or completion differ in view {view}"
             );
         }
     }
 
     // Captures hold the same native production view with diagnostics disabled.
     comparison.install(None, 0);
-    comparison.gpu.upload(table, &[], &[]);
+    comparison.upload(false);
     comparison.draw(parameters, stop);
     wait_for_realm_capture(0);
     for candidate in 0..comparison.candidates.len() {
         comparison.install(Some(candidate), 0);
-        comparison.gpu.upload(&comparison.banked_table, &[], &[]);
+        comparison.upload(true);
         comparison.draw(parameters, stop);
         wait_for_realm_capture(candidate + 1);
-    }
-    if comparison.candidates.len() == 1 {
-        comparison.install(None, 0);
-        comparison.gpu.upload(table, &[], &[]);
-        comparison.draw(parameters, stop);
-        wait_for_realm_capture(2);
-        eprintln!("GPU bank capture 2 is the restored unbanked baseline; Array was unsupported");
     }
 
     for (view, (height, yaw, pitch)) in views.into_iter().enumerate() {
@@ -250,15 +213,7 @@ pub(super) fn compare(
                 let position = frame % 4;
                 let is_banked = [false, true, true, false][position];
                 comparison.install(is_banked.then_some(candidate), 0);
-                comparison.gpu.upload(
-                    if is_banked {
-                        &comparison.banked_table
-                    } else {
-                        table
-                    },
-                    &[],
-                    &[],
-                );
+                comparison.upload(is_banked);
                 comparison.draw(changed, stop);
                 if frame < 4 {
                     continue;
@@ -276,8 +231,7 @@ pub(super) fn compare(
                 }
             }
             eprintln!(
-                "GPU banks {:?} view {view}: unbanked {:.3} ms, banked {:.3} ms, paired ABBA {:+.2}%, 8 measured frames per path, native {}x{}",
-                comparison.candidates[candidate].storage,
+                "GPU banks Array view {view}: unbanked {:.3} ms, banked {:.3} ms, paired ABBA {:+.2}%, 8 measured frames per path, native {}x{}",
                 median(&mut reference),
                 median(&mut banked),
                 median(&mut differences) * 100.0,
@@ -289,7 +243,7 @@ pub(super) fn compare(
     check_deadline(started);
     eprintln!(
         "GPU bank fixture: {} retained bytes in 16 distinct whole-slab buffers, {sample_count} independent valid-payload readbacks, exact masks and full-pixel Hit/reference parity in four views, {:.3} s",
-        comparison.gpu.buffers[0].size,
+        comparison.gpu.payload.byte_len(),
         started.elapsed().as_secs_f64(),
     );
 }
@@ -298,7 +252,7 @@ impl Comparison<'_> {
     fn copy_banks(&mut self, stop: &AtomicBool) {
         let slab_words = layout::PAGE_WORD_COUNT;
         assert_eq!(
-            self.gpu.buffers[0].size,
+            self.gpu.payload.byte_len(),
             self.gpu.payload_slab_capacity * slab_words * 4
         );
         let slabs_per_bank = self.gpu.payload_slab_capacity.div_ceil(BANK_COUNT);
@@ -328,7 +282,7 @@ impl Comparison<'_> {
             .unwrap(),
         );
         self.starts.as_mut().unwrap().write(0, &starts);
-        let old_pool = self.gpu.buffers[0].handle;
+        let old_pool = self.gpu.payload.bank(0).handle;
         let copies: Vec<_> = self
             .banks
             .iter()
@@ -345,7 +299,7 @@ impl Comparison<'_> {
             })
             .collect();
         for (_, _, region) in &copies {
-            assert!(region.src_offset + region.size <= self.gpu.buffers[0].size as u64);
+            assert!(region.src_offset + region.size <= self.gpu.payload.byte_len() as u64);
         }
         transfer(self.gpu, &copies, false, stop);
     }
@@ -408,17 +362,17 @@ impl Comparison<'_> {
             let local = *word - self.banks[*bank].start_word;
             let copies = [(
                 buffer.handle,
-                self.gpu.buffers[4].handle,
+                self.gpu.buffers.diagnostics.handle,
                 vk::BufferCopy {
                     src_offset: u64::from(local) * 4,
                     dst_offset: 0,
                     size: *count as u64 * 4,
                 },
             )];
-            assert!(*count * 4 <= self.gpu.buffers[4].size);
+            assert!(*count * 4 <= self.gpu.buffers.diagnostics.size);
             transfer(self.gpu, &copies, true, stop);
             assert_eq!(
-                self.gpu.buffers[4].words(*count),
+                self.gpu.buffers.diagnostics.words(*count),
                 expected,
                 "Bank {bank} changed valid payload at global word {word}"
             );
@@ -435,6 +389,14 @@ impl Comparison<'_> {
 
     fn create_reference_pipelines(&mut self) {
         self.gpu.scene_layout = self.original.scene_layout;
+        self.gpu.mode = 0;
+        self.reference_requests = self
+            .gpu
+            .create_request_pipeline_from(include_bytes!(concat!(
+                env!("OUT_DIR"),
+                "/page_requests.unbanked.comp.spv"
+            )))
+            .unwrap();
         for (index, mode) in [0, 6].into_iter().enumerate() {
             self.gpu.mode = mode;
             self.gpu.diagnostics = if index == 0 {
@@ -443,15 +405,19 @@ impl Comparison<'_> {
                 Diagnostics::Traversal
             };
             self.gpu.graphics = vk::Pipeline::null();
-            self.gpu.create_graphics_pipeline().unwrap();
+            self.gpu
+                .create_graphics_pipeline_from(include_bytes!(concat!(
+                    env!("OUT_DIR"),
+                    "/scene.unbanked.frag.spv"
+                )))
+                .unwrap();
             self.reference_graphics[index] = self.gpu.graphics;
         }
     }
 
-    fn create_candidate(&mut self, storage: Storage) {
+    fn create_candidate(&mut self) {
         let index = self.candidates.len();
         self.candidates.push(Candidate {
-            storage,
             context: self.gpu.context.clone(),
             descriptor_layout: vk::DescriptorSetLayout::null(),
             descriptor_pool: vk::DescriptorPool::null(),
@@ -469,15 +435,7 @@ impl Comparison<'_> {
                 .descriptor_count(count)
                 .stage_flags(stages)
         };
-        let mut bindings = vec![binding(
-            0,
-            if matches!(storage, Storage::Array) {
-                16
-            } else {
-                1
-            },
-            both,
-        )];
+        let mut bindings = vec![binding(0, 16, both)];
         for (number, stages) in [
             (1, both),
             (2, vk::ShaderStageFlags::COMPUTE),
@@ -487,11 +445,6 @@ impl Comparison<'_> {
             (9, both),
         ] {
             bindings.push(binding(number, 1, stages));
-        }
-        if matches!(storage, Storage::Static) {
-            for bank in 1..BANK_COUNT {
-                bindings.push(binding(bank as u32 + 9, 1, both));
-            }
         }
         // SAFETY: The candidate immediately records every created handle for cleanup.
         // All descriptors refer to retained buffers and no frame is in flight.
@@ -539,9 +492,17 @@ impl Comparison<'_> {
                     .range(buffer.size as u64)
             };
             let bank_infos: Vec<_> = self.banks.iter().map(|bank| info(&bank.buffer)).collect();
-            let existing_infos: Vec<_> = self.gpu.buffers[1..5].iter().map(info).collect();
+            let existing_infos: Vec<_> = [
+                &self.gpu.buffers.table,
+                &self.gpu.buffers.feedback,
+                &self.gpu.buffers.jobs,
+                &self.gpu.buffers.diagnostics,
+            ]
+            .into_iter()
+            .map(info)
+            .collect();
             let starts_info = [info(self.starts.as_ref().unwrap())];
-            let oracle_info = [info(&self.gpu.buffers[0])];
+            let oracle_info = [info(self.gpu.payload.bank(0))];
             let write = |number| {
                 vk::WriteDescriptorSet::default()
                     .dst_set(candidate.descriptor_set)
@@ -549,17 +510,7 @@ impl Comparison<'_> {
                     .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
             };
             let mut writes = Vec::with_capacity(22);
-            match storage {
-                Storage::Array => writes.push(write(0).buffer_info(&bank_infos)),
-                Storage::Static => {
-                    for (bank, info) in bank_infos.iter().enumerate() {
-                        writes.push(
-                            write(if bank == 0 { 0 } else { bank as u32 + 9 })
-                                .buffer_info(std::slice::from_ref(info)),
-                        );
-                    }
-                }
-            }
+            writes.push(write(0).buffer_info(&bank_infos));
             for (index, info) in existing_infos.iter().enumerate() {
                 writes.push(write(index as u32 + 1).buffer_info(std::slice::from_ref(info)));
             }
@@ -571,7 +522,10 @@ impl Comparison<'_> {
         self.gpu.mode = 0;
         candidate.requests = self
             .gpu
-            .create_request_pipeline_from(storage.requests())
+            .create_request_pipeline_from(include_bytes!(concat!(
+                env!("OUT_DIR"),
+                "/page_requests.comp.spv"
+            )))
             .unwrap();
         for (pipeline, mode) in [0, 6].into_iter().enumerate() {
             self.gpu.mode = mode;
@@ -582,7 +536,10 @@ impl Comparison<'_> {
             };
             self.gpu.graphics = vk::Pipeline::null();
             self.gpu
-                .create_graphics_pipeline_from(storage.scene())
+                .create_graphics_pipeline_from(include_bytes!(concat!(
+                    env!("OUT_DIR"),
+                    "/scene.banked-array.frag.spv"
+                )))
                 .unwrap();
             candidate.graphics[pipeline] = self.gpu.graphics;
         }
@@ -606,16 +563,28 @@ impl Comparison<'_> {
             self.gpu.descriptor_set = self.original.descriptor_set;
             self.gpu.scene_layout = self.original.scene_layout;
             self.gpu.graphics = self.reference_graphics[pipeline];
-            self.gpu.requests = self.original.requests;
+            self.gpu.requests = self.reference_requests;
         }
         self.gpu.request_cache.invalidate();
+    }
+
+    fn upload(&mut self, banked: bool) {
+        if banked {
+            // Foreign bank ranges belong to this fixture. Production upload
+            // would recompute their flags using the initial payload owner.
+            self.gpu.buffers.table.write(0, &self.banked_table);
+            self.gpu.upload(&[], &[], &[]).unwrap();
+            self.gpu.request_cache.invalidate();
+        } else {
+            self.gpu.upload(self.table, &[], &[]).unwrap();
+        }
     }
 
     fn draw(&mut self, parameters: RenderParameters, stop: &AtomicBool) {
         let Acquire::Image { index, .. } = self.gpu.acquire().unwrap() else {
             panic!("Framebuffer changed during the banked payload fixture");
         };
-        self.gpu.submit(index, 0, &[], parameters, 0).unwrap();
+        self.gpu.submit(index, 0, &[], parameters).unwrap();
         assert!(
             self.gpu.wait(stop).unwrap(),
             "Banked payload fixture was interrupted"

@@ -25,12 +25,16 @@ each distinct payload once; logical page identities, revisions, and links stay
 independent. Edits detach affected pages to private occupancy masks; reverting
 the edits rejoins the shared heights. Admission accounts for distinct payload
 size and page-table capacity. Compaction moves packed pages before publishing
-their new addresses. The pool starts at at most 256 MiB and grows in 50% steps
-when unresolved demand approaches capacity. Replacement storage is allocated on
-a background thread against the selected heaps' current Vulkan memory budgets,
-including both old and new allocations and a 10% reserve. Payloads are copied in
-frame-budgeted batches; existing addresses and terrain stay active until every
-copy completes. Growth remains bounded by each storage buffer's device limit.
+their new addresses. The pool starts at at most 256 MiB and appends banks when
+unresolved demand approaches capacity. Each addition grows payload capacity by
+50%, capped at a 1 GiB bank. A background thread checks the selected heaps'
+current Vulkan memory budgets, including existing banks, replacement metadata,
+and a 10% reserve. Loaded payloads are not copied or moved during growth.
+The preceding frame completes before new descriptors and metadata become active;
+fresh request feedback follows a full upload of the current table. Sixteen
+slab-aligned banks remove the single payload buffer's 4 GiB ceiling. Growth still
+depends on available memory, 32-bit word addresses, and the page-table buffer's
+device limit; it does not guarantee full render-distance residency.
 No height precision or voxel occupancy is discarded. Loading children
 does not change an existing parent's heightfield.
 Fragment rays trace the loaded page data while applying Earth curvature.
@@ -81,7 +85,8 @@ not reported as an isolated request duration or a complete draw duration.
 - Linux development files for X11, Wayland, and xkbcommon
 - The `x86_64-pc-windows-gnu` Rust target and a MinGW-w64 x86-64 cross-compiler
   for Windows release builds
-- A Vulkan 1.1 driver with fragment subgroup arithmetic and graphics timestamps at runtime
+- A Vulkan 1.1 driver with fragment subgroup arithmetic, graphics timestamps,
+  and `VK_EXT_descriptor_indexing` with nonuniform storage-buffer array indexing
 
 `Cargo.lock` pins the dependencies. The application and CPU reference tests use
 Rust. Vulkan shaders remain GLSL and compile to embedded SPIR-V during the Cargo

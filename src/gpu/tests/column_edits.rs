@@ -212,8 +212,8 @@ fn generate(
     let Acquire::Image { index, .. } = gpu.acquire().unwrap() else {
         panic!("Framebuffer changed during the column-edit comparison");
     };
-    gpu.upload(&[], jobs, edits);
-    gpu.submit(index, jobs.len(), &[], parameters, 0).unwrap();
+    gpu.upload(&[], jobs, edits).unwrap();
+    gpu.submit(index, jobs.len(), &[], parameters).unwrap();
     assert!(
         gpu.wait(stop).unwrap(),
         "Column-edit comparison interrupted"

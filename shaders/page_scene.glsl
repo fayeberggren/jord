@@ -10,7 +10,6 @@ struct PageEntry {
     uvec4 child_indices_4_to_7;
 };
 
-#ifdef JORD_BANKED_PAYLOADS
 #ifdef JORD_BANKED_ORIGINAL_POOL
 layout(constant_id = 0) const uint selected_render_mode = 0u;
 #endif
@@ -23,14 +22,8 @@ uvec2 page_payload_address(PageEntry page)
         return uvec2(0xffffffffu, 0u);
     }
 #endif
-    uint bank = (page.data.z >> 16u) & 15u;
-    return uvec2(bank, payload_bank_starts.starts[bank]);
+    return payload_address(page.data.z);
 }
-#else
-layout(set = 0, binding = 0, std430) readonly buffer PagePool {
-    uint words[];
-} page_pool;
-#endif
 
 layout(set = 0, binding = 1, std430) readonly buffer PageTable {
     PageEntry pages[];
@@ -86,25 +79,15 @@ void page_surface_bounds(PageEntry page, uint quadrants, inout vec3 lower, inout
     }
     uint base = page.data.x + ((page.data.z & page_flag_packed_columns) != 0u
         ? packed_height_bounds_offset : height_bounds_offset);
-#ifdef JORD_BANKED_PAYLOADS
     uvec2 payload_address = page_payload_address(page);
-#endif
     float minimum_height = maximum_float;
     float maximum_height = -maximum_float;
     for (uint quadrant = 0u; quadrant < 4u; ++quadrant) {
         if ((quadrants & (1u << quadrant)) != 0u) {
             minimum_height = min(minimum_height,
-#ifdef JORD_BANKED_PAYLOADS
                 uintBitsToFloat(payload_word(payload_address, base + quadrant * 2u)));
-#else
-                uintBitsToFloat(page_pool.words[base + quadrant * 2u]));
-#endif
             maximum_height = max(maximum_height,
-#ifdef JORD_BANKED_PAYLOADS
                 uintBitsToFloat(payload_word(payload_address, base + quadrant * 2u + 1u)));
-#else
-                uintBitsToFloat(page_pool.words[base + quadrant * 2u + 1u]));
-#endif
         }
     }
     float centre_elevation = page.logical_bounds.w - page.logical_bounds.z * 0.5;
@@ -120,16 +103,11 @@ void page_quadrant_surface_bounds(PageEntry page, uint quadrant, inout vec3 lowe
     }
     uint base = page.data.x + ((page.data.z & page_flag_packed_columns) != 0u
         ? packed_height_bounds_offset : height_bounds_offset) + quadrant * 2u;
-#ifdef JORD_BANKED_PAYLOADS
     uvec2 payload_address = page_payload_address(page);
     float minimum_height = min(maximum_float,
         uintBitsToFloat(payload_word(payload_address, base)));
     float maximum_height = max(-maximum_float,
         uintBitsToFloat(payload_word(payload_address, base + 1u)));
-#else
-    float minimum_height = min(maximum_float, uintBitsToFloat(page_pool.words[base]));
-    float maximum_height = max(-maximum_float, uintBitsToFloat(page_pool.words[base + 1u]));
-#endif
     float centre_elevation = page.logical_bounds.w - page.logical_bounds.z * 0.5;
     lower.y = max(lower.y, minimum_height - page.metrics.z - centre_elevation);
     upper.y = min(upper.y, maximum_height + page.metrics.z - centre_elevation);

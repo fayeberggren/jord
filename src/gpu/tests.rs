@@ -250,7 +250,7 @@ fn run_loaded_scene_checks(checks: LoadedSceneChecks) {
                 Acquire::Timeout => continue,
             }
         };
-        gpu.upload(&table, &builds.jobs, &builds.edits);
+        gpu.upload(&table, &builds.jobs, &builds.edits).unwrap();
         for moves in &builds.payload_moves {
             let relocated: Vec<_> = moves
                 .iter()
@@ -284,14 +284,8 @@ fn run_loaded_scene_checks(checks: LoadedSceneChecks) {
             minimum_surface_elevation: range[0],
             maximum_surface_elevation: range[1],
         };
-        gpu.submit(
-            index,
-            builds.jobs.len(),
-            &builds.payload_moves,
-            parameters,
-            0,
-        )
-        .unwrap();
+        gpu.submit(index, builds.jobs.len(), &builds.payload_moves, parameters)
+            .unwrap();
         gpu.wait(&stop).unwrap();
         last_parameters = Some(parameters);
         assert_eq!(
@@ -361,8 +355,8 @@ fn run_loaded_scene_checks(checks: LoadedSceneChecks) {
         let Acquire::Image { index, .. } = gpu.acquire().unwrap() else {
             panic!("Framebuffer changed during root-reachability capture");
         };
-        gpu.upload(&packed_table, &[], &[]);
-        gpu.submit(index, 0, &[], parameters, 0).unwrap();
+        gpu.upload(&packed_table, &[], &[]).unwrap();
+        gpu.submit(index, 0, &[], parameters).unwrap();
         assert!(gpu.wait(&stop).unwrap());
         wait_for_realm_capture(0);
         eprintln!(
@@ -470,8 +464,8 @@ fn run_loaded_scene_checks(checks: LoadedSceneChecks) {
         let Acquire::Image { index, .. } = gpu.acquire().unwrap() else {
             panic!("Framebuffer changed while building the unpacked reference");
         };
-        gpu.upload(&[], jobs, &[]);
-        gpu.submit(index, jobs.len(), &[], empty_parameters, 0)
+        gpu.upload(&[], jobs, &[]).unwrap();
+        gpu.submit(index, jobs.len(), &[], empty_parameters)
             .unwrap();
         gpu.wait(&stop).unwrap();
     }
@@ -519,8 +513,9 @@ fn run_loaded_scene_checks(checks: LoadedSceneChecks) {
                 },
                 &[],
                 &[],
-            );
-            gpu.submit(index, 0, &[], parameters, 0).unwrap();
+            )
+            .unwrap();
+            gpu.submit(index, 0, &[], parameters).unwrap();
             gpu.wait(&stop).unwrap();
             measured.push(gpu.timings().unwrap()[0]);
             if mode == 6 {
@@ -579,8 +574,8 @@ fn run_loaded_scene_checks(checks: LoadedSceneChecks) {
         let Acquire::Image { index, .. } = gpu.acquire().unwrap() else {
             panic!("Framebuffer changed during the traversal edge-case check");
         };
-        gpu.upload(&table, &[], &[]);
-        gpu.submit(index, 0, &[], moved_parameters, 0).unwrap();
+        gpu.upload(&table, &[], &[]).unwrap();
+        gpu.submit(index, 0, &[], moved_parameters).unwrap();
         gpu.wait(&stop).unwrap();
         assert_eq!(
             gpu.diagnostics().unwrap().0[11],
@@ -708,8 +703,8 @@ fn compare_render_modes(
         let Acquire::Image { index, .. } = comparison.gpu.acquire().unwrap() else {
             panic!("Framebuffer changed during the interleaved interval comparison");
         };
-        comparison.gpu.upload(table, &[], &[]);
-        comparison.gpu.submit(index, 0, &[], parameters, 0).unwrap();
+        comparison.gpu.upload(table, &[], &[]).unwrap();
+        comparison.gpu.submit(index, 0, &[], parameters).unwrap();
         assert!(
             comparison.gpu.wait(stop).unwrap(),
             "Interleaved interval comparison was interrupted"
@@ -786,8 +781,8 @@ fn compare_render_modes(
             let Acquire::Image { index, .. } = comparison.gpu.acquire().unwrap() else {
                 panic!("Framebuffer changed during {shader:?} traversal parity");
             };
-            comparison.gpu.upload(table, &[], &[]);
-            comparison.gpu.submit(index, 0, &[], changed, 0).unwrap();
+            comparison.gpu.upload(table, &[], &[]).unwrap();
+            comparison.gpu.submit(index, 0, &[], changed).unwrap();
             assert!(comparison.gpu.wait(stop).unwrap());
             assert_eq!(
                 comparison.gpu.diagnostics().unwrap().0[11],
@@ -813,8 +808,8 @@ fn compare_render_modes(
         let Acquire::Image { index, .. } = comparison.gpu.acquire().unwrap() else {
             panic!("Framebuffer changed during independent scalar traversal parity");
         };
-        comparison.gpu.upload(table, &[], &[]);
-        comparison.gpu.submit(index, 0, &[], parameters, 0).unwrap();
+        comparison.gpu.upload(table, &[], &[]).unwrap();
+        comparison.gpu.submit(index, 0, &[], parameters).unwrap();
         assert!(comparison.gpu.wait(stop).unwrap());
         assert_eq!(
             comparison.gpu.diagnostics().unwrap().0[11],
@@ -840,7 +835,7 @@ fn compare_cached_requests(
     // measure the request pass only, not production rendering or total FPS.
     for frame in 0..20 {
         let cached = [false, true, true, false][frame % 4];
-        gpu.upload(&[], &[], &[]);
+        gpu.upload(&[], &[], &[]).unwrap();
         if !cached {
             gpu.request_cache.invalidate();
         }
@@ -854,7 +849,7 @@ fn compare_cached_requests(
         let Acquire::Image { index, .. } = gpu.acquire().unwrap() else {
             panic!("Framebuffer changed during the request-cache comparison");
         };
-        gpu.submit(index, 0, &[], parameters, 0).unwrap();
+        gpu.submit(index, 0, &[], parameters).unwrap();
         assert!(gpu.wait(stop).unwrap());
         let feedback = gpu.feedback(parameters.page_count as usize);
         if let Some(reference) = &reference {
@@ -880,7 +875,7 @@ fn compare_cached_requests(
         let mut rotated = parameters;
         rotated.camera_yaw_radians = yaw;
         rotated.camera_pitch_radians = pitch;
-        gpu.upload(&[], &[], &[]);
+        gpu.upload(&[], &[], &[]).unwrap();
         assert!(
             !gpu.request_cache
                 .needs_dispatch(rotated, gpu.requests.as_raw())
@@ -888,7 +883,7 @@ fn compare_cached_requests(
         let Acquire::Image { index, .. } = gpu.acquire().unwrap() else {
             panic!("Framebuffer changed during the cached rotation check");
         };
-        gpu.submit(index, 0, &[], rotated, 0).unwrap();
+        gpu.submit(index, 0, &[], rotated).unwrap();
         assert!(gpu.wait(stop).unwrap());
         assert_eq!(
             reference.as_ref().unwrap(),
@@ -913,8 +908,8 @@ fn compare_cached_requests(
         let Acquire::Image { index, .. } = gpu.acquire().unwrap() else {
             panic!("Framebuffer changed during request-cache invalidation checks");
         };
-        gpu.upload(&[], &[], &[]);
-        gpu.submit(index, 0, &[], changed, 0).unwrap();
+        gpu.upload(&[], &[], &[]).unwrap();
+        gpu.submit(index, 0, &[], changed).unwrap();
         assert!(gpu.wait(stop).unwrap());
         assert_eq!(fresh, gpu.feedback(changed.page_count as usize));
         assert_eq!(gpu.diagnostics().unwrap().0[11], 0);
@@ -1061,8 +1056,8 @@ fn audit_page_payloads(
         let Acquire::Image { index, .. } = gpu.acquire().unwrap() else {
             panic!("Framebuffer changed during the page-payload audit");
         };
-        gpu.upload(&[], &[job], &edits);
-        gpu.submit(index, 1, &[], parameters, 0).unwrap();
+        gpu.upload(&[], &[job], &edits).unwrap();
+        gpu.submit(index, 1, &[], parameters).unwrap();
         gpu.wait(stop).unwrap();
         let words = gpu.diagnostics().unwrap().0;
         for z in 0..HEIGHT_GRID_EDGE {
@@ -1166,8 +1161,8 @@ fn audit_payload_relocation(
     let Acquire::Image { index, .. } = gpu.acquire().unwrap() else {
         panic!("Framebuffer changed during payload-relocation generation");
     };
-    gpu.upload(&[], &jobs, &[]);
-    gpu.submit(index, jobs.len(), &[], parameters, 0).unwrap();
+    gpu.upload(&[], &jobs, &[]).unwrap();
+    gpu.submit(index, jobs.len(), &[], parameters).unwrap();
     gpu.wait(stop).unwrap();
     let original: Vec<_> = [0, 10]
         .into_iter()
@@ -1212,8 +1207,8 @@ fn audit_payload_relocation(
     let Acquire::Image { index, .. } = gpu.acquire().unwrap() else {
         panic!("Framebuffer changed during payload relocation");
     };
-    gpu.upload(&[], &overwrites, &[]);
-    gpu.submit(index, overwrites.len(), &[first, second], parameters, 0)
+    gpu.upload(&[], &overwrites, &[]).unwrap();
+    gpu.submit(index, overwrites.len(), &[first, second], parameters)
         .unwrap();
     gpu.wait(stop).unwrap();
     for (owner, expected) in original {
@@ -1236,8 +1231,8 @@ fn audit_payload_relocation(
 fn read_payload_words(gpu: &mut Gpu, offset: u32, count: usize, stop: &AtomicBool) -> Vec<u32> {
     use ash::vk;
     assert!(!gpu.in_flight);
-    assert!((offset as usize + count) * 4 <= gpu.buffers[0].size);
-    assert!(count * 4 <= gpu.buffers[4].size);
+    let (source, source_offset) = gpu.payload.resolve(offset, count).unwrap();
+    assert!(count * 4 <= gpu.buffers.diagnostics.size);
     // SAFETY: The previous frame has completed. This test owns the queue and
     // copies an in-bounds pool range into the host-readable diagnostic buffer.
     // The transfer barrier and fence complete before its mapping is read.
@@ -1261,10 +1256,10 @@ fn read_payload_words(gpu: &mut Gpu, offset: u32, count: usize, stop: &AtomicBoo
         );
         d.cmd_copy_buffer(
             command,
-            gpu.buffers[0].handle,
-            gpu.buffers[4].handle,
+            source,
+            gpu.buffers.diagnostics.handle,
             &[vk::BufferCopy {
-                src_offset: u64::from(offset) * 4,
+                src_offset: source_offset,
                 dst_offset: 0,
                 size: count as u64 * 4,
             }],
@@ -1291,7 +1286,7 @@ fn read_payload_words(gpu: &mut Gpu, offset: u32, count: usize, stop: &AtomicBoo
         gpu.in_flight = true;
     }
     gpu.wait(stop).unwrap();
-    gpu.buffers[4].words(count)
+    gpu.buffers.diagnostics.words(count)
 }
 
 fn request_without_presenting(gpu: &mut Gpu, parameters: RenderParameters) -> Vec<u32> {

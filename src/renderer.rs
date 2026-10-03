@@ -517,6 +517,11 @@ fn render(
                 false
             }
         };
+        let growth_activation_cpu_ms = if activated {
+            frame_start.elapsed().as_secs_f64() * 1000.0
+        } else {
+            0.0
+        };
         if activated {
             eprintln!(
                 "Jord: terrain storage grew to {} logical pages and {} payload slabs",
@@ -541,7 +546,7 @@ fn render(
         } else if !activated
             && !gpu.is_growing()
             && !growth_denied
-            && budget.copy_limit(32 * 1024 * 1024) > 0
+            && budget.can_publish()
             && scene.as_ref().is_some_and(|scene| {
                 scene.residency_config == gpu.residency_config() && needs_capacity_growth(scene)
             })
@@ -601,9 +606,9 @@ fn render(
             .filter(|_| published)
             .map_or(&[][..], |s| &s.builds.payload_moves);
         let upload_start = Instant::now();
-        gpu.upload(if table_changed { table } else { &[] }, jobs, edits);
+        gpu.upload(if table_changed { table } else { &[] }, jobs, edits)?;
         publication_cpu_ms = if published || activated {
-            upload_start.elapsed().as_secs_f64() * 1000.0
+            upload_start.elapsed().as_secs_f64() * 1000.0 + growth_activation_cpu_ms
         } else {
             0.0
         };
@@ -626,24 +631,14 @@ fn render(
             minimum_surface_elevation: range[0],
             maximum_surface_elevation: range[1],
         };
-        let submission = gpu.submit(
-            index,
-            generated,
-            payload_moves,
-            parameters,
-            budget.copy_limit(32 * 1024 * 1024),
-        )?;
+        let submission = gpu.submit(index, generated, payload_moves, parameters)?;
         submitted = Some(view);
         settled = settled_after_render(settled, view);
         capacity_limited_view = settled_after_render(capacity_limited_view, view);
-        terrain_publication = published || activated || submission.growth_copy_bytes > 0;
+        terrain_publication = published || activated;
         worker_publication = published;
-        payload_work = if let Some(bytes) = NonZeroUsize::new(submission.growth_copy_bytes) {
-            PayloadWork::Copy { bytes }
-        } else {
-            NonZeroUsize::new(generated)
-                .map_or(PayloadWork::None, |jobs| PayloadWork::Generation { jobs })
-        };
+        payload_work = NonZeroUsize::new(generated)
+            .map_or(PayloadWork::None, |jobs| PayloadWork::Generation { jobs });
         if submission.suboptimal || suboptimal {
             configured = 0;
         }
@@ -763,12 +758,8 @@ fn report_frame_work(
     let terrain_publication = cost.terrain_publication;
     let frame_cpu_ms = cost.render_ms - (times[0] - times[1]).max(0.0);
     let publication_cpu_ms = cost.publication_ms - (times[1] - times[2]).max(0.0);
-    let copied_bytes = match cost.work {
-        PayloadWork::Copy { bytes } => bytes.get(),
-        _ => 0,
-    };
     eprintln!(
-        "Jord frame work: frame {frame}, publication {terrain_publication}, payloads height/packed/full {payloads:?}, LOD range {lods:?}, relocated words {moved_words}, capacity-copied bytes {copied_bytes}, CPU render {frame_cpu_ms:.6} ms, CPU publication {publication_cpu_ms:.6} ms, GPU total {:.6} ms, GPU generation+relocation+copy {:.6} ms, GPU request completion latency {:.6} ms, next limit {next_limit}",
+        "Jord frame work: frame {frame}, publication {terrain_publication}, payloads height/packed/full {payloads:?}, LOD range {lods:?}, relocated words {moved_words}, CPU render {frame_cpu_ms:.6} ms, CPU publication {publication_cpu_ms:.6} ms, GPU total {:.6} ms, GPU generation+relocation {:.6} ms, GPU request completion latency {:.6} ms, next limit {next_limit}",
         times[0],
         times[2],
         (times[1] - times[2]).max(0.0),

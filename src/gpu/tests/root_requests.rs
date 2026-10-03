@@ -153,7 +153,7 @@ pub(super) fn compare(
         changed.camera_yaw_radians = changed_camera.yaw;
         changed.camera_pitch_radians = changed_camera.pitch;
         changed.vertical_fov_degrees = changed_camera.fov;
-        comparison.gpu.upload(&table, &[], &[]);
+        comparison.gpu.upload(&table, &[], &[]).unwrap();
         comparison.gpu.requests = reference;
         let expected =
             timed_request_without_presenting(comparison.gpu, changed, comparison.queries).0;
@@ -209,7 +209,7 @@ pub(super) fn compare(
         crate::gpu_data::bytes(&restored),
         crate::gpu_data::bytes(&snapshot)
     );
-    comparison.gpu.upload(&restored, &[], &[]);
+    comparison.gpu.upload(&restored, &[], &[]).unwrap();
     let expected = full_masks.unwrap();
     let mut parent_walk = Vec::with_capacity(8);
     let mut reachable_flag = Vec::with_capacity(8);

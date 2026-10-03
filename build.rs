@@ -69,17 +69,13 @@ fn main() {
         ("scene.frag", "scene.frag", &[][..]),
         (
             "scene.frag",
-            "scene.banked-static.frag",
-            &["-DJORD_BANKED_PAYLOADS", "-DJORD_BANKED_ORIGINAL_POOL"][..],
+            "scene.unbanked.frag",
+            &["-DJORD_UNBANKED_PAYLOADS"][..],
         ),
         (
             "scene.frag",
             "scene.banked-array.frag",
-            &[
-                "-DJORD_BANKED_PAYLOADS",
-                "-DJORD_BANKED_ARRAY",
-                "-DJORD_BANKED_ORIGINAL_POOL",
-            ][..],
+            &["-DJORD_BANKED_ORIGINAL_POOL"][..],
         ),
         (
             "scene.frag",
@@ -89,19 +85,19 @@ fn main() {
         ("page_build.comp", "page_build.comp", &[][..]),
         (
             "page_build.comp",
+            "page_build.unbanked.comp",
+            &["-DJORD_UNBANKED_PAYLOADS"][..],
+        ),
+        (
+            "page_build.comp",
             "page_build.reference.comp",
             &["-DJORD_INDEPENDENT_COLUMN_EDITS"][..],
         ),
         ("page_requests.comp", "page_requests.comp", &[][..]),
         (
             "page_requests.comp",
-            "page_requests.banked-static.comp",
-            &["-DJORD_BANKED_PAYLOADS"][..],
-        ),
-        (
-            "page_requests.comp",
-            "page_requests.banked-array.comp",
-            &["-DJORD_BANKED_PAYLOADS", "-DJORD_BANKED_ARRAY"][..],
+            "page_requests.unbanked.comp",
+            &["-DJORD_UNBANKED_PAYLOADS"][..],
         ),
         (
             "page_requests.comp",

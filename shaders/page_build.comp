@@ -16,9 +16,8 @@ struct SparseEdit {
     uvec4 z_value;
 };
 
-layout(set = 0, binding = 0, std430) buffer PagePool {
-    uint words[];
-} page_pool;
+#define JORD_PAYLOAD_WRITABLE
+#include "payload_banks.glsl"
 layout(set = 0, binding = 3, std430) readonly buffer GenerationQueue {
     GenerationJob jobs[page_generation_job_capacity];
     SparseEdit records[];
@@ -319,7 +318,7 @@ uint edited_column_mask(GenerationJob job, uvec2 x, uvec2 z, float height)
 }
 #endif
 
-void write_column(GenerationJob job, ivec2 position, uvec2 tile)
+void write_column(GenerationJob job, ivec2 position, uvec2 tile, uvec2 payload_address)
 {
     float height = tile_heights[tile.x + tile.y * 10u];
     uvec2 x = add_cell_offset(job.origin_xz.xy, position.x, job.page.z);
@@ -340,13 +339,13 @@ void write_column(GenerationJob job, ivec2 position, uvec2 tile)
     }
     uint column = uint(position.x + 1) + uint(position.y + 1) * height_grid_edge;
     uint base = job.page.y;
-    page_pool.words[base + column] = payload;
+    payload_store(payload_address, base + column, payload);
     if (job.edits.w != 0u) {
-        page_audit.words[column] = page_pool.words[base + column];
+        page_audit.words[column] = payload_word(payload_address, base + column);
     }
 }
 
-void write_packed_page(GenerationJob job, uint invocation)
+void write_packed_page(GenerationJob job, uint invocation, uvec2 payload_address)
 {
     for (uint column = invocation; column < height_grid_sample_count; column += 64u) {
         ivec2 cell = ivec2(column % height_grid_edge, column / height_grid_edge) - ivec2(1);
@@ -375,7 +374,7 @@ void write_packed_page(GenerationJob job, uint invocation)
                 payload |= packed_column_counts[column] << (lane * packed_column_bits);
             }
         }
-        page_pool.words[base + word] = payload;
+        payload_store(payload_address, base + word, payload);
     }
     if (invocation < height_bounds_edge * height_bounds_edge) {
         uvec2 quadrant = uvec2(invocation % height_bounds_edge, invocation / height_bounds_edge);
@@ -391,14 +390,14 @@ void write_packed_page(GenerationJob job, uint invocation)
             }
         }
         uint bounds = base + packed_height_bounds_offset + invocation * 2u;
-        page_pool.words[bounds] = floatBitsToUint(minimum_height);
-        page_pool.words[bounds + 1u] = floatBitsToUint(maximum_height);
+        payload_store(payload_address, bounds, floatBitsToUint(minimum_height));
+        payload_store(payload_address, bounds + 1u, floatBitsToUint(maximum_height));
     }
     if (job.edits.w != 0u) {
         memoryBarrierBuffer();
         barrier();
         for (uint word = invocation; word < packed_column_word_count; word += 64u) {
-            uint payload = page_pool.words[base + word];
+            uint payload = payload_word(payload_address, base + word);
             for (uint lane = 0u; lane < packed_columns_per_word; ++lane) {
                 uint column = word * packed_columns_per_word + lane;
                 if (column < height_grid_sample_count) {
@@ -417,10 +416,11 @@ void main()
     if (job.page.y == invalid_page) {
         return;
     }
+    uvec2 address = payload_address(job.page.x);
     uint invocation = gl_LocalInvocationID.x + gl_LocalInvocationID.y * 8u;
     if ((job.page.x & page_flag_packed_columns) != 0u) {
         if (all(equal(gl_WorkGroupID.xy, uvec2(0)))) {
-            write_packed_page(job, invocation);
+            write_packed_page(job, invocation, address);
         }
         return;
     }
@@ -435,13 +435,13 @@ void main()
     barrier();
     ivec2 cell = ivec2(gl_WorkGroupID.xy * 8u + gl_LocalInvocationID.xy);
     uvec2 tile = gl_LocalInvocationID.xy + uvec2(1);
-    write_column(job, cell, tile);
+    write_column(job, cell, tile, address);
     for (int z = -1; z <= 1; ++z) {
         if (z < 0 && cell.y != 0 || z > 0 && cell.y != int(brick_edge) - 1) continue;
         for (int x = -1; x <= 1; ++x) {
             if (x == 0 && z == 0) continue;
             if (x < 0 && cell.x != 0 || x > 0 && cell.x != int(brick_edge) - 1) continue;
-            write_column(job, cell + ivec2(x, z), uvec2(ivec2(tile) + ivec2(x, z)));
+            write_column(job, cell + ivec2(x, z), uvec2(ivec2(tile) + ivec2(x, z)), address);
         }
     }
     if (invocation == 0u) {
@@ -456,7 +456,7 @@ void main()
         }
         uint quadrant = gl_WorkGroupID.x + gl_WorkGroupID.y * height_bounds_edge;
         uint base = job.page.y + height_bounds_offset + quadrant * 2u;
-        page_pool.words[base] = floatBitsToUint(minimum_height);
-        page_pool.words[base + 1u] = floatBitsToUint(maximum_height);
+        payload_store(address, base, floatBitsToUint(minimum_height));
+        payload_store(address, base + 1u, floatBitsToUint(maximum_height));
     }
 }
