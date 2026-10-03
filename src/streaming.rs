@@ -54,7 +54,7 @@ impl PageStreamer {
             frame: 0,
             audited_page: None,
             job_budget,
-            geometry: (0..config.resident_page_capacity).map(|_| None).collect(),
+            geometry: Vec::new(),
             geometry_context: None,
         }
     }
@@ -418,12 +418,18 @@ impl PageStreamer {
             indices[source.resident_slot] = i as u32;
             self.gpu_keys.push(source.key);
         }
+        let mut geometry_slots = 0;
         for (index, source) in table.iter().enumerate() {
+            geometry_slots = geometry_slots.max(source.resident_slot + 1);
             if indices[source.resident_slot] == INVALID_PAGE {
                 indices[source.resident_slot] = order.len() as u32;
                 order.push(index);
                 self.gpu_keys.push(source.key);
             }
+        }
+        assert!(geometry_slots <= self.residency.capacity());
+        if self.geometry.len() < geometry_slots {
+            self.geometry.resize_with(geometry_slots, || None);
         }
         let anchor = HorizontalAnchor {
             x: camera.position[0],
@@ -850,6 +856,22 @@ mod tests {
     }
 
     #[test]
+    fn million_slot_geometry_cache_starts_unallocated() {
+        let stream = PageStreamer::new(
+            World::default(),
+            ResidencyConfig {
+                resident_page_capacity: 1_000_000,
+                payload_slab_capacity: 200_000,
+                request_capacity: 1_000_000,
+            },
+            64,
+        );
+        assert_eq!(stream.residency.capacity(), 1_000_000);
+        assert!(stream.geometry.is_empty());
+        assert_eq!(stream.geometry.capacity(), 0);
+    }
+
+    #[test]
     fn reanchored_geometry_matches_fresh_table_after_temporarily_unused_slots_return() {
         let mut stream = PageStreamer::new(
             World::default(),
@@ -873,10 +895,22 @@ mod tests {
                 )
             })
             .collect();
+        let mut camera = Camera::new(40.0, 0.0);
+        assert!(stream.residency.publish(&pages[..2]));
+        stream.roots = pages[..2].iter().map(|page| page.key).collect();
+        let (_, expected) = reference_page_table(&stream, &camera);
+        assert_eq!(bytes(&stream.page_table(&camera)), bytes(&expected));
+        assert_eq!(stream.geometry.len(), 2);
+
         assert!(stream.residency.publish(&pages));
         stream.roots = pages.iter().map(|page| page.key).collect();
-        let mut camera = Camera::new(40.0, 0.0);
-        stream.page_table(&camera);
+        let (_, expected) = reference_page_table(&stream, &camera);
+        let initial = stream.page_table(&camera);
+        assert_eq!(bytes(&initial), bytes(&expected));
+        assert_eq!(stream.geometry.len(), 5);
+        let allocation = stream.geometry.as_ptr();
+        assert_eq!(bytes(&stream.page_table(&camera)), bytes(&initial));
+        assert_eq!(stream.geometry.as_ptr(), allocation);
 
         let mut full = pages[0];
         full.payload = PagePayload::ColumnMasks;
@@ -887,6 +921,7 @@ mod tests {
         camera.position[0] += 32.0;
         camera.position[2] -= 16.0;
         stream.page_table(&camera);
+        assert_eq!(stream.geometry.len(), 5);
 
         assert!(stream.residency.publish(&pages));
         stream.roots = pages.iter().map(|page| page.key).collect();
@@ -894,6 +929,24 @@ mod tests {
         let actual = stream.page_table(&camera);
         assert_eq!(stream.gpu_keys, keys);
         assert_eq!(bytes(&actual), bytes(&expected));
+        assert_eq!(stream.geometry.len(), 5);
+        assert_eq!(stream.geometry.as_ptr(), allocation);
+
+        let mut replacement = full;
+        replacement.key.x = 10;
+        replacement.revision += 1;
+        assert!(stream.residency.publish(&[replacement]));
+        let slot = stream.residency.resident_slot(replacement.key).unwrap();
+        assert!(
+            slot < stream.geometry.len(),
+            "Replacement reuses a cached slot"
+        );
+        stream.roots = vec![replacement.key];
+        let (_, expected) = reference_page_table(&stream, &camera);
+        assert_eq!(bytes(&stream.page_table(&camera)), bytes(&expected));
+        let cached = stream.geometry[slot].as_ref().unwrap();
+        assert_eq!(cached.key, replacement.key);
+        assert_eq!(cached.revision, replacement.revision);
     }
 
     #[test]
