@@ -262,7 +262,7 @@ fn generation_feedback_is_identical_when_looking_behind_and_up() {
                 assert_eq!(
                     gpu.diagnostics().unwrap().0[11],
                     0,
-                    "Full-pixel cached traversal differs from the uncached reference"
+                    "Full-pixel traversal state or blended hit differs from the uncached reference"
                 );
             }
         }
@@ -301,7 +301,7 @@ fn generation_feedback_is_identical_when_looking_behind_and_up() {
         assert_eq!(
             gpu.diagnostics().unwrap().0[11],
             0,
-            "Traversal differs after camera rotation or reanchoring"
+            "Traversal state or blended hit differs after camera rotation or reanchoring"
         );
     }
     eprintln!(

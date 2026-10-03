@@ -1340,17 +1340,30 @@ Hit blend_loaded_lods(TraversalResult traversal)
     return blended;
 }
 
+bool same_hit(Hit left, Hit right)
+{
+    return left.hit == right.hit && left.incomplete == right.incomplete
+        && left.unsafe_approximation == right.unsafe_approximation
+        && left.distance == right.distance && left.coverage == right.coverage
+        && left.error_radius == right.error_radius
+        && all(equal(left.normal, right.normal))
+        && left.lod == right.lod && left.page_index == right.page_index;
+}
+
 Hit perceptual_hit(Ray ray)
 {
-    Hit result = blend_loaded_lods(trace_hierarchy(ray, false));
+    TraversalResult traversal = trace_hierarchy(ray, false);
+    Hit result = blend_loaded_lods(traversal);
     // Mode 6 compares every pixel during the GPU regression without changing
     // the displayed view. Production diagnostics compare their usual samples.
     if (selected_render_mode == 6u || diagnostic_sample()) {
-        Hit reference = blend_loaded_lods(trace_hierarchy_impl(ray, false, false));
-        if (result.hit != reference.hit || result.incomplete != reference.incomplete
-            || (result.hit && (result.distance != reference.distance
-                || result.coverage != reference.coverage
-                || any(notEqual(result.normal, reference.normal))))) {
+        TraversalResult reference = trace_hierarchy_impl(ray, false, false);
+        if (!same_hit(traversal.fine, reference.fine)
+            || !same_hit(traversal.coarse, reference.coarse)
+            || traversal.fine_lineage != reference.fine_lineage
+            || traversal.coarse_page != reference.coarse_page
+            || traversal.fine_complete != reference.fine_complete
+            || !same_hit(result, blend_loaded_lods(reference))) {
             atomicAdd(traversal_diagnostics.page_search_mismatches, 1u);
         }
     }
