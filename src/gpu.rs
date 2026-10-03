@@ -880,14 +880,14 @@ impl Gpu {
         Ok(())
     }
     fn create_graphics_pipeline(&mut self) -> Result<()> {
+        self.create_graphics_pipeline_from(include_bytes!(concat!(env!("OUT_DIR"), "/scene.frag.spv")))
+    }
+    fn create_graphics_pipeline_from(&mut self, fragment_bytes: &[u8]) -> Result<()> {
         let vertex = Shader::new(
             self.context.clone(),
             include_bytes!(concat!(env!("OUT_DIR"), "/scene.vert.spv")),
         )?;
-        let fragment = Shader::new(
-            self.context.clone(),
-            include_bytes!(concat!(env!("OUT_DIR"), "/scene.frag.spv")),
-        )?;
+        let fragment = Shader::new(self.context.clone(), fragment_bytes)?;
         let values = [
             self.mode,
             u32::from(self.diagnostics == Diagnostics::Traversal),

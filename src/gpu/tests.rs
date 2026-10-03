@@ -42,6 +42,22 @@ fn buffer_placement_matches_gpu_upload_and_cpu_readback_access() {
 #[test]
 #[ignore = "opens a Vulkan window; requires an accelerated agent realm and an external timeout"]
 fn generation_feedback_is_identical_when_looking_behind_and_up() {
+    run_loaded_scene_checks(LoadedSceneChecks::Full);
+}
+
+#[test]
+#[ignore = "opens a Vulkan window; requires fragment subgroup arithmetic, an accelerated agent realm, and an external timeout"]
+fn coherent_hierarchy_matches_production_with_sparse_edits() {
+    run_loaded_scene_checks(LoadedSceneChecks::Coherent);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoadedSceneChecks {
+    Full,
+    Coherent,
+}
+
+fn run_loaded_scene_checks(checks: LoadedSceneChecks) {
     let mut glfw = glfw::init(glfw::fail_on_errors).unwrap();
     glfw.window_hint(glfw::WindowHint::ClientApi(glfw::ClientApiHint::NoApi));
     glfw.window_hint(glfw::WindowHint::Decorated(false));
@@ -54,8 +70,74 @@ fn generation_feedback_is_identical_when_looking_behind_and_up() {
         super::Diagnostics::Traversal,
     )
     .unwrap();
-    let world = World::default();
+    if checks == LoadedSceneChecks::Coherent {
+        assert_coherent_subgroups_supported(&gpu);
+    }
+    let mut world = World::default();
     let camera = crate::renderer::initial_camera(&world, None, -15.0f32.to_radians());
+    if checks == LoadedSceneChecks::Coherent {
+        use crate::{
+            terrain::{split_coordinate, terrain_height_voxels},
+            voxel_hierarchy::RENDER_BRICK_EDGE,
+            world::{Voxel, VoxelCoordinate},
+            world_coordinates::VOXEL_EDGE_LENGTH,
+        };
+        let [x, y, z] = camera
+            .position
+            .map(|axis| (axis / VOXEL_EDGE_LENGTH).floor() as i64);
+        let maximum_height = (-3..=3)
+            .map(|dx| {
+                terrain_height_voxels(
+                    split_coordinate(x + dx),
+                    split_coordinate(z + 2 * RENDER_BRICK_EDGE),
+                    world.world_seed(),
+                )
+            })
+            .fold(f32::NEG_INFINITY, f32::max);
+        let minimum_y = (maximum_height - 0.5).floor() as i64 + 4;
+        let boundary_y = ((y - 8).max(minimum_y) + RENDER_BRICK_EDGE - 1)
+            .div_euclid(RENDER_BRICK_EDGE)
+            * RENDER_BRICK_EDGE;
+        // A pole crosses a Y page boundary and its overhang crosses X.
+        // Both sit ahead of the default camera, above procedural terrain.
+        for dy in -3..=3 {
+            assert!(world.set_voxel(
+                VoxelCoordinate {
+                    x,
+                    y: boundary_y + dy,
+                    z: z + 2 * RENDER_BRICK_EDGE,
+                },
+                Voxel::Solid,
+            ));
+        }
+        for dx in [-3, -2, -1, 1, 2, 3] {
+            assert!(world.set_voxel(
+                VoxelCoordinate {
+                    x: x + dx,
+                    y: boundary_y + 3,
+                    z: z + 2 * RENDER_BRICK_EDGE,
+                },
+                Voxel::Solid,
+            ));
+        }
+        // Remove surface voxels on both sides of nearby X/Z page boundaries.
+        for (dx, dz) in [(-1, 47), (0, 47), (-1, 48), (0, 48)] {
+            let height = terrain_height_voxels(
+                split_coordinate(x + dx),
+                split_coordinate(z + dz),
+                world.world_seed(),
+            );
+            assert!(world.set_voxel(
+                VoxelCoordinate {
+                    x: x + dx,
+                    y: (height - 0.5).floor() as i64,
+                    z: z + dz,
+                },
+                Voxel::Air,
+            ));
+        }
+        assert_eq!(world.edits().len(), 17);
+    }
     // Keep the same loaded scene when comparing page-storage layouts. The
     // device allocation still uses the production memory budget and page size.
     let tested_capacity = gpu.capacity.min(gpu.payload_slab_capacity).min(101_800);
@@ -175,6 +257,73 @@ fn generation_feedback_is_identical_when_looking_behind_and_up() {
         parameters.page_count
     );
     let packed_table = stream.page_table(&camera);
+    if checks == LoadedSceneChecks::Coherent {
+        let edited_pages = packed_table
+            .iter()
+            .filter(|page| page.data[2] & (1 << 3) != 0)
+            .count();
+        assert!(
+            edited_pages > 0,
+            "No edited pages reached the loaded GPU scene"
+        );
+        assert!(
+            packed_table
+                .iter()
+                .filter(|page| page.data[2] & (1 << 3) != 0)
+                .all(|page| {
+                    page.data[2]
+                        & (crate::gpu_data::layout::PAGE_FLAG_HEIGHT_SAMPLES
+                            | crate::gpu_data::layout::PAGE_FLAG_PACKED_COLUMNS)
+                            as u32
+                        == 0
+                }),
+            "Sparse edits did not produce private column masks"
+        );
+        eprintln!("GPU coherent fixture: 17 sparse edits, {edited_pages} edited resident pages");
+        // The final loading submission presented the unchanged production path
+        // at the default view. Capture it before installing the parity pipeline.
+        wait_for_realm_capture(0);
+        gpu.mode = 6;
+        // SAFETY: Loading completed and this test owns the pipeline.
+        unsafe {
+            gpu.context.device.destroy_pipeline(gpu.graphics, None);
+        }
+        gpu.graphics = ash::vk::Pipeline::null();
+        gpu.create_graphics_pipeline().unwrap();
+        for (view, (height_delta, yaw, pitch)) in [
+            (0.0, camera.yaw, camera.pitch),
+            (4.0, std::f32::consts::FRAC_PI_2, -1.0),
+            (-1.0, std::f32::consts::PI, -0.35),
+            (1.0, camera.yaw, -1.5),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut changed = parameters;
+            changed.camera_position[1] += height_delta;
+            changed.camera_yaw_radians = yaw;
+            changed.camera_pitch_radians = pitch;
+            eprintln!(
+                "GPU coherent fixed view {view}: height {:.3}, yaw {yaw:.3}, pitch {pitch:.3}",
+                changed.camera_position[1]
+            );
+            compare_render_modes(
+                &mut gpu,
+                &mut glfw,
+                &mut window,
+                &packed_table,
+                changed,
+                &stop,
+                (0, if view == 0 { 16 } else { usize::MAX }, true),
+            );
+        }
+        eprintln!(
+            "GPU coherent fixture: four fixed native views passed in {:.3} s",
+            started.elapsed().as_secs_f64()
+        );
+        window.set_should_close(true);
+        return;
+    }
     let mut unpacked_table = packed_table.clone();
     let mut unpacked_jobs = Vec::new();
     let mut shadow_word = tested_capacity * crate::gpu_data::layout::PAGE_WORD_COUNT;
@@ -278,7 +427,7 @@ fn generation_feedback_is_identical_when_looking_behind_and_up() {
             wait_for_realm_capture(comparison);
         }
     }
-    for comparison in [(14, 12), (16, 13)] {
+    for comparison in [(14, 12, false), (16, 13, false), (0, 16, true)] {
         compare_render_modes(
             &mut gpu,
             &mut glfw,
@@ -338,7 +487,7 @@ pub(super) fn wait_for_realm_capture(comparison: usize) {
     };
     // Hold one completed fixed-scene frame for each representation/search path.
     // The realm runner captures it before allowing the next submission.
-    if ![0, 1, 4, 8, 12, 13, 14, 15].contains(&comparison) {
+    if ![0, 1, 4, 8, 12, 13, 14, 15, 16].contains(&comparison) {
         return;
     }
     let directory = std::path::PathBuf::from(directory);
@@ -354,6 +503,31 @@ pub(super) fn wait_for_realm_capture(comparison: usize) {
     }
 }
 
+fn assert_coherent_subgroups_supported(gpu: &Gpu) {
+    use ash::vk;
+    let mut subgroup = vk::PhysicalDeviceSubgroupProperties::default();
+    let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut subgroup);
+    // SAFETY: This immutable capability query uses the selected physical device.
+    unsafe {
+        gpu.context
+            .surface
+            .instance
+            .get_physical_device_properties2(gpu.context.physical, &mut properties);
+    }
+    assert!(
+        subgroup
+            .supported_stages
+            .contains(vk::ShaderStageFlags::FRAGMENT),
+        "Coherent hierarchy experiment requires fragment-stage subgroup support"
+    );
+    assert!(
+        subgroup
+            .supported_operations
+            .contains(vk::SubgroupFeatureFlags::BASIC | vk::SubgroupFeatureFlags::ARITHMETIC),
+        "Coherent hierarchy experiment requires subgroup BASIC and ARITHMETIC operations"
+    );
+}
+
 fn compare_render_modes(
     gpu: &mut Gpu,
     glfw: &mut glfw::Glfw,
@@ -361,16 +535,22 @@ fn compare_render_modes(
     table: &[crate::gpu_data::GpuPageEntry],
     parameters: RenderParameters,
     stop: &AtomicBool,
-    (reference_mode, capture_index): (u32, usize),
+    (reference_mode, capture_index, coherent): (u32, usize, bool),
 ) {
     use ash::vk;
+
+    const COHERENT_SHADER: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/scene.coherent.frag.spv"));
+    if coherent {
+        assert_coherent_subgroups_supported(gpu);
+    }
 
     struct TimingPipelines<'a> {
         gpu: &'a mut Gpu,
         original_graphics: vk::Pipeline,
         original_mode: u32,
         original_diagnostics: super::Diagnostics,
-        temporary: [vk::Pipeline; 2],
+        temporary: [vk::Pipeline; 3],
     }
     impl Drop for TimingPipelines<'_> {
         fn drop(&mut self) {
@@ -381,10 +561,12 @@ fn compare_render_modes(
             self.gpu.mode = self.original_mode;
             self.gpu.diagnostics = self.original_diagnostics;
             // SAFETY: Every measured frame has completed, or cleanup waited
-            // for idle. Only this guard owns the two temporary pipelines.
+            // for idle. Only this guard owns the temporary pipelines.
             unsafe {
                 for pipeline in self.temporary {
-                    self.gpu.context.device.destroy_pipeline(pipeline, None);
+                    if pipeline != vk::Pipeline::null() {
+                        self.gpu.context.device.destroy_pipeline(pipeline, None);
+                    }
                 }
             }
         }
@@ -399,13 +581,20 @@ fn compare_render_modes(
         original_graphics,
         original_mode,
         original_diagnostics,
-        temporary: [vk::Pipeline::null(); 2],
+        temporary: [vk::Pipeline::null(); 3],
     };
     for (index, mode) in [reference_mode, 0].into_iter().enumerate() {
         comparison.gpu.mode = mode;
         comparison.gpu.diagnostics = super::Diagnostics::Timing;
         comparison.gpu.graphics = vk::Pipeline::null();
-        comparison.gpu.create_graphics_pipeline().unwrap();
+        if coherent && index == 0 {
+            comparison
+                .gpu
+                .create_graphics_pipeline_from(COHERENT_SHADER)
+                .unwrap();
+        } else {
+            comparison.gpu.create_graphics_pipeline().unwrap();
+        }
         comparison.temporary[index] = comparison.gpu.graphics;
     }
 
@@ -413,9 +602,10 @@ fn compare_render_modes(
     let mut production = Vec::with_capacity(24);
     let mut paired_difference = Vec::with_capacity(12);
     let mut quartet = [0.0; 4];
-    // Two warmup quartets give each pipeline four frames. Twelve measured
-    // quartets keep both paths adjacent throughout the same loaded scene.
-    for frame in 0..56 {
+    // Two warmup quartets give each pipeline four frames. Keep each measured
+    // pair adjacent; bound the new scheduler trial to four quartets.
+    let measured_quartets = if coherent { 4 } else { 12 };
+    for frame in 0..(8 + measured_quartets * 4) {
         let position = frame % 4;
         let pipeline = [0, 1, 1, 0][position];
         comparison.gpu.mode = [reference_mode, 0][pipeline];
@@ -442,7 +632,7 @@ fn compare_render_modes(
         } else {
             production.push(elapsed);
         }
-        if frame == 8 {
+        if frame == 8 && !coherent {
             wait_for_realm_capture(capture_index);
         }
         if position == 3 {
@@ -455,13 +645,55 @@ fn compare_render_modes(
         (values[middle - 1] + values[middle]) * 0.5
     };
     eprintln!(
-        "GPU render modes: reference {reference_mode} median {:.3} ms, production 0 median {:.3} ms, paired ABBA relative difference {:+.2}%, 24 frames per mode, native {}x{}",
+        "GPU render modes: reference {reference_mode} coherent {coherent} median {:.3} ms, production 0 median {:.3} ms, paired ABBA relative difference {:+.2}%, {} frames per mode, native {}x{}",
         median(&mut reference),
         median(&mut production),
         median(&mut paired_difference) * 100.0,
+        reference.len(),
         comparison.gpu.extent.width,
         comparison.gpu.extent.height
     );
+    if coherent {
+        comparison.gpu.mode = 6;
+        comparison.gpu.graphics = vk::Pipeline::null();
+        comparison
+            .gpu
+            .create_graphics_pipeline_from(COHERENT_SHADER)
+            .unwrap();
+        comparison.temporary[2] = comparison.gpu.graphics;
+        for (view, (yaw, pitch)) in [
+            (
+                parameters.camera_yaw_radians,
+                parameters.camera_pitch_radians,
+            ),
+            (std::f32::consts::FRAC_PI_2, -1.0),
+            (std::f32::consts::PI, 0.35),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut changed = parameters;
+            changed.camera_yaw_radians = yaw;
+            changed.camera_pitch_radians = pitch;
+            let Acquire::Image { index, .. } = comparison.gpu.acquire().unwrap() else {
+                panic!("Framebuffer changed during coherent traversal parity");
+            };
+            comparison.gpu.upload(table, &[], &[]);
+            comparison.gpu.submit(index, 0, &[], changed).unwrap();
+            assert!(comparison.gpu.wait(stop).unwrap());
+            assert_eq!(
+                comparison.gpu.diagnostics().unwrap().0[11],
+                0,
+                "Coherent traversal changed exact Hit bits at view {view}"
+            );
+            if view == 0 {
+                wait_for_realm_capture(capture_index);
+            }
+        }
+        eprintln!(
+            "GPU coherent hierarchy: full fine/coarse/blended Hit bit parity, lineage and completion at three native views"
+        );
+    }
 }
 
 fn compare_cached_requests(

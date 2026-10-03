@@ -63,22 +63,28 @@ fn main() {
         .collect();
     fs::write(out.join("page_layout.rs"), rust).unwrap();
     fs::write(out.join("page_layout.glsl"), glsl).unwrap();
-    for name in [
-        "scene.vert",
-        "scene.frag",
-        "page_build.comp",
-        "page_requests.comp",
-        "trace_record.frag",
-        "trace_classify.comp",
-        "trace_replay.comp",
+    for (name, output, defines) in [
+        ("scene.vert", "scene.vert", &[][..]),
+        ("scene.frag", "scene.frag", &[][..]),
+        ("page_build.comp", "page_build.comp", &[][..]),
+        ("page_requests.comp", "page_requests.comp", &[][..]),
+        ("trace_record.frag", "trace_record.frag", &[][..]),
+        ("trace_classify.comp", "trace_classify.comp", &[][..]),
+        ("trace_replay.comp", "trace_replay.comp", &[][..]),
+        (
+            "scene.frag",
+            "scene.coherent.frag",
+            &["-DJORD_COHERENT_HIERARCHY"][..],
+        ),
     ] {
         let source = format!("shaders/{name}");
         let status = Command::new(env::var_os("GLSLC").unwrap_or_else(|| "glslc".into()))
             .args(["-O", "--target-env=vulkan1.1", "-I", "shaders", "-I"])
             .arg(&out)
+            .args(defines)
             .arg(&source)
             .arg("-o")
-            .arg(out.join(format!("{name}.spv")))
+            .arg(out.join(format!("{output}.spv")))
             .status()
             .expect("glslc is required to compile Vulkan shaders");
         assert!(status.success(), "Failed to compile {source}");
