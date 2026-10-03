@@ -41,6 +41,14 @@ pub(crate) struct Audit {
 }
 
 impl PreparedScene {
+    /// Successive publications from one worker share table bytes only when its
+    /// hierarchy, root ordering, and the renderer's current anchor are unchanged.
+    pub fn table_matches_previous(&self, previous: &Self) -> bool {
+        !self.builds.table_changed
+            && self.view.camera.position == previous.view.camera.position
+            && self.anchor == previous.anchor
+    }
+
     pub fn reanchor(&mut self, camera: &Camera) -> bool {
         let anchor = HorizontalAnchor {
             x: camera.position[0],
@@ -458,6 +466,47 @@ mod tests {
                 .map(|p| (1 << 31) | if p.data[1] > 0 { 255 } else { 0 })
                 .collect();
         }
+    }
+
+    #[test]
+    fn table_matching_rejects_previous_render_reanchoring_and_height_changes() {
+        let camera = Camera::new(40.0, 0.0);
+        let mut worker = StreamingWorker::new(
+            PageStreamer::new(World::default(), test_config(256), 64),
+            false,
+        )
+        .unwrap();
+        worker.request(view(camera), vec![], 64, false).unwrap();
+        let mut previous = wait(&mut worker);
+        let mut turned = camera;
+        turned.yaw = std::f32::consts::PI;
+        turned.pitch = 1.5;
+        worker
+            .request(view(turned), vec![0; previous.table.len()], 64, true)
+            .unwrap();
+        let next = wait(&mut worker);
+        assert!(next.table_matches_previous(&previous));
+        assert_eq!(bytes(&next.table), bytes(&previous.table));
+
+        let mut moved = camera;
+        moved.position[0] += 1.0;
+        moved.position[2] -= 1.0;
+        assert!(previous.reanchor(&moved));
+        assert!(!next.table_matches_previous(&previous));
+        assert_ne!(bytes(&next.table), bytes(&previous.table));
+        assert!(previous.reanchor(&camera));
+        assert!(next.table_matches_previous(&previous));
+        assert_eq!(bytes(&next.table), bytes(&previous.table));
+
+        let mut lowered = camera;
+        lowered.position[1] = 0.0;
+        worker
+            .request(view(lowered), vec![0; next.table.len()], 64, true)
+            .unwrap();
+        let lower = wait(&mut worker);
+        assert!(!lower.builds.table_changed);
+        assert!(!lower.table_matches_previous(&next));
+        assert_ne!(lower.keys, next.keys, "Height changes root ordering");
     }
 
     #[test]

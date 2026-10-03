@@ -476,10 +476,14 @@ fn render(
         let frame_start = Instant::now();
         let maximum_jobs = budget.job_limit();
         let mut published = false;
+        let mut table_changed = false;
         if worker.is_pending() {
             if let Some(next) = worker.poll()? {
                 cpu = next.cpu_ms;
                 settled = next.settled.then_some(next.view);
+                table_changed = scene
+                    .as_ref()
+                    .is_none_or(|previous| !next.table_matches_previous(previous));
                 scene = Some(next);
                 published = true;
             }
@@ -490,7 +494,6 @@ fn render(
             worker.request(view, feedback, maximum_jobs, submitted == Some(view))?;
             settled = None;
         }
-        let mut table_changed = published;
         if let Some(scene) = scene.as_mut() {
             table_changed |= scene.reanchor(&camera);
         }
