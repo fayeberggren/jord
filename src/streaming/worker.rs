@@ -12,6 +12,12 @@ struct Request {
     feedback_is_current: bool,
 }
 
+struct CachedTable {
+    camera_position: [f64; 3],
+    planet_radius: f64,
+    table: Option<Vec<GpuPageEntry>>,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct StreamingView {
     pub camera: Camera,
@@ -111,6 +117,7 @@ impl StreamingWorker {
         let thread = thread::Builder::new()
             .name("terrain-streaming".into())
             .spawn(move || {
+                let mut cached_table: Option<CachedTable> = None;
                 while let Ok(request) = input.recv() {
                     let result = (|| {
                         let start = Instant::now();
@@ -122,7 +129,31 @@ impl StreamingWorker {
                         )?;
                         let prepare_ms = start.elapsed().as_secs_f64() * 1000.0;
                         let start = Instant::now();
-                        let table = stream.page_table(&request.view.camera);
+                        let camera = &request.view.camera;
+                        let planet_radius = stream.coordinates.planet_radius();
+                        let reusable = !builds.table_changed
+                            && cached_table.as_ref().is_some_and(|cached| {
+                                cached.camera_position == camera.position
+                                    && cached.planet_radius == planet_radius
+                            });
+                        let table = match cached_table
+                            .as_ref()
+                            .filter(|_| reusable)
+                            .and_then(|cached| cached.table.as_ref())
+                        {
+                            Some(table) => table.clone(),
+                            None => {
+                                let table = stream.page_table(camera);
+                                // Retain bytes only after an unchanged pose repeats.
+                                // Movement and admissions pay no extra table copy.
+                                cached_table = Some(CachedTable {
+                                    camera_position: camera.position,
+                                    planet_radius,
+                                    table: reusable.then(|| table.clone()),
+                                });
+                                table
+                            }
+                        };
                         let table_ms = start.elapsed().as_secs_f64() * 1000.0;
                         Ok(PreparedScene {
                             table,
@@ -469,6 +500,73 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_publications_match_serial_tables_across_view_and_hierarchy_changes() {
+        let mut camera = Camera::new(40.0, 0.0);
+        let mut reference = PageStreamer::new(World::default(), test_config(256), 64);
+        let mut worker = StreamingWorker::new(
+            PageStreamer::new(World::default(), test_config(256), 64),
+            false,
+        )
+        .unwrap();
+        let mut feedback = Vec::new();
+        let mut unchanged = 0;
+        let mut changed = 0;
+        for iteration in 0..10 {
+            match iteration {
+                2 => {
+                    camera.yaw = std::f32::consts::PI;
+                    camera.pitch = 1.5;
+                }
+                4 => camera.position[1] = 0.0,
+                5 => camera.position[0] += 0.125,
+                _ => {}
+            }
+            let current_view = StreamingView {
+                camera,
+                framebuffer_generation: if iteration < 3 { 1 } else { 2 },
+            };
+            let feedback_is_current = iteration != 3;
+            worker
+                .request(current_view, feedback.clone(), 64, feedback_is_current)
+                .unwrap();
+            let builds = reference.prepare(&camera, &feedback, false, 64).unwrap();
+            let expected = reference.page_table(&camera);
+            let actual = wait(&mut worker);
+            assert_eq!(bytes(&actual.table), bytes(&expected));
+            assert_eq!(actual.keys, reference.gpu_keys);
+            assert!(actual.view == current_view);
+            assert_eq!(actual.builds.table_changed, builds.table_changed);
+            assert_eq!(bytes(&actual.builds.jobs), bytes(&builds.jobs));
+            assert_eq!(actual.builds.payload_moves, builds.payload_moves);
+            assert_eq!(
+                actual.settled,
+                feedback_is_current
+                    && !builds.table_changed
+                    && builds.jobs.is_empty()
+                    && reference.residency.request_count() == 0
+            );
+            if builds.table_changed {
+                changed += 1;
+            } else {
+                unchanged += 1;
+            }
+            feedback = actual
+                .table
+                .iter()
+                .map(|page| {
+                    if iteration >= 6 && page.data[1] > 0 {
+                        (1 << 31) | 255
+                    } else {
+                        0
+                    }
+                })
+                .collect();
+        }
+        assert!(unchanged >= 4);
+        assert!(changed >= 2);
+    }
+
+    #[test]
     fn table_matching_rejects_previous_render_reanchoring_and_height_changes() {
         let camera = Camera::new(40.0, 0.0);
         let mut worker = StreamingWorker::new(
@@ -507,6 +605,109 @@ mod tests {
         assert!(!lower.builds.table_changed);
         assert!(!lower.table_matches_previous(&next));
         assert_ne!(lower.keys, next.keys, "Height changes root ordering");
+    }
+
+    #[test]
+    #[ignore = "bounded unchanged worker table timing; run with --release --ignored --nocapture"]
+    fn unchanged_worker_page_table_cost() {
+        let count = 101_800;
+        let camera = Camera::new(40.0, 0.0);
+        let mut stream = PageStreamer::new(World::default(), test_config(count), 2048);
+        stream.prepare(&camera, &[], false, 2048).unwrap();
+        let mut pages: Vec<_> = stream
+            .roots
+            .iter()
+            .map(|key| stream.description(*key, ParentLink::default()))
+            .collect();
+        let mut next_parent = 0;
+        while pages.len() < count {
+            let parent = pages[next_parent].key;
+            for (ordinal, key) in child_page_keys(parent).into_iter().enumerate() {
+                if pages.len() == count {
+                    break;
+                }
+                pages.push(stream.description(
+                    key,
+                    ParentLink {
+                        parent: Some(parent),
+                        child_ordinal: ordinal as u8,
+                    },
+                ));
+            }
+            next_parent += 1;
+        }
+        assert!(stream.residency.publish(&pages));
+        stream.residency.take_payload_builds();
+        let expected = stream.page_table(&camera);
+        let mut rebuild_times = Vec::new();
+        for _ in 0..12 {
+            let start = Instant::now();
+            let reference = stream.page_table(&camera);
+            rebuild_times.push(start.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(bytes(&reference), bytes(&expected));
+        }
+        let mut moving_rebuild_times = Vec::new();
+        let mut moved = camera;
+        let mut moved_reference = Vec::new();
+        for _ in 0..12 {
+            moved.position[0] += 0.125;
+            moved.position[2] -= 0.0625;
+            let start = Instant::now();
+            moved_reference = stream.page_table(&moved);
+            moving_rebuild_times.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        stream.page_table(&camera);
+        let mut worker = StreamingWorker::new(stream, false).unwrap();
+        worker
+            .request(view(camera), vec![0; count], 2048, true)
+            .unwrap();
+        let first = wait(&mut worker);
+        assert_eq!(bytes(&first.table), bytes(&expected));
+        let cold_table_ms = first.cpu_ms[1];
+        let mut times = Vec::new();
+        for _ in 0..12 {
+            worker
+                .request(view(camera), vec![0; count], 2048, true)
+                .unwrap();
+            let publication = wait(&mut worker);
+            assert!(!publication.builds.table_changed);
+            assert!(publication.builds.jobs.is_empty());
+            assert_eq!(bytes(&publication.table), bytes(&expected));
+            times.push(publication.cpu_ms[1]);
+        }
+        times.sort_by(f64::total_cmp);
+        let mut moving_times = Vec::new();
+        let mut moved = camera;
+        for iteration in 0..12 {
+            moved.position[0] += 0.125;
+            moved.position[2] -= 0.0625;
+            worker
+                .request(view(moved), vec![0; count], 2048, true)
+                .unwrap();
+            let publication = wait(&mut worker);
+            assert!(!publication.builds.table_changed);
+            assert!(publication.builds.jobs.is_empty());
+            moving_times.push(publication.cpu_ms[1]);
+            if iteration == 11 {
+                assert_eq!(bytes(&publication.table), bytes(&moved_reference));
+            }
+        }
+        rebuild_times.sort_by(f64::total_cmp);
+        moving_rebuild_times.sort_by(f64::total_cmp);
+        moving_times.sort_by(f64::total_cmp);
+        eprintln!(
+            "Unchanged worker table: cache cold {:.3} ms, cached median {:.3} ms, rebuild median {:.3} ms, {} pages",
+            cold_table_ms,
+            (times[5] + times[6]) * 0.5,
+            (rebuild_times[5] + rebuild_times[6]) * 0.5,
+            count
+        );
+        eprintln!(
+            "Moving worker table: cache miss median {:.3} ms, rebuild median {:.3} ms, {} pages",
+            (moving_times[5] + moving_times[6]) * 0.5,
+            (moving_rebuild_times[5] + moving_rebuild_times[6]) * 0.5,
+            count
+        );
     }
 
     #[test]
