@@ -62,6 +62,11 @@ For GPU timing without per-ray counter overhead, run with
 traversal counters and voxel audits, not for production frame-rate measurements.
 Budget diagnostics report CPU+GPU work percentiles, excluding presentation waits
 and the background worker. They are not displayed-frame latency measurements.
+Timing diagnostics also log each completed frame's publication CPU cost, payload
+types, LOD range, relocation volume, and next batch limit. GPU generation ends
+before requests and fragment shading begin; those two consumers may overlap.
+Request completion latency is conservatively charged to publication by the budget,
+not reported as an isolated request duration or a complete draw duration.
 
 ## Requirements
 

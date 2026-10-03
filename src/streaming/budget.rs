@@ -5,9 +5,10 @@ const BASELINE_HISTORY: usize = 16;
 
 #[derive(Clone, Copy)]
 pub(crate) struct FrameCost {
-    /// CPU frame work plus GPU draw time, excluding waits and terrain publication.
+    /// CPU frame work plus the GPU tail after requests finish, excluding waits.
+    /// Overlapped drawing is conservatively charged to publication instead.
     pub render_ms: f64,
-    /// CPU publication and command recording plus GPU page requests.
+    /// CPU publication and command recording plus GPU request completion latency.
     pub publication_ms: f64,
     /// GPU payload relocation and generation, excluding fixed publication costs.
     pub generation_ms: f64,

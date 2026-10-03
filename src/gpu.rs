@@ -1055,7 +1055,8 @@ impl Gpu {
                 timing.refresh_period(self.context.device.handle(), self.swapchain)
             })
     }
-    /// Total GPU work, all pre-draw work, and page generation, in milliseconds.
+    /// Total elapsed GPU work, request completion, and generation completion,
+    /// measured from frame start in milliseconds. Requests and drawing may overlap.
     pub fn timings(&self) -> Result<[f64; 3]> {
         assert!(!self.in_flight);
         let mut times = [0u64; 4];
@@ -1228,6 +1229,18 @@ impl Gpu {
                 vk::PipelineStageFlags::BOTTOM_OF_PIPE,
                 self.queries,
                 1,
+            );
+            // Timestamp writes only wait for earlier work. Keep later consumers
+            // behind this generation endpoint without ordering requests and drawing
+            // against each other. Their payload visibility barriers are above.
+            d.cmd_pipeline_barrier(
+                command,
+                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[],
             );
             if dispatch_requests {
                 d.cmd_bind_pipeline(command, vk::PipelineBindPoint::COMPUTE, self.requests);

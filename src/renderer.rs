@@ -286,7 +286,7 @@ fn report(
     let (c, times) = gpu.diagnostics()?;
     if mode == Diagnostics::Timing {
         eprintln!(
-            "Jord timing: frame {}, generated pages {}, resident pages {}, GPU frame {} ms, GPU generation {} ms, GPU maintenance {} ms, CPU streaming {} ms, CPU table {} ms, native {}x{}",
+            "Jord timing: frame {}, generated pages {}, resident pages {}, GPU frame {} ms, GPU generation {} ms, GPU request completion latency {} ms, CPU streaming {} ms, CPU table {} ms, native {}x{}",
             frame,
             generated,
             scene.table.len(),
@@ -443,13 +443,24 @@ fn render(
         }
         if frame != measured_frame {
             let times = gpu.timings()?;
-            budget.observe(FrameCost {
-                render_ms: frame_cpu_ms + (times[0] - times[1]).max(0.0),
-                publication_ms: publication_cpu_ms + (times[1] - times[2]).max(0.0),
-                generation_ms: times[2],
-                jobs: generated,
+            budget.observe(measured_frame_cost(
+                times,
+                frame_cpu_ms,
+                publication_cpu_ms,
+                generated,
                 terrain_publication,
-            });
+            ));
+            if options.diagnostics == Diagnostics::Timing {
+                report_frame_work(
+                    scene.as_ref(),
+                    frame,
+                    times,
+                    frame_cpu_ms,
+                    publication_cpu_ms,
+                    terrain_publication,
+                    budget.job_limit(),
+                );
+            }
             measured_frame = frame;
         }
         if options.diagnostics != Diagnostics::Disabled
@@ -595,9 +606,89 @@ fn report_budget(budget: &GenerationBudget) {
     );
 }
 
+fn measured_frame_cost(
+    times: [f64; 3],
+    frame_cpu_ms: f64,
+    publication_cpu_ms: f64,
+    jobs: usize,
+    terrain_publication: bool,
+) -> FrameCost {
+    // Requests and drawing overlap. Charging all request completion latency to
+    // publication leaves a conservative rendering baseline, while preserving
+    // the measured CPU + total GPU cost. The tail is not the whole draw duration.
+    FrameCost {
+        render_ms: frame_cpu_ms + (times[0] - times[1]).max(0.0),
+        publication_ms: publication_cpu_ms + (times[1] - times[2]).max(0.0),
+        generation_ms: times[2],
+        jobs,
+        terrain_publication,
+    }
+}
+
+fn report_frame_work(
+    scene: Option<&PreparedScene>,
+    frame: u64,
+    times: [f64; 3],
+    frame_cpu_ms: f64,
+    publication_cpu_ms: f64,
+    terrain_publication: bool,
+    next_limit: usize,
+) {
+    use crate::gpu_data::layout;
+    let mut payloads = [0; 3];
+    let mut lods: Option<[u32; 2]> = None;
+    let mut moved_words = 0u64;
+    if terrain_publication && let Some(scene) = scene {
+        for job in &scene.builds.jobs {
+            let kind = if job.page[0] & layout::PAGE_FLAG_HEIGHT_SAMPLES as u32 != 0 {
+                0
+            } else if job.page[0] & layout::PAGE_FLAG_PACKED_COLUMNS as u32 != 0 {
+                1
+            } else {
+                2
+            };
+            payloads[kind] += 1;
+            let range = lods.get_or_insert([job.page[2]; 2]);
+            range[0] = range[0].min(job.page[2]);
+            range[1] = range[1].max(job.page[2]);
+        }
+        moved_words = scene
+            .builds
+            .payload_moves
+            .iter()
+            .flatten()
+            .map(|movement| u64::from(movement.word_count))
+            .sum();
+    }
+    eprintln!(
+        "Jord frame work: frame {frame}, publication {terrain_publication}, payloads height/packed/full {payloads:?}, LOD range {lods:?}, relocated words {moved_words}, CPU render {frame_cpu_ms:.6} ms, CPU publication {publication_cpu_ms:.6} ms, GPU total {:.6} ms, GPU generation+relocation {:.6} ms, GPU request completion latency {:.6} ms, next limit {next_limit}",
+        times[0],
+        times[2],
+        (times[1] - times[2]).max(0.0),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_cost_conserves_total_work_and_charges_overlap_conservatively() {
+        for request_end in [1.0, 3.0, 10.0, 12.0] {
+            for publication in [false, true] {
+                let cost = measured_frame_cost([12.0, request_end, 1.0], 2.0, 0.5, 7, publication);
+                assert_eq!(
+                    cost.render_ms + cost.publication_ms + cost.generation_ms,
+                    14.5
+                );
+                assert_eq!(cost.render_ms, 14.0 - request_end);
+                assert_eq!(cost.publication_ms, request_end - 0.5);
+                assert_eq!(cost.generation_ms, 1.0);
+                assert_eq!(cost.jobs, 7);
+                assert_eq!(cost.terrain_publication, publication);
+            }
+        }
+    }
 
     #[test]
     fn settled_generation_tracks_rotation_only_after_rendering() {
