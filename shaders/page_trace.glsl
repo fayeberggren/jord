@@ -183,7 +183,11 @@ vec3 world_normal(PageEntry page, ivec3 local_normal)
                      + page.z_axis_and_half_extent.xyz * float(local_normal.z));
 }
 
+#ifdef JORD_BANKED_PAYLOADS
+bool solid_voxel(PageEntry page, ivec3 cell, uvec2 payload_address)
+#else
 bool solid_voxel(PageEntry page, ivec3 cell)
+#endif
 {
     if (selected_render_mode == 6u && (page.data.z & page_flag_height_samples) != 0u) {
         atomicAdd(traversal_diagnostics.page_search_mismatches, 1u);
@@ -191,13 +195,22 @@ bool solid_voxel(PageEntry page, ivec3 cell)
     uvec3 bordered = uvec3(cell + ivec3(1));
     uint column = bordered.x + bordered.z * height_grid_edge;
     if ((page.data.z & page_flag_packed_columns) != 0u) {
+#ifdef JORD_BANKED_PAYLOADS
+        uint packed = payload_word(payload_address, page.data.x
+            + column / packed_columns_per_word);
+#else
         uint packed = page_pool.words[page.data.x
             + column / packed_columns_per_word];
+#endif
         uint count = (packed >> ((column % packed_columns_per_word) * packed_column_bits))
             & ((1u << packed_column_bits) - 1u);
         return bordered.y < count;
     }
+#ifdef JORD_BANKED_PAYLOADS
+    uint mask = payload_word(payload_address, page.data.x + column);
+#else
     uint mask = page_pool.words[page.data.x + column];
+#endif
     return (mask & (1u << bordered.y)) != 0u;
 }
 
@@ -205,10 +218,19 @@ bool solid_voxel(PageEntry page, ivec3 cell)
 
 float cell_face_coverage(PageEntry page, ivec3 cell, ivec3 normal)
 {
+#ifdef JORD_BANKED_PAYLOADS
+    uvec2 payload_address = page_payload_address(page);
+    if (!solid_voxel(page, cell, payload_address)) {
+        return 0.0;
+    }
+    return all(equal(normal, ivec3(0)))
+        || !solid_voxel(page, cell + normal, payload_address) ? 1.0 : 0.0;
+#else
     if (!solid_voxel(page, cell)) {
         return 0.0;
     }
     return all(equal(normal, ivec3(0))) || !solid_voxel(page, cell + normal) ? 1.0 : 0.0;
+#endif
 }
 
 float decoded_surface_height(uint encoded_height)
@@ -216,7 +238,11 @@ float decoded_surface_height(uint encoded_height)
     return uintBitsToFloat(encoded_height) * voxel_edge_length;
 }
 
+#ifdef JORD_BANKED_PAYLOADS
+float page_height_sample(PageEntry page, ivec2 grid_position, uvec2 payload_address)
+#else
 float page_height_sample(PageEntry page, ivec2 grid_position)
+#endif
 {
     if (selected_render_mode == 6u && (page.data.z & page_flag_height_samples) == 0u) {
         atomicAdd(traversal_diagnostics.page_search_mismatches, 1u);
@@ -224,7 +250,11 @@ float page_height_sample(PageEntry page, ivec2 grid_position)
     uint sample_index = uint(grid_position.x + 1)
         + uint(grid_position.y + 1) * height_grid_edge;
     return decoded_surface_height(
+#ifdef JORD_BANKED_PAYLOADS
+        payload_word(payload_address, page.data.x + sample_index));
+#else
         page_pool.words[page.data.x + sample_index]);
+#endif
 }
 
 bool coarse_surface_sample(PageEntry page,
@@ -240,9 +270,16 @@ bool coarse_surface_sample(PageEntry page,
         ivec2(floor(grid_position)), ivec2(0), ivec2(int(brick_edge) - 1));
     vec2 interpolation = clamp(grid_position - vec2(lower), vec2(0.0), vec2(1.0));
     float heights[4];
+#ifdef JORD_BANKED_PAYLOADS
+    uvec2 payload_address = page_payload_address(page);
+#endif
     for (uint corner = 0u; corner < 4u; ++corner) {
         ivec2 offset = ivec2(int(corner & 1u), int(corner >> 1u));
+#ifdef JORD_BANKED_PAYLOADS
+        heights[corner] = page_height_sample(page, lower + offset, payload_address);
+#else
         heights[corner] = page_height_sample(page, lower + offset);
+#endif
     }
     height = mix(mix(heights[0], heights[1], interpolation.x),
                  mix(heights[2], heights[3], interpolation.x),

@@ -69,6 +69,20 @@ fn main() {
         ("scene.frag", "scene.frag", &[][..]),
         (
             "scene.frag",
+            "scene.banked-static.frag",
+            &["-DJORD_BANKED_PAYLOADS", "-DJORD_BANKED_ORIGINAL_POOL"][..],
+        ),
+        (
+            "scene.frag",
+            "scene.banked-array.frag",
+            &[
+                "-DJORD_BANKED_PAYLOADS",
+                "-DJORD_BANKED_ARRAY",
+                "-DJORD_BANKED_ORIGINAL_POOL",
+            ][..],
+        ),
+        (
+            "scene.frag",
             "scene.uncached-mask.frag",
             &["-DJORD_UNCACHED_PARENT_MASKS"][..],
         ),
@@ -79,6 +93,16 @@ fn main() {
             &["-DJORD_INDEPENDENT_COLUMN_EDITS"][..],
         ),
         ("page_requests.comp", "page_requests.comp", &[][..]),
+        (
+            "page_requests.comp",
+            "page_requests.banked-static.comp",
+            &["-DJORD_BANKED_PAYLOADS"][..],
+        ),
+        (
+            "page_requests.comp",
+            "page_requests.banked-array.comp",
+            &["-DJORD_BANKED_PAYLOADS", "-DJORD_BANKED_ARRAY"][..],
+        ),
         (
             "page_requests.comp",
             "page_requests.reference.comp",
@@ -114,6 +138,7 @@ fn main() {
         "terrain.constants",
         "shaders/lod_policy.glsl",
         "shaders/page_scene.glsl",
+        "shaders/payload_banks.glsl",
         "shaders/trace_state.glsl",
         "shaders/page_trace.glsl",
         "shaders/scene_trace.glsl",

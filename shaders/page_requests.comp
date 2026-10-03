@@ -5,7 +5,9 @@
 #include "page_scene.glsl"
 
 layout(local_size_x = 64) in;
+#ifndef JORD_BANKED_ORIGINAL_POOL
 layout(constant_id = 0) const uint selected_render_mode = 0u;
+#endif
 layout(set = 0, binding = 2, std430) writeonly buffer RefinementRequests {
     uint child_masks[];
 } refinement_requests;

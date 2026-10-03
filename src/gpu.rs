@@ -101,6 +101,8 @@ struct DeviceContext {
     present_queue: vk::Queue,
     timestamp_bits: u32,
     memory_budget: bool,
+    #[cfg(test)]
+    descriptor_indexing: bool,
     present_timing: Option<present_timing::PresentTiming>,
     surface: SurfaceContext,
 }
@@ -247,6 +249,42 @@ impl DeviceContext {
             if present_timing {
                 extensions.extend(present_timing::EXTENSIONS.iter().map(|name| name.as_ptr()));
             }
+            #[cfg(test)]
+            let mut indexing_features = vk::PhysicalDeviceDescriptorIndexingFeatures::default();
+            #[cfg(test)]
+            let descriptor_indexing = {
+                let available = available.iter().any(|extension| {
+                    CStr::from_ptr(extension.extension_name.as_ptr())
+                        == ash::ext::descriptor_indexing::NAME
+                });
+                if available {
+                    surface.instance.get_physical_device_features2(
+                        physical,
+                        &mut vk::PhysicalDeviceFeatures2::default()
+                            .push_next(&mut indexing_features),
+                    );
+                }
+                let supported =
+                    indexing_features.shader_storage_buffer_array_non_uniform_indexing != 0;
+                indexing_features = vk::PhysicalDeviceDescriptorIndexingFeatures::default()
+                    .shader_storage_buffer_array_non_uniform_indexing(supported);
+                if supported {
+                    extensions.push(ash::ext::descriptor_indexing::NAME.as_ptr());
+                    let mut indexing_properties =
+                        vk::PhysicalDeviceDescriptorIndexingProperties::default();
+                    surface.instance.get_physical_device_properties2(
+                        physical,
+                        &mut vk::PhysicalDeviceProperties2::default()
+                            .push_next(&mut indexing_properties),
+                    );
+                    eprintln!(
+                        "GPU bank nonuniform storage indexing: supported, native {}",
+                        indexing_properties.shader_storage_buffer_array_non_uniform_indexing_native
+                            != 0
+                    );
+                }
+                supported
+            };
             let features = vk::PhysicalDeviceFeatures::default().fragment_stores_and_atomics(true);
             let mut create_info = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&queues)
@@ -254,6 +292,10 @@ impl DeviceContext {
                 .enabled_features(&features);
             if present_timing {
                 create_info = create_info.push_next(&mut timing_features);
+            }
+            #[cfg(test)]
+            if descriptor_indexing {
+                create_info = create_info.push_next(&mut indexing_features);
             }
             let device = surface
                 .instance
@@ -274,6 +316,8 @@ impl DeviceContext {
                 present_queue,
                 timestamp_bits,
                 memory_budget,
+                #[cfg(test)]
+                descriptor_indexing,
                 present_timing: None,
                 surface,
             };

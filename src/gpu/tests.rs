@@ -7,6 +7,7 @@ use crate::{
     world::World,
 };
 use std::{collections::BTreeMap, sync::atomic::AtomicBool, time::Instant};
+mod banked_payloads;
 mod growth;
 mod root_requests;
 
@@ -73,6 +74,12 @@ fn capacity_growth_preserves_loaded_terrain() {
     run_loaded_scene_checks(LoadedSceneChecks::Growth);
 }
 
+#[test]
+#[ignore = "opens a native Vulkan window; requires an accelerated agent realm and an external timeout"]
+fn banked_payloads_preserve_loaded_terrain() {
+    run_loaded_scene_checks(LoadedSceneChecks::Banked);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LoadedSceneChecks {
     Full,
@@ -80,6 +87,7 @@ enum LoadedSceneChecks {
     RootRequests,
     CachedMasks,
     Growth,
+    Banked,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,9 +113,10 @@ impl RenderShader {
 
 fn run_loaded_scene_checks(checks: LoadedSceneChecks) {
     let reference_shader = match checks {
-        LoadedSceneChecks::Full | LoadedSceneChecks::RootRequests | LoadedSceneChecks::Growth => {
-            RenderShader::Production
-        }
+        LoadedSceneChecks::Full
+        | LoadedSceneChecks::RootRequests
+        | LoadedSceneChecks::Growth
+        | LoadedSceneChecks::Banked => RenderShader::Production,
         LoadedSceneChecks::Coherent => RenderShader::Independent,
         LoadedSceneChecks::CachedMasks => RenderShader::UncachedMasks,
     };
@@ -120,7 +129,10 @@ fn run_loaded_scene_checks(checks: LoadedSceneChecks) {
     let mut gpu = Gpu::new(
         SurfaceContext::new(&glfw, &window).unwrap(),
         0,
-        if checks == LoadedSceneChecks::Growth {
+        if matches!(
+            checks,
+            LoadedSceneChecks::Growth | LoadedSceneChecks::Banked
+        ) {
             super::Diagnostics::Timing
         } else {
             super::Diagnostics::Traversal
@@ -129,7 +141,12 @@ fn run_loaded_scene_checks(checks: LoadedSceneChecks) {
     .unwrap();
     let mut world = World::default();
     let camera = crate::renderer::initial_camera(&world, None, -15.0f32.to_radians());
-    if reference_shader != RenderShader::Production || checks == LoadedSceneChecks::Growth {
+    if reference_shader != RenderShader::Production
+        || matches!(
+            checks,
+            LoadedSceneChecks::Growth | LoadedSceneChecks::Banked
+        )
+    {
         use crate::{
             terrain::{split_coordinate, terrain_height_voxels},
             voxel_hierarchy::RENDER_BRICK_EDGE,
@@ -317,6 +334,15 @@ fn run_loaded_scene_checks(checks: LoadedSceneChecks) {
         parameters.page_count
     );
     let packed_table = stream.page_table(&camera);
+    if checks == LoadedSceneChecks::Banked {
+        banked_payloads::compare(&mut gpu, &packed_table, parameters, &stop);
+        assert!(
+            started.elapsed().as_secs() < 28,
+            "Native bank comparison and loading exceeded twenty-eight seconds"
+        );
+        window.set_should_close(true);
+        return;
+    }
     if checks == LoadedSceneChecks::Growth {
         growth::compare(&mut gpu, &packed_table, parameters, &stop);
         assert!(
@@ -581,7 +607,7 @@ pub(super) fn wait_for_realm_capture(comparison: usize) {
     };
     // Hold one completed fixed-scene frame for each representation/search path.
     // The realm runner captures it before allowing the next submission.
-    if ![0, 1, 4, 8, 12, 13, 14, 15, 16].contains(&comparison) {
+    if ![0, 1, 2, 4, 8, 12, 13, 14, 15, 16].contains(&comparison) {
         return;
     }
     let directory = std::path::PathBuf::from(directory);

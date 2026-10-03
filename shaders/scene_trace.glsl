@@ -41,6 +41,11 @@ TraversalResult trace_hierarchy_impl(Ray ray, bool exact_mode,
 #else
             PageEntry page = page_table.pages[current];
 #endif
+#ifdef JORD_BANKED_ORIGINAL_POOL
+            if (!coherent_schedule && selected_render_mode == 6u) {
+                page.data.z |= 1u << 20u;
+            }
+#endif
             LocalRay local = local_ray(page, ray);
             uint near_mask = (local.direction.x < 0.0 ? 1u : 0u)
                 | (local.direction.y < 0.0 ? 2u : 0u)

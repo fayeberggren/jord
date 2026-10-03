@@ -13,7 +13,9 @@ layout(set = 0, binding = 4, std430) buffer TraversalDiagnostics {
     uint page_search_mismatches;
 } traversal_diagnostics;
 
+#ifndef JORD_BANKED_ORIGINAL_POOL
 layout(constant_id = 0) const uint selected_render_mode = 0u;
+#endif
 layout(constant_id = 1) const uint diagnostics_enabled = 0u;
 
 struct Ray {
