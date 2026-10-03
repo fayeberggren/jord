@@ -1240,7 +1240,22 @@ fn read_payload_words(gpu: &mut Gpu, offset: u32, count: usize, stop: &AtomicBoo
 }
 
 fn request_without_presenting(gpu: &mut Gpu, parameters: RenderParameters) -> Vec<u32> {
-    record_request_without_presenting(gpu, parameters, None).0
+    record_request_without_presenting(gpu, parameters, None, None).0
+}
+
+fn request_without_presenting_with_x_limit(
+    gpu: &mut Gpu,
+    parameters: RenderParameters,
+    maximum_x: u32,
+) -> Vec<u32> {
+    let mut limits = gpu.context.properties.limits.max_compute_work_group_count;
+    limits[0] = limits[0].min(maximum_x);
+    let groups = super::dispatch::request_groups(parameters.page_count, limits).unwrap();
+    assert!(
+        groups[1] > 1,
+        "Forced split must dispatch more than one row"
+    );
+    record_request_without_presenting(gpu, parameters, None, Some(limits)).0
 }
 
 fn timed_request_without_presenting(
@@ -1248,7 +1263,7 @@ fn timed_request_without_presenting(
     parameters: RenderParameters,
     queries: ash::vk::QueryPool,
 ) -> (Vec<u32>, f64) {
-    let (masks, elapsed) = record_request_without_presenting(gpu, parameters, Some(queries));
+    let (masks, elapsed) = record_request_without_presenting(gpu, parameters, Some(queries), None);
     (masks, elapsed.unwrap())
 }
 
@@ -1256,9 +1271,15 @@ fn record_request_without_presenting(
     gpu: &mut Gpu,
     parameters: RenderParameters,
     queries: Option<ash::vk::QueryPool>,
+    dispatch_limits: Option<[u32; 3]>,
 ) -> (Vec<u32>, Option<f64>) {
     use ash::vk;
     assert!(!gpu.in_flight);
+    let groups = super::dispatch::request_groups(
+        parameters.page_count,
+        dispatch_limits.unwrap_or(gpu.context.properties.limits.max_compute_work_group_count),
+    )
+    .unwrap();
     gpu.request_cache.invalidate();
     // SAFETY: The preceding frame fence has signaled. This test owns the queue,
     // buffers and command buffer. It submits only the request pass, then waits
@@ -1303,7 +1324,7 @@ fn record_request_without_presenting(
         if let Some(queries) = queries {
             d.cmd_write_timestamp(command, vk::PipelineStageFlags::TOP_OF_PIPE, queries, 0);
         }
-        d.cmd_dispatch(command, parameters.page_count.div_ceil(64), 1, 1);
+        d.cmd_dispatch(command, groups[0], groups[1], groups[2]);
         if let Some(queries) = queries {
             d.cmd_write_timestamp(command, vk::PipelineStageFlags::BOTTOM_OF_PIPE, queries, 1);
         }

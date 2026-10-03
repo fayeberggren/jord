@@ -12,6 +12,7 @@ use std::{
     },
 };
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+mod dispatch;
 mod present_timing;
 #[cfg(test)]
 mod replay;
@@ -1108,6 +1109,10 @@ impl Gpu {
         let dispatch_requests = self
             .request_cache
             .needs_dispatch(parameters, self.requests.as_raw());
+        let request_groups = dispatch::request_groups(
+            parameters.page_count,
+            self.context.properties.limits.max_compute_work_group_count,
+        )?;
         // SAFETY: All mapped uploads are complete. One command buffer and fence
         // serialize page writes and feedback reads. Presentation has one finished
         // semaphore per swapchain image to avoid reusing a pending present wait.
@@ -1276,7 +1281,12 @@ impl Gpu {
                     0,
                     bytes(&[parameters]),
                 );
-                d.cmd_dispatch(command, parameters.page_count.div_ceil(64), 1, 1);
+                d.cmd_dispatch(
+                    command,
+                    request_groups[0],
+                    request_groups[1],
+                    request_groups[2],
+                );
             }
             {
                 d.cmd_write_timestamp(

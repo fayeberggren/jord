@@ -97,7 +97,11 @@ uint requested_children(PageEntry page)
 
 void main()
 {
-    uint index = gl_GlobalInvocationID.x;
+    uint group = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    uint group_count = (render_parameters.page_count >> 6u)
+        + uint((render_parameters.page_count & 63u) != 0u);
+    if (group >= group_count) return;
+    uint index = group * gl_WorkGroupSize.x + gl_LocalInvocationID.x;
     if (index >= render_parameters.page_count) return;
     PageEntry page = page_table.pages[index];
     uint mask = 0u;

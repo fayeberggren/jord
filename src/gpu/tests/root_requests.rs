@@ -1,4 +1,7 @@
-use super::{Gpu, PageStreamer, RenderParameters, timed_request_without_presenting};
+use super::{
+    Gpu, PageStreamer, RenderParameters, request_without_presenting_with_x_limit,
+    timed_request_without_presenting,
+};
 use crate::{camera::Camera, gpu_data::layout, voxel_hierarchy::PageKey};
 use ash::vk;
 use std::collections::BTreeMap;
@@ -158,6 +161,18 @@ pub(super) fn compare(
         let actual =
             timed_request_without_presenting(comparison.gpu, changed, comparison.queries).0;
         assert_eq!(actual, expected, "Root request masks differ in case {case}");
+        let split = request_without_presenting_with_x_limit(comparison.gpu, changed, 31);
+        assert_eq!(
+            split, actual,
+            "Split request dispatch changed masks in case {case}"
+        );
+        comparison.gpu.requests = reference;
+        let split_reference = request_without_presenting_with_x_limit(comparison.gpu, changed, 31);
+        assert_eq!(
+            split_reference, expected,
+            "Split parent-walk dispatch changed masks in case {case}"
+        );
+        comparison.gpu.requests = production;
         for (page, mask) in table.iter().zip(&actual) {
             if page.data[2] & layout::PAGE_FLAG_CURRENT_ROOT_REACHABLE as u32 == 0 {
                 assert_eq!(
@@ -180,7 +195,7 @@ pub(super) fn compare(
             );
         }
         eprintln!(
-            "GPU root request parity: case {case}, {} masks, {} roots, {disconnected} disconnected cached pages",
+            "GPU root request parity: case {case}, {} masks, {} roots, {disconnected} disconnected cached pages; ordinary and 31-group-X split masks matched",
             table.len(),
             stream.roots.len()
         );
