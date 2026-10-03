@@ -1273,6 +1273,259 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "bounded admission table measurement; run with --release --ignored --nocapture"]
+    fn dense_table_admission_patch_cost() {
+        use std::{collections::HashMap, ops::Range};
+
+        fn geometry_fields(page: &GpuPageEntry) -> [[u32; 4]; 6] {
+            [
+                page.centre_and_curvature_error.map(f32::to_bits),
+                page.x_axis_and_half_extent.map(f32::to_bits),
+                page.y_axis_and_half_extent.map(f32::to_bits),
+                page.z_axis_and_half_extent.map(f32::to_bits),
+                page.metrics.map(f32::to_bits),
+                page.logical_bounds.map(f32::to_bits),
+            ]
+        }
+
+        fn word_changed_bytes(old: u32, next: u32) -> usize {
+            old.to_ne_bytes()
+                .into_iter()
+                .zip(next.to_ne_bytes())
+                .filter(|(old, next)| old != next)
+                .count()
+        }
+
+        let count = 101_800;
+        let capacity = count + 64;
+        let camera = Camera::new(40.0, 0.0);
+        let mut stream = PageStreamer::new(World::default(), test_config(capacity), 2048);
+        stream.prepare(&camera, &[], false, 2048).unwrap();
+        let roots = stream.roots.clone();
+        let mut pages: Vec<_> = roots
+            .iter()
+            .map(|key| stream.description(*key, ParentLink::default()))
+            .collect();
+        let mut next_parent = 0;
+        while pages.len() < count {
+            assert!(next_parent < pages.len(), "Fixture has enough descendants");
+            let parent = pages[next_parent].key;
+            next_parent += 1;
+            if parent.lod == 0 {
+                continue;
+            }
+            for (ordinal, key) in child_page_keys(parent).into_iter().enumerate() {
+                if pages.len() == count {
+                    break;
+                }
+                pages.push(stream.description(
+                    key,
+                    ParentLink {
+                        parent: Some(parent),
+                        child_ordinal: ordinal as u8,
+                    },
+                ));
+            }
+        }
+        assert!(stream.residency.publish(&pages));
+        stream.residency.take_payload_builds();
+        stream.residency.take_payload_moves();
+        // CPU image of a fresh, zero-initialized upload buffer after this table
+        // has been published. No mapped-memory or GPU throughput is measured.
+        let mut uploaded = stream.page_table(&camera);
+        let mut uploaded_keys = stream.gpu_keys.clone();
+        assert_eq!(uploaded.len(), count);
+
+        for admission_count in [1, 32] {
+            let mut feedback = vec![0; uploaded.len()];
+            let mut requested = Vec::with_capacity(admission_count);
+            for (index, parent) in uploaded_keys.iter().enumerate() {
+                if parent.lod == 0
+                    || uploaded[index].data[2] & ((1 << 1) | (1 << 2) | (1 << 4)) != 0
+                    || uploaded[index].data[2] & layout::PAGE_FLAG_CURRENT_ROOT_REACHABLE as u32
+                        == 0
+                {
+                    continue;
+                }
+                for (ordinal, child) in child_page_keys(*parent).into_iter().enumerate() {
+                    if stream.residency.contains(child) {
+                        continue;
+                    }
+                    feedback[index] |= 1 << ordinal;
+                    requested.push(child);
+                    if requested.len() == admission_count {
+                        break;
+                    }
+                }
+                if requested.len() == admission_count {
+                    break;
+                }
+            }
+            assert_eq!(requested.len(), admission_count);
+            let previous_count = uploaded.len();
+            let start = Instant::now();
+            let builds = stream
+                .prepare(&camera, &feedback, false, admission_count)
+                .unwrap();
+            let prepare_ms = start.elapsed().as_secs_f64() * 1000.0;
+            assert!(builds.table_changed);
+            assert!(requested.iter().all(|key| stream.residency.contains(*key)));
+            assert_eq!(
+                stream.residency.resident_count(),
+                previous_count + admission_count
+            );
+            assert_eq!(stream.roots, roots);
+            assert!(stream.residency.page_table_is_revision_consistent());
+
+            let start = Instant::now();
+            let next = stream.page_table(&camera);
+            let rebuild_ms = start.elapsed().as_secs_f64() * 1000.0;
+            let next_keys = stream.gpu_keys.clone();
+            assert_eq!(next.len(), previous_count + admission_count);
+            assert_eq!(next_keys.len(), next.len());
+            assert_eq!(
+                &uploaded_keys[..roots.len()],
+                &next_keys[..roots.len()],
+                "Root traversal order must remain fixed"
+            );
+            for (index, (key, entry)) in next_keys.iter().zip(&next).enumerate() {
+                let parent = entry.data[3];
+                if parent != INVALID_PAGE {
+                    assert!((parent as usize) < next.len());
+                    assert_eq!(next_keys[parent as usize], key.parent());
+                    assert_eq!(next[parent as usize].data[1], entry.data[1] + 1);
+                }
+                for (ordinal, child) in entry
+                    .child_indices_0_to_3
+                    .iter()
+                    .chain(&entry.child_indices_4_to_7)
+                    .enumerate()
+                {
+                    if *child != INVALID_PAGE {
+                        assert!((*child as usize) < next.len());
+                        assert_eq!(next_keys[*child as usize], child_page_keys(*key)[ordinal]);
+                        assert_eq!(next[*child as usize].data[3], index as u32);
+                    }
+                }
+            }
+
+            let start = Instant::now();
+            let old_indices: HashMap<_, _> = uploaded_keys
+                .iter()
+                .enumerate()
+                .map(|(index, key)| (*key, index))
+                .collect();
+            let zero = GpuPageEntry::default();
+            let mut ranges: Vec<Range<usize>> = Vec::new();
+            let mut changed_records = 0;
+            let mut exact_changed_bytes = 0;
+            let mut link_changed_bytes = 0;
+            let mut moved_keys = 0;
+            let mut geometry_changed_at_index = 0;
+            let mut geometry_changed_for_key = 0;
+            let mut links_changed_for_key = 0;
+            let mut reachable_changed_at_index = 0;
+            let mut reachable_changed_for_key = 0;
+            let mut relocated_keys = 0;
+            let reachable = layout::PAGE_FLAG_CURRENT_ROOT_REACHABLE as u32;
+            for (index, (key, entry)) in next_keys.iter().zip(&next).enumerate() {
+                let old = uploaded.get(index).unwrap_or(&zero);
+                let old_bytes = bytes(std::slice::from_ref(old));
+                let next_bytes = bytes(std::slice::from_ref(entry));
+                if index >= uploaded.len() || old_bytes != next_bytes {
+                    changed_records += 1;
+                    match ranges.last_mut() {
+                        Some(range) if range.end == index => range.end += 1,
+                        _ => ranges.push(index..index + 1),
+                    }
+                }
+                exact_changed_bytes += old_bytes
+                    .iter()
+                    .zip(next_bytes)
+                    .filter(|(old, next)| old != next)
+                    .count();
+                // Parent is data[3]; the two named child arrays hold eight links.
+                // Geometry uses named fields above, not a guessed byte prefix.
+                link_changed_bytes += word_changed_bytes(old.data[3], entry.data[3]);
+                for (old, next) in old
+                    .child_indices_0_to_3
+                    .iter()
+                    .chain(&old.child_indices_4_to_7)
+                    .zip(
+                        entry
+                            .child_indices_0_to_3
+                            .iter()
+                            .chain(&entry.child_indices_4_to_7),
+                    )
+                {
+                    link_changed_bytes += word_changed_bytes(*old, *next);
+                }
+                if index < uploaded.len() {
+                    geometry_changed_at_index +=
+                        usize::from(geometry_fields(old) != geometry_fields(entry));
+                    reachable_changed_at_index +=
+                        usize::from((old.data[2] ^ entry.data[2]) & reachable != 0);
+                }
+                if let Some(&old_index) = old_indices.get(key) {
+                    let old = &uploaded[old_index];
+                    moved_keys += usize::from(old_index != index);
+                    geometry_changed_for_key +=
+                        usize::from(geometry_fields(old) != geometry_fields(entry));
+                    links_changed_for_key += usize::from(
+                        old.data[3] != entry.data[3]
+                            || old.child_indices_0_to_3 != entry.child_indices_0_to_3
+                            || old.child_indices_4_to_7 != entry.child_indices_4_to_7,
+                    );
+                    reachable_changed_for_key +=
+                        usize::from((old.data[2] ^ entry.data[2]) & reachable != 0);
+                    relocated_keys += usize::from(old.data[0] != entry.data[0]);
+                }
+            }
+            let diff_ms = start.elapsed().as_secs_f64() * 1000.0;
+            assert!(
+                uploaded_keys
+                    .iter()
+                    .all(|key| stream.residency.contains(*key))
+            );
+            assert_eq!(
+                geometry_changed_for_key, 0,
+                "Fixed-anchor admission does not change old geometry"
+            );
+            assert_eq!(
+                ranges.iter().map(|range| range.len()).sum::<usize>(),
+                changed_records
+            );
+
+            let start = Instant::now();
+            let mut reconstructed = uploaded.clone();
+            reconstructed.resize(next.len(), GpuPageEntry::default());
+            for range in &ranges {
+                reconstructed[range.clone()].copy_from_slice(&next[range.clone()]);
+            }
+            assert_eq!(bytes(&reconstructed), bytes(&next));
+            let patch_ms = start.elapsed().as_secs_f64() * 1000.0;
+            let moves = builds.payload_moves.iter().flatten();
+            let relocation_count = moves.clone().count();
+            let relocated_words = moves
+                .map(|movement| movement.word_count as u64)
+                .sum::<u64>();
+            eprintln!(
+                "Dense admission: admitted {admission_count}, pages {} -> {}, jobs {}, roots unchanged {}, moved keys {moved_keys}, changed records {changed_records}, dirty runs {}, full table bytes {}, record-range bytes {}, exact changed bytes {exact_changed_bytes}, parent/child link changed bytes {link_changed_bytes}, new record bytes {}, geometry changes dense/key {geometry_changed_at_index}/{geometry_changed_for_key}, link changes by key {links_changed_for_key}, reachability changes dense/key {reachable_changed_at_index}/{reachable_changed_for_key}, relocated keys {relocated_keys}, payload moves {relocation_count}/{relocated_words} words, prepare {prepare_ms:.3} ms, rebuild {rebuild_ms:.3} ms, diff {diff_ms:.3} ms, reconstruction {patch_ms:.3} ms",
+                previous_count,
+                next.len(),
+                builds.jobs.len(),
+                roots.len(),
+                ranges.len(),
+                std::mem::size_of_val(next.as_slice()),
+                changed_records * std::mem::size_of::<GpuPageEntry>(),
+                admission_count * std::mem::size_of::<GpuPageEntry>(),
+            );
+            uploaded = next;
+            uploaded_keys = next_keys;
+        }
+    }
+
+    #[test]
     fn rotated_view_feedback_can_mark_generation_settled() {
         let original = view(Camera::new(600.0, 0.0));
         let mut worker = StreamingWorker::new(
