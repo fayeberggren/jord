@@ -290,6 +290,7 @@ fn generation_feedback_is_identical_when_looking_behind_and_up() {
         );
     }
     super::replay::compare_page_replay(&mut gpu, parameters).unwrap();
+    compare_cached_requests(&mut gpu, &mut glfw, &mut window, parameters, &stop);
     // Keep the loaded pages fixed while testing other directions and a new
     // camera-relative anchor. Mode 6 also checks 15,625 synthetic box rays and
     // horizontal bounds and quadrant masks, including parallel directions and
@@ -337,7 +338,7 @@ pub(super) fn wait_for_realm_capture(comparison: usize) {
     };
     // Hold one completed fixed-scene frame for each representation/search path.
     // The realm runner captures it before allowing the next submission.
-    if ![0, 1, 4, 8, 12, 13, 14].contains(&comparison) {
+    if ![0, 1, 4, 8, 12, 13, 14, 15].contains(&comparison) {
         return;
     }
     let directory = std::path::PathBuf::from(directory);
@@ -460,6 +461,112 @@ fn compare_render_modes(
         median(&mut paired_difference) * 100.0,
         comparison.gpu.extent.width,
         comparison.gpu.extent.height
+    );
+}
+
+fn compare_cached_requests(
+    gpu: &mut Gpu,
+    glfw: &mut glfw::Glfw,
+    window: &mut glfw::PWindow,
+    parameters: RenderParameters,
+    stop: &AtomicBool,
+) {
+    use ash::vk::Handle;
+    let mut reference = None;
+    let mut forced = Vec::with_capacity(8);
+    let mut reused = Vec::with_capacity(8);
+    // Keep the existing full-state diagnostic renderer fixed. These intervals
+    // measure the request pass only, not production rendering or total FPS.
+    for frame in 0..20 {
+        let cached = [false, true, true, false][frame % 4];
+        gpu.upload(&[], &[], &[]);
+        if !cached {
+            gpu.request_cache.invalidate();
+        }
+        assert_eq!(
+            gpu.request_cache
+                .needs_dispatch(parameters, gpu.requests.as_raw()),
+            !cached
+        );
+        glfw.poll_events();
+        assert!(!window.should_close());
+        let Acquire::Image { index, .. } = gpu.acquire().unwrap() else {
+            panic!("Framebuffer changed during the request-cache comparison");
+        };
+        gpu.submit(index, 0, &[], parameters).unwrap();
+        assert!(gpu.wait(stop).unwrap());
+        let feedback = gpu.feedback(parameters.page_count as usize);
+        if let Some(reference) = &reference {
+            assert_eq!(reference, &feedback, "Cached generation masks changed");
+        } else {
+            reference = Some(feedback);
+        }
+        assert_eq!(gpu.diagnostics().unwrap().0[11], 0);
+        if frame >= 4 {
+            let timings = gpu.timings().unwrap();
+            let request_ms = (timings[1] - timings[2]).max(0.0);
+            if cached {
+                reused.push(request_ms);
+            } else {
+                forced.push(request_ms);
+            }
+        }
+        if frame == 5 {
+            wait_for_realm_capture(15);
+        }
+    }
+    for (yaw, pitch) in [(std::f32::consts::PI, -0.5), (0.0, 1.5)] {
+        let mut rotated = parameters;
+        rotated.camera_yaw_radians = yaw;
+        rotated.camera_pitch_radians = pitch;
+        gpu.upload(&[], &[], &[]);
+        assert!(
+            !gpu.request_cache
+                .needs_dispatch(rotated, gpu.requests.as_raw())
+        );
+        let Acquire::Image { index, .. } = gpu.acquire().unwrap() else {
+            panic!("Framebuffer changed during the cached rotation check");
+        };
+        gpu.submit(index, 0, &[], rotated).unwrap();
+        assert!(gpu.wait(stop).unwrap());
+        assert_eq!(
+            reference.as_ref().unwrap(),
+            &gpu.feedback(parameters.page_count as usize)
+        );
+        assert_eq!(gpu.diagnostics().unwrap().0[11], 0);
+    }
+    for mut changed in [parameters; 2].into_iter().enumerate().map(|(i, mut p)| {
+        if i == 0 {
+            p.camera_position[1] += 10.0;
+        } else {
+            p.vertical_fov_degrees += 5.0;
+        }
+        p
+    }) {
+        changed.frame_index += 1;
+        let fresh = request_without_presenting(gpu, changed);
+        assert!(
+            gpu.request_cache
+                .needs_dispatch(changed, gpu.requests.as_raw())
+        );
+        let Acquire::Image { index, .. } = gpu.acquire().unwrap() else {
+            panic!("Framebuffer changed during request-cache invalidation checks");
+        };
+        gpu.upload(&[], &[], &[]);
+        gpu.submit(index, 0, &[], changed).unwrap();
+        assert!(gpu.wait(stop).unwrap());
+        assert_eq!(fresh, gpu.feedback(changed.page_count as usize));
+        assert_eq!(gpu.diagnostics().unwrap().0[11], 0);
+    }
+    let median = |samples: &mut [f64]| {
+        samples.sort_by(f64::total_cmp);
+        (samples[3] + samples[4]) * 0.5
+    };
+    eprintln!(
+        "GPU request cache: {} unchanged masks, forced request-pass median {:.3} ms, cached {:.3} ms, 8 observations per path; yaw/pitch reuse and height/FOV invalidation passed; diagnostic rendering excluded",
+        parameters.page_count,
+        median(&mut forced),
+        median(&mut reused),
     );
 }
 
@@ -828,6 +935,7 @@ fn read_payload_words(gpu: &mut Gpu, offset: u32, count: usize, stop: &AtomicBoo
 
 fn request_without_presenting(gpu: &mut Gpu, parameters: RenderParameters) -> Vec<u32> {
     use ash::vk;
+    gpu.request_cache.invalidate();
     // SAFETY: The preceding frame fence has signaled. This test owns the queue,
     // buffers and command buffer. It submits only the request pass, then waits
     // and makes its writes visible before CPU readback. No second view is drawn.

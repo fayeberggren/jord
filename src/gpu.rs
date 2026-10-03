@@ -15,6 +15,7 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + S
 mod present_timing;
 #[cfg(test)]
 mod replay;
+mod request_cache;
 
 pub struct SurfaceContext {
     _entry: ash::Entry,
@@ -442,6 +443,7 @@ pub struct Gpu {
     scene_layout: vk::PipelineLayout,
     compute: vk::Pipeline,
     requests: vk::Pipeline,
+    request_cache: request_cache::RequestCache,
     compute_layout: vk::PipelineLayout,
     descriptor_layout: vk::DescriptorSetLayout,
     descriptor_pool: vk::DescriptorPool,
@@ -495,6 +497,7 @@ impl Gpu {
             scene_layout: vk::PipelineLayout::null(),
             compute: vk::Pipeline::null(),
             requests: vk::Pipeline::null(),
+            request_cache: request_cache::RequestCache::default(),
             compute_layout: vk::PipelineLayout::null(),
             descriptor_layout: vk::DescriptorSetLayout::null(),
             descriptor_pool: vk::DescriptorPool::null(),
@@ -1014,7 +1017,7 @@ impl Gpu {
     }
     pub fn feedback(&mut self, count: usize) -> Vec<u32> {
         assert!(!self.in_flight);
-        // The request pass overwrites every active entry, including zero masks.
+        // Request masks persist until their input parameters, table, or pool change.
         self.buffers[2].words(count)
     }
     pub fn upload(
@@ -1024,6 +1027,9 @@ impl Gpu {
         edits: &[GpuSparseEdit],
     ) {
         assert!(!self.in_flight && jobs.len() <= JOB_CAPACITY && edits.len() <= EDIT_CAPACITY);
+        if !table.is_empty() || !jobs.is_empty() || !edits.is_empty() {
+            self.request_cache.invalidate();
+        }
         self.buffers[1].write(0, table);
         self.buffers[3].write(0, jobs);
         self.buffers[3].write(JOB_CAPACITY * 64, edits);
@@ -1076,6 +1082,12 @@ impl Gpu {
     ) -> Result<Submission> {
         assert!(!self.in_flight);
         let recording_start = std::time::Instant::now();
+        if build_count > 0 || !payload_moves.is_empty() {
+            self.request_cache.invalidate();
+        }
+        let dispatch_requests = self
+            .request_cache
+            .needs_dispatch(parameters, self.requests.as_raw());
         // SAFETY: All mapped uploads are complete. One command buffer and fence
         // serialize page writes and feedback reads. Presentation has one finished
         // semaphore per swapchain image to avoid reusing a pending present wait.
@@ -1214,23 +1226,25 @@ impl Gpu {
                 self.queries,
                 1,
             );
-            d.cmd_bind_pipeline(command, vk::PipelineBindPoint::COMPUTE, self.requests);
-            d.cmd_bind_descriptor_sets(
-                command,
-                vk::PipelineBindPoint::COMPUTE,
-                self.scene_layout,
-                0,
-                &[self.descriptor_set],
-                &[],
-            );
-            d.cmd_push_constants(
-                command,
-                self.scene_layout,
-                vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE,
-                0,
-                bytes(&[parameters]),
-            );
-            d.cmd_dispatch(command, parameters.page_count.div_ceil(64), 1, 1);
+            if dispatch_requests {
+                d.cmd_bind_pipeline(command, vk::PipelineBindPoint::COMPUTE, self.requests);
+                d.cmd_bind_descriptor_sets(
+                    command,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.scene_layout,
+                    0,
+                    &[self.descriptor_set],
+                    &[],
+                );
+                d.cmd_push_constants(
+                    command,
+                    self.scene_layout,
+                    vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE,
+                    0,
+                    bytes(&[parameters]),
+                );
+                d.cmd_dispatch(command, parameters.page_count.div_ceil(64), 1, 1);
+            }
             {
                 d.cmd_write_timestamp(
                     command,
@@ -1321,6 +1335,12 @@ impl Gpu {
                 self.fence,
             )?;
             self.in_flight = true;
+            if dispatch_requests {
+                // Cache hits are only considered after this submission's fence
+                // completes, as required by submit's !in_flight assertion.
+                self.request_cache
+                    .record(parameters, self.requests.as_raw());
+            }
             let command_cpu_ms = recording_start.elapsed().as_secs_f64() * 1000.0;
             let timing = present_timing::PresentInfo::new(self.present_time_domain);
             let mut timings = present_timing::PresentInfos::new(&timing);
