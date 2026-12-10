@@ -1776,6 +1776,12 @@ fn no_black_missed_voxel_pixels_in_loaded_terrain() {
             &black[..black.len().min(6)]
         );
     }
+    let ground_y = (crate::terrain::terrain_height_voxels(
+        crate::terrain::split_coordinate(0),
+        crate::terrain::split_coordinate(0),
+        stream.world.world_seed(),
+    ) as f64
+        * crate::world_coordinates::VOXEL_EDGE_LENGTH) as f32;
     // Non-zero horizontal camera offset (lazy reanchor without rebuilding the page table)
     // must also render complete terrain with zero black missed-voxel pixels.
     {
@@ -1794,15 +1800,24 @@ fn no_black_missed_voxel_pixels_in_loaded_terrain() {
             "Lazy-anchor offset horizontal view rendered {black} black missed-voxel pixels"
         );
     }
-    // Looking up (steeply or at a shallow upward angle) from below procedural terrain
-    // must not hit buried internal bottom faces (normal.y < -0.5 -> G < 64 in mode 2).
+    // Underground views (inside solid voxel, just below the surface looking up, and
+    // deep underground at steep/shallow/horizon pitches) must not hit buried bottom
+    // faces (normal.y < -0.5 -> G < 64) or degenerate zero-normal interior faces
+    // (encoded near (128, 128, 128) in mode 2).
     gpu.mode = 2;
     unsafe { gpu.context.device.destroy_pipeline(gpu.graphics, None) };
     gpu.graphics = ash::vk::Pipeline::null();
     gpu.create_graphics_pipeline().unwrap();
-    for (label, pitch) in [("steep_up", 1.4f32), ("shallow_up", 0.35f32)] {
+    for (label, dy, yaw, pitch) in [
+        ("inside_solid_down", -0.15f32, 0.4f32, -0.3f32),
+        ("near_surface_up", -0.45, 0.78, 1.35),
+        ("deep_horizon", -10.0, 0.2, 0.0),
+        ("deep_shallow_up", -10.0, 0.0, 0.35),
+        ("deep_steep_up", -10.0, 0.0, 1.4),
+    ] {
         let mut underground = base_parameters;
-        underground.camera_position[1] -= 10.0;
+        underground.camera_position[1] = ground_y + dy;
+        underground.camera_yaw_radians = yaw;
         underground.camera_pitch_radians = pitch;
         let normals = render_offscreen_pixels(&mut gpu, underground);
         let buried_bottom_hits = normals
@@ -1812,6 +1827,16 @@ fn no_black_missed_voxel_pixels_in_loaded_terrain() {
         assert_eq!(
             buried_bottom_hits, 0,
             "Underground {label} view hit {buried_bottom_hits} buried bottom faces"
+        );
+        let zero_normal_hits = normals
+            .iter()
+            .filter(|px| {
+                px[0].abs_diff(128) <= 2 && px[1].abs_diff(128) <= 2 && px[2].abs_diff(128) <= 2
+            })
+            .count();
+        assert_eq!(
+            zero_normal_hits, 0,
+            "Underground {label} view hit {zero_normal_hits} zero-normal interior faces"
         );
     }
     window.close();

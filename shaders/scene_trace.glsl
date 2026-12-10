@@ -249,7 +249,7 @@ Ray make_ray(vec2 position)
         normalize(camera_forward
                   + position.x * render_parameters.aspect_ratio * projection_scale * camera_right
                   + position.y * projection_scale * camera_down),
-        0.0, maximum_float, vec2(0.0, maximum_float), false
+        0.0, maximum_float, vec2(0.0, maximum_float), voxel_edge_length, false
     );
     float entry;
     float exit;
@@ -260,16 +260,17 @@ Ray make_ray(vec2 position)
     ray.minimum_distance = entry;
     ray.maximum_distance = exit;
     float minimum_elevation = render_parameters.minimum_surface_elevation;
-    if (minimum_elevation > -render_parameters.planet_radius
+    float radius = render_parameters.planet_radius;
+    if (minimum_elevation > -radius
         && curved_elevation(ray.origin) > minimum_elevation
         && curved_sphere_interval(ray, minimum_elevation, entry, exit)) {
         ray.maximum_distance = min(ray.maximum_distance, entry);
     }
     float horizontal_speed = length(ray.direction.xz);
+    bool centered_origin = all(equal(ray.origin.xz, vec2(0.0)));
     if (horizontal_speed > 1.0e-8) {
-        float radius = render_parameters.planet_radius;
         vec2 distances = vec2(ray.minimum_distance, ray.maximum_distance);
-        if (all(equal(ray.origin.xz, vec2(0.0)))) {
+        if (centered_origin) {
             ray.logical_interval = radius / horizontal_speed
                 * atan(horizontal_speed * distances,
                        vec2(radius + ray.origin.y) + ray.direction.y * distances);
@@ -286,7 +287,20 @@ Ray make_ray(vec2 position)
                 : radius / max(p1.y + radius, 1.0);
             ray.logical_interval = vec2(min(s0, s1) * distances.x,
                                         max(s0, s1) * distances.y);
+            float offset_scale = minimum_elevation <= -radius
+                ? 0.6
+                : max(abs(s0 - 1.0), abs(s1 - 1.0)) + 0.05;
+            ray.horizontal_pad = voxel_edge_length
+                + max(abs(ray.origin.x), abs(ray.origin.z)) * offset_scale;
         }
+    } else if (!centered_origin) {
+        float h0 = length(ray.origin.xz);
+        float s0 = radius * atan(h0, ray.origin.y + radius) / h0;
+        float offset_scale = minimum_elevation <= -radius
+            ? 0.6
+            : abs(s0 - 1.0) + 0.05;
+        ray.horizontal_pad = voxel_edge_length
+            + max(abs(ray.origin.x), abs(ray.origin.z)) * offset_scale;
     }
     return ray;
 }

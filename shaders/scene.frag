@@ -58,7 +58,8 @@ void main()
             }
             Ray logical_ray = Ray(vec3(0.0), test_ray.direction,
                 0.0, maximum_float,
-                vec2(test_ray.origin.y, test_ray.origin.y + 2.0), false);
+                vec2(test_ray.origin.y, test_ray.origin.y + 2.0),
+                voxel_edge_length, false);
             vec2 lower = test_ray.origin.xz - vec2(1.0);
             vec2 upper = test_ray.origin.xz + vec2(1.0);
             if (logical_horizontal_overlap(lower, upper, logical_ray)

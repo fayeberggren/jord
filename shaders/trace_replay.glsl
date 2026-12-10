@@ -70,7 +70,10 @@ TraceHitWords trace_hit_words(Hit hit)
 
 Ray trace_record_ray(TraceRecord record)
 {
+    vec2 origin_xz = record.origin_and_minimum.xz;
+    float pad = voxel_edge_length + max(abs(origin_xz.x), abs(origin_xz.y)) * 0.05;
     return Ray(record.origin_and_minimum.xyz, record.direction_and_maximum.xyz,
                record.origin_and_minimum.w, record.direction_and_maximum.w,
-               record.logical_interval_and_page_interval.xy, record.metadata.y != 0u);
+               record.logical_interval_and_page_interval.xy, pad,
+               record.metadata.y != 0u);
 }

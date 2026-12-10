@@ -24,6 +24,7 @@ struct Ray {
     float minimum_distance;
     float maximum_distance;
     vec2 logical_interval;
+    float horizontal_pad;
     bool reference_search;
 };
 

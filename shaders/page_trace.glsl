@@ -330,7 +330,7 @@ bool logical_horizontal_overlap_reference(vec2 lower, vec2 upper, Ray ray)
     float entry = ray.logical_interval.x;
     float exit = ray.logical_interval.y;
     vec2 origin_xz = ray.origin.xz;
-    float pad = voxel_edge_length + max(abs(origin_xz.x), abs(origin_xz.y)) * 0.05;
+    float pad = ray.horizontal_pad;
     lower = lower - origin_xz - vec2(pad);
     upper = upper - origin_xz + vec2(pad);
     for (uint axis = 0u; axis < 2u; ++axis) {
@@ -358,7 +358,7 @@ bool logical_horizontal_overlap(vec2 lower, vec2 upper, Ray ray)
         return true;
     }
     vec2 origin_xz = ray.origin.xz;
-    float pad = voxel_edge_length + max(abs(origin_xz.x), abs(origin_xz.y)) * 0.05;
+    float pad = ray.horizontal_pad;
     lower = lower - origin_xz - vec2(pad);
     upper = upper - origin_xz + vec2(pad);
     bvec2 parallel = lessThan(abs(ray.direction.xz), vec2(1.0e-8));
@@ -432,7 +432,7 @@ uint horizontal_quadrant_mask(vec2 lower, float width, Ray ray)
         return 15u;
     }
     vec2 origin_xz = ray.origin.xz;
-    float pad = voxel_edge_length + max(abs(origin_xz.x), abs(origin_xz.y)) * 0.05;
+    float pad = ray.horizontal_pad;
     vec4 lower_x = (lower.x - origin_xz.x) + vec4(0.0, 1.0, 0.0, 1.0) * width * 0.5;
     vec4 lower_z = (lower.y - origin_xz.y) + vec4(0.0, 0.0, 1.0, 1.0) * width * 0.5;
     vec4 upper_x = lower_x + width * 0.5 + pad;
@@ -684,6 +684,13 @@ void trace_coarse_fixed_point(PageEntry page, Ray ray, inout Hit result)
     }
     coarse_surface_sample(
         page, logical_horizontal, terrain_elevation, coverage, gradient);
+    vec3 normal = normalize(
+        page.y_axis_and_half_extent.xyz
+        - page.x_axis_and_half_extent.xyz * gradient.x
+        - page.z_axis_and_half_extent.xyz * gradient.y);
+    if (dot(ray.direction, normal) >= 0.0) {
+        return;
+    }
     bool owns_approximation = terrain_elevation >= minimum_elevation
         && terrain_elevation < maximum_elevation;
     result.hit = true;
@@ -695,10 +702,7 @@ void trace_coarse_fixed_point(PageEntry page, Ray ray, inout Hit result)
     result.unsafe_approximation = !owns_approximation
         || abs(curved_elevation(position) - terrain_elevation)
             > surface_intersection_tolerance(distance);
-    result.normal = normalize(
-        page.y_axis_and_half_extent.xyz
-        - page.x_axis_and_half_extent.xyz * gradient.x
-        - page.z_axis_and_half_extent.xyz * gradient.y);
+    result.normal = normal;
 }
 
 void trace_coarse_curved_terrain(PageEntry page, Ray ray,
@@ -933,20 +937,15 @@ Hit trace_page_local(PageEntry page,
     float entry;
     float exit;
     ivec3 surface_normal;
-    // Test the inner brick box first (>99.9% of hits) and fall back to the
-    // seam-inflated box only when a ray grazes the curved seam margin.
+    // Include the curvature seam margin directly so steep rays grazing a curved
+    // page boundary enter at the air-to-solid transition instead of sliding into
+    // a buried voxel beneath it.
     if (!intersect_box(local,
-                       -half_extent,
-                       half_extent,
+                       -half_extent - vec3(seam_margin),
+                       half_extent + vec3(seam_margin),
                        entry,
                        exit,
-                       surface_normal)
-        && !intersect_box(local,
-                          -half_extent - vec3(seam_margin),
-                          half_extent + vec3(seam_margin),
-                          entry,
-                          exit,
-                          surface_normal)) {
+                       surface_normal)) {
         return result;
     }
 
@@ -1007,13 +1006,14 @@ Hit trace_page_local(PageEntry page,
             ? (bordered_y < cached_column_data)
             : ((cached_column_data & (1u << bordered_y)) != 0u);
         if (is_solid) {
-            bool exposed = all(equal(surface_normal, ivec3(0)))
-                || !solid_voxel(page, cell + surface_normal, payload_address);
-            if (!exposed && (visited == 0u || previous_was_air)) {
+            bool entered_face = visited == 0u && !all(equal(surface_normal, ivec3(0)));
+            bool exposed = (entered_face || previous_was_air)
+                && !solid_voxel(page, cell + surface_normal, payload_address);
+            if (!exposed && (entered_face || previous_was_air)) {
                 // On a tied multi-axis DDA step from air or a page-boundary seam/wedge
                 // entry, surface_normal may pick an axis whose neighbour is solid while
                 // another ray-facing face of this voxel is exposed to air.
-                if (visited == 0u) {
+                if (entered_face) {
                     // Upward or bottom-face entries from underground must not snap to
                     // an unrelated exposed side face far from the entry point.
                     float best_distance = (surface_normal.y < 0 || step.y > 0)
@@ -1036,10 +1036,23 @@ Hit trace_page_local(PageEntry page,
                             }
                         }
                     }
-                    // A downward ray entering a top or side page face directly into solid
-                    // terrain (e.g. across a curved step seam) must not tunnel through.
+                    // If the ray grazed an exposed stair edge or corner right at a curved
+                    // page seam, one of the incoming diagonal neighbours is air even when
+                    // all three face neighbours are solid. Buried underground rock has solid
+                    // diagonals too, so underground rays never hit internal page walls.
                     if (!exposed && surface_normal.y >= 0 && step.y <= 0) {
-                        exposed = true;
+                        bool diag_air =
+                            (step.x != 0 && step.y != 0
+                                && !solid_voxel(page, cell - ivec3(step.x, step.y, 0), payload_address))
+                            || (step.z != 0 && step.y != 0
+                                && !solid_voxel(page, cell - ivec3(0, step.y, step.z), payload_address))
+                            || (step.x != 0 && step.z != 0
+                                && !solid_voxel(page, cell - ivec3(step.x, 0, step.z), payload_address))
+                            || (step.x != 0 && step.y != 0 && step.z != 0
+                                && !solid_voxel(page, cell - step, payload_address));
+                        if (diag_air) {
+                            exposed = true;
+                        }
                     }
                 } else {
                     for (int axis = 0; axis < 3; ++axis) {

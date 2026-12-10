@@ -35,16 +35,25 @@ float horizon_angle(float elevation)
     return atan(sqrt(altitude * (2.0 * radius + altitude)), radius);
 }
 
-bool within_horizon(vec4 logical_bounds, float camera_horizon)
+bool within_horizon(vec4 logical_bounds)
 {
     float floor = render_parameters.minimum_surface_elevation;
-    if (floor <= -render_parameters.planet_radius
-        || render_parameters.camera_position.y < floor) return true;
-    float radius = render_parameters.planet_radius
+    float planet_radius = render_parameters.planet_radius;
+    vec3 cam = render_parameters.camera_position.xyz;
+    float radial_y = cam.y + planet_radius;
+    float cam_horizontal = length(cam.xz);
+    float cam_elevation = cam_horizontal > 0.0
+        ? length(vec2(cam_horizontal, radial_y)) - planet_radius
+        : cam.y;
+    if (floor <= -planet_radius || cam_elevation < floor) return true;
+    float camera_horizon = horizon_angle(cam_elevation);
+    float radius = planet_radius
         * (camera_horizon
             + horizon_angle(min(logical_bounds.w,
                                 render_parameters.maximum_surface_elevation)));
-    vec2 camera_xz = render_parameters.camera_position.xz;
+    vec2 camera_xz = cam_horizontal > 1.0e-8
+        ? cam.xz * (planet_radius * atan(cam_horizontal, radial_y) / cam_horizontal)
+        : cam.xz;
     vec2 nearest = clamp(camera_xz, logical_bounds.xy,
                          logical_bounds.xy + vec2(logical_bounds.z));
     return length(nearest - camera_xz) <= radius + voxel_edge_length;
@@ -151,8 +160,7 @@ void main()
     }
 #endif
     vec4 logical_bounds = page_table.pages[index].logical_bounds;
-    float camera_horizon = horizon_angle(render_parameters.camera_position.y);
-    if (!within_horizon(logical_bounds, camera_horizon)) {
+    if (!within_horizon(logical_bounds)) {
         refinement_requests.child_masks[index] = 0u;
         return;
     }
