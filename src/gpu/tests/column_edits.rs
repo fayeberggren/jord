@@ -1,6 +1,6 @@
-use super::{audit_page_payloads, read_payload_words, wait_for_realm_capture};
+use super::{TestWindow, audit_page_payloads, read_payload_words, wait_for_realm_capture};
 use crate::{
-    gpu::{Acquire, Diagnostics, Gpu, SurfaceContext},
+    gpu::{Acquire, Diagnostics, Gpu},
     gpu_data::{GpuGenerationJob, GpuSparseEdit, RenderParameters, layout},
     lod_policy::MAXIMUM_ERROR_PIXELS,
     terrain::constants::DEFAULT_WORLD_SEED,
@@ -37,21 +37,10 @@ impl Drop for GenerationPipelines<'_> {
 fn column_edit_generation_matches_independent_rows() {
     const REFERENCE: &[u8] =
         include_bytes!(concat!(env!("OUT_DIR"), "/page_build.reference.comp.spv"));
-    let mut glfw = glfw::init(glfw::fail_on_errors).unwrap();
-    glfw.window_hint(glfw::WindowHint::ClientApi(glfw::ClientApiHint::NoApi));
-    glfw.window_hint(glfw::WindowHint::Decorated(false));
-    let (mut window, _) = glfw
-        .create_window(2560, 1440, "Jord", glfw::WindowMode::Windowed)
-        .unwrap();
-    let mut gpu = Gpu::new(
-        SurfaceContext::new(&glfw, &window).unwrap(),
-        0,
-        Diagnostics::Timing,
-    )
-    .unwrap();
-    glfw.poll_events();
-    let (width, height) = window.get_framebuffer_size();
-    gpu.resize(width as u32, height as u32).unwrap();
+    let (surface, mut window) = TestWindow::open(2560, 1440);
+    let (width, height) = window.framebuffer_size().unwrap();
+    let mut gpu = Gpu::new(surface, 0, Diagnostics::Timing).unwrap();
+    assert!(gpu.resize(width, height).unwrap());
     assert_eq!((gpu.extent.width, gpu.extent.height), (2560, 1440));
     assert!(gpu.payload_slab_capacity >= 6);
     let parameters = RenderParameters {
@@ -67,7 +56,7 @@ fn column_edit_generation_matches_independent_rows() {
         ..RenderParameters::default()
     };
     let stop = AtomicBool::new(false);
-    audit_page_payloads(&mut gpu, &mut glfw, &mut window, parameters, &stop);
+    audit_page_payloads(&mut gpu, &mut window, parameters, &stop);
     let production = gpu.compute;
     let reference = gpu.create_generation_pipeline_from(REFERENCE).unwrap();
     let mut pipelines = GenerationPipelines {
@@ -90,7 +79,6 @@ fn column_edit_generation_matches_independent_rows() {
                 pipelines.gpu.compute = pipelines.reference;
                 generate(
                     pipelines.gpu,
-                    &mut glfw,
                     &mut window,
                     &[job],
                     &edits,
@@ -101,7 +89,6 @@ fn column_edit_generation_matches_independent_rows() {
                 pipelines.gpu.compute = pipelines.production;
                 generate(
                     pipelines.gpu,
-                    &mut glfw,
                     &mut window,
                     &[job],
                     &edits,
@@ -123,9 +110,9 @@ fn column_edit_generation_matches_independent_rows() {
         pipelines.gpu.extent.width,
         pipelines.gpu.extent.height
     );
-    compare_generation_cost(&mut pipelines, &mut glfw, &mut window, parameters, &stop);
+    compare_generation_cost(&mut pipelines, &mut window, parameters, &stop);
     wait_for_realm_capture(0);
-    window.set_should_close(true);
+    window.close();
 }
 
 fn split(value: i64) -> [u32; 2] {
@@ -200,15 +187,13 @@ fn parity_edits(origin: [i64; 3], edge: i64) -> (Vec<GpuSparseEdit>, u32, u32) {
 
 fn generate(
     gpu: &mut Gpu,
-    glfw: &mut glfw::Glfw,
-    window: &mut glfw::PWindow,
+    window: &mut TestWindow,
     jobs: &[GpuGenerationJob],
     edits: &[GpuSparseEdit],
     parameters: RenderParameters,
     stop: &AtomicBool,
 ) -> f64 {
-    glfw.poll_events();
-    assert!(!window.should_close());
+    window.poll();
     let Acquire::Image { index, .. } = gpu.acquire().unwrap() else {
         panic!("Framebuffer changed during the column-edit comparison");
     };
@@ -225,8 +210,7 @@ fn generate(
 
 fn compare_generation_cost(
     pipelines: &mut GenerationPipelines<'_>,
-    glfw: &mut glfw::Glfw,
-    window: &mut glfw::PWindow,
+    window: &mut TestWindow,
     parameters: RenderParameters,
     stop: &AtomicBool,
 ) {
@@ -274,7 +258,7 @@ fn compare_generation_cost(
         let position = frame % 4;
         let pipeline = [0, 1, 1, 0][position];
         pipelines.gpu.compute = [pipelines.reference, pipelines.production][pipeline];
-        let elapsed = generate(pipelines.gpu, glfw, window, &jobs, &edits, parameters, stop);
+        let elapsed = generate(pipelines.gpu, window, &jobs, &edits, parameters, stop);
         if frame < 8 {
             continue;
         }
@@ -289,7 +273,7 @@ fn compare_generation_cost(
     let mut expected = Vec::with_capacity(jobs.len());
     for pipeline in [pipelines.reference, pipelines.production] {
         pipelines.gpu.compute = pipeline;
-        generate(pipelines.gpu, glfw, window, &jobs, &edits, parameters, stop);
+        generate(pipelines.gpu, window, &jobs, &edits, parameters, stop);
         for (page, job) in jobs.iter().enumerate() {
             let payload =
                 read_payload_words(pipelines.gpu, job.page[1], layout::PAGE_WORD_COUNT, stop);

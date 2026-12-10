@@ -74,7 +74,7 @@ impl Drop for Comparison<'_> {
         self.gpu.requests = self.original.requests;
         self.gpu.mode = self.original.mode;
         self.gpu.diagnostics = self.original.diagnostics;
-        self.gpu.upload(self.table, &[], &[]).unwrap();
+        let _ = self.gpu.upload(self.table, &[], &[]);
         // SAFETY: The device is idle and only this guard owns these pipelines.
         unsafe {
             for pipeline in self.reference_graphics {
@@ -576,7 +576,7 @@ impl Comparison<'_> {
             self.gpu.upload(&[], &[], &[]).unwrap();
             self.gpu.request_cache.invalidate();
         } else {
-            self.gpu.upload(self.table, &[], &[]).unwrap();
+            let _ = self.gpu.upload(self.table, &[], &[]);
         }
     }
 
@@ -593,7 +593,7 @@ impl Comparison<'_> {
 }
 
 fn payload_count(page: GpuPageEntry) -> usize {
-    if page.data[2] & ((1 << 1) | (1 << 2)) != 0 {
+    if page.data[2] & (1 << 1) != 0 {
         0
     } else if page.data[2] & layout::PAGE_FLAG_PACKED_COLUMNS as u32 != 0 {
         layout::PACKED_PAGE_WORD_COUNT

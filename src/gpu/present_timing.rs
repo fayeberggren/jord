@@ -20,6 +20,49 @@ pub(super) struct Features {
     present_at_relative_time: vk::Bool32,
 }
 
+#[repr(C)]
+struct SurfaceCapabilities {
+    s_type: vk::StructureType,
+    p_next: *mut c_void,
+    present_timing_supported: vk::Bool32,
+    present_at_absolute_time_supported: vk::Bool32,
+    present_at_relative_time_supported: vk::Bool32,
+    present_stage_queries: vk::Flags,
+}
+impl Default for SurfaceCapabilities {
+    fn default() -> Self {
+        Self {
+            s_type: vk::StructureType::from_raw(1_000_208_008),
+            p_next: ptr::null_mut(),
+            present_timing_supported: 0,
+            present_at_absolute_time_supported: 0,
+            present_at_relative_time_supported: 0,
+            present_stage_queries: 0,
+        }
+    }
+}
+// SAFETY: SurfaceCapabilities matches VkPresentTimingSurfaceCapabilitiesEXT in
+// Vulkan-Headers and extends VkSurfaceCapabilities2KHR.
+unsafe impl vk::ExtendsSurfaceCapabilities2KHR for SurfaceCapabilities {}
+
+pub(super) fn surface_supported(
+    entry: &ash::Entry,
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    surface: vk::SurfaceKHR,
+) -> Result<bool> {
+    let loader = ash::khr::get_surface_capabilities2::Instance::new(entry, instance);
+    let info = vk::PhysicalDeviceSurfaceInfo2KHR::default().surface(surface);
+    let mut timing = SurfaceCapabilities::default();
+    let mut caps = vk::SurfaceCapabilities2KHR::default().push_next(&mut timing);
+    // SAFETY: Caller enabled VK_KHR_get_surface_capabilities2 and holds live
+    // instance, physical device, and surface handles for the duration of the call.
+    unsafe {
+        loader.get_physical_device_surface_capabilities2(physical, &info, &mut caps)?;
+    }
+    Ok(timing.present_timing_supported != 0)
+}
+
 #[cfg(all(test, target_pointer_width = "64"))]
 mod tests {
     use super::*;
@@ -28,6 +71,7 @@ mod tests {
     #[test]
     fn abi_matches_the_vulkan_headers() {
         assert_eq!(size_of::<Features>(), 32);
+        assert_eq!(size_of::<SurfaceCapabilities>(), 32);
         assert_eq!(size_of::<PresentInfo>(), 48);
         assert_eq!(offset_of!(PresentInfo, target_time), 24);
         assert_eq!(size_of::<PresentInfos<'_>>(), 32);

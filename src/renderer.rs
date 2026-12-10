@@ -482,7 +482,10 @@ fn render(
             reported = frame;
         }
         if configured != generation {
-            gpu.resize(width, height)?;
+            if !gpu.resize(width, height)? {
+                thread::sleep(Duration::from_millis(50));
+                continue;
+            }
             configured = generation;
             budget.set_refresh_period(None);
             refresh_period = None;

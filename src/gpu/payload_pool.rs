@@ -185,7 +185,8 @@ fn resolve_range(range: BankRange, global_word: u32, count: usize) -> Result<u64
 }
 
 fn payload_word_count(flags: u32) -> usize {
-    if flags & ((1 << 1) | (1 << 2)) != 0 {
+    // Only empty pages skip payload reads; uniform pages read border voxels for face coverage.
+    if flags & (1 << 1) != 0 {
         0
     } else {
         generation_word_count(flags)
@@ -210,8 +211,13 @@ mod tests {
 
     #[test]
     fn generation_writes_payloads_even_when_render_flags_skip_them() {
+        assert_eq!(payload_word_count(1 << 1), 0);
+        assert_eq!(payload_word_count(1 << 2), layout::PAGE_WORD_COUNT);
+        assert_eq!(
+            payload_word_count((1 << 2) | layout::PAGE_FLAG_PACKED_COLUMNS as u32),
+            layout::PACKED_PAGE_WORD_COUNT
+        );
         for flags in [1 << 1, 1 << 2] {
-            assert_eq!(payload_word_count(flags), 0);
             assert_eq!(generation_word_count(flags), layout::PAGE_WORD_COUNT);
             assert_eq!(
                 generation_word_count(flags | layout::PAGE_FLAG_PACKED_COLUMNS as u32),
@@ -291,7 +297,10 @@ mod tests {
         assert_eq!(payload_word_count(0), layout::PAGE_WORD_COUNT);
         assert_eq!(payload_word_count(packed), layout::PACKED_PAGE_WORD_COUNT);
         assert_eq!(payload_word_count(1 << 1), 0);
-        assert_eq!(payload_word_count((1 << 2) | packed), 0);
+        assert_eq!(
+            payload_word_count((1 << 2) | packed),
+            layout::PACKED_PAGE_WORD_COUNT
+        );
         let flags = (1 << 31) | packed | BANK_MASK | 1;
         let encoded = encode_bank(flags, 3);
         assert_eq!(encoded & BANK_MASK, 3 << BANK_SHIFT);

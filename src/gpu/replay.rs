@@ -174,6 +174,7 @@ impl Drop for Capture<'_> {
             self.gpu.scene_layout,
             self.gpu.descriptor_set,
         ) = self.original;
+        self.gpu.request_cache.invalidate();
     }
 }
 

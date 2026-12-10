@@ -81,6 +81,54 @@ impl SurfaceContext {
             Ok(context)
         }
     }
+
+    #[cfg(test)]
+    pub fn new_headless() -> Result<Self> {
+        // SAFETY: The Vulkan loader remains owned by this context until all its
+        // objects are destroyed. VK_EXT_headless_surface creates a windowless surface.
+        unsafe {
+            let entry = ash::Entry::load()?;
+            let available = entry.enumerate_instance_extension_properties(None)?;
+            let has_extension = |target: &CStr| {
+                available
+                    .iter()
+                    .any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == target)
+            };
+            if !has_extension(ash::ext::headless_surface::NAME) {
+                return Err("VK_EXT_headless_surface is not available".into());
+            }
+            let surface_capabilities2 = has_extension(ash::khr::get_surface_capabilities2::NAME);
+            let mut names = vec![
+                ash::khr::surface::NAME.as_ptr(),
+                ash::ext::headless_surface::NAME.as_ptr(),
+            ];
+            if surface_capabilities2 {
+                names.push(ash::khr::get_surface_capabilities2::NAME.as_ptr());
+            }
+            let app = vk::ApplicationInfo::default()
+                .application_name(c"Jord")
+                .engine_name(c"Jord")
+                .api_version(vk::API_VERSION_1_1);
+            let instance = entry.create_instance(
+                &vk::InstanceCreateInfo::default()
+                    .application_info(&app)
+                    .enabled_extension_names(&names),
+                None,
+            )?;
+            let loader = ash::khr::surface::Instance::new(&entry, &instance);
+            let headless = ash::ext::headless_surface::Instance::new(&entry, &instance);
+            let mut context = Self {
+                _entry: entry,
+                instance,
+                surface_loader: loader,
+                surface: vk::SurfaceKHR::null(),
+                surface_capabilities2,
+            };
+            context.surface = headless
+                .create_headless_surface(&vk::HeadlessSurfaceCreateInfoEXT::default(), None)?;
+            Ok(context)
+        }
+    }
 }
 impl Drop for SurfaceContext {
     fn drop(&mut self) {
@@ -112,25 +160,49 @@ impl DeviceContext {
         unsafe {
             let mut selected = None;
             for physical in surface.instance.enumerate_physical_devices()? {
+                let base_properties = surface
+                    .instance
+                    .get_physical_device_properties(physical);
+                if base_properties.api_version < vk::API_VERSION_1_1 {
+                    continue;
+                }
                 let families = surface
                     .instance
                     .get_physical_device_queue_family_properties(physical);
                 let graphics = families.iter().position(|q| {
                     q.queue_flags
                         .contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
+                        && q.timestamp_valid_bits > 0
                 });
-                let mut present = None;
-                for i in 0..families.len() {
-                    if surface.surface_loader.get_physical_device_surface_support(
-                        physical,
-                        i as u32,
-                        surface.surface,
-                    )? {
-                        present = Some(i);
-                        break;
+                let Some(graphics) = graphics else {
+                    continue;
+                };
+                // Prefer presenting on the graphics family so the swapchain uses EXCLUSIVE sharing.
+                let mut present = if surface.surface_loader.get_physical_device_surface_support(
+                    physical,
+                    graphics as u32,
+                    surface.surface,
+                )? {
+                    Some(graphics)
+                } else {
+                    None
+                };
+                if present.is_none() {
+                    for i in 0..families.len() {
+                        if i == graphics {
+                            continue;
+                        }
+                        if surface.surface_loader.get_physical_device_surface_support(
+                            physical,
+                            i as u32,
+                            surface.surface,
+                        )? {
+                            present = Some(i);
+                            break;
+                        }
                     }
                 }
-                let (Some(graphics), Some(present)) = (graphics, present) else {
+                let Some(present) = present else {
                     continue;
                 };
                 let extensions = surface
@@ -179,9 +251,9 @@ impl DeviceContext {
                         vk::SubgroupFeatureFlags::BASIC | vk::SubgroupFeatureFlags::ARITHMETIC,
                     )
                     || limits.max_compute_work_group_invocations < 64
-                    || limits.max_compute_work_group_size[0] < 8
+                    || limits.max_compute_work_group_size[0] < 64
                     || limits.max_compute_work_group_size[1] < 8
-                    || limits.max_compute_shared_memory_size < 1600
+                    || limits.max_compute_shared_memory_size < 2992
                     || limits.max_push_constants_size < 68
                     || limits.max_storage_buffer_range < PAGE_BYTES as u32
                     || limits.max_per_stage_descriptor_storage_buffers < 25
@@ -249,7 +321,13 @@ impl DeviceContext {
                     physical,
                     &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut timing_features),
                 );
-                present_timing = timing_features.present_timing != 0;
+                present_timing = timing_features.present_timing != 0
+                    && present_timing::surface_supported(
+                        &surface._entry,
+                        &surface.instance,
+                        physical,
+                        surface.surface,
+                    )?;
             }
             // Scheduling stays FIFO. Enable feedback, not target presentation times.
             timing_features = present_timing::Features::default();
@@ -842,7 +920,7 @@ impl Gpu {
             }
         }
     }
-    fn clear_swapchain(&mut self) {
+    fn clear_swapchain_views(&mut self) {
         // SAFETY: Caller waits for device idle. Null handles are valid to destroy.
         unsafe {
             let d = &self.context.device;
@@ -859,23 +937,41 @@ impl Gpu {
             for v in self.views.drain(..) {
                 d.destroy_image_view(v, None);
             }
+        }
+    }
+    fn clear_swapchain(&mut self) {
+        self.clear_swapchain_views();
+        // SAFETY: Caller waits for device idle. Null handles are valid to destroy.
+        unsafe {
             self.swap_loader.destroy_swapchain(self.swapchain, None);
             self.swapchain = vk::SwapchainKHR::null();
         }
     }
-    pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
-        assert!(width > 0 && height > 0);
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<bool> {
+        if width == 0 || height == 0 {
+            return Ok(false);
+        }
         self.wait_idle()?;
-        self.clear_swapchain();
-        // SAFETY: The previous swapchain is idle. New views, pass, and framebuffers
-        // are registered with their owner immediately for failure cleanup.
+        // SAFETY: The previous swapchain is idle. Query extent before tearing down
+        // views so a zero-extent minimize leaves existing state intact.
         unsafe {
             let c = &self.context;
             let s = &c.surface;
-            let d = &c.device;
             let caps = s
                 .surface_loader
                 .get_physical_device_surface_capabilities(c.physical, s.surface)?;
+            let extent = if caps.current_extent.width != u32::MAX {
+                caps.current_extent
+            } else {
+                vk::Extent2D {
+                    width: width.clamp(caps.min_image_extent.width, caps.max_image_extent.width),
+                    height: height
+                        .clamp(caps.min_image_extent.height, caps.max_image_extent.height),
+                }
+            };
+            if extent.width == 0 || extent.height == 0 {
+                return Ok(false);
+            }
             let formats = s
                 .surface_loader
                 .get_physical_device_surface_formats(c.physical, s.surface)?;
@@ -890,15 +986,6 @@ impl Gpu {
             if format.format == vk::Format::UNDEFINED {
                 format.format = vk::Format::B8G8R8A8_SRGB;
             }
-            self.extent = if caps.current_extent.width != u32::MAX {
-                caps.current_extent
-            } else {
-                vk::Extent2D {
-                    width: width.clamp(caps.min_image_extent.width, caps.max_image_extent.width),
-                    height: height
-                        .clamp(caps.min_image_extent.height, caps.max_image_extent.height),
-                }
-            };
             let mut count = caps.min_image_count + 1;
             if caps.max_image_count > 0 {
                 count = count.min(caps.max_image_count);
@@ -912,19 +999,26 @@ impl Gpu {
             .into_iter()
             .find(|a| caps.supported_composite_alpha.contains(*a))
             .ok_or("Surface has no alpha mode")?;
+            let current_transform = caps.current_transform;
+            self.clear_swapchain_views();
+            let c = &self.context;
+            let s = &c.surface;
+            let d = &c.device;
+            let old_swapchain = self.swapchain;
             let families = [c.graphics_family, c.present_family];
             let mut info = vk::SwapchainCreateInfoKHR::default()
                 .surface(s.surface)
                 .min_image_count(count)
                 .image_format(format.format)
                 .image_color_space(format.color_space)
-                .image_extent(self.extent)
+                .image_extent(extent)
                 .image_array_layers(1)
                 .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
-                .pre_transform(caps.current_transform)
+                .pre_transform(current_transform)
                 .composite_alpha(alpha)
                 .present_mode(vk::PresentModeKHR::FIFO)
-                .clipped(true);
+                .clipped(true)
+                .old_swapchain(old_swapchain);
             if c.present_timing.is_some() {
                 info.flags |= present_timing::SWAPCHAIN_FLAG;
             }
@@ -935,7 +1029,19 @@ impl Gpu {
             } else {
                 info = info.image_sharing_mode(vk::SharingMode::EXCLUSIVE);
             }
-            self.swapchain = self.swap_loader.create_swapchain(&info, None)?;
+            let created = self.swap_loader.create_swapchain(&info, None);
+            // Passing old_swapchain retires it regardless of create_swapchain outcome.
+            if old_swapchain != vk::SwapchainKHR::null() {
+                self.swap_loader.destroy_swapchain(old_swapchain, None);
+            }
+            self.swapchain = match created {
+                Ok(swapchain) => swapchain,
+                Err(error) => {
+                    self.swapchain = vk::SwapchainKHR::null();
+                    return Err(error.into());
+                }
+            };
+            self.extent = extent;
             if let Some(timing) = &c.present_timing {
                 self.present_time_domain = timing.time_domain(d.handle(), self.swapchain)?;
             }
@@ -1006,7 +1112,7 @@ impl Gpu {
             "Jord: presentation mode fifo, native {}x{}",
             self.extent.width, self.extent.height
         );
-        Ok(())
+        Ok(true)
     }
     fn create_graphics_pipeline(&mut self) -> Result<()> {
         self.create_graphics_pipeline_from(include_bytes!(concat!(
@@ -1161,6 +1267,17 @@ impl Gpu {
         assert!(!self.in_flight && jobs.len() <= JOB_CAPACITY && edits.len() <= EDIT_CAPACITY);
         assert!(table.len() <= self.capacity);
         assert!(!self.is_growing() || jobs.is_empty());
+        // Validate payload bank ranges before mutating mapped GPU memory so a
+        // failed upload leaves the previously uploaded buffers intact.
+        for &source in table {
+            self.payload.encode_flags(source.data[0], source.data[2])?;
+        }
+        for &source in jobs {
+            if source.page[1] != INVALID_PAGE {
+                self.payload
+                    .encode_generation_flags(source.page[1], source.page[0])?;
+            }
+        }
         if !table.is_empty() || !jobs.is_empty() || !edits.is_empty() {
             self.request_cache.invalidate();
         }
@@ -1186,7 +1303,9 @@ impl Gpu {
                 std::slice::from_ref(&job),
             );
         }
-        self.buffers.jobs.write(JOB_CAPACITY * 64, edits);
+        self.buffers
+            .jobs
+            .write(JOB_CAPACITY * size_of::<GpuGenerationJob>(), edits);
         let mut counters = [0u32; DIAGNOSTIC_WORDS];
         counters[5] = 30;
         self.buffers.diagnostics.write(0, &counters);
@@ -1220,16 +1339,21 @@ impl Gpu {
                 self.queries,
                 0,
                 &mut times,
-                vk::QueryResultFlags::TYPE_64,
+                vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
             )?;
         }
         let mask = u64::MAX >> (64 - self.context.timestamp_bits);
         let scale = self.context.properties.limits.timestamp_period as f64 / 1_000_000.0;
-        Ok([
-            (times[3].wrapping_sub(times[0]) & mask) as f64 * scale,
-            (times[2].wrapping_sub(times[0]) & mask) as f64 * scale,
-            (times[1].wrapping_sub(times[0]) & mask) as f64 * scale,
-        ])
+        let elapsed = |end: u64| {
+            let delta = end.wrapping_sub(times[0]) & mask;
+            // Guard against signed clock skew wrapping near 2^timestamp_bits.
+            if delta > (mask >> 1) {
+                0.0
+            } else {
+                delta as f64 * scale
+            }
+        };
+        Ok([elapsed(times[3]), elapsed(times[2]), elapsed(times[1])])
     }
     pub fn submit(
         &mut self,
@@ -1259,15 +1383,13 @@ impl Gpu {
             let command = self.command;
             d.reset_command_buffer(command, vk::CommandBufferResetFlags::empty())?;
             d.begin_command_buffer(command, &vk::CommandBufferBeginInfo::default())?;
-            {
-                d.cmd_reset_query_pool(command, self.queries, 0, 4);
-                d.cmd_write_timestamp(
-                    command,
-                    vk::PipelineStageFlags::TOP_OF_PIPE,
-                    self.queries,
-                    0,
-                );
-            }
+            d.cmd_reset_query_pool(command, self.queries, 0, 4);
+            d.cmd_write_timestamp(
+                command,
+                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                self.queries,
+                0,
+            );
             let host = [vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::HOST_WRITE)
                 .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
@@ -1283,7 +1405,7 @@ impl Gpu {
             let terrain_recording_start = std::time::Instant::now();
             if !payload_moves.is_empty() {
                 let before = [vk::MemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
+                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
                     .dst_access_mask(
                         vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE,
                     )];

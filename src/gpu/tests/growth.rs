@@ -213,7 +213,13 @@ fn check_payload_only_append(
             .needs_dispatch(parameters, gpu.requests.as_raw())
     );
     gpu.growth = Some(
-        super::super::growth::Growth::start(Arc::clone(&gpu.context), old, target, true).unwrap(),
+        super::super::growth::Growth::start(
+            Arc::clone(&gpu.context),
+            old,
+            target,
+            gpu.context.memory_budget,
+        )
+        .unwrap(),
     );
     assert_config(gpu.residency_config(), old);
     let mut activated = gpu.poll_growth().unwrap();
@@ -323,7 +329,7 @@ fn payload_samples(
     let mut samples = Vec::new();
     let mut kinds = [Vec::new(), Vec::new(), Vec::new()];
     for page in table {
-        if page.data[2] & ((1 << 1) | (1 << 2)) != 0 {
+        if page.data[2] & (1 << 1) != 0 {
             continue;
         }
         let kind = if page.data[2] & layout::PAGE_FLAG_HEIGHT_SAMPLES as u32 != 0 {
@@ -412,7 +418,7 @@ fn check_generation_and_relocation(
     let old_scratch = ((old_slabs - 4) * layout::PAGE_WORD_COUNT) as u32;
     let new_scratch = (old_slabs * layout::PAGE_WORD_COUNT) as u32;
     for page in table {
-        if page.data[2] & ((1 << 1) | (1 << 2)) != 0 {
+        if page.data[2] & (1 << 1) != 0 {
             continue;
         }
         let words = if page.data[2] & layout::PAGE_FLAG_PACKED_COLUMNS as u32 != 0 {

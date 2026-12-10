@@ -111,6 +111,64 @@ impl RenderShader {
     }
 }
 
+pub(super) struct TestWindow {
+    window: Option<(glfw::Glfw, glfw::PWindow)>,
+    headless_extent: (u32, u32),
+}
+
+impl TestWindow {
+    pub(super) fn open(width: u32, height: u32) -> (SurfaceContext, Self) {
+        if std::env::var_os("JORD_HEADLESS_GPU_TEST").is_some() {
+            (
+                SurfaceContext::new_headless().unwrap(),
+                Self {
+                    window: None,
+                    headless_extent: (width, height),
+                },
+            )
+        } else {
+            let mut glfw = glfw::init(glfw::fail_on_errors).unwrap();
+            glfw.window_hint(glfw::WindowHint::ClientApi(glfw::ClientApiHint::NoApi));
+            glfw.window_hint(glfw::WindowHint::Decorated(false));
+            let (window, _) = glfw
+                .create_window(width, height, "Jord", glfw::WindowMode::Windowed)
+                .unwrap();
+            let surface = SurfaceContext::new(&glfw, &window).unwrap();
+            (
+                surface,
+                Self {
+                    window: Some((glfw, window)),
+                    headless_extent: (width, height),
+                },
+            )
+        }
+    }
+
+    pub(super) fn poll(&mut self) {
+        if let Some((glfw, window)) = self.window.as_mut() {
+            glfw.poll_events();
+            assert!(!window.should_close(), "GPU test window closed early");
+        }
+    }
+
+    pub(super) fn framebuffer_size(&mut self) -> Option<(u32, u32)> {
+        if let Some((glfw, window)) = self.window.as_mut() {
+            glfw.poll_events();
+            assert!(!window.should_close(), "GPU test window closed early");
+            let (w, h) = window.get_framebuffer_size();
+            (w > 0 && h > 0).then_some((w as u32, h as u32))
+        } else {
+            Some(self.headless_extent)
+        }
+    }
+
+    pub(super) fn close(&mut self) {
+        if let Some((_, window)) = self.window.as_mut() {
+            window.set_should_close(true);
+        }
+    }
+}
+
 fn run_loaded_scene_checks(checks: LoadedSceneChecks) {
     let reference_shader = match checks {
         LoadedSceneChecks::Full
@@ -120,14 +178,9 @@ fn run_loaded_scene_checks(checks: LoadedSceneChecks) {
         LoadedSceneChecks::Coherent => RenderShader::Independent,
         LoadedSceneChecks::CachedMasks => RenderShader::UncachedMasks,
     };
-    let mut glfw = glfw::init(glfw::fail_on_errors).unwrap();
-    glfw.window_hint(glfw::WindowHint::ClientApi(glfw::ClientApiHint::NoApi));
-    glfw.window_hint(glfw::WindowHint::Decorated(false));
-    let (mut window, _) = glfw
-        .create_window(1280, 720, "Jord", glfw::WindowMode::Windowed)
-        .unwrap();
+    let (surface, mut window) = TestWindow::open(1280, 720);
     let mut gpu = Gpu::new(
-        SurfaceContext::new(&glfw, &window).unwrap(),
+        surface,
         0,
         if matches!(
             checks,
@@ -235,18 +288,17 @@ fn run_loaded_scene_checks(checks: LoadedSceneChecks) {
         let table = stream.page_table(&camera);
         let range = stream.surface_elevation_range();
         let index = loop {
-            glfw.poll_events();
-            assert!(
-                !window.should_close(),
-                "GPU streaming test window closed early"
-            );
-            let (width, height) = window.get_framebuffer_size();
-            if gpu.extent.width != width as u32 || gpu.extent.height != height as u32 {
-                gpu.resize(width as u32, height as u32).unwrap();
+            let Some((width, height)) = window.framebuffer_size() else {
+                continue;
+            };
+            if gpu.extent.width != width || gpu.extent.height != height {
+                assert!(gpu.resize(width, height).unwrap());
             }
             match gpu.acquire().unwrap() {
                 Acquire::Image { index, .. } => break index,
-                Acquire::Resize => gpu.resize(width as u32, height as u32).unwrap(),
+                Acquire::Resize => {
+                    assert!(gpu.resize(width, height).unwrap());
+                }
                 Acquire::Timeout => continue,
             }
         };
@@ -334,7 +386,7 @@ fn run_loaded_scene_checks(checks: LoadedSceneChecks) {
             started.elapsed().as_secs() < 28,
             "Native bank comparison and loading exceeded twenty-eight seconds"
         );
-        window.set_should_close(true);
+        window.close();
         return;
     }
     if checks == LoadedSceneChecks::Growth {
@@ -343,15 +395,14 @@ fn run_loaded_scene_checks(checks: LoadedSceneChecks) {
             started.elapsed().as_secs() < 20,
             "Native growth and loading exceeded twenty seconds"
         );
-        window.set_should_close(true);
+        window.close();
         return;
     }
     if checks == LoadedSceneChecks::RootRequests {
         root_requests::compare(&mut gpu, &mut stream, camera, parameters);
         // Restore the default current roots and present their production view.
         // The request-only intervals above contain no rendering or generation.
-        glfw.poll_events();
-        assert!(!window.should_close());
+        window.poll();
         let Acquire::Image { index, .. } = gpu.acquire().unwrap() else {
             panic!("Framebuffer changed during root-reachability capture");
         };
@@ -365,7 +416,7 @@ fn run_loaded_scene_checks(checks: LoadedSceneChecks) {
             gpu.extent.height,
             started.elapsed().as_secs_f64()
         );
-        window.set_should_close(true);
+        window.close();
         return;
     }
     if reference_shader != RenderShader::Production {
@@ -419,7 +470,6 @@ fn run_loaded_scene_checks(checks: LoadedSceneChecks) {
             );
             compare_render_modes(
                 &mut gpu,
-                &mut glfw,
                 &mut window,
                 &packed_table,
                 changed,
@@ -431,7 +481,7 @@ fn run_loaded_scene_checks(checks: LoadedSceneChecks) {
             "GPU coherent fixture: four fixed native views passed in {:.3} s, comparison {reference_shader:?}",
             started.elapsed().as_secs_f64()
         );
-        window.set_should_close(true);
+        window.close();
         return;
     }
     let mut unpacked_table = packed_table.clone();
@@ -500,8 +550,7 @@ fn run_loaded_scene_checks(checks: LoadedSceneChecks) {
         gpu.create_graphics_pipeline().unwrap();
         let mut measured = Vec::new();
         for _ in 0..4 {
-            glfw.poll_events();
-            assert!(!window.should_close());
+            window.poll();
             let Acquire::Image { index, .. } = gpu.acquire().unwrap() else {
                 panic!("Framebuffer changed during the controlled renderer comparison");
             };
@@ -545,7 +594,6 @@ fn run_loaded_scene_checks(checks: LoadedSceneChecks) {
     ] {
         compare_render_modes(
             &mut gpu,
-            &mut glfw,
             &mut window,
             &packed_table,
             parameters,
@@ -554,7 +602,7 @@ fn run_loaded_scene_checks(checks: LoadedSceneChecks) {
         );
     }
     super::replay::compare_page_replay(&mut gpu, parameters).unwrap();
-    compare_cached_requests(&mut gpu, &mut glfw, &mut window, parameters, &stop);
+    compare_cached_requests(&mut gpu, &mut window, parameters, &stop);
     // Keep the loaded pages fixed while testing other directions and a new
     // camera-relative anchor. Mode 6 also checks 15,625 synthetic box rays and
     // horizontal bounds and quadrant masks, including parallel directions and
@@ -591,9 +639,9 @@ fn run_loaded_scene_checks(checks: LoadedSceneChecks) {
         gpu.extent.height,
         started.elapsed().as_secs_f64()
     );
-    audit_page_payloads(&mut gpu, &mut glfw, &mut window, parameters, &stop);
-    audit_payload_relocation(&mut gpu, &mut glfw, &mut window, parameters, &stop);
-    window.set_should_close(true);
+    audit_page_payloads(&mut gpu, &mut window, parameters, &stop);
+    audit_payload_relocation(&mut gpu, &mut window, parameters, &stop);
+    window.close();
 }
 
 pub(super) fn wait_for_realm_capture(comparison: usize) {
@@ -620,8 +668,7 @@ pub(super) fn wait_for_realm_capture(comparison: usize) {
 
 fn compare_render_modes(
     gpu: &mut Gpu,
-    glfw: &mut glfw::Glfw,
-    window: &mut glfw::PWindow,
+    window: &mut TestWindow,
     table: &[crate::gpu_data::GpuPageEntry],
     parameters: RenderParameters,
     stop: &AtomicBool,
@@ -698,8 +745,7 @@ fn compare_render_modes(
         let pipeline = [0, 1, 1, 0][position];
         comparison.gpu.mode = [reference_mode, 0][pipeline];
         comparison.gpu.graphics = comparison.temporary[pipeline];
-        glfw.poll_events();
-        assert!(!window.should_close());
+        window.poll();
         let Acquire::Image { index, .. } = comparison.gpu.acquire().unwrap() else {
             panic!("Framebuffer changed during the interleaved interval comparison");
         };
@@ -822,8 +868,7 @@ fn compare_render_modes(
 
 fn compare_cached_requests(
     gpu: &mut Gpu,
-    glfw: &mut glfw::Glfw,
-    window: &mut glfw::PWindow,
+    window: &mut TestWindow,
     parameters: RenderParameters,
     stop: &AtomicBool,
 ) {
@@ -844,8 +889,7 @@ fn compare_cached_requests(
                 .needs_dispatch(parameters, gpu.requests.as_raw()),
             !cached
         );
-        glfw.poll_events();
-        assert!(!window.should_close());
+        window.poll();
         let Acquire::Image { index, .. } = gpu.acquire().unwrap() else {
             panic!("Framebuffer changed during the request-cache comparison");
         };
@@ -928,8 +972,7 @@ fn compare_cached_requests(
 
 fn audit_page_payloads(
     gpu: &mut Gpu,
-    glfw: &mut glfw::Glfw,
-    window: &mut glfw::PWindow,
+    window: &mut TestWindow,
     mut parameters: RenderParameters,
     stop: &AtomicBool,
 ) {
@@ -1051,8 +1094,7 @@ fn audit_page_payloads(
             origin_y_revision: [yl, yh, case as u32, 1],
             edits: [0, edits.len() as u32, DEFAULT_WORLD_SEED, 1],
         };
-        glfw.poll_events();
-        assert!(!window.should_close());
+        window.poll();
         let Acquire::Image { index, .. } = gpu.acquire().unwrap() else {
             panic!("Framebuffer changed during the page-payload audit");
         };
@@ -1119,8 +1161,7 @@ fn audit_page_payloads(
 
 fn audit_payload_relocation(
     gpu: &mut Gpu,
-    glfw: &mut glfw::Glfw,
-    window: &mut glfw::PWindow,
+    window: &mut TestWindow,
     mut parameters: RenderParameters,
     stop: &AtomicBool,
 ) {
@@ -1156,8 +1197,7 @@ fn audit_payload_relocation(
             }
         })
         .collect();
-    glfw.poll_events();
-    assert!(!window.should_close());
+    window.poll();
     let Acquire::Image { index, .. } = gpu.acquire().unwrap() else {
         panic!("Framebuffer changed during payload-relocation generation");
     };
@@ -1202,8 +1242,7 @@ fn audit_payload_relocation(
             ..Default::default()
         })
         .collect();
-    glfw.poll_events();
-    assert!(!window.should_close());
+    window.poll();
     let Acquire::Image { index, .. } = gpu.acquire().unwrap() else {
         panic!("Framebuffer changed during payload relocation");
     };
@@ -1407,7 +1446,12 @@ fn record_request_without_presenting(
         unsafe {
             gpu.context
                 .device
-                .get_query_pool_results(queries, 0, &mut times, vk::QueryResultFlags::TYPE_64)
+                .get_query_pool_results(
+                    queries,
+                    0,
+                    &mut times,
+                    vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+                )
                 .unwrap();
         }
         let mask = u64::MAX >> (64 - gpu.context.timestamp_bits);
