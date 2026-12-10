@@ -252,7 +252,7 @@ Ray make_ray(vec2 position)
     ray.maximum_distance = exit;
     float minimum_elevation = render_parameters.minimum_surface_elevation;
     if (minimum_elevation > -render_parameters.planet_radius
-        && ray.origin.y > minimum_elevation
+        && curved_elevation(ray.origin) > minimum_elevation
         && curved_sphere_interval(ray, minimum_elevation, entry, exit)) {
         ray.maximum_distance = min(ray.maximum_distance, entry);
     }
@@ -260,9 +260,24 @@ Ray make_ray(vec2 position)
     if (horizontal_speed > 1.0e-8) {
         float radius = render_parameters.planet_radius;
         vec2 distances = vec2(ray.minimum_distance, ray.maximum_distance);
-        ray.logical_interval = radius / horizontal_speed
-            * atan(horizontal_speed * distances,
-                   vec2(radius + ray.origin.y) + ray.direction.y * distances);
+        if (all(equal(ray.origin.xz, vec2(0.0)))) {
+            ray.logical_interval = radius / horizontal_speed
+                * atan(horizontal_speed * distances,
+                       vec2(radius + ray.origin.y) + ray.direction.y * distances);
+        } else {
+            vec3 p0 = ray.origin + ray.direction * distances.x;
+            vec3 p1 = ray.origin + ray.direction * distances.y;
+            float h0 = length(p0.xz);
+            float h1 = length(p1.xz);
+            float s0 = h0 > 1.0e-8
+                ? radius * atan(h0, p0.y + radius) / h0
+                : radius / max(p0.y + radius, 1.0);
+            float s1 = h1 > 1.0e-8
+                ? radius * atan(h1, p1.y + radius) / h1
+                : radius / max(p1.y + radius, 1.0);
+            ray.logical_interval = vec2(min(s0, s1) * distances.x,
+                                        max(s0, s1) * distances.y);
+        }
     }
     return ray;
 }

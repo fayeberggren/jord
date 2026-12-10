@@ -265,8 +265,10 @@ bool logical_horizontal_overlap_reference(vec2 lower, vec2 upper, Ray ray)
     }
     float entry = ray.logical_interval.x;
     float exit = ray.logical_interval.y;
-    lower -= vec2(voxel_edge_length);
-    upper += vec2(voxel_edge_length);
+    vec2 origin_xz = ray.origin.xz;
+    float pad = voxel_edge_length + max(abs(origin_xz.x), abs(origin_xz.y)) * 0.05;
+    lower = lower - origin_xz - vec2(pad);
+    upper = upper - origin_xz + vec2(pad);
     for (uint axis = 0u; axis < 2u; ++axis) {
         float direction = ray.direction.xz[axis];
         if (abs(direction) < 1.0e-8) {
@@ -291,8 +293,10 @@ bool logical_horizontal_overlap(vec2 lower, vec2 upper, Ray ray)
     if (ray.origin.y <= -render_parameters.planet_radius) {
         return true;
     }
-    lower -= vec2(voxel_edge_length);
-    upper += vec2(voxel_edge_length);
+    vec2 origin_xz = ray.origin.xz;
+    float pad = voxel_edge_length + max(abs(origin_xz.x), abs(origin_xz.y)) * 0.05;
+    lower = lower - origin_xz - vec2(pad);
+    upper = upper - origin_xz + vec2(pad);
     bvec2 parallel = lessThan(abs(ray.direction.xz), vec2(1.0e-8));
     if ((parallel.x && (lower.x > 0.0 || upper.x < 0.0))
         || (parallel.y && (lower.y > 0.0 || upper.y < 0.0))) {
@@ -350,12 +354,14 @@ uint horizontal_quadrant_mask(vec2 lower, float width, Ray ray)
     if (ray.origin.y <= -render_parameters.planet_radius) {
         return 15u;
     }
-    vec4 lower_x = lower.x + vec4(0.0, 1.0, 0.0, 1.0) * width * 0.5;
-    vec4 lower_z = lower.y + vec4(0.0, 0.0, 1.0, 1.0) * width * 0.5;
-    vec4 upper_x = lower_x + width * 0.5 + voxel_edge_length;
-    vec4 upper_z = lower_z + width * 0.5 + voxel_edge_length;
-    lower_x -= voxel_edge_length;
-    lower_z -= voxel_edge_length;
+    vec2 origin_xz = ray.origin.xz;
+    float pad = voxel_edge_length + max(abs(origin_xz.x), abs(origin_xz.y)) * 0.05;
+    vec4 lower_x = (lower.x - origin_xz.x) + vec4(0.0, 1.0, 0.0, 1.0) * width * 0.5;
+    vec4 lower_z = (lower.y - origin_xz.y) + vec4(0.0, 0.0, 1.0, 1.0) * width * 0.5;
+    vec4 upper_x = lower_x + width * 0.5 + pad;
+    vec4 upper_z = lower_z + width * 0.5 + pad;
+    lower_x -= pad;
+    lower_z -= pad;
     bvec2 parallel = lessThan(abs(ray.direction.xz), vec2(1.0e-8));
     vec2 direction = mix(ray.direction.xz, vec2(1.0), parallel);
     vec4 first_x = lower_x / direction.x;
@@ -474,6 +480,14 @@ bool intersect_curved_elevation_from_either_side(
     return true;
 }
 
+float curved_elevation(vec3 position)
+{
+    float radius = render_parameters.planet_radius;
+    float radial_length = length(vec3(position.x, position.y + radius, position.z));
+    return (dot(position, position) + 2.0 * radius * position.y)
+        / (radial_length + radius);
+}
+
 bool intersect_curved_elevation(Ray ray,
                                 float surface_elevation,
                                 out float distance,
@@ -485,17 +499,9 @@ bool intersect_curved_elevation(Ray ray,
         position = vec3(0.0);
         logical_horizontal = vec2(0.0);
     }
-    return ray.origin.y >= surface_elevation
+    return curved_elevation(ray.origin) >= surface_elevation
         && intersect_curved_elevation_from_either_side(
             ray, surface_elevation, distance, position, logical_horizontal);
-}
-
-float curved_elevation(vec3 position)
-{
-    float radius = render_parameters.planet_radius;
-    float radial_length = length(vec3(position.x, position.y + radius, position.z));
-    return (dot(position, position) + 2.0 * radius * position.y)
-        / (radial_length + radius);
 }
 
 void trace_curved_top(PageEntry page, Ray ray, inout Hit result)

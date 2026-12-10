@@ -477,11 +477,7 @@ impl PageStreamer {
         plan
     }
 
-    fn sync_gpu_table(&mut self, camera: &Camera) {
-        let anchor = HorizontalAnchor {
-            x: camera.position[0],
-            z: camera.position[2],
-        };
+    fn sync_gpu_table(&mut self, camera: &Camera, anchor: HorizontalAnchor) {
         let radius = self.coordinates.planet_radius();
         let ordered_roots = self.ordered_resident_roots(camera);
         let resident_roots = ordered_roots.len();
@@ -797,7 +793,21 @@ impl PageStreamer {
     /// Time complexity: O(D log D) on incremental admissions (`D = dirty slots`),
     /// O(N / T) on moving frames, O(N) on full root-change rebuilds.
     pub fn page_table(&mut self, camera: &Camera) -> Vec<GpuPageEntry> {
-        self.sync_gpu_table(camera);
+        let anchor = HorizontalAnchor {
+            x: camera.position[0],
+            z: camera.position[2],
+        };
+        self.page_table_at_anchor(camera, anchor)
+    }
+
+    /// Builds or incrementally updates the GPU page table anchored at `anchor`.
+    /// Time complexity: O(D log D) on incremental admissions, O(N / T) on reanchor, O(N) on root rebuild.
+    pub fn page_table_at_anchor(
+        &mut self,
+        camera: &Camera,
+        anchor: HorizontalAnchor,
+    ) -> Vec<GpuPageEntry> {
+        self.sync_gpu_table(camera, anchor);
         self.gpu_table.clone()
     }
     pub fn audit_surface_pages(&self, camera: &Camera, radius: i64) -> (usize, usize) {

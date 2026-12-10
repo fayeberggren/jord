@@ -105,6 +105,10 @@ impl ReanchorGeometry {
         }
     }
 
+    pub fn planet_radius(&self) -> f64 {
+        self.radius
+    }
+
     pub fn matches(&self, keys: &[PageKey], radius: f64) -> bool {
         self.radius == radius && self.keys.as_ref() == keys
     }

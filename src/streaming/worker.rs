@@ -16,8 +16,13 @@ struct Request {
     residency_config: ResidencyConfig,
 }
 
+/// Reanchor the GPU page table only after moving this far horizontally from the
+/// active anchor so frame-to-frame walking/flying avoids 100+ MB table uploads.
+pub(crate) const LAZY_REANCHOR_DISTANCE_METRES: f64 = 64.0;
+
 struct CachedTable {
-    camera_position: [f64; 3],
+    anchor: HorizontalAnchor,
+    roots: Vec<PageKey>,
     planet_radius: f64,
     table: Arc<Vec<GpuPageEntry>>,
 }
@@ -69,8 +74,8 @@ impl PreparedScene {
     /// hierarchy, root ordering, and the renderer's current anchor are unchanged.
     pub fn table_matches_previous(&self, previous: &Self) -> bool {
         !self.builds.table_changed
-            && self.view.camera.position == previous.view.camera.position
             && self.anchor == previous.anchor
+            && self.dirty_ranges.as_deref() == Some(&[])
     }
 
     /// Returns dirty GPU table ranges when `self` was built at the exact same
@@ -95,6 +100,30 @@ impl PreparedScene {
         self.dirty_ranges = None;
         true
     }
+
+    /// Reanchors only when the camera moves at least `LAZY_REANCHOR_DISTANCE_METRES`
+    /// horizontally from the table's current anchor.
+    pub fn reanchor_if_needed(&mut self, camera: &Camera) -> bool {
+        let dx = camera.position[0] - self.anchor.x;
+        let dz = camera.position[2] - self.anchor.z;
+        if dx.hypot(dz) < LAZY_REANCHOR_DISTANCE_METRES {
+            return false;
+        }
+        self.reanchor(camera)
+    }
+
+    /// Camera position in the anchor's curved world frame.
+    pub fn camera_render_position(&self, camera: &Camera) -> [f32; 4] {
+        if camera.position[0] == self.anchor.x && camera.position[2] == self.anchor.z {
+            return [0.0, camera.position[1] as f32, 0.0, 0.0];
+        }
+        let coords = WorldCoordinateSystem::new(self.geometry.planet_radius());
+        let pos = coords.map(
+            self.anchor,
+            Vec3d::new(camera.position[0], camera.position[1], camera.position[2]),
+        );
+        [pos.x as f32, pos.y as f32, pos.z as f32, 0.0]
+    }
 }
 
 /// Exactly one request may be outstanding. Its result must be published and
@@ -115,6 +144,7 @@ impl StreamingWorker {
             .spawn(move || {
                 let mut cached_table: Option<CachedTable> = None;
                 let mut cached_geometry: Option<Arc<ReanchorGeometry>> = None;
+                let mut active_anchor: Option<HorizontalAnchor> = None;
                 while let Ok(request) = input.recv() {
                     let result = (|| {
                         let start = Instant::now();
@@ -157,19 +187,39 @@ impl StreamingWorker {
                         let start = Instant::now();
                         let camera = &request.view.camera;
                         let planet_radius = stream.coordinates.planet_radius();
+                        let anchor = match active_anchor {
+                            Some(existing)
+                                if (camera.position[0] - existing.x)
+                                    .hypot(camera.position[2] - existing.z)
+                                    < LAZY_REANCHOR_DISTANCE_METRES =>
+                            {
+                                existing
+                            }
+                            _ => {
+                                let next_anchor = HorizontalAnchor {
+                                    x: camera.position[0],
+                                    z: camera.position[2],
+                                };
+                                active_anchor = Some(next_anchor);
+                                next_anchor
+                            }
+                        };
+                        let ordered_roots = stream.ordered_resident_roots(camera);
                         let reusable = !builds.table_changed
                             && cached_table.as_ref().is_some_and(|cached| {
-                                cached.camera_position == camera.position
+                                cached.anchor == anchor
                                     && cached.planet_radius == planet_radius
+                                    && cached.roots == ordered_roots
                             });
                         let (table, dirty_ranges) = match cached_table.as_ref().filter(|_| reusable)
                         {
                             Some(cached) => (Arc::clone(&cached.table), Some(Vec::new())),
                             None => {
-                                let table = Arc::new(stream.page_table(camera));
+                                let table = Arc::new(stream.page_table_at_anchor(camera, anchor));
                                 let dirty = stream.take_dirty_ranges();
                                 cached_table = Some(CachedTable {
-                                    camera_position: camera.position,
+                                    anchor,
+                                    roots: ordered_roots,
                                     planet_radius,
                                     table: Arc::clone(&table),
                                 });
@@ -202,10 +252,7 @@ impl StreamingWorker {
                             view: request.view,
                             cpu_ms: [prepare_ms, table_ms],
                             geometry,
-                            anchor: HorizontalAnchor {
-                                x: request.view.camera.position[0],
-                                z: request.view.camera.position[2],
-                            },
+                            anchor,
                             audit: diagnostics.then(|| Audit {
                                 surface_8: stream.audit_surface_pages(&request.view.camera, 8),
                                 surface_16: stream.audit_surface_pages(&request.view.camera, 16),
@@ -1036,8 +1083,13 @@ mod tests {
                 .unwrap();
             assert!(worker.is_pending());
             let builds = reference.prepare(&camera, &feedback, false, 32).unwrap();
-            let expected = reference.page_table(&camera);
             let actual = wait(&mut worker);
+            let expected = reference.page_table_at_anchor(&camera, actual.anchor);
+            assert!(
+                (camera.position[0] - actual.anchor.x)
+                    .hypot(camera.position[2] - actual.anchor.z)
+                    < LAZY_REANCHOR_DISTANCE_METRES
+            );
             assert!(!worker.is_pending());
             assert_eq!(bytes(&actual.table), bytes(&expected));
             assert_eq!(bytes(&actual.builds.jobs), bytes(&builds.jobs));
@@ -1087,8 +1139,8 @@ mod tests {
                 )
                 .unwrap();
             let builds = reference.prepare(&camera, &feedback, false, 64).unwrap();
-            let expected = reference.page_table(&camera);
             let actual = wait(&mut worker);
+            let expected = reference.page_table_at_anchor(&camera, actual.anchor);
             assert_eq!(bytes(&actual.table), bytes(&expected));
             assert_eq!(actual.geometry.keys.as_ref(), reference.gpu_keys);
             assert!(actual.view == current_view);

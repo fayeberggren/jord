@@ -1776,6 +1776,24 @@ fn no_black_missed_voxel_pixels_in_loaded_terrain() {
             &black[..black.len().min(6)]
         );
     }
+    // Non-zero horizontal camera offset (lazy reanchor without rebuilding the page table)
+    // must also render complete terrain with zero black missed-voxel pixels.
+    {
+        let mut offset_params = base_parameters;
+        offset_params.camera_position[0] = 6.25;
+        offset_params.camera_position[2] = -4.75;
+        offset_params.camera_yaw_radians = 0.2;
+        offset_params.camera_pitch_radians = -1.2;
+        let colour = render_offscreen_pixels(&mut gpu, offset_params);
+        let black = colour
+            .iter()
+            .filter(|px| px[0] == 0 && px[1] == 0 && px[2] == 0)
+            .count();
+        assert_eq!(
+            black, 0,
+            "Lazy-anchor offset horizontal view rendered {black} black missed-voxel pixels"
+        );
+    }
     // Looking up (steeply or at a shallow upward angle) from below procedural terrain
     // must not hit buried internal bottom faces (normal.y < -0.5 -> G < 64 in mode 2).
     gpu.mode = 2;

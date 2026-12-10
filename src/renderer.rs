@@ -670,7 +670,7 @@ fn render(
         }
         let mut reanchored = false;
         if let Some(scene) = scene.as_mut() {
-            reanchored = scene.reanchor(&camera);
+            reanchored = scene.reanchor_if_needed(&camera);
             table_changed |= reanchored;
         }
         generated = scene
@@ -711,8 +711,12 @@ fn render(
         frame_cpu_ms = (frame_start.elapsed().as_secs_f64() * 1000.0 - publication_cpu_ms).max(0.0);
         let range = scene.as_ref().map_or([0.0; 2], |s| s.surface_range);
         frame += 1;
+        let camera_position = scene.as_ref().map_or(
+            [0.0, camera.position[1] as f32, 0.0, 0.0],
+            |s| s.camera_render_position(&camera),
+        );
         let parameters = RenderParameters {
-            camera_position: [0.0, camera.position[1] as f32, 0.0, 0.0],
+            camera_position,
             camera_yaw_radians: camera.yaw,
             camera_pitch_radians: camera.pitch,
             aspect_ratio: gpu.extent.width as f32 / gpu.extent.height as f32,

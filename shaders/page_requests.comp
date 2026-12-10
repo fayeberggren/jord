@@ -44,9 +44,10 @@ bool within_horizon(PageEntry page)
         * (horizon_angle(render_parameters.camera_position.y)
             + horizon_angle(min(page.logical_bounds.w,
                                 render_parameters.maximum_surface_elevation)));
-    vec2 nearest = clamp(vec2(0.0), page.logical_bounds.xy,
+    vec2 camera_xz = render_parameters.camera_position.xz;
+    vec2 nearest = clamp(camera_xz, page.logical_bounds.xy,
                          page.logical_bounds.xy + vec2(page.logical_bounds.z));
-    return length(nearest) <= radius + voxel_edge_length;
+    return length(nearest - camera_xz) <= radius + voxel_edge_length;
 }
 
 uint requested_children(PageEntry page)
