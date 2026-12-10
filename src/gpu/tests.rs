@@ -1756,6 +1756,7 @@ fn no_black_missed_voxel_pixels_in_loaded_terrain() {
         ("default_down_1.0", 0.3, -1.0, 0),
         ("default_down_1.5", 0.0, -1.5, 0),
     ];
+    let stride = gpu.extent.width as usize;
     for (name, yaw, pitch, min_y) in views {
         let mut params = base_parameters;
         params.camera_yaw_radians = yaw;
@@ -1764,8 +1765,8 @@ fn no_black_missed_voxel_pixels_in_loaded_terrain() {
         let black: Vec<(usize, usize)> = colour
             .iter()
             .enumerate()
-            .filter(|(i, px)| (*i / 1280) >= min_y && px[0] == 0 && px[1] == 0 && px[2] == 0)
-            .map(|(i, _)| (i % 1280, i / 1280))
+            .filter(|(i, px)| (*i / stride) >= min_y && px[0] == 0 && px[1] == 0 && px[2] == 0)
+            .map(|(i, _)| (i % stride, i / stride))
             .collect();
         assert_eq!(
             black.len(),
@@ -1773,6 +1774,26 @@ fn no_black_missed_voxel_pixels_in_loaded_terrain() {
             "View {name} rendered {} black missed-voxel pixels (first: {:?})",
             black.len(),
             &black[..black.len().min(6)]
+        );
+    }
+    // Looking up (steeply or at a shallow upward angle) from below procedural terrain
+    // must not hit buried internal bottom faces (normal.y < -0.5 -> G < 64 in mode 2).
+    gpu.mode = 2;
+    unsafe { gpu.context.device.destroy_pipeline(gpu.graphics, None) };
+    gpu.graphics = ash::vk::Pipeline::null();
+    gpu.create_graphics_pipeline().unwrap();
+    for (label, pitch) in [("steep_up", 1.4f32), ("shallow_up", 0.35f32)] {
+        let mut underground = base_parameters;
+        underground.camera_position[1] -= 10.0;
+        underground.camera_pitch_radians = pitch;
+        let normals = render_offscreen_pixels(&mut gpu, underground);
+        let buried_bottom_hits = normals
+            .iter()
+            .filter(|px| (px[0] != 0 || px[1] != 0 || px[2] != 0) && px[1] < 64)
+            .count();
+        assert_eq!(
+            buried_bottom_hits, 0,
+            "Underground {label} view hit {buried_bottom_hits} buried bottom faces"
         );
     }
     window.close();

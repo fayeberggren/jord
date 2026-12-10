@@ -793,8 +793,7 @@ Hit trace_uniform_page(PageEntry page, Ray ray)
     trace_curved_top(page, ray, result);
     LocalRay local = local_ray(page, ray);
     vec3 half_extent = page_half_extent(page);
-    float tangential_margin = max(page.centre_and_curvature_error.w,
-                                  voxel_edge_length * exp2(float(page.data.y)) * 1.0e-5);
+    float tangential_margin = page_seam_margin(page);
     for (uint face = 0u; face < 6u; ++face) {
         if (face == 3u) {
             continue;
@@ -913,17 +912,22 @@ Hit trace_page(PageEntry page, Ray ray, float interval_entry, float interval_exi
 
     uvec2 payload_address = page_payload_address(page);
     uint stepped_axes = 0u;
+    bool previous_was_air = false;
     for (uint visited = 0u; visited < brick_edge * 3u; ++visited) {
         record_dda_cell_step();
         if (solid_voxel(page, cell, payload_address)) {
             bool exposed = all(equal(surface_normal, ivec3(0)))
                 || !solid_voxel(page, cell + surface_normal, payload_address);
-            if (!exposed) {
-                // On a tied multi-axis DDA step or a page-boundary seam/wedge entry,
-                // surface_normal may pick an axis whose neighbour is solid while
+            if (!exposed && (visited == 0u || previous_was_air)) {
+                // On a tied multi-axis DDA step from air or a page-boundary seam/wedge
+                // entry, surface_normal may pick an axis whose neighbour is solid while
                 // another ray-facing face of this voxel is exposed to air.
                 if (visited == 0u) {
-                    float best_distance = maximum_float;
+                    // Upward or bottom-face entries from underground must not snap to
+                    // an unrelated exposed side face far from the entry point.
+                    float best_distance = (surface_normal.y < 0 || step.y > 0)
+                        ? max(seam_margin * 4.0, cell_edge * 0.01)
+                        : maximum_float;
                     for (int axis = 0; axis < 3; ++axis) {
                         if (step[axis] == 0) {
                             continue;
@@ -934,12 +938,17 @@ Hit trace_page(PageEntry page, Ray ray, float interval_entry, float interval_exi
                             float face_coord = -half_extent[axis]
                                 + float(cell[axis] + (step[axis] < 0 ? 1 : 0)) * cell_edge;
                             float face_distance = abs(entry_position[axis] - face_coord);
-                            if (face_distance < best_distance) {
+                            if (face_distance <= best_distance) {
                                 best_distance = face_distance;
                                 surface_normal = candidate_normal;
                                 exposed = true;
                             }
                         }
+                    }
+                    // A downward ray entering a top or side page face directly into solid
+                    // terrain (e.g. across a curved step seam) must not tunnel through.
+                    if (!exposed && surface_normal.y >= 0 && step.y <= 0) {
+                        exposed = true;
                     }
                 } else {
                     for (int axis = 0; axis < 3; ++axis) {
@@ -956,10 +965,9 @@ Hit trace_page(PageEntry page, Ray ray, float interval_entry, float interval_exi
                     }
                 }
             }
-            // After visited == 0, the ray just stepped out of an air cell into a
-            // solid cell, so it must never tunnel through solid geometry even at a
-            // concave corner where all stepped axes have solid neighbours.
-            if ((exposed || visited > 0u) && entry < result.distance) {
+            // Only force a hit when stepping out of an air cell into a solid cell;
+            // upward rays traversing buried rock from underground must not hit internal faces.
+            if ((exposed || previous_was_air) && entry < result.distance) {
                 result.hit = true;
                 result.distance = entry;
                 result.coverage = 1.0;
@@ -970,6 +978,9 @@ Hit trace_page(PageEntry page, Ray ray, float interval_entry, float interval_exi
                     : world_normal(page, surface_normal);
                 return result;
             }
+            previous_was_air = false;
+        } else {
+            previous_was_air = true;
         }
 
         float next_crossing = min(maximum_t.x, min(maximum_t.y, maximum_t.z));

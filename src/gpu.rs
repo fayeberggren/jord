@@ -723,6 +723,7 @@ impl Gpu {
         self.payload_slab_capacity = target.payload_slab_capacity;
         self.update_buffer_descriptors();
         self.request_cache.invalidate();
+        self.host_dirty = true;
         Ok(true)
     }
     fn update_buffer_descriptors(&self) {
