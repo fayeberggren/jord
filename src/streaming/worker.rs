@@ -1316,9 +1316,22 @@ mod tests {
             assert!(publication.builds.jobs.is_empty());
             moving_times.push(publication.cpu_ms[1]);
             if iteration == 11 {
-                assert_eq!(bytes(&publication.table), bytes(&moved_reference));
+                // Moves under LAZY_REANCHOR_DISTANCE_METRES retain the initial anchor.
+                assert_eq!(bytes(&publication.table), bytes(&expected));
             }
         }
+        // Moving past LAZY_REANCHOR_DISTANCE_METRES reanchors to the new camera position.
+        moved.position[0] += LAZY_REANCHOR_DISTANCE_METRES;
+        let _ = moved_reference;
+        worker
+            .request(view(moved), vec![0; count], 2048, true, test_config(count))
+            .unwrap();
+        let reanchored_pub = wait(&mut worker);
+        assert!(
+            (moved.position[0] - reanchored_pub.anchor.x)
+                .hypot(moved.position[2] - reanchored_pub.anchor.z)
+                < LAZY_REANCHOR_DISTANCE_METRES
+        );
         rebuild_times.sort_by(f64::total_cmp);
         moving_rebuild_times.sort_by(f64::total_cmp);
         moving_times.sort_by(f64::total_cmp);
