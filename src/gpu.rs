@@ -250,10 +250,10 @@ impl DeviceContext {
                     || !subgroup.supported_operations.contains(
                         vk::SubgroupFeatureFlags::BASIC | vk::SubgroupFeatureFlags::ARITHMETIC,
                     )
-                    || limits.max_compute_work_group_invocations < 64
+                    || limits.max_compute_work_group_invocations < 256
                     || limits.max_compute_work_group_size[0] < 64
-                    || limits.max_compute_work_group_size[1] < 8
-                    || limits.max_compute_shared_memory_size < 2992
+                    || limits.max_compute_work_group_size[1] < 16
+                    || limits.max_compute_shared_memory_size < 2592
                     || limits.max_push_constants_size < 68
                     || limits.max_storage_buffer_range < PAGE_BYTES as u32
                     || limits.max_per_stage_descriptor_storage_buffers < 25
@@ -1590,12 +1590,7 @@ impl Gpu {
                     0,
                     bytes(&[[0, self.capacity as u32, 0, 0]]),
                 );
-                d.cmd_dispatch(
-                    command,
-                    layout::HEIGHT_BOUNDS_EDGE as u32,
-                    layout::HEIGHT_BOUNDS_EDGE as u32,
-                    build_count as u32,
-                );
+                d.cmd_dispatch(command, 1, 1, build_count as u32);
                 let barrier = [vk::MemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::SHADER_WRITE)
                     .dst_access_mask(vk::AccessFlags::SHADER_READ)];

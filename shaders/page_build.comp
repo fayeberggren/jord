@@ -2,7 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 #include "terrain_constants.glsl"
 #include "page_layout.glsl"
-layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 struct GenerationJob {
     uvec4 page;
@@ -32,8 +32,7 @@ layout(set = 0, binding = 4, std430) buffer PageAudit {
 const uint generator_empty = 0u;
 const uint generator_procedural = 1u;
 const uint invalid_page = 0xffffffffu;
-shared float tile_heights[100];
-shared float packed_heights[height_grid_sample_count];
+shared float page_heights[height_grid_sample_count];
 shared uint packed_column_counts[height_grid_sample_count];
 
 uvec2 add_split(uvec2 left, uvec2 right)
@@ -318,96 +317,46 @@ uint edited_column_mask(GenerationJob job, uvec2 x, uvec2 z, float height)
 }
 #endif
 
-void write_column(GenerationJob job, ivec2 position, uvec2 tile, uvec2 payload_address)
+uint packed_column_count(GenerationJob job, float height)
 {
-    float height = tile_heights[tile.x + tile.y * 10u];
-    uvec2 x = add_cell_offset(job.origin_xz.xy, position.x, job.page.z);
-    uvec2 z = add_cell_offset(job.origin_xz.zw, position.y, job.page.z);
-    uint payload = floatBitsToUint(height);
-    if ((job.page.x & page_flag_height_samples) == 0u) {
-#ifdef JORD_INDEPENDENT_COLUMN_EDITS
-        payload = 0u;
-        for (uint row = 0u; row < height_grid_edge; ++row) {
-            uvec2 y = add_cell_offset(job.origin_y_revision.xy, int(row) - 1, job.page.z);
-            if (voxel_solid(job, x, y, z, height)) {
-                payload |= 1u << row;
-            }
-        }
-#else
-        payload = edited_column_mask(job, x, z, height);
-#endif
+    if (job.page.w == generator_empty) {
+        return 0u;
     }
-    uint column = uint(position.x + 1) + uint(position.y + 1) * height_grid_edge;
-    uint base = job.page.y;
-    payload_store(payload_address, base + column, payload);
-    if (job.edits.w != 0u) {
-        page_audit.words[column] = payload_word(payload_address, base + column);
+    uvec2 highest_solid = split_from_int(int(floor(height - 0.5)));
+    uint lod = job.page.z;
+    uvec2 y0 = add_cell_offset(job.origin_y_revision.xy, -1, lod);
+    if (split_less(highest_solid, y0)) {
+        return 0u;
     }
+    uvec2 y17 = add_cell_offset(job.origin_y_revision.xy, 16, lod);
+    if (!split_less(highest_solid, y17)) {
+        return height_grid_edge;
+    }
+    uvec2 diff = subtract_split(highest_solid, y0);
+    uint q = lod == 0u ? diff.x : ((diff.x >> lod) | (diff.y << (32u - lod)));
+    return q + 1u;
 }
 
-void write_packed_page(GenerationJob job, uint invocation, uvec2 payload_address)
+void write_quadrant_bounds(uint base_offset, uint invocation, uvec2 payload_address)
 {
-    for (uint column = invocation; column < height_grid_sample_count; column += 64u) {
-        ivec2 cell = ivec2(column % height_grid_edge, column / height_grid_edge) - ivec2(1);
-        uvec2 x = add_cell_offset(job.origin_xz.xy, cell.x, job.page.z);
-        uvec2 z = add_cell_offset(job.origin_xz.zw, cell.y, job.page.z);
-        float height = job.page.w == generator_procedural
-            ? terrain_height(x, z, job.edits.z, job.page.z) : 0.0;
-        packed_heights[column] = height;
-        uint mask = 0u;
-        for (uint row = 0u; row < height_grid_edge; ++row) {
-            uvec2 y = add_cell_offset(job.origin_y_revision.xy, int(row) - 1, job.page.z);
-            if (generated_solid(job, y, height)) {
-                mask |= 1u << row;
-            }
-        }
-        packed_column_counts[column] = uint(bitCount(mask));
+    if (invocation >= height_bounds_edge * height_bounds_edge) {
+        return;
     }
-    barrier();
-
-    uint base = job.page.y;
-    for (uint word = invocation; word < packed_column_word_count; word += 64u) {
-        uint payload = 0u;
-        for (uint lane = 0u; lane < packed_columns_per_word; ++lane) {
-            uint column = word * packed_columns_per_word + lane;
-            if (column < height_grid_sample_count) {
-                payload |= packed_column_counts[column] << (lane * packed_column_bits);
-            }
-        }
-        payload_store(payload_address, base + word, payload);
-    }
-    if (invocation < height_bounds_edge * height_bounds_edge) {
-        uvec2 quadrant = uvec2(invocation % height_bounds_edge, invocation / height_bounds_edge);
-        float minimum_height = 3.402823466e+38;
-        float maximum_height = -3.402823466e+38;
-        for (uint z = 1u; z <= 9u; ++z) {
-            for (uint x = 1u; x <= 9u; ++x) {
-                uvec2 sample_position = quadrant * 8u + uvec2(x, z);
-                float height = packed_heights[sample_position.x
-                    + sample_position.y * height_grid_edge] / 16.0;
-                minimum_height = min(minimum_height, height);
-                maximum_height = max(maximum_height, height);
-            }
-        }
-        uint bounds = base + packed_height_bounds_offset + invocation * 2u;
-        payload_store(payload_address, bounds, floatBitsToUint(minimum_height));
-        payload_store(payload_address, bounds + 1u, floatBitsToUint(maximum_height));
-    }
-    if (job.edits.w != 0u) {
-        memoryBarrierBuffer();
-        barrier();
-        for (uint word = invocation; word < packed_column_word_count; word += 64u) {
-            uint payload = payload_word(payload_address, base + word);
-            for (uint lane = 0u; lane < packed_columns_per_word; ++lane) {
-                uint column = word * packed_columns_per_word + lane;
-                if (column < height_grid_sample_count) {
-                    uint count = (payload >> (lane * packed_column_bits))
-                        & ((1u << packed_column_bits) - 1u);
-                    page_audit.words[column] = (1u << count) - 1u;
-                }
-            }
+    uvec2 quadrant = uvec2(invocation % height_bounds_edge, invocation / height_bounds_edge);
+    float minimum_height = 3.402823466e+38;
+    float maximum_height = -3.402823466e+38;
+    for (uint z = 1u; z <= 9u; ++z) {
+        for (uint x = 1u; x <= 9u; ++x) {
+            uvec2 sample_position = quadrant * 8u + uvec2(x, z);
+            float height = page_heights[sample_position.x
+                + sample_position.y * height_grid_edge] / 16.0;
+            minimum_height = min(minimum_height, height);
+            maximum_height = max(maximum_height, height);
         }
     }
+    uint bounds = base_offset + invocation * 2u;
+    payload_store(payload_address, bounds, floatBitsToUint(minimum_height));
+    payload_store(payload_address, bounds + 1u, floatBitsToUint(maximum_height));
 }
 
 void main()
@@ -417,46 +366,74 @@ void main()
         return;
     }
     uvec2 address = payload_address(job.page.x);
-    uint invocation = gl_LocalInvocationID.x + gl_LocalInvocationID.y * 8u;
-    if ((job.page.x & page_flag_packed_columns) != 0u) {
-        if (all(equal(gl_WorkGroupID.xy, uvec2(0)))) {
-            write_packed_page(job, invocation, address);
-        }
-        return;
-    }
-    for (uint sample_index = invocation; sample_index < 100u; sample_index += 64u) {
-        ivec2 cell = ivec2(gl_WorkGroupID.xy * 8u
-            + uvec2(sample_index % 10u, sample_index / 10u)) - ivec2(1);
+    uint invocation = gl_LocalInvocationID.x + gl_LocalInvocationID.y * 16u;
+    bool is_packed = (job.page.x & page_flag_packed_columns) != 0u;
+    bool is_heights = (job.page.x & page_flag_height_samples) != 0u;
+
+    // All 256 threads cooperate to evaluate each of the 324 bordered columns once
+    // (eliminating 75% idle workgroups on packed pages and 19% duplicate border noise).
+    for (uint column = invocation; column < height_grid_sample_count; column += 256u) {
+        ivec2 cell = ivec2(column % height_grid_edge, column / height_grid_edge) - ivec2(1);
         uvec2 x = add_cell_offset(job.origin_xz.xy, cell.x, job.page.z);
         uvec2 z = add_cell_offset(job.origin_xz.zw, cell.y, job.page.z);
-        tile_heights[sample_index] = job.page.w == generator_procedural
+        float height = job.page.w == generator_procedural
             ? terrain_height(x, z, job.edits.z, job.page.z) : 0.0;
-    }
-    barrier();
-    ivec2 cell = ivec2(gl_WorkGroupID.xy * 8u + gl_LocalInvocationID.xy);
-    uvec2 tile = gl_LocalInvocationID.xy + uvec2(1);
-    write_column(job, cell, tile, address);
-    for (int z = -1; z <= 1; ++z) {
-        if (z < 0 && cell.y != 0 || z > 0 && cell.y != int(brick_edge) - 1) continue;
-        for (int x = -1; x <= 1; ++x) {
-            if (x == 0 && z == 0) continue;
-            if (x < 0 && cell.x != 0 || x > 0 && cell.x != int(brick_edge) - 1) continue;
-            write_column(job, cell + ivec2(x, z), uvec2(ivec2(tile) + ivec2(x, z)), address);
-        }
-    }
-    if (invocation == 0u) {
-        float minimum_height = 3.402823466e+38;
-        float maximum_height = -3.402823466e+38;
-        for (uint z = 1u; z <= 9u; ++z) {
-            for (uint x = 1u; x <= 9u; ++x) {
-                float height = tile_heights[x + z * 10u] / 16.0;
-                minimum_height = min(minimum_height, height);
-                maximum_height = max(maximum_height, height);
+        page_heights[column] = height;
+        if (is_packed) {
+            packed_column_counts[column] = packed_column_count(job, height);
+        } else {
+            uint payload = floatBitsToUint(height);
+            if (!is_heights) {
+#ifdef JORD_INDEPENDENT_COLUMN_EDITS
+                payload = 0u;
+                for (uint row = 0u; row < height_grid_edge; ++row) {
+                    uvec2 y = add_cell_offset(job.origin_y_revision.xy, int(row) - 1, job.page.z);
+                    if (voxel_solid(job, x, y, z, height)) {
+                        payload |= 1u << row;
+                    }
+                }
+#else
+                payload = edited_column_mask(job, x, z, height);
+#endif
+            }
+            uint base = job.page.y;
+            payload_store(address, base + column, payload);
+            if (job.edits.w != 0u) {
+                page_audit.words[column] = payload_word(address, base + column);
             }
         }
-        uint quadrant = gl_WorkGroupID.x + gl_WorkGroupID.y * height_bounds_edge;
-        uint base = job.page.y + height_bounds_offset + quadrant * 2u;
-        payload_store(address, base, floatBitsToUint(minimum_height));
-        payload_store(address, base + 1u, floatBitsToUint(maximum_height));
+    }
+    barrier();
+
+    uint base = job.page.y;
+    if (is_packed) {
+        if (invocation < packed_column_word_count) {
+            uint payload = 0u;
+            for (uint lane = 0u; lane < packed_columns_per_word; ++lane) {
+                uint column = invocation * packed_columns_per_word + lane;
+                if (column < height_grid_sample_count) {
+                    payload |= packed_column_counts[column] << (lane * packed_column_bits);
+                }
+            }
+            payload_store(address, base + invocation, payload);
+        }
+        write_quadrant_bounds(base + packed_height_bounds_offset, invocation, address);
+        if (job.edits.w != 0u) {
+            memoryBarrierBuffer();
+            barrier();
+            if (invocation < packed_column_word_count) {
+                uint payload = payload_word(address, base + invocation);
+                for (uint lane = 0u; lane < packed_columns_per_word; ++lane) {
+                    uint column = invocation * packed_columns_per_word + lane;
+                    if (column < height_grid_sample_count) {
+                        uint count = (payload >> (lane * packed_column_bits))
+                            & ((1u << packed_column_bits) - 1u);
+                        page_audit.words[column] = (1u << count) - 1u;
+                    }
+                }
+            }
+        }
+    } else {
+        write_quadrant_bounds(base + height_bounds_offset, invocation, address);
     }
 }
