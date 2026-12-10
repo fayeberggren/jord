@@ -85,8 +85,9 @@ not reported as an isolated request duration or a complete draw duration.
 - Linux development files for X11, Wayland, and xkbcommon
 - The `x86_64-pc-windows-gnu` Rust target and a MinGW-w64 x86-64 cross-compiler
   for Windows release builds
-- A Vulkan 1.1 driver with fragment subgroup arithmetic, graphics timestamps,
-  and `VK_EXT_descriptor_indexing` with nonuniform storage-buffer array indexing
+- A Vulkan 1.1 driver with fragment subgroup arithmetic, fragment stores and
+  atomics, graphics timestamps, and `VK_EXT_descriptor_indexing` with
+  nonuniform storage-buffer array indexing
 
 `Cargo.lock` pins the dependencies. The application and CPU reference tests use
 Rust. Vulkan shaders remain GLSL and compile to embedded SPIR-V during the Cargo
@@ -118,7 +119,6 @@ Linux executable. The install command copies that executable and
 `jord.desktop` under `$HOME/.local`.
 
 Use `cargo build --locked --release` to build only the native release executable.
-Old binaries under `build/` are not updated by the Rust build.
 
 Run `cargo clippy --all-targets -- -D warnings` for the Rust lint checks.
 Run window-opening tests in a private Fæheimr agent realm. Jord requires an
