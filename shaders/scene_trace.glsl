@@ -305,24 +305,57 @@ Ray make_ray(vec2 position)
     return ray;
 }
 
+float heightfield_macro_ao(PageEntry page, vec2 logical_horizontal, uvec2 payload_address)
+{
+    float cell_edge = cell_edge_for_lod(page.data.y);
+    float h0 = coarse_surface_height(page, logical_horizontal, payload_address);
+    vec2 lo = page.logical_bounds.xy;
+    vec2 hi = lo + vec2(page.logical_bounds.z);
+    vec2 step_x = vec2(cell_edge * 4.0, 0.0);
+    vec2 step_z = vec2(0.0, cell_edge * 4.0);
+    vec2 p_nx = max(logical_horizontal - step_x, lo);
+    vec2 p_px = min(logical_horizontal + step_x, hi);
+    vec2 p_nz = max(logical_horizontal - step_z, lo);
+    vec2 p_pz = min(logical_horizontal + step_z, hi);
+    float span = max(0.25 * ((p_px.x - p_nx.x) + (p_pz.y - p_nz.y)), cell_edge);
+    float avg = 0.25 * (
+        coarse_surface_height(page, p_nx, payload_address)
+        + coarse_surface_height(page, p_px, payload_address)
+        + coarse_surface_height(page, p_nz, payload_address)
+        + coarse_surface_height(page, p_pz, payload_address));
+    float depression = max(avg - h0, 0.0) / span;
+    return clamp(1.0 - depression * 2.4, 0.35, 1.0);
+}
+
 float voxel_corner_ao(bool side1, bool side2, bool corner)
 {
     float occlusion = (side1 && side2) ? 3.0 : (float(side1) + float(side2) + float(corner));
-    return 1.0 - occlusion * 0.22;
+    // Strong in linear space so 1-voxel crevices stay clearly legible after sRGB encoding.
+    return 1.0 - occlusion * 0.27;
 }
 
-float surface_ambient_occlusion(Ray ray, Hit hit)
+void surface_shading_terms(Ray ray, Hit hit,
+                           out vec3 shading_normal,
+                           out vec3 macro_normal,
+                           out float normal_blend,
+                           out float ao,
+                           out vec3 surface_up)
 {
+    shading_normal = hit.normal;
+    macro_normal = hit.normal;
+    normal_blend = 1.0;
+    ao = 1.0;
+    vec3 hit_pos = ray.origin + ray.direction * hit.distance;
+    surface_up = normalize(hit_pos + vec3(0.0, render_parameters.planet_radius, 0.0));
     if (!hit.hit || hit.page_index == invalid_page) {
-        return 1.0;
+        return;
     }
     PageEntry page = page_table.pages[hit.page_index];
     uint flags = page.data.z;
     if ((flags & page_flag_uniform) != 0u) {
-        return 1.0;
+        return;
     }
-    vec3 hit_pos = ray.origin + ray.direction * hit.distance;
-    float cell_edge = voxel_edge_length * exp2(float(page.data.y));
+    float cell_edge = cell_edge_for_lod(page.data.y);
     uvec2 payload_address = page_payload_address(page);
     if ((flags & page_flag_height_samples) != 0u) {
         float horizontal = length(hit_pos.xz);
@@ -330,15 +363,8 @@ float surface_ambient_occlusion(Ray ray, Hit hit)
         vec2 logical_horizontal = horizontal > 0.0
             ? hit_pos.xz * (render_parameters.planet_radius * theta / horizontal)
             : vec2(0.0);
-        vec2 grid_pos = (logical_horizontal - page.logical_bounds.xy) / cell_edge;
-        ivec2 center = clamp(ivec2(floor(grid_pos + 0.5)), ivec2(0), ivec2(int(brick_edge) - 1));
-        float h0 = page_height_sample(page, center, payload_address);
-        float h_nx = page_height_sample(page, center + ivec2(-1, 0), payload_address);
-        float h_px = page_height_sample(page, center + ivec2(1, 0), payload_address);
-        float h_nz = page_height_sample(page, center + ivec2(0, -1), payload_address);
-        float h_pz = page_height_sample(page, center + ivec2(0, 1), payload_address);
-        float depression = max(0.25 * (h_nx + h_px + h_nz + h_pz) - h0, 0.0) / cell_edge;
-        return clamp(1.0 - depression * 0.35, 0.45, 1.0);
+        ao = heightfield_macro_ao(page, logical_horizontal, payload_address);
+        return;
     }
     vec3 from_centre = hit_pos - page.centre_and_curvature_error.xyz;
     vec3 local_pos = vec3(
@@ -378,22 +404,71 @@ float surface_ambient_occlusion(Ray ray, Hit hit)
     }
     vec3 grid = (local_pos + page_half_extent(page)) / cell_edge;
     ivec3 cell = clamp(ivec3(floor(grid - vec3(n) * 0.01)), ivec3(0), ivec3(int(brick_edge) - 1));
-    float u = clamp(grid[u_axis] - float(cell[u_axis]), 0.0, 1.0);
-    float v = clamp(grid[v_axis] - float(cell[v_axis]), 0.0, 1.0);
-    ivec3 base = cell + n;
-    bool s_nu = solid_voxel(page, base - t1, payload_address);
-    bool s_pu = solid_voxel(page, base + t1, payload_address);
-    bool s_nv = solid_voxel(page, base - t2, payload_address);
-    bool s_pv = solid_voxel(page, base + t2, payload_address);
-    bool c00 = solid_voxel(page, base - t1 - t2, payload_address);
-    bool c10 = solid_voxel(page, base + t1 - t2, payload_address);
-    bool c01 = solid_voxel(page, base - t1 + t2, payload_address);
-    bool c11 = solid_voxel(page, base + t1 + t2, payload_address);
-    float ao00 = voxel_corner_ao(s_nu, s_nv, c00);
-    float ao10 = voxel_corner_ao(s_pu, s_nv, c10);
-    float ao01 = voxel_corner_ao(s_nu, s_pv, c01);
-    float ao11 = voxel_corner_ao(s_pu, s_pv, c11);
-    return mix(mix(ao00, ao10, u), mix(ao01, ao11, u), v);
+
+    // Estimate anisotropic pixel footprint along the terrain surface to filter out
+    // single-voxel step moire/banding at mid-to-far grazing views while keeping
+    // voxels razor-sharp up close.
+    float footprint = jord_shared_pixel_footprint(
+        hit.distance,
+        render_parameters.vertical_fov_degrees,
+        render_parameters.framebuffer_height,
+        voxel_edge_length);
+    float ndotv = max(abs(dot(page.y_axis_and_half_extent.xyz, ray.direction)), 0.12);
+    float surface_footprint = footprint / ndotv;
+    float ao_fade = 1.0 - smoothstep(cell_edge * 0.16, cell_edge * 0.70, surface_footprint);
+
+    float voxel_ao = 1.0;
+    if (ao_fade > 0.001) {
+        float u = clamp(grid[u_axis] - float(cell[u_axis]), 0.0, 1.0);
+        float v = clamp(grid[v_axis] - float(cell[v_axis]), 0.0, 1.0);
+        ivec3 base = cell + n;
+        bool s_nu = solid_voxel(page, base - t1, payload_address);
+        bool s_pu = solid_voxel(page, base + t1, payload_address);
+        bool s_nv = solid_voxel(page, base - t2, payload_address);
+        bool s_pv = solid_voxel(page, base + t2, payload_address);
+        bool c00 = solid_voxel(page, base - t1 - t2, payload_address);
+        bool c10 = solid_voxel(page, base + t1 - t2, payload_address);
+        bool c01 = solid_voxel(page, base - t1 + t2, payload_address);
+        bool c11 = solid_voxel(page, base + t1 + t2, payload_address);
+        float ao00 = voxel_corner_ao(s_nu, s_nv, c00);
+        float ao10 = voxel_corner_ao(s_pu, s_nv, c10);
+        float ao01 = voxel_corner_ao(s_nu, s_pv, c01);
+        float ao11 = voxel_corner_ao(s_pu, s_pv, c11);
+        voxel_ao = mix(mix(ao00, ao10, u), mix(ao01, ao11, u), v);
+    }
+
+    ao = mix(1.0, voxel_ao, ao_fade);
+    normal_blend = 0.0;
+    // Unedited procedural LOD 0 pages have a resident LOD 1 heightfield parent whose
+    // continuous float gradient gives a seamless, quantisation-free macro normal
+    // and macro AO that matches LOD 1 across the transition.
+    uint parent_index = page.data.w;
+    if ((flags & page_flag_packed_columns) != 0u
+        && parent_index != invalid_page
+        && parent_index < render_parameters.page_count) {
+        PageEntry parent = page_table.pages[parent_index];
+        if ((parent.data.z & page_flag_height_samples) != 0u) {
+            float horizontal = length(hit_pos.xz);
+            float theta = atan(horizontal, hit_pos.y + render_parameters.planet_radius);
+            vec2 logical_horizontal = horizontal > 0.0
+                ? hit_pos.xz * (render_parameters.planet_radius * theta / horizontal)
+                : vec2(0.0);
+            uvec2 parent_payload = page_payload_address(parent);
+            float h_unused;
+            float cov_unused;
+            vec2 gradient;
+            coarse_surface_sample_addr(
+                parent, logical_horizontal, parent_payload, h_unused, cov_unused, gradient);
+            macro_normal = normalize(
+                parent.y_axis_and_half_extent.xyz
+                - parent.x_axis_and_half_extent.xyz * gradient.x
+                - parent.z_axis_and_half_extent.xyz * gradient.y);
+            float macro_ao = heightfield_macro_ao(parent, logical_horizontal, parent_payload);
+            ao *= macro_ao;
+            normal_blend = smoothstep(cell_edge * 0.14, cell_edge * 0.65, surface_footprint);
+            shading_normal = normalize(mix(hit.normal, macro_normal, normal_blend));
+        }
+    }
 }
 
 vec4 shade(Ray ray, Hit hit)
@@ -401,13 +476,35 @@ vec4 shade(Ray ray, Hit hit)
     if (!hit.hit) {
         return vec4(0.0, 0.0, 0.0, 1.0);
     }
-    const vec3 direction_to_light = normalize(vec3(-0.6, 0.8, -1.0));
-    const float ambient_light = 0.18;
-    float diffuse_light = max(dot(hit.normal, direction_to_light), 0.0);
-    float ao = surface_ambient_occlusion(ray, hit);
-    float brightness = ambient_light * ao
-        + (1.0 - ambient_light) * diffuse_light * mix(0.55, 1.0, ao);
-    return vec4(vec3(brightness), 1.0);
+    // Lower sun angle and linear-space values tuned for the sRGB swapchain so
+    // rolling hills, ridges, valleys, and voxel steps read clearly without washing out.
+    const vec3 direction_to_light = normalize(vec3(-0.78, 0.36, -0.78));
+    vec3 shading_normal;
+    vec3 macro_normal;
+    float normal_blend;
+    float ao;
+    vec3 surface_up;
+    surface_shading_terms(ray, hit, shading_normal, macro_normal, normal_blend, ao, surface_up);
+
+    float sun_diffuse = max(dot(shading_normal, direction_to_light), 0.0);
+    float macro_diffuse = max(dot(macro_normal, direction_to_light), 0.0);
+    // Keep close-up flat voxel terraces readable across rolling hills by
+    // modulating sunlight with the macro slope while preserving crisp voxel steps.
+    float effective_diffuse = mix(
+        sun_diffuse * mix(0.45, 1.35, macro_diffuse),
+        sun_diffuse,
+        normal_blend);
+    float slope = 1.0 - clamp(dot(macro_normal, surface_up), 0.0, 1.0);
+    vec3 albedo = mix(vec3(0.56, 0.57, 0.54), vec3(0.32, 0.35, 0.38), smoothstep(0.02, 0.35, slope));
+    float hemi = dot(shading_normal, surface_up) * 0.5 + 0.5;
+    vec3 ambient = mix(vec3(0.025, 0.030, 0.040), vec3(0.085, 0.115, 0.155), hemi) * ao;
+    vec3 sun = vec3(1.15, 1.08, 0.94) * effective_diffuse * mix(0.28, 1.0, ao);
+    float back = max(dot(shading_normal, -direction_to_light), 0.0);
+    vec3 rim_fill = vec3(0.035, 0.048, 0.068) * back * ao;
+    vec3 colour = albedo * (ambient + sun + rim_fill);
+    float haze = min(1.0 - exp(-hit.distance * 0.00055), 0.60);
+    colour = mix(colour, vec3(0.08, 0.11, 0.16), haze);
+    return vec4(clamp(colour, 0.0, 1.0), 1.0);
 }
 
 Hit blend_loaded_lods(TraversalResult traversal)
