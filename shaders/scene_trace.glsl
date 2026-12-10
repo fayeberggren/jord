@@ -305,6 +305,41 @@ Ray make_ray(vec2 position)
     return ray;
 }
 
+vec2 heightfield_vertex_gradient(PageEntry page, ivec2 vertex, float cell_edge, uvec2 payload_address)
+{
+    int xl = max(vertex.x - 1, -1);
+    int xr = min(vertex.x + 1, int(brick_edge));
+    int zl = max(vertex.y - 1, -1);
+    int zr = min(vertex.y + 1, int(brick_edge));
+    float h_xl = page_height_sample(page, ivec2(xl, vertex.y), payload_address);
+    float h_xr = page_height_sample(page, ivec2(xr, vertex.y), payload_address);
+    float h_zl = page_height_sample(page, ivec2(vertex.x, zl), payload_address);
+    float h_zr = page_height_sample(page, ivec2(vertex.x, zr), payload_address);
+    return vec2(
+        (h_xr - h_xl) / (float(xr - xl) * cell_edge),
+        (h_zr - h_zl) / (float(zr - zl) * cell_edge));
+}
+
+vec3 smooth_heightfield_normal(PageEntry page, vec2 logical_horizontal, uvec2 payload_address)
+{
+    // Bilinearly interpolate vertex central-difference gradients so normals stay
+    // C0-continuous across every heightfield quad instead of showing 2x2 cell facets
+    // along sharp ridges.
+    float cell_edge = page.logical_bounds.z / float(brick_edge);
+    vec2 grid_pos = (logical_horizontal - page.logical_bounds.xy) / cell_edge;
+    ivec2 lower = clamp(ivec2(floor(grid_pos)), ivec2(0), ivec2(int(brick_edge) - 1));
+    vec2 t = clamp(grid_pos - vec2(lower), vec2(0.0), vec2(1.0));
+    vec2 g00 = heightfield_vertex_gradient(page, lower, cell_edge, payload_address);
+    vec2 g10 = heightfield_vertex_gradient(page, lower + ivec2(1, 0), cell_edge, payload_address);
+    vec2 g01 = heightfield_vertex_gradient(page, lower + ivec2(0, 1), cell_edge, payload_address);
+    vec2 g11 = heightfield_vertex_gradient(page, lower + ivec2(1, 1), cell_edge, payload_address);
+    vec2 gradient = mix(mix(g00, g10, t.x), mix(g01, g11, t.x), t.y);
+    return normalize(
+        page.y_axis_and_half_extent.xyz
+        - page.x_axis_and_half_extent.xyz * gradient.x
+        - page.z_axis_and_half_extent.xyz * gradient.y);
+}
+
 float heightfield_macro_ao(PageEntry page, vec2 logical_horizontal, uvec2 payload_address)
 {
     // Clamp the stencil centre (not the outer taps) so left/right and back/front
@@ -373,6 +408,8 @@ void surface_shading_terms(Ray ray, Hit hit,
         vec2 logical_horizontal = horizontal > 0.0
             ? hit_pos.xz * (render_parameters.planet_radius * theta / horizontal)
             : vec2(0.0);
+        shading_normal = smooth_heightfield_normal(page, logical_horizontal, payload_address);
+        macro_normal = shading_normal;
         ao = heightfield_macro_ao(page, logical_horizontal, payload_address);
         return;
     }
@@ -473,15 +510,7 @@ void surface_shading_terms(Ray ray, Hit hit,
                 ? hit_pos.xz * (render_parameters.planet_radius * theta / horizontal)
                 : vec2(0.0);
             uvec2 parent_payload = page_payload_address(parent);
-            float h_unused;
-            float cov_unused;
-            vec2 gradient;
-            coarse_surface_sample_addr(
-                parent, logical_horizontal, parent_payload, h_unused, cov_unused, gradient);
-            macro_normal = normalize(
-                parent.y_axis_and_half_extent.xyz
-                - parent.x_axis_and_half_extent.xyz * gradient.x
-                - parent.z_axis_and_half_extent.xyz * gradient.y);
+            macro_normal = smooth_heightfield_normal(parent, logical_horizontal, parent_payload);
             float macro_ao = heightfield_macro_ao(parent, logical_horizontal, parent_payload);
             ao *= macro_ao;
             normal_blend = smoothstep(cell_edge * 0.70, cell_edge * 1.55, filter_footprint);
