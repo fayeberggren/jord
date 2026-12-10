@@ -174,37 +174,42 @@ impl World {
         &self.changes
     }
     pub fn set_voxel(&mut self, p: VoxelCoordinate, value: Voxel) -> bool {
-        if self.voxel_at(p) == value {
+        let existing_edit = self.edits.get(&p).copied();
+        let generated = self.generated_voxel_at(p);
+        let current = existing_edit.unwrap_or(generated);
+        if current == value {
             return false;
         }
         self.revision = self
             .revision
             .checked_add(1)
             .expect("World revision exhausted");
-        if value == self.generated_voxel_at(p) {
+        if value == generated {
             self.edits.remove(&p);
         } else {
             self.edits.insert(p, value);
         }
         self.changes.insert(p, self.revision);
-        let a = Self::address_of(ChunkPosition {
-            x: p.x.div_euclid(64),
-            y: p.y.div_euclid(64),
-            z: p.z.div_euclid(64),
-        });
-        if let Some(chunk) = self
-            .regions
-            .get_mut(&a.region)
-            .and_then(|r| r.chunks.get_mut(&a.local))
-        {
-            chunk.set(
-                VoxelPosition {
-                    x: p.x.rem_euclid(64) as i32,
-                    y: p.y.rem_euclid(64) as i32,
-                    z: p.z.rem_euclid(64) as i32,
-                },
-                value,
-            );
+        if !self.regions.is_empty() {
+            let a = Self::address_of(ChunkPosition {
+                x: p.x.div_euclid(64),
+                y: p.y.div_euclid(64),
+                z: p.z.div_euclid(64),
+            });
+            if let Some(chunk) = self
+                .regions
+                .get_mut(&a.region)
+                .and_then(|r| r.chunks.get_mut(&a.local))
+            {
+                chunk.set(
+                    VoxelPosition {
+                        x: p.x.rem_euclid(64) as i32,
+                        y: p.y.rem_euclid(64) as i32,
+                        z: p.z.rem_euclid(64) as i32,
+                    },
+                    value,
+                );
+            }
         }
         true
     }

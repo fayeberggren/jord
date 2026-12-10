@@ -1,15 +1,16 @@
 use super::reanchor_page;
 use crate::{
+    fast_hash::{FastBuildHasher, FastHashMap, FastHashSet},
     gpu_data::GpuPageEntry,
     voxel_hierarchy::PageKey,
     voxel_traversal::logical_bounds_in_metres,
     world_coordinates::{HorizontalAnchor, HorizontalTangentFrame, Vec3d, WorldCoordinateSystem},
 };
-use std::{collections::HashMap, sync::Arc, thread};
+use std::{sync::Arc, thread};
 
 const MINIMUM_PAGES_PER_WORKER: usize = 16_384;
 
-pub(super) struct ReanchorGeometry {
+pub(crate) struct ReanchorGeometry {
     pub keys: Arc<[PageKey]>,
     pub radius: f64,
     chunks: Option<Vec<GeometryChunk>>,
@@ -47,23 +48,47 @@ fn workers(count: usize) -> usize {
 }
 
 impl ReanchorGeometry {
+    /// Time complexity: O(N / T) expected across `T = workers(N)` threads for `N = keys.len()`.
     pub fn new(keys: &[PageKey], radius: f64) -> Self {
         let chunk_size = keys.len().div_ceil(workers(keys.len())).max(1);
-        // The measured grouped loop loses on tables without Y aliases. A bounded
-        // sample avoids constructing a full plan for that common exact path.
+        // The measured grouped loop loses on tables without Y aliases. Sampling
+        // contiguous windows across the table preserves adjacent Y-siblings while
+        // still covering all LODs in sorted tables.
         let beneficial = keys.len() >= 2 * MINIMUM_PAGES_PER_WORKER && {
-            let sample = &keys[..keys.len().min(4096)];
-            let mut distinct = HashMap::new();
-            for key in sample {
-                distinct.insert((key.lod, key.x, key.z), ());
+            const WINDOWS: usize = 4;
+            const WINDOW: usize = 1024;
+            let mut distinct =
+                FastHashSet::with_capacity_and_hasher(WINDOWS * WINDOW, FastBuildHasher);
+            let mut seen = 0usize;
+            let stride = (keys.len() - WINDOW) / (WINDOWS - 1);
+            for w in 0..WINDOWS {
+                let start = w * stride;
+                for key in &keys[start..start + WINDOW] {
+                    distinct.insert((key.lod, key.x, key.z));
+                    seen += 1;
+                }
             }
-            distinct.len() <= sample.len() / 2
+            distinct.len() <= seen / 2
         };
         let chunks = beneficial
             .then(|| {
-                keys.chunks(chunk_size)
-                    .map(GeometryChunk::new)
-                    .collect::<Vec<_>>()
+                let slices: Vec<_> = keys.chunks(chunk_size).collect();
+                if slices.len() <= 1 {
+                    slices.into_iter().map(GeometryChunk::new).collect::<Vec<_>>()
+                } else {
+                    thread::scope(|scope| {
+                        let mut handles = Vec::with_capacity(slices.len() - 1);
+                        for &slice in &slices[1..] {
+                            handles.push(scope.spawn(move || GeometryChunk::new(slice)));
+                        }
+                        let mut built = Vec::with_capacity(slices.len());
+                        built.push(GeometryChunk::new(slices[0]));
+                        for handle in handles {
+                            built.push(handle.join().unwrap());
+                        }
+                        built
+                    })
+                }
             })
             .filter(|chunks| {
                 chunks
@@ -155,9 +180,10 @@ impl ReanchorGeometry {
 
 impl GeometryChunk {
     fn new(keys: &[PageKey]) -> Self {
-        let mut columns = Vec::new();
+        let mut columns = Vec::with_capacity(keys.len() / 2);
         let mut pages = Vec::with_capacity(keys.len());
-        let mut indices = HashMap::new();
+        let mut indices =
+            FastHashMap::with_capacity_and_hasher(keys.len() / 2, FastBuildHasher);
         for key in keys {
             let bounds = logical_bounds_in_metres(*key);
             let centre = (bounds.minimum + bounds.maximum) * 0.5;

@@ -1,7 +1,8 @@
 use super::*;
 mod geometry;
-use geometry::ReanchorGeometry;
+pub(super) use geometry::ReanchorGeometry;
 use std::{
+    ops::Range,
     sync::mpsc::{self, Receiver, SyncSender, TryRecvError},
     thread::{self, JoinHandle},
     time::Instant,
@@ -18,7 +19,7 @@ struct Request {
 struct CachedTable {
     camera_position: [f64; 3],
     planet_radius: f64,
-    table: Option<Vec<GpuPageEntry>>,
+    table: Arc<Vec<GpuPageEntry>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -39,7 +40,8 @@ impl StreamingView {
 /// A table, payload moves, and builds are published together.
 /// Preparing the next table never writes GPU-visible memory.
 pub(crate) struct PreparedScene {
-    pub table: Vec<GpuPageEntry>,
+    pub table: Arc<Vec<GpuPageEntry>>,
+    pub dirty_ranges: Option<Vec<Range<usize>>>,
     pub builds: PageBuilds,
     pub root_count: usize,
     pub surface_range: [f32; 2],
@@ -79,8 +81,10 @@ impl PreparedScene {
         if self.anchor == anchor {
             return false;
         }
-        self.geometry.reanchor(&mut self.table, anchor);
+        self.geometry
+            .reanchor(Arc::make_mut(&mut self.table).as_mut_slice(), anchor);
         self.anchor = anchor;
+        self.dirty_ranges = None;
         true
     }
 }
@@ -150,22 +154,18 @@ impl StreamingWorker {
                                 cached.camera_position == camera.position
                                     && cached.planet_radius == planet_radius
                             });
-                        let table = match cached_table
-                            .as_ref()
-                            .filter(|_| reusable)
-                            .and_then(|cached| cached.table.as_ref())
+                        let (table, dirty_ranges) = match cached_table.as_ref().filter(|_| reusable)
                         {
-                            Some(table) => table.clone(),
+                            Some(cached) => (Arc::clone(&cached.table), Some(Vec::new())),
                             None => {
-                                let table = stream.page_table(camera);
-                                // Retain bytes only after an unchanged pose repeats.
-                                // Movement and admissions pay no extra table copy.
+                                let table = Arc::new(stream.page_table(camera));
+                                let dirty = stream.take_dirty_ranges();
                                 cached_table = Some(CachedTable {
                                     camera_position: camera.position,
                                     planet_radius,
-                                    table: reusable.then(|| table.clone()),
+                                    table: Arc::clone(&table),
                                 });
-                                table
+                                (table, dirty)
                             }
                         };
                         let geometry = match cached_geometry
@@ -174,10 +174,7 @@ impl StreamingWorker {
                         {
                             Some(geometry) => Arc::clone(geometry),
                             None => {
-                                let geometry = Arc::new(ReanchorGeometry::new(
-                                    &stream.gpu_keys,
-                                    planet_radius,
-                                ));
+                                let geometry = stream.cached_reanchor_plan(planet_radius);
                                 cached_geometry = Some(Arc::clone(&geometry));
                                 geometry
                             }
@@ -185,6 +182,7 @@ impl StreamingWorker {
                         let table_ms = start.elapsed().as_secs_f64() * 1000.0;
                         Ok(PreparedScene {
                             table,
+                            dirty_ranges,
                             settled: no_progress && unresolved_requests == 0,
                             capacity_limited: no_progress && unresolved_requests != 0,
                             unresolved_requests,
@@ -670,15 +668,17 @@ mod tests {
         let mut publication = wait(&mut worker);
         let original_table = publication.table.clone();
         let original_keys = Arc::clone(&publication.geometry.keys);
-        publication.table = original_table
-            .iter()
-            .copied()
-            .cycle()
-            .take(65_537)
-            .collect();
+        publication.table = Arc::new(
+            original_table
+                .iter()
+                .copied()
+                .cycle()
+                .take(65_537)
+                .collect(),
+        );
         let keys: Vec<_> = original_keys.iter().copied().cycle().take(65_537).collect();
         publication.geometry = Arc::new(ReanchorGeometry::new(&keys, EARTH_MEAN_RADIUS));
-        let mut serial = publication.table.clone();
+        let mut serial = (*publication.table).clone();
         let coordinates = WorldCoordinateSystem::default();
         let mut moved = camera;
         for [x, z] in [
@@ -800,7 +800,8 @@ mod tests {
             assert!(geometry.plan_bytes() > 0);
             let scalar = geometry.without_groups();
             let mut publication = PreparedScene {
-                table: vec![GpuPageEntry::default(); count],
+                table: Arc::new(vec![GpuPageEntry::default(); count]),
+                dirty_ranges: None,
                 builds: PageBuilds {
                     jobs: vec![],
                     edits: vec![],
@@ -823,7 +824,7 @@ mod tests {
                     z: camera.position[2],
                 },
             };
-            let mut reference = publication.table.clone();
+            let mut reference = (*publication.table).clone();
             let mut serial = reference.clone();
             let coordinates = WorldCoordinateSystem::default();
             let mut scalar_times = Vec::new();
@@ -919,7 +920,8 @@ mod tests {
         stream.roots = vec![root];
         let mut camera = Camera::new(40.0, 0.0);
         let mut publication = PreparedScene {
-            table: stream.page_table(&camera),
+            table: Arc::new(stream.page_table(&camera)),
+            dirty_ranges: None,
             builds: PageBuilds {
                 jobs: vec![],
                 edits: vec![],
@@ -942,17 +944,17 @@ mod tests {
                 z: camera.position[2],
             },
         };
-        let full_table = publication.table.clone();
+        let full_table = (*publication.table).clone();
         let full_keys = Arc::clone(&publication.geometry.keys);
         for count in [8192, 32_768, 65_537, count] {
-            publication.table = full_table[..count].to_vec();
+            publication.table = Arc::new(full_table[..count].to_vec());
             publication.geometry = Arc::new(ReanchorGeometry::new(
                 &full_keys[..count],
                 EARTH_MEAN_RADIUS,
             ));
             let mut times = Vec::new();
             let mut serial_times = Vec::new();
-            let mut serial = publication.table.clone();
+            let mut serial = (*publication.table).clone();
             let coordinates = WorldCoordinateSystem::default();
             for iteration in 0..12 {
                 camera.position[0] += 0.125;

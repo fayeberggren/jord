@@ -9,14 +9,21 @@ use crate::{
     world::*,
     world_coordinates::*,
 };
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeSet, VecDeque},
+    ops::Range,
+    sync::Arc,
+};
 mod budget;
 mod worker;
 pub(crate) use budget::{FrameCost, GenerationBudget, PayloadWork};
 pub(crate) use worker::{PreparedScene, StreamingView, StreamingWorker};
+use worker::ReanchorGeometry;
 struct CachedGeometry {
     key: PageKey,
     revision: u64,
+    anchor: HorizontalAnchor,
     entry: GpuPageEntry,
 }
 pub struct PageStreamer {
@@ -31,6 +38,13 @@ pub struct PageStreamer {
     job_budget: usize,
     geometry: Vec<Option<CachedGeometry>>,
     geometry_context: Option<(HorizontalAnchor, f64)>,
+    gpu_table: Vec<GpuPageEntry>,
+    slot_to_gpu: Vec<u32>,
+    gpu_to_slot: Vec<usize>,
+    table_roots: Vec<PageKey>,
+    table_anchor: Option<(HorizontalAnchor, f64)>,
+    reanchor_plan: Option<Arc<ReanchorGeometry>>,
+    last_dirty_ranges: Option<Vec<Range<usize>>>,
 }
 pub struct PageBuilds {
     pub jobs: Vec<GpuGenerationJob>,
@@ -40,9 +54,6 @@ pub struct PageBuilds {
 }
 fn split(value: i64) -> [u32; 2] {
     [value as u32, ((value as u64) >> 32) as u32]
-}
-fn affects(p: VoxelCoordinate, b: VoxelBounds) -> bool {
-    b.expanded().contains(p)
 }
 impl PageStreamer {
     pub fn new(world: World, config: ResidencyConfig, job_budget: usize) -> Self {
@@ -58,7 +69,24 @@ impl PageStreamer {
             job_budget,
             geometry: Vec::new(),
             geometry_context: None,
+            gpu_table: Vec::new(),
+            slot_to_gpu: Vec::new(),
+            gpu_to_slot: Vec::new(),
+            table_roots: Vec::new(),
+            table_anchor: None,
+            reanchor_plan: None,
+            last_dirty_ranges: None,
         }
+    }
+    fn has_edit_affecting(&self, bounds: VoxelBounds) -> bool {
+        if self.world.edits().is_empty() {
+            return false;
+        }
+        let expanded = bounds.expanded();
+        self.world
+            .edits()
+            .range(horizontal_range(expanded))
+            .any(|(p, _)| expanded.contains(*p))
     }
     fn generated_height_range(&self) -> [f64; 2] {
         if self.world.terrain_generation() == TerrainGeneration::Procedural {
@@ -168,13 +196,8 @@ impl PageStreamer {
     }
     fn description(&self, key: PageKey, parent: ParentLink) -> ResidentPageDescription {
         let generator = WorldGenerator::new(&self.world);
-        let flags = self.page_flags(
-            key,
-            self.world
-                .edits()
-                .keys()
-                .any(|p| affects(*p, page_bounds(key))),
-        );
+        let bounds = page_bounds(key);
+        let flags = self.page_flags(key, self.has_edit_affecting(bounds));
         ResidentPageDescription {
             key,
             payload: if flags & layout::PAGE_FLAG_HEIGHT_SAMPLES as u32 != 0 {
@@ -186,7 +209,7 @@ impl PageStreamer {
             } else {
                 PagePayload::ColumnMasks
             },
-            revision: generator.revision_for(page_bounds(key)),
+            revision: generator.revision_for(bounds),
             child_revisions: if key.lod > 0 {
                 child_page_keys(key).map(|c| generator.revision_for(page_bounds(c)))
             } else {
@@ -277,22 +300,25 @@ impl PageStreamer {
                     seed,
                 ),
                 PagePayload::PackedColumns | PagePayload::ColumnMasks => {
-                    for (p, v) in self
-                        .world
-                        .edits()
-                        .iter()
-                        .filter(|(p, _)| affects(**p, bounds))
-                    {
-                        if edits.len() >= EDIT_CAPACITY {
-                            return Err("Sparse edit queue is full".into());
+                    if !self.world.edits().is_empty() {
+                        let expanded = bounds.expanded();
+                        for (p, v) in self
+                            .world
+                            .edits()
+                            .range(horizontal_range(expanded))
+                            .filter(|(p, _)| expanded.contains(**p))
+                        {
+                            if edits.len() >= EDIT_CAPACITY {
+                                return Err("Sparse edit queue is full".into());
+                            }
+                            let x = split(p.x);
+                            let y = split(p.y);
+                            let z = split(p.z);
+                            edits.push(GpuSparseEdit {
+                                x_y: [x[0], x[1], y[0], y[1]],
+                                z_value: [z[0], z[1], *v as u32, 0],
+                            });
                         }
-                        let x = split(p.x);
-                        let y = split(p.y);
-                        let z = split(p.z);
-                        edits.push(GpuSparseEdit {
-                            x_y: [x[0], x[1], y[0], y[1]],
-                            z_value: [z[0], z[1], *v as u32, 0],
-                        });
                     }
                     let mut flags = self.page_flags(key, edits.len() != first)
                         & !(layout::PAGE_FLAG_HEIGHT_SAMPLES | layout::PAGE_FLAG_PACKED_COLUMNS)
@@ -342,7 +368,7 @@ impl PageStreamer {
     }
     fn geometry(&self, source: &PageTableEntry, anchor: HorizontalAnchor) -> GpuPageEntry {
         let bounds = page_bounds(source.key);
-        let edited = self.world.edits().keys().any(|p| affects(*p, bounds));
+        let edited = self.has_edit_affecting(bounds);
         let flags = self.page_flags(source.key, edited);
         let edge = (cell_edge_voxels(source.key.lod) as f64 * VOXEL_EDGE_LENGTH) as f32;
         let omitted = terrain::terrain_lod_omitted_error_metres(source.key.lod);
@@ -405,18 +431,16 @@ impl PageStreamer {
             | (u32::from(heights) * layout::PAGE_FLAG_HEIGHT_SAMPLES as u32)
             | (u32::from(packed) * layout::PAGE_FLAG_PACKED_COLUMNS as u32)
     }
-    pub fn page_table(&mut self, camera: &Camera) -> Vec<GpuPageEntry> {
-        let table = self.residency.page_table();
-        let mut order = Vec::with_capacity(table.len());
-        order.extend(
-            self.roots
-                .iter()
-                .filter_map(|key| table.binary_search_by_key(key, |p| p.key).ok()),
-        );
-        // Equal-distance roots retain canonical key order, including duplicate
-        // root inputs. Non-roots keep the residency table's canonical order.
-        order.sort_unstable();
-        order.dedup();
+    fn ordered_resident_roots(&self, camera: &Camera) -> Vec<PageKey> {
+        let mut ordered: Vec<PageKey> = self
+            .roots
+            .iter()
+            .copied()
+            .filter(|key| self.residency.resident_slot(*key).is_some())
+            .collect();
+        // Equal-distance roots retain canonical key order, including duplicate root inputs.
+        ordered.sort_unstable();
+        ordered.dedup();
         let distance = |key| {
             let b = logical_bounds_in_metres(key);
             let p = camera.position;
@@ -424,99 +448,357 @@ impl PageStreamer {
                 + (p[1] - p[1].clamp(b.minimum.y, b.maximum.y)).powi(2)
                 + (p[2] - p[2].clamp(b.minimum.z, b.maximum.z)).powi(2)
         };
-        order.sort_by(|a, b| distance(table[*a].key).total_cmp(&distance(table[*b].key)));
-        let resident_roots = order.len();
-        self.resident_root_count = resident_roots;
-        let mut indices = vec![INVALID_PAGE; table.len()];
-        self.gpu_keys.clear();
-        self.gpu_keys.reserve(table.len());
-        for (i, index) in order.iter().enumerate() {
-            let source = &table[*index];
-            if indices.len() <= source.resident_slot {
-                assert!(source.resident_slot < self.residency.capacity());
-                indices.resize(source.resident_slot + 1, INVALID_PAGE);
-            }
-            indices[source.resident_slot] = i as u32;
-            self.gpu_keys.push(source.key);
-        }
-        for (index, source) in table.iter().enumerate() {
-            if indices.len() <= source.resident_slot {
-                assert!(source.resident_slot < self.residency.capacity());
-                indices.resize(source.resident_slot + 1, INVALID_PAGE);
-            }
-            if indices[source.resident_slot] == INVALID_PAGE {
-                indices[source.resident_slot] = order.len() as u32;
-                order.push(index);
-                self.gpu_keys.push(source.key);
+        ordered.sort_by(|a, b| distance(*a).total_cmp(&distance(*b)));
+        ordered
+    }
+
+    fn write_entry_links(&self, entry: &mut GpuPageEntry, source: &PageTableEntry) {
+        entry.data[3] = source
+            .parent_slot
+            .map_or(INVALID_PAGE, |s| self.slot_to_gpu[s]);
+        for (ordinal, slot) in source.child_slots.iter().enumerate() {
+            let index = slot.map_or(INVALID_PAGE, |s| self.slot_to_gpu[s]);
+            if ordinal < 4 {
+                entry.child_indices_0_to_3[ordinal] = index;
+            } else {
+                entry.child_indices_4_to_7[ordinal - 4] = index;
             }
         }
-        if self.geometry.len() < indices.len() {
-            self.geometry.resize_with(indices.len(), || None);
+    }
+
+    fn ensure_reanchor_plan(&mut self, radius: f64) -> Arc<ReanchorGeometry> {
+        if let Some(plan) = &self.reanchor_plan
+            && plan.matches(&self.gpu_keys, radius)
+        {
+            return Arc::clone(plan);
         }
+        let plan = Arc::new(ReanchorGeometry::new(&self.gpu_keys, radius));
+        self.reanchor_plan = Some(Arc::clone(&plan));
+        plan
+    }
+
+    fn sync_gpu_table(&mut self, camera: &Camera) {
         let anchor = HorizontalAnchor {
             x: camera.position[0],
             z: camera.position[2],
         };
         let radius = self.coordinates.planet_radius();
-        if self.geometry_context != Some((anchor, radius)) {
+        let ordered_roots = self.ordered_resident_roots(camera);
+        let resident_roots = ordered_roots.len();
+        self.resident_root_count = resident_roots;
+        let dirty_slots = self.residency.take_dirty_slots();
+
+        let can_incremental = self.table_anchor.is_some_and(|(_, r)| r == radius)
+            && self.table_roots == ordered_roots
+            && dirty_slots.is_some();
+
+        if can_incremental {
+            let mut dirty = dirty_slots.unwrap();
+            let mut full_dirty = false;
+            if self.table_anchor != Some((anchor, radius)) {
+                if !self.gpu_table.is_empty() {
+                    let plan = self.ensure_reanchor_plan(radius);
+                    plan.reanchor(&mut self.gpu_table, anchor);
+                }
+                self.table_anchor = Some((anchor, radius));
+                full_dirty = true;
+            }
+            if dirty.is_empty() {
+                self.last_dirty_ranges = if full_dirty { None } else { Some(Vec::new()) };
+                return;
+            }
+            dirty.sort_unstable();
+            dirty.dedup();
+            // Root eviction requires full root-prefix rebuild.
+            let root_evicted = dirty.iter().any(|&slot| {
+                self.residency.slot_entry(slot).is_none()
+                    && slot < self.slot_to_gpu.len()
+                    && (self.slot_to_gpu[slot] as usize) < resident_roots
+            });
+            if !root_evicted {
+                let mut touched_gpu = Vec::with_capacity(dirty.len() * 2);
+                // Sub-pass 1a: swap-remove evicted non-root slots.
+                for &slot in &dirty {
+                    if self.residency.slot_entry(slot).is_some() {
+                        continue;
+                    }
+                    if slot >= self.slot_to_gpu.len() || self.slot_to_gpu[slot] == INVALID_PAGE {
+                        continue;
+                    }
+                    let gpu_idx = self.slot_to_gpu[slot] as usize;
+                    self.slot_to_gpu[slot] = INVALID_PAGE;
+                    let last_idx = self.gpu_table.len() - 1;
+                    if gpu_idx == last_idx {
+                        self.gpu_table.pop();
+                        self.gpu_to_slot.pop();
+                        self.gpu_keys.pop();
+                    } else {
+                        self.gpu_table.swap_remove(gpu_idx);
+                        self.gpu_to_slot.swap_remove(gpu_idx);
+                        self.gpu_keys.swap_remove(gpu_idx);
+                        let moved_slot = self.gpu_to_slot[gpu_idx];
+                        self.slot_to_gpu[moved_slot] = gpu_idx as u32;
+                        touched_gpu.push(gpu_idx);
+                        // Update moved page's parent and children to point at its new dense index.
+                        let moved = self.gpu_table[gpu_idx];
+                        let parent_gpu = moved.data[3];
+                        if parent_gpu != INVALID_PAGE {
+                            let p = parent_gpu as usize;
+                            let ord = moved.metrics[3].to_bits() as usize;
+                            if ord < 4 {
+                                self.gpu_table[p].child_indices_0_to_3[ord] = gpu_idx as u32;
+                            } else {
+                                self.gpu_table[p].child_indices_4_to_7[ord - 4] = gpu_idx as u32;
+                            }
+                            touched_gpu.push(p);
+                        }
+                        for child_gpu in moved
+                            .child_indices_0_to_3
+                            .into_iter()
+                            .chain(moved.child_indices_4_to_7)
+                        {
+                            if child_gpu != INVALID_PAGE {
+                                let c = child_gpu as usize;
+                                self.gpu_table[c].data[3] = gpu_idx as u32;
+                                touched_gpu.push(c);
+                            }
+                        }
+                    }
+                }
+                // Sub-pass 1b: append newly admitted non-root slots without shifting existing pages.
+                let mut resident_dirty: Vec<(PageTableEntry, bool)> =
+                    Vec::with_capacity(dirty.len());
+                for &slot in &dirty {
+                    let Some(source) = self.residency.slot_entry(slot) else {
+                        continue;
+                    };
+                    if self.slot_to_gpu.len() <= slot {
+                        self.slot_to_gpu.resize(slot + 1, INVALID_PAGE);
+                    }
+                    let newly_appended = self.slot_to_gpu[slot] == INVALID_PAGE;
+                    if newly_appended {
+                        let gpu_idx = self.gpu_table.len();
+                        self.slot_to_gpu[slot] = gpu_idx as u32;
+                        self.gpu_to_slot.push(slot);
+                        self.gpu_keys.push(source.key);
+                        self.gpu_table.push(GpuPageEntry::default());
+                    }
+                    resident_dirty.push((source, newly_appended));
+                }
+                // Sub-pass 2: populate dirty entries LOD-descending so parents precede children.
+                resident_dirty.sort_unstable_by_key(|(source, _)| Reverse(source.key.lod));
+                let reachable_bit = layout::PAGE_FLAG_CURRENT_ROOT_REACHABLE as u32;
+                for (source, newly_appended) in resident_dirty {
+                    let slot = source.resident_slot;
+                    let gpu_idx = self.slot_to_gpu[slot] as usize;
+                    if self.geometry.len() <= slot {
+                        self.geometry.resize_with(slot + 1, || None);
+                    }
+                    let mut entry = if !newly_appended
+                        && self.geometry[slot].as_ref().is_some_and(|g| {
+                            g.key == source.key
+                                && g.revision == source.revision
+                                && g.anchor == anchor
+                        })
+                    {
+                        self.gpu_table[gpu_idx]
+                    } else if let Some(cached) = self.geometry[slot]
+                        .as_mut()
+                        .filter(|g| g.key == source.key && g.revision == source.revision)
+                    {
+                        if cached.anchor != anchor {
+                            reanchor_page(
+                                &mut cached.entry,
+                                source.key,
+                                &self.coordinates,
+                                anchor,
+                            );
+                            cached.anchor = anchor;
+                        }
+                        cached.entry
+                    } else {
+                        let built = self.geometry(&source, anchor);
+                        self.geometry[slot] = Some(CachedGeometry {
+                            key: source.key,
+                            revision: source.revision,
+                            anchor,
+                            entry: built,
+                        });
+                        built
+                    };
+                    entry.data[0] = source.payload_word_offset.word();
+                    entry.data[2] &= !(1 | reachable_bit);
+                    if gpu_idx < resident_roots {
+                        entry.data[2] |= 1 | reachable_bit;
+                    } else if let Some(parent_slot) = source.parent_slot {
+                        let parent_gpu = self.slot_to_gpu[parent_slot] as usize;
+                        entry.data[2] |= self.gpu_table[parent_gpu].data[2] & reachable_bit;
+                    }
+                    self.write_entry_links(&mut entry, &source);
+                    self.gpu_table[gpu_idx] = entry;
+                    self.gpu_keys[gpu_idx] = source.key;
+                    touched_gpu.push(gpu_idx);
+                }
+                self.reanchor_plan = None;
+                self.geometry_context = Some((anchor, radius));
+                if full_dirty {
+                    self.last_dirty_ranges = None;
+                } else {
+                    touched_gpu.retain(|&idx| idx < self.gpu_table.len());
+                    touched_gpu.sort_unstable();
+                    touched_gpu.dedup();
+                    let mut ranges: Vec<Range<usize>> = Vec::new();
+                    for idx in touched_gpu {
+                        match ranges.last_mut() {
+                            Some(range) if range.end == idx => range.end += 1,
+                            _ => ranges.push(idx..idx + 1),
+                        }
+                    }
+                    self.last_dirty_ranges = Some(ranges);
+                }
+                return;
+            }
+        }
+
+        // Full rebuild path: first frame, root change, radius change, or compaction/overflow.
+        let slot_count = self.residency.slot_count();
+        self.slot_to_gpu.clear();
+        self.slot_to_gpu.resize(slot_count, INVALID_PAGE);
+        self.gpu_to_slot.clear();
+        self.gpu_keys.clear();
+        let resident_count = self.residency.resident_count();
+        self.gpu_to_slot.reserve(resident_count);
+        self.gpu_keys.reserve(resident_count);
+
+        for &key in &ordered_roots {
+            let slot = self.residency.resident_slot(key).unwrap();
+            let gpu_idx = self.gpu_to_slot.len();
+            self.slot_to_gpu[slot] = gpu_idx as u32;
+            self.gpu_to_slot.push(slot);
+            self.gpu_keys.push(key);
+        }
+        for slot in 0..slot_count {
+            if self.slot_to_gpu[slot] != INVALID_PAGE {
+                continue;
+            }
+            let Some(source) = self.residency.slot_entry(slot) else {
+                continue;
+            };
+            let gpu_idx = self.gpu_to_slot.len();
+            self.slot_to_gpu[slot] = gpu_idx as u32;
+            self.gpu_to_slot.push(slot);
+            self.gpu_keys.push(source.key);
+        }
+
+        if self.geometry.len() < slot_count {
+            self.geometry.resize_with(slot_count, || None);
+        }
+        let reanchor_needed = self.geometry_context != Some((anchor, radius));
+        if reanchor_needed {
             if self
                 .geometry_context
-                .is_some_and(|(_, previous_radius)| previous_radius == radius)
+                .is_none_or(|(_, previous_radius)| previous_radius != radius)
             {
-                // Reanchor every cached slot, including temporarily evicted pages
-                // that may return with the same key and revision.
-                for cached in self.geometry.iter_mut().flatten() {
-                    reanchor_page(&mut cached.entry, cached.key, &self.coordinates, anchor);
-                }
-            } else {
                 self.geometry.iter_mut().for_each(|p| *p = None);
             }
             self.geometry_context = Some((anchor, radius));
         }
-        let mut output = Vec::with_capacity(table.len());
-        for (i, index) in order.iter().enumerate() {
-            let source = &table[*index];
-            let slot = source.resident_slot;
-            if self.geometry[slot]
+
+        self.gpu_table.clear();
+        self.gpu_table.reserve(self.gpu_to_slot.len());
+        let mut stale_anchor_indices: Vec<usize> = Vec::new();
+        for (gpu_idx, &slot) in self.gpu_to_slot.iter().enumerate() {
+            let source = self.residency.slot_entry(slot).unwrap();
+            let entry_base = if let Some(cached) = self.geometry[slot]
                 .as_ref()
-                .is_none_or(|g| g.key != source.key || g.revision != source.revision)
+                .filter(|g| g.key == source.key && g.revision == source.revision)
             {
+                if cached.anchor != anchor {
+                    stale_anchor_indices.push(gpu_idx);
+                }
+                cached.entry
+            } else {
+                let built = self.geometry(&source, anchor);
                 self.geometry[slot] = Some(CachedGeometry {
                     key: source.key,
                     revision: source.revision,
-                    entry: self.geometry(source, anchor),
+                    anchor,
+                    entry: built,
                 });
-            }
-            let mut entry = self.geometry[slot].as_ref().unwrap().entry;
-            // Compaction changes the address without changing page geometry or revision.
+                built
+            };
+            let mut entry = entry_base;
             entry.data[0] = source.payload_word_offset.word();
-            if i < resident_roots {
+            entry.data[2] &= !(1 | layout::PAGE_FLAG_CURRENT_ROOT_REACHABLE as u32);
+            if gpu_idx < resident_roots {
                 entry.data[2] |= 1 | layout::PAGE_FLAG_CURRENT_ROOT_REACHABLE as u32;
             }
-            entry.data[3] = source.parent_slot.map_or(INVALID_PAGE, |s| indices[s]);
-            for (ordinal, slot) in source.child_slots.iter().enumerate() {
-                let index = slot.map_or(INVALID_PAGE, |s| indices[s]);
-                if ordinal < 4 {
-                    entry.child_indices_0_to_3[ordinal] = index;
-                } else {
-                    entry.child_indices_4_to_7[ordinal - 4] = index;
+            self.write_entry_links(&mut entry, &source);
+            self.gpu_table.push(entry);
+        }
+
+        if !stale_anchor_indices.is_empty() {
+            if stale_anchor_indices.len() == self.gpu_table.len() {
+                let plan = self.ensure_reanchor_plan(radius);
+                plan.reanchor(&mut self.gpu_table, anchor);
+                for (gpu_idx, &slot) in self.gpu_to_slot.iter().enumerate() {
+                    if let Some(cached) = self.geometry[slot].as_mut() {
+                        cached.anchor = anchor;
+                        cached.entry = self.gpu_table[gpu_idx];
+                    }
+                }
+            } else {
+                for gpu_idx in stale_anchor_indices {
+                    let key = self.gpu_keys[gpu_idx];
+                    reanchor_page(&mut self.gpu_table[gpu_idx], key, &self.coordinates, anchor);
+                    let slot = self.gpu_to_slot[gpu_idx];
+                    if let Some(cached) = self.geometry[slot].as_mut() {
+                        cached.anchor = anchor;
+                        cached.entry = self.gpu_table[gpu_idx];
+                    }
                 }
             }
-            output.push(entry);
         }
-        // Non-roots retain canonical LOD-ascending order. Validated parents
-        // have LOD + 1, so they are later in this suffix or in the seeded prefix.
-        for index in (resident_roots..output.len()).rev() {
-            let parent = output[index].data[3];
-            if parent != INVALID_PAGE {
-                let parent = parent as usize;
-                debug_assert!(parent < resident_roots || parent > index);
-                let reachable =
-                    output[parent].data[2] & layout::PAGE_FLAG_CURRENT_ROOT_REACHABLE as u32;
-                output[index].data[2] |= reachable;
+
+        // Propagate current-root reachability via BFS from the root prefix.
+        let reachable_bit = layout::PAGE_FLAG_CURRENT_ROOT_REACHABLE as u32;
+        let mut queue: VecDeque<usize> = (0..resident_roots).collect();
+        while let Some(parent_idx) = queue.pop_front() {
+            let parent = self.gpu_table[parent_idx];
+            for child in parent
+                .child_indices_0_to_3
+                .into_iter()
+                .chain(parent.child_indices_4_to_7)
+            {
+                if child != INVALID_PAGE {
+                    let c = child as usize;
+                    if self.gpu_table[c].data[2] & reachable_bit == 0 {
+                        self.gpu_table[c].data[2] |= reachable_bit;
+                        queue.push_back(c);
+                    }
+                }
             }
         }
-        output
+
+        self.table_roots = ordered_roots;
+        self.table_anchor = Some((anchor, radius));
+        self.reanchor_plan = None;
+        self.last_dirty_ranges = None;
+    }
+
+    pub(crate) fn take_dirty_ranges(&mut self) -> Option<Vec<Range<usize>>> {
+        self.last_dirty_ranges.take()
+    }
+
+    pub(crate) fn cached_reanchor_plan(&mut self, radius: f64) -> Arc<ReanchorGeometry> {
+        self.ensure_reanchor_plan(radius)
+    }
+
+    /// Time complexity: O(D log D) on incremental admissions (`D = dirty slots`),
+    /// O(N / T) on moving frames, O(N) on full root-change rebuilds.
+    pub fn page_table(&mut self, camera: &Camera) -> Vec<GpuPageEntry> {
+        self.sync_gpu_table(camera);
+        self.gpu_table.clone()
     }
     pub fn audit_surface_pages(&self, camera: &Camera, radius: i64) -> (usize, usize) {
         if self.world.terrain_generation() != TerrainGeneration::Procedural || radius <= 0 {
@@ -718,16 +1000,18 @@ mod tests {
         );
     }
 
-    fn reference_page_table(
-        stream: &PageStreamer,
+    fn assert_table_matches_reference(
+        stream: &mut PageStreamer,
         camera: &Camera,
-    ) -> (Vec<PageKey>, Vec<GpuPageEntry>) {
+    ) -> Vec<GpuPageEntry> {
+        let actual = stream.page_table(camera);
         let roots: BTreeSet<_> = stream.roots.iter().copied().collect();
-        let (mut table, rest): (Vec<_>, Vec<_>) = stream
-            .residency
-            .page_table()
-            .into_iter()
-            .partition(|page| roots.contains(&page.key));
+        let all_entries = stream.residency.page_table();
+        let mut expected_roots: Vec<_> = all_entries
+            .iter()
+            .filter(|page| roots.contains(&page.key))
+            .map(|page| page.key)
+            .collect();
         let distance = |key| {
             let b = logical_bounds_in_metres(key);
             camera
@@ -741,9 +1025,18 @@ mod tests {
                 .map(|(p, [min, max])| (p - p.clamp(min, max)).powi(2))
                 .sum::<f64>()
         };
-        table.sort_by(|a, b| distance(a.key).total_cmp(&distance(b.key)));
-        let resident_roots = table.len();
-        table.extend(rest);
+        expected_roots.sort_by(|a, b| distance(*a).total_cmp(&distance(*b)));
+        let resident_roots = expected_roots.len();
+        assert_eq!(actual.len(), all_entries.len());
+        assert_eq!(stream.gpu_keys.len(), all_entries.len());
+        assert_eq!(&stream.gpu_keys[..resident_roots], expected_roots.as_slice());
+        let actual_key_set: BTreeSet<_> = stream.gpu_keys.iter().copied().collect();
+        let expected_key_set: BTreeSet<_> = all_entries.iter().map(|p| p.key).collect();
+        assert_eq!(actual_key_set, expected_key_set);
+
+        let by_key: std::collections::BTreeMap<_, _> =
+            all_entries.into_iter().map(|p| (p.key, p)).collect();
+        let table: Vec<_> = stream.gpu_keys.iter().map(|k| by_key[k]).collect();
         let mut indices = vec![INVALID_PAGE; stream.residency.capacity()];
         for (index, source) in table.iter().enumerate() {
             indices[source.resident_slot] = index as u32;
@@ -774,7 +1067,6 @@ mod tests {
             })
             .collect();
         // Independently reproduce the old request shader's bounded parent walk.
-        // Follow the emitted root flags, including the duplicate-root prefix.
         let reachable: Vec<_> = (0..output.len())
             .map(|start| {
                 let mut index = start as u32;
@@ -796,7 +1088,8 @@ mod tests {
                 page.data[2] |= layout::PAGE_FLAG_CURRENT_ROOT_REACHABLE as u32;
             }
         }
-        (table.iter().map(|page| page.key).collect(), output)
+        assert_eq!(bytes(&actual), bytes(&output));
+        actual
     }
 
     #[test]
@@ -832,10 +1125,7 @@ mod tests {
         ];
         assert!(stream.residency.publish(&pages));
         let check = |stream: &mut PageStreamer, camera: &Camera| {
-            let (keys, expected) = reference_page_table(stream, camera);
-            let actual = stream.page_table(camera);
-            assert_eq!(stream.gpu_keys, keys);
-            assert_eq!(bytes(&actual), bytes(&expected));
+            assert_table_matches_reference(stream, camera);
             assert!(stream.residency.page_table_is_revision_consistent());
         };
         for roots in [
@@ -890,8 +1180,7 @@ mod tests {
         let camera = Camera::new(40.0, 0.0);
         for roots in [stream.roots.clone(), vec![]] {
             stream.roots = roots;
-            let (_, expected) = reference_page_table(&stream, &camera);
-            assert_eq!(bytes(&stream.page_table(&camera)), bytes(&expected));
+            assert_table_matches_reference(&mut stream, &camera);
         }
     }
 
@@ -922,10 +1211,7 @@ mod tests {
         }
         assert!(stream.residency.publish(&pages));
         let check = |stream: &mut PageStreamer, camera: &Camera| {
-            let (keys, expected) = reference_page_table(stream, camera);
-            let actual = stream.page_table(camera);
-            assert_eq!(stream.gpu_keys, keys);
-            assert_eq!(bytes(&actual), bytes(&expected));
+            assert_table_matches_reference(stream, camera);
         };
         let mut camera = Camera::new(0.0, 0.0);
         camera.position = [0.0; 3];
@@ -1031,8 +1317,7 @@ mod tests {
         assert!(stream.geometry.is_empty());
         assert_eq!(stream.geometry.capacity(), 0);
         let camera = Camera::new(40.0, 0.0);
-        let (_, expected) = reference_page_table(&stream, &camera);
-        assert_eq!(bytes(&stream.page_table(&camera)), bytes(&expected));
+        assert!(assert_table_matches_reference(&mut stream, &camera).is_empty());
         let parent = stream.description(
             PageKey {
                 lod: 1,
@@ -1051,9 +1336,7 @@ mod tests {
         );
         assert!(stream.residency.publish(&[parent, child]));
         stream.roots = vec![parent.key];
-        let (keys, expected) = reference_page_table(&stream, &camera);
-        assert_eq!(bytes(&stream.page_table(&camera)), bytes(&expected));
-        assert_eq!(stream.gpu_keys, keys);
+        assert_table_matches_reference(&mut stream, &camera);
         assert_eq!(stream.geometry.len(), 2);
     }
 
@@ -1107,9 +1390,7 @@ mod tests {
             .collect();
         let camera = Camera::new(40.0, 0.0);
         let check = |stream: &mut PageStreamer| {
-            let (keys, expected) = reference_page_table(stream, &camera);
-            assert_eq!(bytes(&stream.page_table(&camera)), bytes(&expected));
-            assert_eq!(stream.gpu_keys, keys);
+            assert_table_matches_reference(stream, &camera);
             assert!(stream.residency.page_table_is_revision_consistent());
         };
         check(&mut stream);
@@ -1170,15 +1451,12 @@ mod tests {
         let mut camera = Camera::new(40.0, 0.0);
         assert!(stream.residency.publish(&pages[..2]));
         stream.roots = pages[..2].iter().map(|page| page.key).collect();
-        let (_, expected) = reference_page_table(&stream, &camera);
-        assert_eq!(bytes(&stream.page_table(&camera)), bytes(&expected));
+        assert_table_matches_reference(&mut stream, &camera);
         assert_eq!(stream.geometry.len(), 2);
 
         assert!(stream.residency.publish(&pages));
         stream.roots = pages.iter().map(|page| page.key).collect();
-        let (_, expected) = reference_page_table(&stream, &camera);
-        let initial = stream.page_table(&camera);
-        assert_eq!(bytes(&initial), bytes(&expected));
+        let initial = assert_table_matches_reference(&mut stream, &camera);
         assert_eq!(stream.geometry.len(), 5);
         let allocation = stream.geometry.as_ptr();
         assert_eq!(bytes(&stream.page_table(&camera)), bytes(&initial));
@@ -1197,10 +1475,7 @@ mod tests {
 
         assert!(stream.residency.publish(&pages));
         stream.roots = pages.iter().map(|page| page.key).collect();
-        let (keys, expected) = reference_page_table(&stream, &camera);
-        let actual = stream.page_table(&camera);
-        assert_eq!(stream.gpu_keys, keys);
-        assert_eq!(bytes(&actual), bytes(&expected));
+        assert_table_matches_reference(&mut stream, &camera);
         assert_eq!(stream.geometry.len(), 5);
         assert_eq!(stream.geometry.as_ptr(), allocation);
 
@@ -1214,8 +1489,7 @@ mod tests {
             "Replacement reuses a cached slot"
         );
         stream.roots = vec![replacement.key];
-        let (_, expected) = reference_page_table(&stream, &camera);
-        assert_eq!(bytes(&stream.page_table(&camera)), bytes(&expected));
+        assert_table_matches_reference(&mut stream, &camera);
         let cached = stream.geometry[slot].as_ref().unwrap();
         assert_eq!(cached.key, replacement.key);
         assert_eq!(cached.revision, replacement.revision);

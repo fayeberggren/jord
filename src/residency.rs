@@ -125,6 +125,8 @@ pub struct ResidencyCache {
     worst_leaf: Option<EvictionRank>,
     // Lazy min-heap of evictable leaves for the current focus; invalidated only on focus change.
     leaf_heap: Option<BinaryHeap<Reverse<EvictionRank>>>,
+    dirty_slots: Vec<usize>,
+    dirty_overflow: bool,
     frame: u64,
     table_revision: u64,
 }
@@ -161,6 +163,8 @@ impl ResidencyCache {
             retired_touches: FastHashMap::with_hasher(FastBuildHasher),
             worst_leaf: None,
             leaf_heap: None,
+            dirty_slots: Vec::new(),
+            dirty_overflow: true,
             frame: 0,
             table_revision: 0,
         }
@@ -268,6 +272,42 @@ impl ResidencyCache {
             page.last_touched = self.frame;
             // Touches only raise eviction ranks. The cached leaf rank remains
             // a lower bound until the focus or resident hierarchy changes.
+        }
+    }
+    pub(crate) fn slot_count(&self) -> usize {
+        self.slots.len()
+    }
+    pub(crate) fn slot_entry(&self, slot: usize) -> Option<PageTableEntry> {
+        let p = self.slots.get(slot)?.as_ref()?;
+        Some(PageTableEntry {
+            key: p.description.key,
+            revision: p.description.revision,
+            resident_slot: p.resident_slot,
+            payload_word_offset: self
+                .payload
+                .offset(p.resident_slot)
+                .expect("Resident pages own payload storage"),
+            parent_slot: p.parent_slot,
+            child_slots: p.child_slots,
+        })
+    }
+    pub(crate) fn take_dirty_slots(&mut self) -> Option<Vec<usize>> {
+        if self.dirty_overflow {
+            self.dirty_overflow = false;
+            self.dirty_slots.clear();
+            None
+        } else {
+            Some(std::mem::take(&mut self.dirty_slots))
+        }
+    }
+    fn record_dirty_slot(&mut self, slot: usize) {
+        if !self.dirty_overflow {
+            if self.dirty_slots.len() >= 4096 {
+                self.dirty_overflow = true;
+                self.dirty_slots.clear();
+            } else {
+                self.dirty_slots.push(slot);
+            }
         }
     }
     fn distance(&self, key: PageKey) -> f64 {
@@ -511,7 +551,16 @@ impl ResidencyCache {
             }
         }
         if !moves.is_empty() {
+            self.dirty_overflow = true;
+            self.dirty_slots.clear();
             self.payload_moves.push(moves);
+        } else {
+            for &slot in &slots {
+                self.record_dirty_slot(slot);
+                if let Some(parent_slot) = self.slots[slot].as_ref().unwrap().parent_slot {
+                    self.record_dirty_slot(parent_slot);
+                }
+            }
         }
         self.worst_leaf = None;
         self.advance_table_revision();
@@ -989,6 +1038,8 @@ impl ResidencyCache {
 
         // Commit all validated changes in place.
         let mut newly_became_leaves: Vec<usize> = Vec::new();
+        let mut reparented = false;
+        let mut dirty_parents: Vec<usize> = Vec::new();
         for &(key, slot, touched) in &evicted_existing {
             let removed = self.slots[slot].take().unwrap();
             self.slot_by_key.remove(&key);
@@ -1000,6 +1051,7 @@ impl ResidencyCache {
                 if parent.child_slots[ord] == Some(slot) {
                     parent.child_slots[ord] = None;
                     parent.child_count -= 1;
+                    dirty_parents.push(parent_slot);
                     if parent.child_count == 0 {
                         newly_became_leaves.push(parent_slot);
                     }
@@ -1019,12 +1071,14 @@ impl ResidencyCache {
             let old_parent_key = page.description.parent.parent;
             page.description = desc;
             if old_parent_key != desc.parent.parent {
+                reparented = true;
                 if let Some(p_slot) = old_parent_slot
                     && let Some(parent) = self.slots[p_slot].as_mut()
                     && parent.child_slots[old_ord] == Some(slot)
                 {
                     parent.child_slots[old_ord] = None;
                     parent.child_count -= 1;
+                    dirty_parents.push(p_slot);
                     if parent.child_count == 0 {
                         newly_became_leaves.push(p_slot);
                     }
@@ -1111,7 +1165,31 @@ impl ResidencyCache {
         }
 
         if !moves.is_empty() {
+            self.dirty_overflow = true;
+            self.dirty_slots.clear();
             self.payload_moves.push(moves);
+        } else if reparented {
+            // Reparenting can change reachability of entire subtrees; force full sync.
+            self.dirty_overflow = true;
+            self.dirty_slots.clear();
+        } else {
+            for &(_, slot, _) in &evicted_existing {
+                self.record_dirty_slot(slot);
+            }
+            for p_slot in dirty_parents {
+                self.record_dirty_slot(p_slot);
+            }
+            for (&key, &(slot, _)) in &updated_existing {
+                if !evicted_keys.contains(&key) {
+                    self.record_dirty_slot(slot);
+                }
+            }
+            for &(_, slot, _, _) in &assigned_new {
+                self.record_dirty_slot(slot);
+                if let Some(p_slot) = self.slots[slot].as_ref().unwrap().parent_slot {
+                    self.record_dirty_slot(p_slot);
+                }
+            }
         }
         self.worst_leaf = leaf_bound;
         if table_changed {

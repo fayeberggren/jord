@@ -671,7 +671,7 @@ fn render(
             .as_ref()
             .filter(|_| published)
             .map_or(0, |s| s.builds.jobs.len());
-        let table = scene.as_ref().map_or(&[][..], |s| &s.table);
+        let table = scene.as_ref().map_or(&[][..], |s| s.table.as_slice());
         let jobs = scene
             .as_ref()
             .filter(|_| published)

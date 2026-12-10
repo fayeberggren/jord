@@ -319,7 +319,7 @@ enum Classification {
 pub struct WorldGenerator<'a> {
     world: &'a World,
 }
-fn horizontal_range(bounds: VoxelBounds) -> std::ops::Range<VoxelCoordinate> {
+pub(crate) fn horizontal_range(bounds: VoxelBounds) -> std::ops::Range<VoxelCoordinate> {
     VoxelCoordinate {
         x: bounds.minimum.x,
         y: i64::MIN,
@@ -377,6 +377,9 @@ impl<'a> WorldGenerator<'a> {
             .any(|(p, _)| expanded.contains(*p) && !b.contains(*p))
     }
     pub fn revision_for(&self, b: VoxelBounds) -> u64 {
+        if self.world.change_revisions().is_empty() {
+            return 1;
+        }
         let b = b.expanded();
         self.world
             .change_revisions()

@@ -110,24 +110,31 @@ impl GenerationBudget {
         if self.samples.is_empty() {
             return None;
         }
-        let mut baseline: Vec<_> = self.samples.iter().map(FrameCost::baseline_ms).collect();
+        let mut baseline_buf = [0.0f64; HISTORY];
+        let count = self.samples.len();
+        for (dst, sample) in baseline_buf[..count].iter_mut().zip(&self.samples) {
+            *dst = sample.baseline_ms();
+        }
+        let baseline = &mut baseline_buf[..count];
         baseline.sort_unstable_by(f64::total_cmp);
         let percentile = |fraction: f64| {
-            baseline[((baseline.len() as f64 * fraction).ceil() as usize).saturating_sub(1)]
+            baseline[((count as f64 * fraction).ceil() as usize).saturating_sub(1)]
         };
         let latest = self.samples.back().unwrap();
         // A single recent spike must reduce the next batch even when it lies
         // outside p99. Because baseline is sorted ascending, p99 >= p95.
         let tail = percentile(0.99).max(latest.baseline_ms());
-        let mut recent: Vec<_> = self
-            .samples
-            .iter()
-            .rev()
-            .take(BASELINE_HISTORY)
-            .map(FrameCost::baseline_ms)
-            .collect();
+        let mut recent_buf = [0.0f64; BASELINE_HISTORY];
+        let recent_count = count.min(BASELINE_HISTORY);
+        for (dst, sample) in recent_buf[..recent_count]
+            .iter_mut()
+            .zip(self.samples.iter().rev())
+        {
+            *dst = sample.baseline_ms();
+        }
+        let recent = &mut recent_buf[..recent_count];
         recent.sort_unstable_by(f64::total_cmp);
-        let typical = recent[(recent.len() - 1) / 2];
+        let typical = recent[(recent_count - 1) / 2];
         let allowance = match self.refresh {
             Some(period) if typical < period.as_secs_f64() * 1000.0 => {
                 let period_ms = period.as_secs_f64() * 1000.0;
