@@ -71,7 +71,8 @@ uint child_index(PageEntry page, uint ordinal)
                         : page.child_indices_4_to_7[ordinal - 4u];
 }
 
-void page_surface_bounds(PageEntry page, uint quadrants, inout vec3 lower, inout vec3 upper)
+void page_surface_bounds_addr(PageEntry page, uint quadrants, uvec2 payload_address,
+                              inout vec3 lower, inout vec3 upper)
 {
     if ((page.data.z & page_flag_procedural_heightfield) == 0u
         || (page.data.z & page_flag_unbounded_error) != 0u) {
@@ -79,7 +80,6 @@ void page_surface_bounds(PageEntry page, uint quadrants, inout vec3 lower, inout
     }
     uint base = page.data.x + ((page.data.z & page_flag_packed_columns) != 0u
         ? packed_height_bounds_offset : height_bounds_offset);
-    uvec2 payload_address = page_payload_address(page);
     float minimum_height = maximum_float;
     float maximum_height = -maximum_float;
     for (uint quadrant = 0u; quadrant < 4u; ++quadrant) {
@@ -95,7 +95,13 @@ void page_surface_bounds(PageEntry page, uint quadrants, inout vec3 lower, inout
     upper.y = min(upper.y, maximum_height + page.metrics.z - centre_elevation);
 }
 
-void page_quadrant_surface_bounds(PageEntry page, uint quadrant, inout vec3 lower, inout vec3 upper)
+void page_surface_bounds(PageEntry page, uint quadrants, inout vec3 lower, inout vec3 upper)
+{
+    page_surface_bounds_addr(page, quadrants, page_payload_address(page), lower, upper);
+}
+
+void page_quadrant_surface_bounds_addr(PageEntry page, uint quadrant, uvec2 payload_address,
+                                       inout vec3 lower, inout vec3 upper)
 {
     if ((page.data.z & page_flag_procedural_heightfield) == 0u
         || (page.data.z & page_flag_unbounded_error) != 0u) {
@@ -103,7 +109,6 @@ void page_quadrant_surface_bounds(PageEntry page, uint quadrant, inout vec3 lowe
     }
     uint base = page.data.x + ((page.data.z & page_flag_packed_columns) != 0u
         ? packed_height_bounds_offset : height_bounds_offset) + quadrant * 2u;
-    uvec2 payload_address = page_payload_address(page);
     float minimum_height = min(maximum_float,
         uintBitsToFloat(payload_word(payload_address, base)));
     float maximum_height = max(-maximum_float,
@@ -111,4 +116,9 @@ void page_quadrant_surface_bounds(PageEntry page, uint quadrant, inout vec3 lowe
     float centre_elevation = page.logical_bounds.w - page.logical_bounds.z * 0.5;
     lower.y = max(lower.y, minimum_height - page.metrics.z - centre_elevation);
     upper.y = min(upper.y, maximum_height + page.metrics.z - centre_elevation);
+}
+
+void page_quadrant_surface_bounds(PageEntry page, uint quadrant, inout vec3 lower, inout vec3 upper)
+{
+    page_quadrant_surface_bounds_addr(page, quadrant, page_payload_address(page), lower, upper);
 }

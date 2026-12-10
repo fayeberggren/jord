@@ -11,6 +11,14 @@ float jord_shared_pixel_footprint(float ray_distance,
         voxel_edge);
 }
 
+float jord_shared_pixel_footprint_scale(float vertical_fov_degrees,
+                                        float framebuffer_height)
+{
+    return float(2.0)
+        * tan(radians(vertical_fov_degrees) * float(0.5))
+        / framebuffer_height;
+}
+
 float jord_shared_continuous_lod(float footprint,
                                             float voxel_edge,
                                             uint maximum_lod)

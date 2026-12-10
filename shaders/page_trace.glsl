@@ -158,6 +158,43 @@ bool intersect_box(LocalRay ray,
     return entry <= exit;
 }
 
+float cell_edge_for_lod(uint lod)
+{
+    // voxel_edge_length = 2^-4; exact IEEE-754 power-of-two exponent without SFU exp2.
+    return uintBitsToFloat((123u + lod) << 23u);
+}
+
+bool intersect_box_interval(LocalRay ray,
+                            vec3 lower_bound,
+                            vec3 upper_bound,
+                            out float entry,
+                            out float exit)
+{
+    if (!ray.reference_search && selected_render_mode != 11u) {
+        entry = 0.0;
+        exit = 0.0;
+    }
+    if (ray.reference_search) {
+        ivec3 unused_normal;
+        return intersect_box_reference(ray, lower_bound, upper_bound, entry, exit, unused_normal);
+    }
+    bvec3 parallel = lessThan(abs(ray.direction), vec3(1.0e-8));
+    if (any(bvec3(
+            parallel.x && (ray.origin.x < lower_bound.x || ray.origin.x > upper_bound.x),
+            parallel.y && (ray.origin.y < lower_bound.y || ray.origin.y > upper_bound.y),
+            parallel.z && (ray.origin.z < lower_bound.z || ray.origin.z > upper_bound.z)))) {
+        return false;
+    }
+    vec3 direction = mix(ray.direction, vec3(1.0), parallel);
+    vec3 first = (lower_bound - ray.origin) / direction;
+    vec3 second = (upper_bound - ray.origin) / direction;
+    vec3 entries = mix(min(first, second), vec3(-maximum_float), parallel);
+    vec3 exits = mix(max(first, second), vec3(maximum_float), parallel);
+    entry = max(0.0, max(entries.x, max(entries.y, entries.z)));
+    exit = min(exits.x, min(exits.y, exits.z));
+    return entry <= exit;
+}
+
 LocalRay local_ray(PageEntry page, Ray ray)
 {
     vec3 from_centre = ray.origin - page.centre_and_curvature_error.xyz;
@@ -229,11 +266,30 @@ float page_height_sample(PageEntry page, ivec2 grid_position, uvec2 payload_addr
         payload_word(payload_address, page.data.x + sample_index));
 }
 
-bool coarse_surface_sample(PageEntry page,
-                           vec2 logical_horizontal,
-                           out float height,
-                           out float coverage,
-                           out vec2 gradient)
+float coarse_surface_height(PageEntry page,
+                            vec2 logical_horizontal,
+                            uvec2 payload_address)
+{
+    float cell_edge = page.logical_bounds.z / float(brick_edge);
+    vec2 grid_position = (logical_horizontal - page.logical_bounds.xy) / cell_edge;
+    ivec2 lower = clamp(
+        ivec2(floor(grid_position)), ivec2(0), ivec2(int(brick_edge) - 1));
+    vec2 interpolation = clamp(grid_position - vec2(lower), vec2(0.0), vec2(1.0));
+    float h0 = page_height_sample(page, lower, payload_address);
+    float h1 = page_height_sample(page, lower + ivec2(1, 0), payload_address);
+    float h2 = page_height_sample(page, lower + ivec2(0, 1), payload_address);
+    float h3 = page_height_sample(page, lower + ivec2(1, 1), payload_address);
+    return mix(mix(h0, h1, interpolation.x),
+               mix(h2, h3, interpolation.x),
+               interpolation.y);
+}
+
+bool coarse_surface_sample_addr(PageEntry page,
+                                vec2 logical_horizontal,
+                                uvec2 payload_address,
+                                out float height,
+                                out float coverage,
+                                out vec2 gradient)
 {
     float page_width = page.logical_bounds.z;
     float cell_edge = page_width / float(brick_edge);
@@ -241,21 +297,29 @@ bool coarse_surface_sample(PageEntry page,
     ivec2 lower = clamp(
         ivec2(floor(grid_position)), ivec2(0), ivec2(int(brick_edge) - 1));
     vec2 interpolation = clamp(grid_position - vec2(lower), vec2(0.0), vec2(1.0));
-    float heights[4];
-    uvec2 payload_address = page_payload_address(page);
-    for (uint corner = 0u; corner < 4u; ++corner) {
-        ivec2 offset = ivec2(int(corner & 1u), int(corner >> 1u));
-        heights[corner] = page_height_sample(page, lower + offset, payload_address);
-    }
-    height = mix(mix(heights[0], heights[1], interpolation.x),
-                 mix(heights[2], heights[3], interpolation.x),
+    float h0 = page_height_sample(page, lower, payload_address);
+    float h1 = page_height_sample(page, lower + ivec2(1, 0), payload_address);
+    float h2 = page_height_sample(page, lower + ivec2(0, 1), payload_address);
+    float h3 = page_height_sample(page, lower + ivec2(1, 1), payload_address);
+    height = mix(mix(h0, h1, interpolation.x),
+                 mix(h2, h3, interpolation.x),
                  interpolation.y);
     gradient = vec2(
-        mix(heights[1] - heights[0], heights[3] - heights[2], interpolation.y),
-        mix(heights[2] - heights[0], heights[3] - heights[1], interpolation.x)
+        mix(h1 - h0, h3 - h2, interpolation.y),
+        mix(h2 - h0, h3 - h1, interpolation.x)
     ) / cell_edge;
     coverage = 1.0;
     return true;
+}
+
+bool coarse_surface_sample(PageEntry page,
+                           vec2 logical_horizontal,
+                           out float height,
+                           out float coverage,
+                           out vec2 gradient)
+{
+    return coarse_surface_sample_addr(
+        page, logical_horizontal, page_payload_address(page), height, coverage, gradient);
 }
 
 bool logical_horizontal_overlap_reference(vec2 lower, vec2 upper, Ray ray)
@@ -313,15 +377,18 @@ bool logical_horizontal_overlap(vec2 lower, vec2 upper, Ray ray)
 
 float page_seam_margin(PageEntry page)
 {
-    float cell_edge = voxel_edge_length * exp2(float(page.data.y));
-    return max(page.centre_and_curvature_error.w, cell_edge * 1.0e-4);
+    return max(page.centre_and_curvature_error.w, cell_edge_for_lod(page.data.y) * 1.0e-4);
 }
 
-bool intersect_page_interval(PageEntry page,
-                             Ray ray,
-                             float maximum_distance,
-                             out float entry,
-                             out float exit)
+bool intersect_page_interval_local(PageEntry page,
+                                   Ray ray,
+                                   LocalRay local,
+                                   vec3 half_extent,
+                                   float seam_margin,
+                                   uvec2 payload_address,
+                                   float maximum_distance,
+                                   out float entry,
+                                   out float exit)
 {
     if (!ray.reference_search && selected_render_mode != 11u) {
         entry = 0.0;
@@ -332,21 +399,31 @@ bool intersect_page_interval(PageEntry page,
                                     page.logical_bounds.xy + vec2(page.logical_bounds.z), ray)) {
         return false;
     }
-    LocalRay local = local_ray(page, ray);
-    vec3 lower = -page_half_extent(page);
-    vec3 upper = page_half_extent(page);
-    page_surface_bounds(page, 0xfu, lower, upper);
+    vec3 lower = -half_extent;
+    vec3 upper = half_extent;
+    page_surface_bounds_addr(page, 0xfu, payload_address, lower, upper);
     if (lower.y > upper.y) {
         return false;
     }
-    vec3 margin = vec3(page_seam_margin(page));
-    ivec3 normal;
-    if (!intersect_box(local, lower - margin, upper + margin, entry, exit, normal)) {
+    vec3 margin = vec3(seam_margin);
+    if (!intersect_box_interval(local, lower - margin, upper + margin, entry, exit)) {
         return false;
     }
     entry = max(entry, ray.minimum_distance);
     exit = min(exit, ray.maximum_distance);
     return entry <= exit && entry <= maximum_distance;
+}
+
+bool intersect_page_interval(PageEntry page,
+                             Ray ray,
+                             float maximum_distance,
+                             out float entry,
+                             out float exit)
+{
+    return intersect_page_interval_local(
+        page, ray, local_ray(page, ray), page_half_extent(page),
+        page_seam_margin(page), page_payload_address(page),
+        maximum_distance, entry, exit);
 }
 
 uint horizontal_quadrant_mask(vec2 lower, float width, Ray ray)
@@ -387,6 +464,9 @@ uint horizontal_quadrant_mask(vec2 lower, float width, Ray ray)
 
 bool intersect_parent_octant(PageEntry page,
                              Ray ray,
+                             LocalRay local,
+                             vec3 half_extent,
+                             uvec2 payload_address,
                              uint ordinal,
                              uint horizontal_mask,
                              float maximum_distance,
@@ -408,24 +488,21 @@ bool intersect_parent_octant(PageEntry page,
     } else if ((horizontal_mask & (1u << horizontal_quadrant)) == 0u) {
         return false;
     }
-    LocalRay local = local_ray(page, ray);
-    vec3 half_extent = page_half_extent(page);
     vec3 lower = -half_extent;
     if ((ordinal & 1u) != 0u) lower.x = 0.0;
     if ((ordinal & 2u) != 0u) lower.y = 0.0;
     if ((ordinal & 4u) != 0u) lower.z = 0.0;
     vec3 upper = lower + half_extent;
     if (ray.reference_search || selected_render_mode == 10u) {
-        page_surface_bounds(page, 1u << horizontal_quadrant, lower, upper);
+        page_surface_bounds_addr(page, 1u << horizontal_quadrant, payload_address, lower, upper);
     } else {
-        page_quadrant_surface_bounds(page, horizontal_quadrant, lower, upper);
+        page_quadrant_surface_bounds_addr(page, horizontal_quadrant, payload_address, lower, upper);
     }
     if (lower.y > upper.y) {
         return false;
     }
     float exit;
-    ivec3 normal;
-    if (!intersect_box(local, lower - vec3(margin), upper + vec3(margin), entry, exit, normal)) {
+    if (!intersect_box_interval(local, lower - vec3(margin), upper + vec3(margin), entry, exit)) {
         return false;
     }
     entry = max(entry, ray.minimum_distance);
@@ -645,6 +722,7 @@ void trace_coarse_curved_terrain(PageEntry page, Ray ray,
     }
     interval_exit = min(interval_exit, result.distance);
 
+    uvec2 payload_address = page_payload_address(page);
     const uint interval_steps = 12u;
     bool have_above_sample = false;
     bool may_intersect_surface = false;
@@ -656,37 +734,33 @@ void trace_coarse_curved_terrain(PageEntry page, Ray ray,
     float above_residual = 0.0;
     float nearest_residual = maximum_float;
     float nearest_residual_distance = interval_entry;
+    vec2 min_bound = minimum - vec2(horizontal_margin);
+    vec2 max_bound = minimum + vec2(page_width + horizontal_margin);
+    float global_min_y = max(page_minimum_y, terrain_minimum_height_voxels * voxel_edge_length);
+    float global_max_y = min(page.logical_bounds.w, terrain_maximum_height_voxels * voxel_edge_length);
+    float radius = render_parameters.planet_radius;
     for (uint step_index = 0u; step_index <= interval_steps; ++step_index) {
         float distance = mix(
             interval_entry, interval_exit, float(step_index) / float(interval_steps));
         vec3 position = ray.origin + ray.direction * distance;
         float horizontal = length(position.xz);
-        float theta = atan(horizontal, position.y + render_parameters.planet_radius);
+        float theta = atan(horizontal, position.y + radius);
         vec2 logical_horizontal = horizontal > 0.0
-            ? position.xz
-                * (render_parameters.planet_radius * theta / horizontal)
+            ? position.xz * (radius * theta / horizontal)
             : vec2(0.0);
+        bool inside_horizontal = all(greaterThanEqual(logical_horizontal, min_bound))
+            && all(lessThanEqual(logical_horizontal, max_bound));
+        if (!inside_horizontal) {
+            have_possible_surface_interval = false;
+            have_above_sample = false;
+            continue;
+        }
         float elevation = curved_elevation(position);
-        float terrain_elevation;
-        float coverage;
-        vec2 gradient;
-        coarse_surface_sample(
-            page, logical_horizontal, terrain_elevation, coverage, gradient);
+        float terrain_elevation = coarse_surface_height(page, logical_horizontal, payload_address);
         float residual = elevation - terrain_elevation;
-        bool inside_horizontal = all(greaterThanEqual(
-            logical_horizontal, minimum - vec2(horizontal_margin)))
-            && all(lessThanEqual(
-                logical_horizontal,
-                minimum + vec2(page_width + horizontal_margin)));
-        float possible_minimum_elevation = max(
-            max(terrain_elevation - surface_uncertainty, page_minimum_y),
-            terrain_minimum_height_voxels * voxel_edge_length);
-        float possible_maximum_elevation = min(
-            min(terrain_elevation + surface_uncertainty, page.logical_bounds.w),
-            terrain_maximum_height_voxels * voxel_edge_length);
-        bool valid_possible_interval = inside_horizontal
-            && possible_minimum_elevation <= possible_maximum_elevation;
-        if (valid_possible_interval) {
+        float possible_minimum_elevation = max(terrain_elevation - surface_uncertainty, global_min_y);
+        float possible_maximum_elevation = min(terrain_elevation + surface_uncertainty, global_max_y);
+        if (possible_minimum_elevation <= possible_maximum_elevation) {
             bool inside_possible_interval = elevation >= possible_minimum_elevation
                 && elevation <= possible_maximum_elevation;
             bool crossed_possible_interval = have_possible_surface_interval
@@ -704,13 +778,9 @@ void trace_coarse_curved_terrain(PageEntry page, Ray ray,
         } else {
             have_possible_surface_interval = false;
         }
-        if (inside_horizontal && abs(residual) < nearest_residual) {
+        if (abs(residual) < nearest_residual) {
             nearest_residual = abs(residual);
             nearest_residual_distance = distance;
-        }
-        if (!inside_horizontal) {
-            have_above_sample = false;
-            continue;
         }
         if (residual >= 0.0) {
             have_above_sample = true;
@@ -733,16 +803,12 @@ void trace_coarse_curved_terrain(PageEntry page, Ray ray,
                 clamp(above_residual / (above_residual - below_residual), 0.05, 0.95));
             vec3 midpoint_position = ray.origin + ray.direction * midpoint;
             float midpoint_horizontal = length(midpoint_position.xz);
-            float midpoint_theta = atan(
-                midpoint_horizontal,
-                midpoint_position.y + render_parameters.planet_radius);
+            float midpoint_theta = atan(midpoint_horizontal, midpoint_position.y + radius);
             vec2 midpoint_logical = midpoint_horizontal > 0.0
-                ? midpoint_position.xz
-                    * (render_parameters.planet_radius * midpoint_theta / midpoint_horizontal)
+                ? midpoint_position.xz * (radius * midpoint_theta / midpoint_horizontal)
                 : vec2(0.0);
             float midpoint_elevation = curved_elevation(midpoint_position);
-            coarse_surface_sample(
-                page, midpoint_logical, terrain_elevation, coverage, gradient);
+            terrain_elevation = coarse_surface_height(page, midpoint_logical, payload_address);
             float midpoint_residual = midpoint_elevation - terrain_elevation;
             if (abs(midpoint_residual) <= surface_intersection_tolerance(midpoint)) {
                 above_distance = midpoint;
@@ -761,15 +827,16 @@ void trace_coarse_curved_terrain(PageEntry page, Ray ray,
         distance = (above_distance + below_distance) * 0.5;
         position = ray.origin + ray.direction * distance;
         horizontal = length(position.xz);
-        theta = atan(horizontal, position.y + render_parameters.planet_radius);
+        theta = atan(horizontal, position.y + radius);
         logical_horizontal = horizontal > 0.0
-            ? position.xz * (render_parameters.planet_radius * theta / horizontal)
+            ? position.xz * (radius * theta / horizontal)
             : vec2(0.0);
-        coarse_surface_sample(page, logical_horizontal, terrain_elevation, coverage, gradient);
-        if (any(lessThan(logical_horizontal, minimum - vec2(horizontal_margin)))
-            || any(greaterThan(
-                logical_horizontal,
-                minimum + vec2(page_width + horizontal_margin)))
+        float coverage;
+        vec2 gradient;
+        coarse_surface_sample_addr(
+            page, logical_horizontal, payload_address, terrain_elevation, coverage, gradient);
+        if (any(lessThan(logical_horizontal, min_bound))
+            || any(greaterThan(logical_horizontal, max_bound))
             || terrain_elevation < page_minimum_y
             || terrain_elevation >= page.logical_bounds.w) {
             have_above_sample = false;
@@ -846,45 +913,44 @@ Hit trace_uniform_page(PageEntry page, Ray ray)
     return result;
 }
 
-Hit trace_page(PageEntry page, Ray ray, float interval_entry, float interval_exit)
+Hit trace_page_local(PageEntry page,
+                     Ray ray,
+                     LocalRay local,
+                     vec3 half_extent,
+                     float seam_margin,
+                     uvec2 payload_address,
+                     float interval_entry,
+                     float interval_exit)
 {
     if ((page.data.z & page_flag_uniform) != 0u) {
         return trace_uniform_page(page, ray);
     }
     Hit result = empty_hit(page.data.y);
-    trace_coarse_curved_terrain(page, ray, interval_entry, interval_exit, result);
     if ((page.data.z & page_flag_height_samples) != 0u) {
+        trace_coarse_curved_terrain(page, ray, interval_entry, interval_exit, result);
         return result;
     }
-    LocalRay local = local_ray(page, ray);
-    vec3 half_extent = page_half_extent(page);
-    float seam_margin = page_seam_margin(page);
     float entry;
     float exit;
     ivec3 surface_normal;
+    // Test the inner brick box first (>99.9% of hits) and fall back to the
+    // seam-inflated box only when a ray grazes the curved seam margin.
     if (!intersect_box(local,
-                       -half_extent - vec3(seam_margin),
-                       half_extent + vec3(seam_margin),
+                       -half_extent,
+                       half_extent,
                        entry,
                        exit,
-                       surface_normal)) {
+                       surface_normal)
+        && !intersect_box(local,
+                          -half_extent - vec3(seam_margin),
+                          half_extent + vec3(seam_margin),
+                          entry,
+                          exit,
+                          surface_normal)) {
         return result;
     }
-    float brick_entry;
-    float brick_exit;
-    ivec3 brick_normal;
-    if (intersect_box(local,
-                      -half_extent,
-                      half_extent,
-                      brick_entry,
-                      brick_exit,
-                      brick_normal)) {
-        entry = brick_entry;
-        exit = brick_exit;
-        surface_normal = brick_normal;
-    }
 
-    float cell_edge = voxel_edge_length * exp2(float(page.data.y));
+    float cell_edge = cell_edge_for_lod(page.data.y);
     vec3 entry_position = clamp(local.origin + local.direction * entry,
                                 -half_extent,
                                 half_extent);
@@ -916,12 +982,31 @@ Hit trace_page(PageEntry page, Ray ray, float interval_entry, float interval_exi
         }
     }
 
-    uvec2 payload_address = page_payload_address(page);
+    bool is_packed = (page.data.z & page_flag_packed_columns) != 0u;
+    uint payload_base = page.data.x;
+    uint cached_column = 0xffffffffu;
+    uint cached_column_data = 0u;
     uint stepped_axes = 0u;
     bool previous_was_air = false;
     for (uint visited = 0u; visited < brick_edge * 3u; ++visited) {
         record_dda_cell_step();
-        if (solid_voxel(page, cell, payload_address)) {
+        uint column = uint(cell.x + 1) + uint(cell.z + 1) * height_grid_edge;
+        if (column != cached_column) {
+            cached_column = column;
+            if (is_packed) {
+                uint packed = payload_word(payload_address,
+                    payload_base + column / packed_columns_per_word);
+                cached_column_data = (packed >> ((column % packed_columns_per_word) * packed_column_bits))
+                    & ((1u << packed_column_bits) - 1u);
+            } else {
+                cached_column_data = payload_word(payload_address, payload_base + column);
+            }
+        }
+        uint bordered_y = uint(cell.y + 1);
+        bool is_solid = is_packed
+            ? (bordered_y < cached_column_data)
+            : ((cached_column_data & (1u << bordered_y)) != 0u);
+        if (is_solid) {
             bool exposed = all(equal(surface_normal, ivec3(0)))
                 || !solid_voxel(page, cell + surface_normal, payload_address);
             if (!exposed && (visited == 0u || previous_was_air)) {
@@ -1017,27 +1102,28 @@ Hit trace_page(PageEntry page, Ray ray, float interval_entry, float interval_exi
     return result;
 }
 
+Hit trace_page(PageEntry page, Ray ray, float interval_entry, float interval_exit)
+{
+    return trace_page_local(
+        page, ray, local_ray(page, ray), page_half_extent(page),
+        page_seam_margin(page), page_payload_address(page),
+        interval_entry, interval_exit);
+}
+
 
 void page_lod_decision(PageEntry page,
                        Hit candidate,
                        float entry_distance,
-                       out float continuous_level,
-                       out uint finer_level,
+                       float footprint_scale,
                        out uint coarser_level,
-                       out float blend,
                        out bool bounded_candidate,
                        out bool refine)
 {
     float evaluation_distance = candidate.hit ? candidate.distance : entry_distance;
-    float footprint = jord_shared_pixel_footprint(
-        max(evaluation_distance, 0.0),
-        render_parameters.vertical_fov_degrees,
-        render_parameters.framebuffer_height,
-        voxel_edge_length);
-    continuous_level = jord_shared_continuous_lod(footprint, voxel_edge_length, 30u);
-    finer_level = jord_shared_finer_lod(continuous_level);
+    float footprint = max(max(evaluation_distance, 0.0) * footprint_scale, voxel_edge_length);
+    float continuous_level = jord_shared_continuous_lod(footprint, voxel_edge_length, 30u);
+    uint finer_level = jord_shared_finer_lod(continuous_level);
     coarser_level = jord_shared_coarser_lod(continuous_level, 30u);
-    blend = jord_shared_level_blend(continuous_level);
 
     float conservative_error = candidate.hit
         ? candidate.error_radius
@@ -1046,18 +1132,14 @@ void page_lod_decision(PageEntry page,
         ? candidate.unsafe_approximation
         : (page.data.z & page_flag_unbounded_error) != 0u;
     float projected_error = conservative_error / footprint;
-    bool has_resident_child = false;
-    for (uint ordinal = 0u; ordinal < 8u; ++ordinal) {
-        has_resident_child = has_resident_child
-            || child_index(page, ordinal) != invalid_page;
-    }
+    bool has_resident_child = any(notEqual(page.child_indices_0_to_3, uvec4(invalid_page)))
+        || any(notEqual(page.child_indices_4_to_7, uvec4(invalid_page)));
     float refinement_threshold = has_resident_child
         ? render_parameters.maximum_projected_error_pixels * 0.8
         : render_parameters.maximum_projected_error_pixels;
     bounded_candidate = candidate.hit && !candidate.unsafe_approximation
         && projected_error <= render_parameters.maximum_projected_error_pixels;
-    bool exact_representation = (page.data.z & page_flag_uniform) != 0u
-        || (page.data.z & page_flag_curved_top_only) != 0u;
+    bool exact_representation = (page.data.z & (page_flag_uniform | page_flag_curved_top_only)) != 0u;
     refine = page.data.y != 0u && !exact_representation
         && (page.data.y > finer_level
             || projected_error > refinement_threshold

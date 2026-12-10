@@ -55,8 +55,8 @@ fn production_shader_traversal_contract() {
     assert!(hierarchy.contains("(completed_child ^ near_mask) + 1u"));
     assert!(hierarchy.contains("floatBitsToUint(page.metrics.w)"));
     assert!(hierarchy.contains("next_child < 8u"));
-    assert!(hierarchy.contains("uint cohort_key = subgroupMax("));
-    assert!(hierarchy.contains("if (cohort_key == 0u)"));
+    assert!(hierarchy.contains("uint cohort_key = subgroupMin("));
+    assert!(hierarchy.contains("if (cohort_key == invalid_page)"));
     assert!(hierarchy.contains("if (current != cohort)"));
     assert!(hierarchy.contains("page_index = cohort"));
     for term in [
@@ -67,7 +67,7 @@ fn production_shader_traversal_contract() {
         "position < 8u",
         "page_flag_empty",
         "if (!candidate.hit)",
-        "trace_page(page, ray, entry, exit)",
+        "trace_page_local(",
         "page_flag_uniform",
     ] {
         assert!(hierarchy.contains(term), "Missing {term}");

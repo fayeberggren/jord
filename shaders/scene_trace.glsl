@@ -11,11 +11,14 @@ TraversalResult trace_hierarchy_impl(Ray ray, bool exact_mode,
         return result;
     }
     float nearest_missing_entry = maximum_float;
+    float footprint_scale = jord_shared_pixel_footprint_scale(
+        render_parameters.vertical_fov_degrees, render_parameters.framebuffer_height);
     for (uint root = 0u; root < render_parameters.root_count; ++root) {
         if ((page_table.pages[root].data.z & page_flag_empty) != 0u) {
             continue;
         }
         uint current = root;
+        uint current_lod = page_table.pages[root].data.y;
         uint completed_child = invalid_page;
 #if !defined(JORD_UNCACHED_PARENT_MASKS) && !defined(JORD_INDEPENDENT_REFERENCE)
         uvec4 horizontal_masks = uvec4(0u);
@@ -28,11 +31,14 @@ TraversalResult trace_hierarchy_impl(Ray ray, bool exact_mode,
 #ifndef JORD_INDEPENDENT_REFERENCE
             uint page_index = current;
             if (coherent_schedule) {
-                uint cohort_key = subgroupMax(current == invalid_page ? 0u : current + 1u);
-                if (cohort_key == 0u) {
+                // Pack (lod, page_index) so subgroupMin always schedules finest LOD first
+                // regardless of dense-table append order (up to 2^27 = 134M pages).
+                uint cohort_key = subgroupMin(
+                    current == invalid_page ? invalid_page : ((current_lod << 27u) | current));
+                if (cohort_key == invalid_page) {
                     break;
                 }
-                uint cohort = cohort_key - 1u;
+                uint cohort = cohort_key & 0x07ffffffu;
                 if (current != cohort) {
                     continue;
                 }
@@ -48,6 +54,9 @@ TraversalResult trace_hierarchy_impl(Ray ray, bool exact_mode,
             }
 #endif
             LocalRay local = local_ray(page, ray);
+            vec3 half_extent = page_half_extent(page);
+            float seam_margin = page_seam_margin(page);
+            uvec2 payload_address = page_payload_address(page);
             uint near_mask = (local.direction.x < 0.0 ? 1u : 0u)
                 | (local.direction.y < 0.0 ? 2u : 0u)
                 | (local.direction.z < 0.0 ? 4u : 0u);
@@ -57,15 +66,14 @@ TraversalResult trace_hierarchy_impl(Ray ray, bool exact_mode,
                 record_reached_lod(page.data.y);
                 float entry;
                 float exit;
-                if (!intersect_page_interval(page, ray,
-                        result.fine.distance + result.fine.error_radius, entry, exit)) {
+                if (!intersect_page_interval_local(page, ray, local, half_extent, seam_margin,
+                        payload_address, result.fine.distance + result.fine.error_radius,
+                        entry, exit)) {
                     refine = false;
                 } else {
                     bool exact_representation = page.data.y == 0u
                         || (page.data.z & (page_flag_uniform | page_flag_curved_top_only)) != 0u;
-                    float footprint = jord_shared_pixel_footprint(
-                        entry, render_parameters.vertical_fov_degrees,
-                        render_parameters.framebuffer_height, voxel_edge_length);
+                    float footprint = max(entry * footprint_scale, voxel_edge_length);
                     uint coarser = jord_shared_coarser_lod(
                         jord_shared_continuous_lod(footprint, voxel_edge_length, 30u), 30u);
                     bool requires_descendants = !exact_representation
@@ -74,7 +82,9 @@ TraversalResult trace_hierarchy_impl(Ray ray, bool exact_mode,
                             || page.metrics.x + page.centre_and_curvature_error.w
                                 > footprint * render_parameters.maximum_projected_error_pixels);
                     if (!requires_descendants) {
-                        Hit candidate = trace_page(page, ray, entry, exit);
+                        Hit candidate = trace_page_local(page, ray, local, half_extent,
+                                                         seam_margin, payload_address,
+                                                         entry, exit);
                         candidate.page_index = current;
 #ifdef JORD_RECORD_PAGE_TRACE
                         JORD_RECORD_PAGE_TRACE(current, ray, entry, exit, candidate);
@@ -82,13 +92,10 @@ TraversalResult trace_hierarchy_impl(Ray ray, bool exact_mode,
                         if (!candidate.hit) {
                             refine = false;
                         } else {
-                            float continuous_level;
-                            uint finer_level;
                             uint coarser_level;
-                            float blend;
                             bool bounded;
-                            page_lod_decision(page, candidate, entry, continuous_level,
-                                              finer_level, coarser_level, blend, bounded, refine);
+                            page_lod_decision(page, candidate, entry, footprint_scale,
+                                              coarser_level, bounded, refine);
                             if (exact_mode) {
                                 refine = !exact_representation;
                             }
@@ -96,14 +103,12 @@ TraversalResult trace_hierarchy_impl(Ray ray, bool exact_mode,
                                 && candidate.distance < result.coarse.distance) {
                                 result.coarse = candidate;
                                 result.coarse_page = current;
-
                             }
                             if (!refine
                                 && (candidate.distance < result.fine.distance
                                     || (candidate.distance == result.fine.distance
                                         && current < result.fine.page_index))) {
                                 result.fine = candidate;
-
                             }
                         }
                     }
@@ -149,9 +154,10 @@ TraversalResult trace_hierarchy_impl(Ray ray, bool exact_mode,
                 for (uint position = next_child; position < 8u; ++position) {
                     uint ordinal = position ^ near_mask;
                     float entry;
-                    if (!intersect_parent_octant(page, ray, ordinal, horizontal_mask,
+                    if (!intersect_parent_octant(page, ray, local, half_extent, payload_address,
+                                                 ordinal, horizontal_mask,
                                                  result.fine.distance + result.fine.error_radius,
-                                                 page_seam_margin(page), entry)) {
+                                                 seam_margin, entry)) {
                         continue;
                     }
                     uint child = child_index(page, ordinal);
@@ -168,10 +174,12 @@ TraversalResult trace_hierarchy_impl(Ray ray, bool exact_mode,
             }
             if (next != invalid_page) {
                 current = next;
+                --current_lod;
                 completed_child = invalid_page;
             } else {
                 completed_child = cached_parent_ordinal ? floatBitsToUint(page.metrics.w) : current;
                 current = current == root ? invalid_page : page.data.w;
+                ++current_lod;
             }
         }
     }
