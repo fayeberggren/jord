@@ -307,23 +307,21 @@ Ray make_ray(vec2 position)
 
 float heightfield_macro_ao(PageEntry page, vec2 logical_horizontal, uvec2 payload_address)
 {
+    // Clamp the stencil centre (not the outer taps) so left/right and back/front
+    // offsets stay strictly symmetric everywhere in the page. Asymmetric clamping
+    // at page borders turns linear slopes into false curvature and creates a chunk grid.
     float cell_edge = cell_edge_for_lod(page.data.y);
-    float h0 = coarse_surface_height(page, logical_horizontal, payload_address);
+    float s = cell_edge * 3.0;
     vec2 lo = page.logical_bounds.xy;
     vec2 hi = lo + vec2(page.logical_bounds.z);
-    vec2 step_x = vec2(cell_edge * 4.0, 0.0);
-    vec2 step_z = vec2(0.0, cell_edge * 4.0);
-    vec2 p_nx = max(logical_horizontal - step_x, lo);
-    vec2 p_px = min(logical_horizontal + step_x, hi);
-    vec2 p_nz = max(logical_horizontal - step_z, lo);
-    vec2 p_pz = min(logical_horizontal + step_z, hi);
-    float span = max(0.25 * ((p_px.x - p_nx.x) + (p_pz.y - p_nz.y)), cell_edge);
+    vec2 c = clamp(logical_horizontal, lo + vec2(s), hi - vec2(s));
+    float h_c = coarse_surface_height(page, c, payload_address);
     float avg = 0.25 * (
-        coarse_surface_height(page, p_nx, payload_address)
-        + coarse_surface_height(page, p_px, payload_address)
-        + coarse_surface_height(page, p_nz, payload_address)
-        + coarse_surface_height(page, p_pz, payload_address));
-    float depression = max(avg - h0, 0.0) / span;
+        coarse_surface_height(page, c - vec2(s, 0.0), payload_address)
+        + coarse_surface_height(page, c + vec2(s, 0.0), payload_address)
+        + coarse_surface_height(page, c - vec2(0.0, s), payload_address)
+        + coarse_surface_height(page, c + vec2(0.0, s), payload_address));
+    float depression = max(avg - h_c, 0.0) / s;
     return clamp(1.0 - depression * 2.4, 0.35, 1.0);
 }
 
@@ -331,7 +329,17 @@ float voxel_corner_ao(bool side1, bool side2, bool corner)
 {
     float occlusion = (side1 && side2) ? 3.0 : (float(side1) + float(side2) + float(corner));
     // Strong in linear space so 1-voxel crevices stay clearly legible after sRGB encoding.
-    return 1.0 - occlusion * 0.27;
+    return 1.0 - occlusion * 0.28;
+}
+
+float voxel_cell_hash(ivec3 cell)
+{
+    uvec3 v = uvec3(cell) * uvec3(1664525u, 1013904223u, 2246822519u);
+    uint h = v.x ^ (v.y * 374761393u) ^ (v.z * 668265263u);
+    h ^= h >> 15u;
+    h *= 2246822519u;
+    h ^= h >> 13u;
+    return float(h & 0xffffu) * (1.0 / 65535.0);
 }
 
 void surface_shading_terms(Ray ray, Hit hit,
@@ -339,12 +347,14 @@ void surface_shading_terms(Ray ray, Hit hit,
                            out vec3 macro_normal,
                            out float normal_blend,
                            out float ao,
+                           out float micro_detail,
                            out vec3 surface_up)
 {
     shading_normal = hit.normal;
     macro_normal = hit.normal;
     normal_blend = 1.0;
     ao = 1.0;
+    micro_detail = 1.0;
     vec3 hit_pos = ray.origin + ray.direction * hit.distance;
     surface_up = normalize(hit_pos + vec3(0.0, render_parameters.planet_radius, 0.0));
     if (!hit.hit || hit.page_index == invalid_page) {
@@ -435,6 +445,19 @@ void surface_shading_terms(Ray ray, Hit hit,
         float ao01 = voxel_corner_ao(s_nu, s_pv, c01);
         float ao11 = voxel_corner_ao(s_pu, s_pv, c11);
         voxel_ao = mix(mix(ao00, ao10, u), mix(ao01, ao11, u), v);
+
+        // Give each individual 1x1 voxel clear edge definition and subtle tonal
+        // variation when large enough on screen (>~4 px), fading cleanly to 1.0
+        // before sub-pixel aliasing can occur.
+        float detail_fade = 1.0 - smoothstep(cell_edge * 0.06, cell_edge * 0.24, surface_footprint);
+        if (detail_fade > 0.001) {
+            float edge_dist = min(min(u, 1.0 - u), min(v, 1.0 - v));
+            float edge_bevel = mix(0.84, 1.0, smoothstep(0.0, 0.075, edge_dist));
+            float tint = 1.0 + (voxel_cell_hash(cell) - 0.5) * 0.09;
+            // Subtle cardinal-face separation so X, Y, and Z faces stay distinct even in shadow.
+            float face_bias = abs_n.y >= 0.5 ? 1.02 : (abs_n.x >= 0.5 ? 0.94 : 0.87);
+            micro_detail = mix(1.0, edge_bevel * tint * face_bias, detail_fade);
+        }
     }
 
     ao = mix(1.0, voxel_ao, ao_fade);
@@ -483,27 +506,30 @@ vec4 shade(Ray ray, Hit hit)
     vec3 macro_normal;
     float normal_blend;
     float ao;
+    float micro_detail;
     vec3 surface_up;
-    surface_shading_terms(ray, hit, shading_normal, macro_normal, normal_blend, ao, surface_up);
+    surface_shading_terms(
+        ray, hit, shading_normal, macro_normal, normal_blend, ao, micro_detail, surface_up);
 
     float sun_diffuse = max(dot(shading_normal, direction_to_light), 0.0);
     float macro_diffuse = max(dot(macro_normal, direction_to_light), 0.0);
     // Keep close-up flat voxel terraces readable across rolling hills by
     // modulating sunlight with the macro slope while preserving crisp voxel steps.
     float effective_diffuse = mix(
-        sun_diffuse * mix(0.45, 1.35, macro_diffuse),
+        sun_diffuse * mix(0.55, 1.25, macro_diffuse),
         sun_diffuse,
         normal_blend);
     float slope = 1.0 - clamp(dot(macro_normal, surface_up), 0.0, 1.0);
-    vec3 albedo = mix(vec3(0.56, 0.57, 0.54), vec3(0.32, 0.35, 0.38), smoothstep(0.02, 0.35, slope));
+    vec3 albedo = mix(vec3(0.72, 0.73, 0.70), vec3(0.46, 0.49, 0.53), smoothstep(0.02, 0.35, slope))
+        * micro_detail;
     float hemi = dot(shading_normal, surface_up) * 0.5 + 0.5;
-    vec3 ambient = mix(vec3(0.025, 0.030, 0.040), vec3(0.085, 0.115, 0.155), hemi) * ao;
-    vec3 sun = vec3(1.15, 1.08, 0.94) * effective_diffuse * mix(0.28, 1.0, ao);
+    vec3 ambient = mix(vec3(0.06, 0.07, 0.09), vec3(0.22, 0.27, 0.34), hemi) * ao;
+    vec3 sun = vec3(1.22, 1.16, 1.05) * effective_diffuse * mix(0.32, 1.0, ao);
     float back = max(dot(shading_normal, -direction_to_light), 0.0);
-    vec3 rim_fill = vec3(0.035, 0.048, 0.068) * back * ao;
+    vec3 rim_fill = vec3(0.08, 0.10, 0.13) * back * ao;
     vec3 colour = albedo * (ambient + sun + rim_fill);
-    float haze = min(1.0 - exp(-hit.distance * 0.00055), 0.60);
-    colour = mix(colour, vec3(0.08, 0.11, 0.16), haze);
+    float haze = min(1.0 - exp(-hit.distance * 0.00045), 0.55);
+    colour = mix(colour, vec3(0.20, 0.25, 0.33), haze);
     return vec4(clamp(colour, 0.0, 1.0), 1.0);
 }
 
