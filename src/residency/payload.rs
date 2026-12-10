@@ -72,12 +72,15 @@ enum Slab {
 pub struct PayloadAllocator {
     slabs: Vec<Slab>,
     owners: Vec<Option<Location>>,
+    /// Recycled empty slabs below `fresh_slab`; slabs `fresh_slab..slabs.len()` are untouched.
     empty: BTreeSet<usize>,
+    fresh_slab: usize,
     partial: [BTreeSet<usize>; PACKED_PAGES_PER_SLAB],
     used_units: usize,
 }
 
 impl PayloadAllocator {
+    /// Time complexity: O(S) for zero-initializing the slab vector of `S = slab_count` slabs.
     pub fn new(slab_count: usize) -> Self {
         assert!(
             slab_count
@@ -88,7 +91,8 @@ impl PayloadAllocator {
         Self {
             slabs: vec![Slab::Empty; slab_count],
             owners: Vec::new(),
-            empty: (0..slab_count).collect(),
+            empty: BTreeSet::new(),
+            fresh_slab: 0,
             partial: std::array::from_fn(|_| BTreeSet::new()),
             used_units: 0,
         }
@@ -119,7 +123,6 @@ impl PayloadAllocator {
             return false;
         }
         self.slabs.resize(new_slab_count, Slab::Empty);
-        self.empty.extend(previous_count..new_slab_count);
         true
     }
 
@@ -156,7 +159,13 @@ impl PayloadAllocator {
             .iter()
             .filter(|(_, storage)| *storage == PageStorage::Full)
             .count();
-        let mut full_slabs: Vec<_> = self.empty.iter().copied().take(full_count).collect();
+        let mut full_slabs: Vec<_> = self
+            .empty
+            .iter()
+            .copied()
+            .chain(self.fresh_slab..self.slabs.len())
+            .take(full_count)
+            .collect();
         let mut reclaimed = Vec::new();
         for (count, partial) in self
             .partial
@@ -180,8 +189,13 @@ impl PayloadAllocator {
             self.owners
                 .resize(self.owners.len().max(last_owner + 1), None);
         }
-        for slab in &full_slabs {
-            self.empty.remove(slab);
+        for &slab in &full_slabs {
+            if slab < self.fresh_slab {
+                self.empty.remove(&slab);
+            } else {
+                debug_assert_eq!(slab, self.fresh_slab);
+                self.fresh_slab += 1;
+            }
         }
         for (slab, count) in &reclaimed {
             self.partial[*count].remove(slab);
@@ -236,6 +250,13 @@ impl PayloadAllocator {
                 let slab = self
                     .empty
                     .pop_first()
+                    .or_else(|| {
+                        (self.fresh_slab < self.slabs.len()).then(|| {
+                            let slab = self.fresh_slab;
+                            self.fresh_slab += 1;
+                            slab
+                        })
+                    })
                     .expect("Packed allocations fit the unit budget");
                 self.slabs[slab] = Slab::Packed([None; PACKED_PAGES_PER_SLAB]);
                 (slab, 0)
@@ -338,7 +359,14 @@ mod tests {
             }
         }
         assert_eq!(allocator.owners, expected_owners);
-        assert_eq!(allocator.empty, expected_empty);
+        let actual_empty: BTreeSet<usize> = allocator
+            .empty
+            .iter()
+            .copied()
+            .chain(allocator.fresh_slab..allocator.slabs.len())
+            .collect();
+        assert_eq!(actual_empty, expected_empty);
+        assert!(allocator.empty.iter().all(|&s| s < allocator.fresh_slab));
         assert_eq!(allocator.partial, expected_partial);
         assert_eq!(allocator.used_units(), used_units);
         assert_eq!(
@@ -452,7 +480,13 @@ mod tests {
         assert_eq!(allocator.partial, previous.partial);
         assert_eq!(allocator.used_units(), previous.used_units());
         assert_eq!(allocator.free_units(), 10);
-        assert_eq!(allocator.empty, BTreeSet::from([3, 4]));
+        let empty_slabs: BTreeSet<usize> = allocator
+            .empty
+            .iter()
+            .copied()
+            .chain(allocator.fresh_slab..allocator.slabs.len())
+            .collect();
+        assert_eq!(empty_slabs, BTreeSet::from([3, 4]));
         memory.resize(5 * PAGE_WORD_COUNT, 0);
         assert_eq!(&memory[..previous_memory.len()], &previous_memory);
         allocate_and_copy(

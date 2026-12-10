@@ -1,4 +1,5 @@
 pub mod camera;
+pub(crate) mod fast_hash;
 pub(crate) mod gpu;
 pub mod gpu_data;
 pub mod lod_policy;

@@ -2,7 +2,10 @@ use super::{
     ResidentPageDescription,
     payload::{PageStorage, PayloadAllocator, PayloadMove, PayloadWordOffset},
 };
-use crate::voxel_hierarchy::PageKey;
+use crate::{
+    fast_hash::{FastBuildHasher, FastHashMap, FastHashSet},
+    voxel_hierarchy::PageKey,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,7 +37,7 @@ impl PagePayload {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum PayloadKey {
     Packed(PageKey),
     Columns(PageKey),
@@ -100,7 +103,7 @@ struct ReferenceChange {
 
 pub(super) struct PayloadBudget<'a> {
     store: &'a PayloadStore,
-    references: BTreeMap<PayloadKey, usize>,
+    references: FastHashMap<PayloadKey, usize>,
     units: usize,
 }
 
@@ -145,7 +148,7 @@ pub(super) struct PayloadStore {
     allocator: PayloadAllocator,
     owners: Vec<Option<PayloadId>>,
     allocations: Vec<Option<Allocation>>,
-    keys: BTreeMap<PayloadKey, PayloadId>,
+    keys: FastHashMap<PayloadKey, PayloadId>,
     free_ids: BTreeSet<PayloadId>,
     pending: BTreeSet<PayloadId>,
 }
@@ -156,7 +159,7 @@ impl PayloadStore {
             allocator: PayloadAllocator::new(slab_count),
             owners: Vec::new(),
             allocations: Vec::new(),
-            keys: BTreeMap::new(),
+            keys: FastHashMap::with_hasher(FastBuildHasher),
             free_ids: BTreeSet::new(),
             pending: BTreeSet::new(),
         }
@@ -175,7 +178,7 @@ impl PayloadStore {
     pub(super) fn budget(&self) -> PayloadBudget<'_> {
         PayloadBudget {
             store: self,
-            references: BTreeMap::new(),
+            references: FastHashMap::with_hasher(FastBuildHasher),
             units: self.used_units(),
         }
     }
@@ -189,17 +192,29 @@ impl PayloadStore {
         self.keys.contains_key(&key)
     }
 
+    /// Time complexity: O(B) expected for `B = pages.len()`.
     pub(super) fn additional_units(&self, pages: &[ResidentPageDescription]) -> usize {
-        let final_pages: BTreeMap<_, _> =
-            pages.iter().map(|page| (page.key, page.payload)).collect();
-        final_pages
-            .into_iter()
-            .map(|(key, payload)| payload.key(key))
-            .filter(|key| !self.contains_key(*key))
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .map(|key| key.storage().units())
-            .sum()
+        if pages.len() == 1 {
+            let key = pages[0].payload.key(pages[0].key);
+            return if self.contains_key(key) {
+                0
+            } else {
+                key.storage().units()
+            };
+        }
+        let mut final_pages = FastHashMap::with_capacity_and_hasher(pages.len(), FastBuildHasher);
+        for page in pages {
+            final_pages.insert(page.key, page.payload);
+        }
+        let mut seen = FastHashSet::with_capacity_and_hasher(final_pages.len(), FastBuildHasher);
+        let mut total = 0;
+        for (key, payload) in final_pages {
+            let payload_key = payload.key(key);
+            if !self.contains_key(payload_key) && seen.insert(payload_key) {
+                total += payload_key.storage().units();
+            }
+        }
+        total
     }
 
     pub(super) fn pending_build_count(&self) -> usize {

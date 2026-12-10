@@ -1,4 +1,5 @@
 use crate::{
+    fast_hash::{FastBuildHasher, FastHashMap, FastHashSet},
     gpu_data::{PAGE_BYTES, layout::PACKED_PAGES_PER_SLAB},
     voxel_hierarchy::{MAXIMUM_LOD, PageKey, child_page_keys, page_bounds},
 };
@@ -8,8 +9,8 @@ pub use payload::{PageStorage, PayloadMove, PayloadWordOffset};
 use payload_store::PayloadStore;
 pub use payload_store::{PagePayload, PayloadBuild};
 use std::{
-    cmp::Ordering,
-    collections::{BTreeMap, BTreeSet},
+    cmp::{Ordering, Reverse},
+    collections::{BTreeMap, BTreeSet, BinaryHeap},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,7 +51,32 @@ struct ResidentPage {
     description: ResidentPageDescription,
     resident_slot: usize,
     parent_slot: Option<usize>,
+    child_slots: [Option<usize>; 8],
+    child_count: u8,
     last_touched: u64,
+}
+#[derive(Clone, Copy, Debug)]
+struct RankedRequest {
+    distance: f64,
+    key: PageKey,
+}
+impl PartialEq for RankedRequest {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+impl Eq for RankedRequest {}
+impl PartialOrd for RankedRequest {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for RankedRequest {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.distance
+            .total_cmp(&other.distance)
+            .then_with(|| self.key.cmp(&other.key))
+    }
 }
 #[derive(Clone, Copy, Debug)]
 struct EvictionRank {
@@ -83,17 +109,22 @@ impl Ord for EvictionRank {
 pub struct ResidencyCache {
     config: ResidencyConfig,
     focus: ResidencyFocus,
-    resident: BTreeMap<PageKey, ResidentPage>,
+    slots: Vec<Option<ResidentPage>>,
+    slot_by_key: FastHashMap<PageKey, usize>,
+    ordered_keys: BTreeMap<PageKey, usize>,
     payload: PayloadStore,
     payload_moves: Vec<Vec<PayloadMove>>,
     next_slot: usize,
     free_slots: BTreeSet<usize>,
-    requests: BTreeSet<PageKey>,
+    requests: FastHashSet<PageKey>,
+    request_heap: BinaryHeap<RankedRequest>,
     ordered_requests: Vec<PageKey>,
     next_request: usize,
-    retired_touches: BTreeMap<PageKey, u64>,
+    retired_touches: FastHashMap<PageKey, u64>,
     // Touches may raise the true minimum, leaving this conservative bound valid.
     worst_leaf: Option<EvictionRank>,
+    // Lazy min-heap of evictable leaves for the current focus; invalidated only on focus change.
+    leaf_heap: Option<BinaryHeap<Reverse<EvictionRank>>>,
     frame: u64,
     table_revision: u64,
 }
@@ -116,16 +147,20 @@ impl ResidencyCache {
         Self {
             config,
             focus: Default::default(),
-            resident: BTreeMap::new(),
+            slots: Vec::new(),
+            slot_by_key: FastHashMap::with_hasher(FastBuildHasher),
+            ordered_keys: BTreeMap::new(),
             payload: PayloadStore::new(config.payload_slab_capacity),
             payload_moves: Vec::new(),
             next_slot: 0,
             free_slots: BTreeSet::new(),
-            requests: BTreeSet::new(),
+            requests: FastHashSet::with_hasher(FastBuildHasher),
+            request_heap: BinaryHeap::new(),
             ordered_requests: Vec::new(),
             next_request: 0,
-            retired_touches: BTreeMap::new(),
+            retired_touches: FastHashMap::with_hasher(FastBuildHasher),
             worst_leaf: None,
+            leaf_heap: None,
             frame: 0,
             table_revision: 0,
         }
@@ -167,7 +202,7 @@ impl ResidencyCache {
         self.config.resident_page_capacity
     }
     pub fn resident_count(&self) -> usize {
-        self.resident.len()
+        self.slot_by_key.len()
     }
     pub fn request_count(&self) -> usize {
         self.requests.len()
@@ -176,18 +211,17 @@ impl ResidencyCache {
         self.table_revision
     }
     pub fn contains(&self, key: PageKey) -> bool {
-        self.resident.contains_key(&key)
+        self.slot_by_key.contains_key(&key)
     }
     pub fn resident_slot(&self, key: PageKey) -> Option<usize> {
-        self.resident.get(&key).map(|p| p.resident_slot)
+        self.slot_by_key.get(&key).copied()
     }
     pub fn payload_word_offset(&self, key: PageKey) -> Option<PayloadWordOffset> {
         self.payload.offset(self.resident_slot(key)?)
     }
     pub fn revision(&self, key: PageKey) -> Option<u64> {
-        self.resident
-            .get(&key)
-            .map(|page| page.description.revision)
+        let slot = self.resident_slot(key)?;
+        self.slots[slot].as_ref().map(|page| page.description.revision)
     }
     pub fn take_payload_moves(&mut self) -> Vec<Vec<PayloadMove>> {
         std::mem::take(&mut self.payload_moves)
@@ -214,9 +248,11 @@ impl ResidencyCache {
         assert!(focus.voxel_x.is_finite() && focus.voxel_z.is_finite());
         if self.focus.voxel_x != focus.voxel_x || self.focus.voxel_z != focus.voxel_z {
             self.worst_leaf = None;
+            self.leaf_heap = None;
         }
         self.focus = focus;
         self.requests.clear();
+        self.request_heap.clear();
         self.ordered_requests.clear();
         self.next_request = 0;
         self.frame += 1;
@@ -224,8 +260,11 @@ impl ResidencyCache {
         // may reuse the age of an evicted page.
         self.retired_touches.clear();
     }
+    /// Time complexity: O(1) expected.
     pub fn touch(&mut self, key: PageKey) {
-        if let Some(page) = self.resident.get_mut(&key) {
+        if let Some(&slot) = self.slot_by_key.get(&key)
+            && let Some(page) = self.slots[slot].as_mut()
+        {
             page.last_touched = self.frame;
             // Touches only raise eviction ranks. The cached leaf rank remains
             // a lower bound until the focus or resident hierarchy changes.
@@ -245,41 +284,49 @@ impl ResidencyCache {
                 .clamp(b.minimum.z as f64, b.maximum.z as f64);
         x * x + z * z
     }
-    fn request_order(&self, a: PageKey, b: PageKey) -> Ordering {
-        self.distance(a)
-            .total_cmp(&self.distance(b))
-            .then(a.cmp(&b))
-    }
+    /// Time complexity: O(log Q) amortized for `Q = request_capacity`.
     pub fn submit_request(&mut self, key: PageKey) {
         if self.requests.contains(&key) {
             return;
         }
         self.ordered_requests.clear();
         self.next_request = 0;
+        let entry = RankedRequest {
+            distance: self.distance(key),
+            key,
+        };
         if self.requests.len() < self.config.request_capacity {
             self.requests.insert(key);
+            self.request_heap.push(entry);
             return;
         }
-        if let Some(worst) = self
-            .requests
-            .iter()
-            .copied()
-            .max_by(|a, b| self.request_order(*a, *b))
-            && self.request_order(key, worst) == Ordering::Less
-        {
-            self.requests.remove(&worst);
-            self.requests.insert(key);
+        while let Some(&worst) = self.request_heap.peek() {
+            if !self.requests.contains(&worst.key) {
+                self.request_heap.pop();
+                continue;
+            }
+            if entry < worst {
+                self.request_heap.pop();
+                self.requests.remove(&worst.key);
+                self.requests.insert(key);
+                self.request_heap.push(entry);
+            }
+            break;
         }
     }
+    /// Time complexity: O(Q log Q) on first drain after new submissions, O(K) per slice.
     pub fn take_generation_jobs(&mut self, maximum: usize) -> Vec<PageKey> {
-        if self.ordered_requests.is_empty() {
+        if self.ordered_requests.is_empty() && !self.requests.is_empty() {
             let mut ranked: Vec<_> = self
                 .requests
                 .iter()
-                .map(|k| (self.distance(*k), *k))
+                .map(|&k| RankedRequest {
+                    distance: self.distance(k),
+                    key: k,
+                })
                 .collect();
-            ranked.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-            self.ordered_requests = ranked.into_iter().map(|(_, k)| k).collect();
+            ranked.sort_unstable();
+            self.ordered_requests = ranked.into_iter().map(|r| r.key).collect();
             self.next_request = 0;
         }
         let count = maximum.min(self.ordered_requests.len() - self.next_request);
@@ -290,24 +337,32 @@ impl ResidencyCache {
         }
         result
     }
-    fn link_valid(page: &ResidentPage, pages: &BTreeMap<PageKey, ResidentPage>) -> bool {
-        let d = &page.description;
+    fn resident_get(&self, key: &PageKey) -> Option<&ResidentPage> {
+        let &slot = self.slot_by_key.get(key)?;
+        self.slots[slot].as_ref()
+    }
+    fn link_valid_lookup<'a>(
+        d: &ResidentPageDescription,
+        mut lookup: impl FnMut(PageKey) -> Option<&'a ResidentPageDescription>,
+    ) -> bool {
         let Some(parent) = d.parent.parent else {
             return true;
         };
-        let Some(p) = pages.get(&parent) else {
+        let Some(p) = lookup(parent) else {
             return false;
         };
         let ordinal = d.parent.child_ordinal as usize;
         parent.lod > 0
             && ordinal < 8
             && child_page_keys(parent)[ordinal] == d.key
-            && p.description.child_revisions[ordinal] == d.revision
+            && p.child_revisions[ordinal] == d.revision
     }
     pub fn page_table_is_revision_consistent(&self) -> bool {
-        self.resident
-            .values()
-            .all(|p| Self::link_valid(p, &self.resident))
+        self.slots.iter().flatten().all(|p| {
+            Self::link_valid_lookup(&p.description, |k| {
+                self.resident_get(&k).map(|parent| &parent.description)
+            })
+        })
     }
     fn eviction_rank(
         &self,
@@ -322,8 +377,9 @@ impl ResidencyCache {
             last_touched,
         }
     }
+    /// Time complexity: O(B) when cached, O(N) on first check after focus/hierarchy change.
     fn rejects_entire_batch(&mut self, pages: &[ResidentPageDescription]) -> bool {
-        if (self.resident.len() != self.capacity()
+        if (self.resident_count() != self.capacity()
             && pages.iter().any(|page| {
                 self.payload.contains_key(page.payload.key(page.key))
                     || page.payload.storage().units() <= self.payload.free_units()
@@ -337,16 +393,12 @@ impl ResidencyCache {
         let worst = match self.worst_leaf {
             Some(rank) => rank,
             None => {
-                let parents: BTreeSet<_> = self
-                    .resident
-                    .values()
-                    .filter_map(|p| p.description.parent.parent)
-                    .collect();
                 let rank = self
-                    .resident
+                    .slots
                     .iter()
-                    .filter(|(key, _)| !parents.contains(key))
-                    .map(|(_, p)| self.eviction_rank(&p.description, p.last_touched))
+                    .flatten()
+                    .filter(|p| p.child_count == 0)
+                    .map(|p| self.eviction_rank(&p.description, p.last_touched))
                     .min()
                     .expect("A nonempty resident hierarchy has a leaf");
                 self.worst_leaf = Some(rank);
@@ -362,13 +414,12 @@ impl ResidencyCache {
     }
     fn update(&mut self, pages: &[ResidentPageDescription], require_all: bool) -> bool {
         if pages.iter().all(|d| {
-            self.resident
-                .get(&d.key)
+            self.resident_get(&d.key)
                 .is_some_and(|p| p.description == *d)
         }) {
             return true;
         }
-        if pages.len() <= self.capacity() - self.resident.len()
+        if pages.len() <= self.capacity() - self.resident_count()
             && pages.iter().all(|d| !self.contains(d.key))
             && self.payload.additional_units(pages) <= self.payload.free_units()
         {
@@ -376,6 +427,7 @@ impl ResidencyCache {
         }
         self.replace_pages(pages, require_all)
     }
+    /// Time complexity: O(B log N) for `B = pages.len()` and `N = resident_count`.
     fn insert_new_pages(&mut self, pages: &[ResidentPageDescription]) -> bool {
         let additions: BTreeMap<_, _> = pages.iter().map(|d| (d.key, *d)).collect();
         // Byte-pressure eviction can leave holes before metadata is full.
@@ -388,26 +440,15 @@ impl ResidencyCache {
             .take(additions.len())
             .collect();
         assert_eq!(slots.len(), additions.len());
-        for ((key, description), slot) in additions.iter().zip(&slots) {
-            self.resident.insert(
-                *key,
-                ResidentPage {
-                    description: *description,
-                    resident_slot: *slot,
-                    parent_slot: None,
-                    last_touched: self.retired_touches.get(key).copied().unwrap_or(0),
-                },
-            );
-        }
-        // Validate the whole batch after insertion, including parents supplied
-        // in this batch. No reader can observe it through this exclusive borrow.
-        if additions
-            .keys()
-            .any(|key| !Self::link_valid(&self.resident[key], &self.resident))
-        {
-            for key in additions.keys() {
-                self.resident.remove(key);
-            }
+        // Validate links against existing pages plus this batch before mutating state.
+        let valid = additions.values().all(|d| {
+            Self::link_valid_lookup(d, |parent| {
+                additions
+                    .get(&parent)
+                    .or_else(|| self.resident_get(&parent).map(|p| &p.description))
+            })
+        });
+        if !valid {
             return false;
         }
         let owners: Vec<_> = additions
@@ -416,19 +457,62 @@ impl ResidencyCache {
             .map(|(description, slot)| (*slot, *description))
             .collect();
         let Some(moves) = self.payload.insert(&owners) else {
-            for key in additions.keys() {
-                self.resident.remove(key);
-            }
             return false;
         };
-        for slot in slots {
+        for &slot in &slots {
             self.free_slots.remove(&slot);
             self.next_slot = self.next_slot.max(slot + 1);
+        }
+        if self.slots.len() < self.next_slot {
+            self.slots.resize_with(self.next_slot, || None);
+        }
+        for ((&key, &description), &slot) in additions.iter().zip(&slots) {
+            let last_touched = self.retired_touches.get(&key).copied().unwrap_or(0);
+            self.slots[slot] = Some(ResidentPage {
+                description,
+                resident_slot: slot,
+                parent_slot: None,
+                child_slots: [None; 8],
+                child_count: 0,
+                last_touched,
+            });
+            self.slot_by_key.insert(key, slot);
+            self.ordered_keys.insert(key, slot);
+        }
+        for &slot in &slots {
+            let parent_link = self.slots[slot].as_ref().unwrap().description.parent;
+            if let Some(parent_key) = parent_link.parent {
+                let parent_slot = self.slot_by_key[&parent_key];
+                self.slots[slot].as_mut().unwrap().parent_slot = Some(parent_slot);
+                let parent = self.slots[parent_slot].as_mut().unwrap();
+                let ord = parent_link.child_ordinal as usize;
+                if parent.child_slots[ord].replace(slot).is_none() {
+                    parent.child_count += 1;
+                }
+            }
+        }
+        if let Some(heap) = &mut self.leaf_heap {
+            let focus = self.focus;
+            for &slot in &slots {
+                let page = self.slots[slot].as_ref().unwrap();
+                if page.child_count == 0 {
+                    let b = page_bounds(page.description.key);
+                    let x = focus.voxel_x
+                        - focus.voxel_x.clamp(b.minimum.x as f64, b.maximum.x as f64);
+                    let z = focus.voxel_z
+                        - focus.voxel_z.clamp(b.minimum.z as f64, b.maximum.z as f64);
+                    heap.push(Reverse(EvictionRank {
+                        key: page.description.key,
+                        root: page.description.parent.parent.is_none(),
+                        distance: x * x + z * z,
+                        last_touched: page.last_touched,
+                    }));
+                }
+            }
         }
         if !moves.is_empty() {
             self.payload_moves.push(moves);
         }
-        Self::refresh_parent_slots(&mut self.resident, additions.keys().copied());
         self.worst_leaf = None;
         self.advance_table_revision();
         true
@@ -439,186 +523,453 @@ impl ResidencyCache {
             .checked_add(1)
             .expect("Resident table revision exhausted");
     }
-    fn refresh_parent_slots(
-        resident: &mut BTreeMap<PageKey, ResidentPage>,
-        changed: impl IntoIterator<Item = PageKey>,
-    ) {
-        // Surviving pages keep their physical slot, and a parent cannot be
-        // evicted while it has resident children. Only changed links need work.
-        for key in changed {
-            let Some(page) = resident.get(&key) else {
-                continue;
-            };
-            let parent_slot = page
-                .description
-                .parent
-                .parent
-                .map(|parent| resident[&parent].resident_slot);
-            resident.get_mut(&key).unwrap().parent_slot = parent_slot;
-        }
-    }
+    /// Atomic, zero-clone replacement transaction.
+    /// Time complexity: O((B + E) log N) amortized after the lazy leaf heap is built once per focus
+    /// (O(N) on first eviction at a new focus), where `B = pages.len()`, `E = evicted count`,
+    /// `N = resident_count`.
     fn replace_pages(&mut self, pages: &[ResidentPageDescription], require_all: bool) -> bool {
-        // Small regression fixtures check each step against a full-pool oracle.
-        // Full-size GPU and timing tests must exercise the production-cost path.
         #[cfg(test)]
         let audit_full_pool = self.capacity() <= 4096;
-        let mut proposed = self.resident.clone();
-        let mut retired = Vec::new();
-        let mut evicted_slots = Vec::new();
-        let protected: BTreeSet<_> = if require_all {
-            pages.iter().map(|p| p.key).collect()
+
+        // Collapse duplicate inputs with last-wins semantics in canonical key order.
+        let mut incoming: BTreeMap<PageKey, ResidentPageDescription> = BTreeMap::new();
+        for &d in pages {
+            incoming.insert(d.key, d);
+        }
+        let protected: FastHashSet<PageKey> = if require_all {
+            incoming.keys().copied().collect()
         } else {
-            BTreeSet::new()
+            FastHashSet::with_hasher(FastBuildHasher)
         };
-        for d in pages {
-            proposed
-                .entry(d.key)
-                .and_modify(|p| p.description = *d)
-                .or_insert(ResidentPage {
-                    description: *d,
-                    resident_slot: self.config.resident_page_capacity,
-                    parent_slot: None,
-                    last_touched: self.retired_touches.get(&d.key).copied().unwrap_or(0),
-                });
-        }
-        let maximum_units = self.config.payload_slab_capacity * PACKED_PAGES_PER_SLAB;
-        let changed_keys: BTreeSet<_> = pages.iter().map(|page| page.key).collect();
+
+        let mut updated_existing: FastHashMap<PageKey, (usize, ResidentPageDescription)> =
+            FastHashMap::with_hasher(FastBuildHasher);
+        let mut pending_new: FastHashMap<PageKey, (ResidentPageDescription, u64)> =
+            FastHashMap::with_hasher(FastBuildHasher);
         let mut payload_budget = self.payload.budget();
-        for key in &changed_keys {
-            if let Some(previous) = self.resident.get(key) {
-                payload_budget.remove(previous.description);
+        let mut child_count_overrides: FastHashMap<PageKey, usize> =
+            FastHashMap::with_hasher(FastBuildHasher);
+
+        let base_child_count = |cache: &ResidencyCache, key: PageKey| -> usize {
+            cache
+                .resident_get(&key)
+                .map_or(0, |page| page.child_count as usize)
+        };
+        let adjust_child_count = |key: PageKey, delta: isize, overrides: &mut FastHashMap<PageKey, usize>, cache: &ResidencyCache| {
+            let entry = overrides
+                .entry(key)
+                .or_insert_with(|| base_child_count(cache, key));
+            *entry = (*entry as isize + delta) as usize;
+        };
+
+        let mut reparented_old_parents = Vec::new();
+        for (&key, &desc) in &incoming {
+            if let Some(&slot) = self.slot_by_key.get(&key) {
+                let previous = self.slots[slot].as_ref().unwrap().description;
+                payload_budget.remove(previous);
+                payload_budget.add(desc);
+                updated_existing.insert(key, (slot, desc));
+                if previous.parent.parent != desc.parent.parent {
+                    if let Some(old_parent) = previous.parent.parent {
+                        adjust_child_count(old_parent, -1, &mut child_count_overrides, self);
+                        reparented_old_parents.push(old_parent);
+                    }
+                    if let Some(new_parent) = desc.parent.parent {
+                        adjust_child_count(new_parent, 1, &mut child_count_overrides, self);
+                    }
+                }
+            } else {
+                let touched = self.retired_touches.get(&key).copied().unwrap_or(0);
+                payload_budget.add(desc);
+                pending_new.insert(key, (desc, touched));
+                if let Some(new_parent) = desc.parent.parent {
+                    adjust_child_count(new_parent, 1, &mut child_count_overrides, self);
+                }
             }
-            payload_budget.add(proposed[key].description);
         }
+
+        let mut effective_count = self.resident_count() + pending_new.len();
+        let maximum_units = self.config.payload_slab_capacity * PACKED_PAGES_PER_SLAB;
+        let mut evicted_keys: FastHashSet<PageKey> = FastHashSet::with_hasher(FastBuildHasher);
+        let mut evicted_existing: Vec<(PageKey, usize, u64)> = Vec::new();
+        let mut restore_heap: Vec<EvictionRank> = Vec::new();
+        let mut leaf_bound = None;
+
         #[cfg(test)]
         if audit_full_pool {
+            let proposed = tests::build_proposed_map(
+                &self.slots,
+                &self.ordered_keys,
+                self.config.resident_page_capacity,
+                &updated_existing,
+                &pending_new,
+                &evicted_keys,
+            );
             assert_eq!(
                 payload_budget.used_units(),
                 tests::full_pool_payload_units(&proposed),
                 "Incremental payload budget differs from the full-pool census"
             );
         }
-        let mut leaf_bound = None;
-        if proposed.len() > self.config.resident_page_capacity
+
+        if effective_count > self.config.resident_page_capacity
             || payload_budget.used_units() > maximum_units
         {
-            let mut counts: BTreeMap<_, usize> = proposed.keys().map(|k| (*k, 0)).collect();
-            for p in proposed.values() {
-                if let Some(parent) = p.description.parent.parent
-                    && let Some(n) = counts.get_mut(&parent)
-                {
-                    *n += 1;
+            let focus = self.focus;
+            let rank_of = |description: &ResidentPageDescription, last_touched: u64| {
+                let key = description.key;
+                let b = page_bounds(key);
+                let x = focus.voxel_x
+                    - focus.voxel_x.clamp(b.minimum.x as f64, b.maximum.x as f64);
+                let z = focus.voxel_z
+                    - focus.voxel_z.clamp(b.minimum.z as f64, b.maximum.z as f64);
+                EvictionRank {
+                    key,
+                    root: description.parent.parent.is_none(),
+                    distance: x * x + z * z,
+                    last_touched,
+                }
+            };
+            let leaf_heap = self.leaf_heap.get_or_insert_with(|| {
+                let leaves: Vec<_> = self
+                    .slots
+                    .iter()
+                    .flatten()
+                    .filter(|p| p.child_count == 0)
+                    .map(|p| Reverse(rank_of(&p.description, p.last_touched)))
+                    .collect();
+                BinaryHeap::from(leaves)
+            });
+            let slots = &self.slots;
+            let slot_by_key = &self.slot_by_key;
+            let base_child_count_ref = |key: PageKey| -> usize {
+                slot_by_key
+                    .get(&key)
+                    .and_then(|&slot| slots[slot].as_ref())
+                    .map_or(0, |page| page.child_count as usize)
+            };
+            let mut local_leaves: BinaryHeap<Reverse<EvictionRank>> = BinaryHeap::new();
+            for (&key, &desc) in &incoming {
+                let count = child_count_overrides
+                    .get(&key)
+                    .copied()
+                    .unwrap_or_else(|| base_child_count_ref(key));
+                if count == 0 && !protected.contains(&key) {
+                    let touched = if let Some(&(slot, _)) = updated_existing.get(&key) {
+                        slots[slot].as_ref().unwrap().last_touched
+                    } else {
+                        pending_new[&key].1
+                    };
+                    local_leaves.push(Reverse(rank_of(&desc, touched)));
                 }
             }
-            let mut leaves: BTreeSet<_> = proposed
-                .iter()
-                .filter(|(k, _)| counts[k] == 0 && !protected.contains(k))
-                .map(|(_, p)| self.eviction_rank(&p.description, p.last_touched))
-                .collect();
-            while proposed.len() > self.config.resident_page_capacity
+            for old_parent in reparented_old_parents {
+                if !incoming.contains_key(&old_parent)
+                    && !protected.contains(&old_parent)
+                    && child_count_overrides.get(&old_parent).copied() == Some(0)
+                    && let Some(&slot) = slot_by_key.get(&old_parent)
+                    && let Some(page) = slots[slot].as_ref()
+                {
+                    local_leaves.push(Reverse(rank_of(&page.description, page.last_touched)));
+                }
+            }
+
+            let effective_child_count =
+                |overrides: &FastHashMap<PageKey, usize>, key: PageKey| -> usize {
+                    overrides
+                        .get(&key)
+                        .copied()
+                        .unwrap_or_else(|| base_child_count_ref(key))
+                };
+
+            let peek_heap = |heap: &mut BinaryHeap<Reverse<EvictionRank>>,
+                             restore: &mut Vec<EvictionRank>,
+                             evicted: &FastHashSet<PageKey>,
+                             updated: &FastHashMap<PageKey, (usize, ResidentPageDescription)>,
+                             overrides: &FastHashMap<PageKey, usize>,
+                             protected: &FastHashSet<PageKey>|
+             -> Option<EvictionRank> {
+                loop {
+                    let cand = heap.peek()?.0;
+                    let Some(&slot) = slot_by_key.get(&cand.key) else {
+                        heap.pop();
+                        continue;
+                    };
+                    let base = slots[slot].as_ref().unwrap();
+                    if base.child_count > 0 {
+                        heap.pop();
+                        continue;
+                    }
+                    if base.last_touched != cand.last_touched
+                        || base.description.parent.parent.is_none() != cand.root
+                    {
+                        heap.pop();
+                        heap.push(Reverse(rank_of(&base.description, base.last_touched)));
+                        continue;
+                    }
+                    if evicted.contains(&cand.key)
+                        || updated.contains_key(&cand.key)
+                        || protected.contains(&cand.key)
+                        || effective_child_count(overrides, cand.key) > 0
+                    {
+                        heap.pop();
+                        restore.push(cand);
+                        continue;
+                    }
+                    return Some(cand);
+                }
+            };
+
+            let peek_local = |local: &mut BinaryHeap<Reverse<EvictionRank>>,
+                              evicted: &FastHashSet<PageKey>,
+                              overrides: &FastHashMap<PageKey, usize>,
+                              protected: &FastHashSet<PageKey>|
+             -> Option<EvictionRank> {
+                loop {
+                    let cand = local.peek()?.0;
+                    if evicted.contains(&cand.key)
+                        || protected.contains(&cand.key)
+                        || effective_child_count(overrides, cand.key) > 0
+                    {
+                        local.pop();
+                        continue;
+                    }
+                    return Some(cand);
+                }
+            };
+
+            while effective_count > self.config.resident_page_capacity
                 || payload_budget.used_units() > maximum_units
             {
-                let Some(eviction) = leaves.pop_first() else {
-                    return false;
+                let heap_top = peek_heap(
+                    leaf_heap,
+                    &mut restore_heap,
+                    &evicted_keys,
+                    &updated_existing,
+                    &child_count_overrides,
+                    &protected,
+                );
+                let local_top = peek_local(
+                    &mut local_leaves,
+                    &evicted_keys,
+                    &child_count_overrides,
+                    &protected,
+                );
+                let eviction = match (heap_top, local_top) {
+                    (Some(h), Some(l)) => {
+                        if h <= l {
+                            leaf_heap.pop();
+                            restore_heap.push(h);
+                            h
+                        } else {
+                            local_leaves.pop();
+                            l
+                        }
+                    }
+                    (Some(h), None) => {
+                        leaf_heap.pop();
+                        restore_heap.push(h);
+                        h
+                    }
+                    (None, Some(l)) => {
+                        local_leaves.pop();
+                        l
+                    }
+                    (None, None) => {
+                        for rank in restore_heap {
+                            leaf_heap.push(Reverse(rank));
+                        }
+                        return false;
+                    }
                 };
-                let removed = proposed
-                    .remove(&eviction.key)
-                    .expect("Eviction candidate must be resident");
-                if removed.resident_slot < self.capacity() {
-                    evicted_slots.push(removed.resident_slot);
-                }
-                payload_budget.remove(removed.description);
+                evicted_keys.insert(eviction.key);
+                effective_count -= 1;
+
+                let removed_desc = if let Some(&(slot, desc)) = updated_existing.get(&eviction.key)
+                {
+                    let touched = slots[slot].as_ref().unwrap().last_touched;
+                    evicted_existing.push((eviction.key, slot, touched));
+                    desc
+                } else if let Some(&(desc, _)) = pending_new.get(&eviction.key) {
+                    desc
+                } else {
+                    let slot = slot_by_key[&eviction.key];
+                    let base = slots[slot].as_ref().unwrap();
+                    evicted_existing.push((eviction.key, slot, base.last_touched));
+                    base.description
+                };
+                payload_budget.remove(removed_desc);
                 #[cfg(test)]
                 if audit_full_pool {
+                    let proposed = tests::build_proposed_map(
+                        slots,
+                        &self.ordered_keys,
+                        self.config.resident_page_capacity,
+                        &updated_existing,
+                        &pending_new,
+                        &evicted_keys,
+                    );
                     assert_eq!(
                         payload_budget.used_units(),
                         tests::full_pool_payload_units(&proposed),
                         "Eviction payload budget differs from the full-pool census"
                     );
                 }
-                if removed.last_touched != 0 {
-                    retired.push((eviction.key, removed.last_touched));
-                }
-                counts.remove(&eviction.key);
-                if let Some(parent) = removed.description.parent.parent
-                    && let Some(n) = counts.get_mut(&parent)
+                if let Some(parent_key) = removed_desc.parent.parent
+                    && !evicted_keys.contains(&parent_key)
                 {
-                    *n -= 1;
-                    if *n == 0 && !protected.contains(&parent) {
-                        let p = &proposed[&parent];
-                        leaves.insert(self.eviction_rank(&p.description, p.last_touched));
-                    }
-                }
-            }
-            if !require_all {
-                // Without protected pages, this index includes every retained leaf.
-                leaf_bound = leaves.first().copied();
-            }
-        }
-        for d in pages {
-            if let Some(changed) = proposed.get(&d.key) {
-                if !Self::link_valid(changed, &proposed) {
-                    return false;
-                }
-                if d.key.lod > 0 {
-                    for child in child_page_keys(d.key) {
-                        if proposed
-                            .get(&child)
-                            .is_some_and(|p| !Self::link_valid(p, &proposed))
-                        {
-                            return false;
+                    let parent_exists = pending_new.contains_key(&parent_key)
+                        || slot_by_key.contains_key(&parent_key);
+                    if parent_exists {
+                        let current = effective_child_count(&child_count_overrides, parent_key);
+                        let next = current - 1;
+                        child_count_overrides.insert(parent_key, next);
+                        if next == 0 && !protected.contains(&parent_key) {
+                            let (p_desc, p_touched) =
+                                if let Some(&(slot, desc)) = updated_existing.get(&parent_key) {
+                                    (desc, slots[slot].as_ref().unwrap().last_touched)
+                                } else if let Some(&(desc, touched)) = pending_new.get(&parent_key)
+                                {
+                                    (desc, touched)
+                                } else {
+                                    let base = slots[slot_by_key[&parent_key]].as_ref().unwrap();
+                                    (base.description, base.last_touched)
+                                };
+                            local_leaves.push(Reverse(rank_of(&p_desc, p_touched)));
                         }
                     }
                 }
             }
-        }
-        let mut used = vec![false; self.config.resident_page_capacity];
-        for page in proposed.values() {
-            if page.resident_slot < used.len() {
-                used[page.resident_slot] = true;
+            if !require_all {
+                let heap_top = peek_heap(
+                    leaf_heap,
+                    &mut restore_heap,
+                    &evicted_keys,
+                    &updated_existing,
+                    &child_count_overrides,
+                    &protected,
+                );
+                let local_top = peek_local(
+                    &mut local_leaves,
+                    &evicted_keys,
+                    &child_count_overrides,
+                    &protected,
+                );
+                leaf_bound = match (heap_top, local_top) {
+                    (Some(h), Some(l)) => Some(h.min(l)),
+                    (Some(h), None) => Some(h),
+                    (None, Some(l)) => Some(l),
+                    (None, None) => None,
+                };
             }
         }
-        let mut next = 0;
-        for page in proposed.values_mut() {
-            if page.resident_slot < used.len() {
+        drop(payload_budget);
+
+        let restore_on_fail = |cache: &mut ResidencyCache, restore: Vec<EvictionRank>| {
+            if let Some(heap) = &mut cache.leaf_heap {
+                for rank in restore {
+                    heap.push(Reverse(rank));
+                }
+            }
+        };
+
+        let effective_desc = |key: PageKey| -> Option<&ResidentPageDescription> {
+            if evicted_keys.contains(&key) {
+                return None;
+            }
+            if let Some((desc, _)) = pending_new.get(&key) {
+                return Some(desc);
+            }
+            if let Some((_, desc)) = updated_existing.get(&key) {
+                return Some(desc);
+            }
+            self.resident_get(&key).map(|page| &page.description)
+        };
+
+        for &key in incoming.keys() {
+            let Some(changed) = effective_desc(key) else {
                 continue;
-            }
-            while next < used.len() && used[next] {
-                next += 1;
-            }
-            if next == used.len() {
+            };
+            if !Self::link_valid_lookup(changed, effective_desc) {
+                restore_on_fail(self, restore_heap);
                 return false;
             }
-            page.resident_slot = next;
-            used[next] = true;
-        }
-        Self::refresh_parent_slots(&mut proposed, pages.iter().map(|page| page.key));
-        let table_changed = !evicted_slots.is_empty()
-            || pages.iter().any(|description| {
-                proposed.get(&description.key).is_some_and(|next| {
-                    self.resident
-                        .get(&description.key)
-                        .is_none_or(|previous| previous.description != next.description)
-                })
-            });
-        // A failed hierarchy/revision transaction cannot release live payloads.
-        // Reconcile final references together so replacing the final old sharer
-        // does not discard a payload still needed by a new logical page.
-        let mut changes: BTreeMap<_, _> =
-            evicted_slots.into_iter().map(|slot| (slot, None)).collect();
-        // Compare final descriptions so duplicate inputs keep last-wins semantics.
-        for key in &changed_keys {
-            if let Some(page) = proposed.get(key) {
-                changes.insert(page.resident_slot, Some(page.description));
+            if key.lod > 0 {
+                for child in child_page_keys(key) {
+                    if let Some(child_desc) = effective_desc(child)
+                        && !Self::link_valid_lookup(child_desc, effective_desc)
+                    {
+                        restore_on_fail(self, restore_heap);
+                        return false;
+                    }
+                }
             }
         }
+
+        // Assign lowest free slots to surviving new pages in canonical key order.
+        let mut available_slots: BTreeSet<usize> = self.free_slots.clone();
+        for &(_, slot, _) in &evicted_existing {
+            available_slots.insert(slot);
+        }
+        let mut next_fresh = self.next_slot;
+        let mut assigned_new: Vec<(PageKey, usize, ResidentPageDescription, u64)> = Vec::new();
+        for &key in incoming.keys() {
+            if evicted_keys.contains(&key) {
+                continue;
+            }
+            let Some(&(desc, touched)) = pending_new.get(&key) else {
+                continue;
+            };
+            let slot = if let Some(s) = available_slots.pop_first() {
+                s
+            } else if next_fresh < self.config.resident_page_capacity {
+                let s = next_fresh;
+                next_fresh += 1;
+                s
+            } else {
+                restore_on_fail(self, restore_heap);
+                return false;
+            };
+            assigned_new.push((key, slot, desc, touched));
+        }
+
+        let table_changed = !evicted_existing.is_empty()
+            || !assigned_new.is_empty()
+            || updated_existing.iter().any(|(&key, &(slot, desc))| {
+                !evicted_keys.contains(&key)
+                    && self.slots[slot].as_ref().unwrap().description != desc
+            });
+
+        let mut changes: BTreeMap<usize, Option<ResidentPageDescription>> = evicted_existing
+            .iter()
+            .map(|&(_, slot, _)| (slot, None))
+            .collect();
+        for (&key, &(slot, desc)) in &updated_existing {
+            if !evicted_keys.contains(&key) {
+                changes.insert(slot, Some(desc));
+            }
+        }
+        for &(_, slot, desc, _) in &assigned_new {
+            changes.insert(slot, Some(desc));
+        }
         let changes: Vec<_> = changes.into_iter().collect();
+
         #[cfg(test)]
-        let reference =
-            audit_full_pool.then(|| tests::full_pool_payload_reference(self, &proposed));
-        // Reconciliation rejects invalid reference or capacity changes before
-        // mutation. All hierarchy checks are complete, so the store can commit
-        // directly without cloning allocations belonging to unchanged pages.
+        let reference = audit_full_pool.then(|| {
+            let mut proposed = tests::build_proposed_map(
+                &self.slots,
+                &self.ordered_keys,
+                self.config.resident_page_capacity,
+                &updated_existing,
+                &pending_new,
+                &evicted_keys,
+            );
+            for &(key, slot, _, _) in &assigned_new {
+                proposed.get_mut(&key).unwrap().resident_slot = slot;
+            }
+            tests::full_pool_payload_reference(self, &proposed)
+        });
+
         let moves = self.payload.reconcile(&changes);
         #[cfg(test)]
         if let Some((reference_payload, reference_moves)) = reference {
@@ -632,21 +983,136 @@ impl ResidencyCache {
             );
         }
         let Some(moves) = moves else {
+            restore_on_fail(self, restore_heap);
             return false;
         };
-        self.next_slot = self.next_slot.max(
-            proposed
-                .values()
-                .map(|page| page.resident_slot + 1)
-                .max()
-                .unwrap_or(0),
-        );
-        self.free_slots = (0..self.next_slot).filter(|slot| !used[*slot]).collect();
-        self.resident = proposed;
+
+        // Commit all validated changes in place.
+        let mut newly_became_leaves: Vec<usize> = Vec::new();
+        for &(key, slot, touched) in &evicted_existing {
+            let removed = self.slots[slot].take().unwrap();
+            self.slot_by_key.remove(&key);
+            self.ordered_keys.remove(&key);
+            if let Some(parent_slot) = removed.parent_slot
+                && let Some(parent) = self.slots[parent_slot].as_mut()
+            {
+                let ord = removed.description.parent.child_ordinal as usize;
+                if parent.child_slots[ord] == Some(slot) {
+                    parent.child_slots[ord] = None;
+                    parent.child_count -= 1;
+                    if parent.child_count == 0 {
+                        newly_became_leaves.push(parent_slot);
+                    }
+                }
+            }
+            if touched != 0 {
+                self.retired_touches.insert(key, touched);
+            }
+        }
+        for (&key, &(slot, desc)) in &updated_existing {
+            if evicted_keys.contains(&key) {
+                continue;
+            }
+            let page = self.slots[slot].as_mut().unwrap();
+            let old_parent_slot = page.parent_slot;
+            let old_ord = page.description.parent.child_ordinal as usize;
+            let old_parent_key = page.description.parent.parent;
+            page.description = desc;
+            if old_parent_key != desc.parent.parent {
+                if let Some(p_slot) = old_parent_slot
+                    && let Some(parent) = self.slots[p_slot].as_mut()
+                    && parent.child_slots[old_ord] == Some(slot)
+                {
+                    parent.child_slots[old_ord] = None;
+                    parent.child_count -= 1;
+                    if parent.child_count == 0 {
+                        newly_became_leaves.push(p_slot);
+                    }
+                }
+                self.slots[slot].as_mut().unwrap().parent_slot = None;
+            }
+        }
+        self.next_slot = self.next_slot.max(next_fresh);
+        if self.slots.len() < self.next_slot {
+            self.slots.resize_with(self.next_slot, || None);
+        }
+        for &(key, slot, desc, touched) in &assigned_new {
+            self.slots[slot] = Some(ResidentPage {
+                description: desc,
+                resident_slot: slot,
+                parent_slot: None,
+                child_slots: [None; 8],
+                child_count: 0,
+                last_touched: touched,
+            });
+            self.slot_by_key.insert(key, slot);
+            self.ordered_keys.insert(key, slot);
+        }
+        // Attach parent links for all surviving incoming pages.
+        for (&key, &(slot, _)) in &updated_existing {
+            if evicted_keys.contains(&key) {
+                continue;
+            }
+            let link = self.slots[slot].as_ref().unwrap().description.parent;
+            if let Some(parent_key) = link.parent {
+                let p_slot = self.slot_by_key[&parent_key];
+                self.slots[slot].as_mut().unwrap().parent_slot = Some(p_slot);
+                let parent = self.slots[p_slot].as_mut().unwrap();
+                let ord = link.child_ordinal as usize;
+                if parent.child_slots[ord].replace(slot).is_none() {
+                    parent.child_count += 1;
+                }
+            }
+        }
+        for &(_, slot, desc, _) in &assigned_new {
+            if let Some(parent_key) = desc.parent.parent {
+                let p_slot = self.slot_by_key[&parent_key];
+                self.slots[slot].as_mut().unwrap().parent_slot = Some(p_slot);
+                let parent = self.slots[p_slot].as_mut().unwrap();
+                let ord = desc.parent.child_ordinal as usize;
+                if parent.child_slots[ord].replace(slot).is_none() {
+                    parent.child_count += 1;
+                }
+            }
+        }
+        self.free_slots = available_slots;
+
+        if let Some(mut heap) = self.leaf_heap.take() {
+            for rank in restore_heap {
+                if let Some(page) = self.resident_get(&rank.key)
+                    && page.child_count == 0
+                {
+                    heap.push(Reverse(self.eviction_rank(&page.description, page.last_touched)));
+                }
+            }
+            for slot in newly_became_leaves {
+                if let Some(page) = self.slots[slot].as_ref()
+                    && page.child_count == 0
+                {
+                    heap.push(Reverse(self.eviction_rank(&page.description, page.last_touched)));
+                }
+            }
+            for (&key, &(slot, _)) in &updated_existing {
+                if !evicted_keys.contains(&key)
+                    && let Some(page) = self.slots[slot].as_ref()
+                    && page.child_count == 0
+                {
+                    heap.push(Reverse(self.eviction_rank(&page.description, page.last_touched)));
+                }
+            }
+            for &(_, slot, _, _) in &assigned_new {
+                if let Some(page) = self.slots[slot].as_ref()
+                    && page.child_count == 0
+                {
+                    heap.push(Reverse(self.eviction_rank(&page.description, page.last_touched)));
+                }
+            }
+            self.leaf_heap = Some(heap);
+        }
+
         if !moves.is_empty() {
             self.payload_moves.push(moves);
         }
-        self.retired_touches.extend(retired);
         self.worst_leaf = leaf_bound;
         if table_changed {
             self.advance_table_revision();
@@ -666,20 +1132,14 @@ impl ResidencyCache {
             .map(|p| p.key)
             .collect()
     }
+    /// Time complexity: O(N) for `N = resident_count`.
     pub fn page_table(&self) -> Vec<PageTableEntry> {
-        let mut slot_to_index = vec![usize::MAX; self.resident.len()];
-        let mut table: Vec<_> = self
-            .resident
-            .iter()
-            .enumerate()
-            .map(|(i, (key, p))| {
-                if slot_to_index.len() <= p.resident_slot {
-                    assert!(p.resident_slot < self.config.resident_page_capacity);
-                    slot_to_index.resize(p.resident_slot + 1, usize::MAX);
-                }
-                slot_to_index[p.resident_slot] = i;
+        self.ordered_keys
+            .values()
+            .map(|&slot| {
+                let p = self.slots[slot].as_ref().unwrap();
                 PageTableEntry {
-                    key: *key,
+                    key: p.description.key,
                     revision: p.description.revision,
                     resident_slot: p.resident_slot,
                     payload_word_offset: self
@@ -687,23 +1147,54 @@ impl ResidencyCache {
                         .offset(p.resident_slot)
                         .expect("Resident pages own payload storage"),
                     parent_slot: p.parent_slot,
-                    child_slots: [None; 8],
+                    child_slots: p.child_slots,
                 }
             })
-            .collect();
-        for p in self.resident.values() {
-            if let Some(parent_slot) = p.parent_slot {
-                table[slot_to_index[parent_slot]].child_slots
-                    [p.description.parent.child_ordinal as usize] = Some(p.resident_slot);
-            }
-        }
-        table
+            .collect()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    pub(super) fn build_proposed_map(
+        slots: &[Option<ResidentPage>],
+        ordered_keys: &BTreeMap<PageKey, usize>,
+        resident_page_capacity: usize,
+        updated_existing: &FastHashMap<PageKey, (usize, ResidentPageDescription)>,
+        pending_new: &FastHashMap<PageKey, (ResidentPageDescription, u64)>,
+        evicted_keys: &FastHashSet<PageKey>,
+    ) -> BTreeMap<PageKey, ResidentPage> {
+        let mut proposed = BTreeMap::new();
+        for (&key, &slot) in ordered_keys {
+            if evicted_keys.contains(&key) {
+                continue;
+            }
+            let mut page = slots[slot].as_ref().unwrap().clone();
+            if let Some(&(_, desc)) = updated_existing.get(&key) {
+                page.description = desc;
+            }
+            proposed.insert(key, page);
+        }
+        for (&key, &(desc, last_touched)) in pending_new {
+            if evicted_keys.contains(&key) {
+                continue;
+            }
+            proposed.insert(
+                key,
+                ResidentPage {
+                    description: desc,
+                    resident_slot: resident_page_capacity,
+                    parent_slot: None,
+                    child_slots: [None; 8],
+                    child_count: 0,
+                    last_touched,
+                },
+            );
+        }
+        proposed
+    }
 
     pub(super) fn full_pool_payload_units(pages: &BTreeMap<PageKey, ResidentPage>) -> usize {
         pages
@@ -725,8 +1216,9 @@ mod tests {
         // Independently derive the complete final owner map. Production only
         // reconciles evicted slots and the batch's final changed descriptions.
         let mut owners: BTreeMap<_, _> = cache
-            .resident
-            .values()
+            .slots
+            .iter()
+            .flatten()
             .map(|page| (page.resident_slot, None))
             .collect();
         for page in proposed.values() {
@@ -811,9 +1303,10 @@ mod tests {
         let snapshot = |cache: &ResidencyCache| {
             (
                 cache
-                    .resident
+                    .ordered_keys
                     .iter()
-                    .map(|(key, page)| {
+                    .map(|(key, &slot)| {
+                        let page = cache.slots[slot].as_ref().unwrap();
                         (
                             *key,
                             page.description,
@@ -826,11 +1319,18 @@ mod tests {
                 cache.payload_moves.clone(),
                 (cache.next_slot, cache.free_slots.clone()),
                 (
-                    cache.requests.clone(),
+                    cache.requests.iter().copied().collect::<BTreeSet<_>>(),
                     cache.ordered_requests.clone(),
                     cache.next_request,
                 ),
-                (cache.retired_touches.clone(), cache.worst_leaf),
+                (
+                    cache
+                        .retired_touches
+                        .iter()
+                        .map(|(&k, &v)| (k, v))
+                        .collect::<BTreeMap<_, _>>(),
+                    cache.worst_leaf,
+                ),
                 (
                     cache.focus.voxel_x.to_bits(),
                     cache.focus.voxel_z.to_bits(),
@@ -841,7 +1341,7 @@ mod tests {
         };
         let previous = snapshot(&cache);
         let offsets: Vec<_> = cache
-            .resident
+            .ordered_keys
             .keys()
             .map(|key| (*key, cache.payload_word_offset(*key)))
             .collect();
@@ -1036,8 +1536,9 @@ mod tests {
 
     fn assert_canonical_table_links(cache: &ResidencyCache) {
         let table = cache.page_table();
-        assert_eq!(table.len(), cache.resident.len());
-        for (entry, (key, resident)) in table.iter().zip(&cache.resident) {
+        assert_eq!(table.len(), cache.resident_count());
+        for (entry, (key, &slot)) in table.iter().zip(&cache.ordered_keys) {
+            let resident = cache.slots[slot].as_ref().unwrap();
             assert_eq!(entry.key, *key);
             assert_eq!(entry.revision, resident.description.revision);
             assert_eq!(entry.resident_slot, resident.resident_slot);
@@ -1047,12 +1548,12 @@ mod tests {
                     .description
                     .parent
                     .parent
-                    .map(|parent| cache.resident[&parent].resident_slot)
+                    .map(|parent| cache.resident_get(&parent).unwrap().resident_slot)
             );
             let mut expected_children = [None; 8];
             if key.lod > 0 {
                 for child in child_page_keys(*key) {
-                    if let Some(page) = cache.resident.get(&child)
+                    if let Some(page) = cache.resident_get(&child)
                         && page.description.parent.parent == Some(*key)
                     {
                         expected_children[page.description.parent.child_ordinal as usize] =
@@ -1061,12 +1562,16 @@ mod tests {
                 }
             }
             assert_eq!(entry.child_slots, expected_children);
+            assert_eq!(
+                resident.child_count as usize,
+                expected_children.iter().flatten().count()
+            );
         }
         if let Some(bound) = cache.worst_leaf {
             let actual = table
                 .iter()
                 .filter(|page| page.child_slots.iter().all(Option::is_none))
-                .map(|page| &cache.resident[&page.key])
+                .map(|page| cache.resident_get(&page.key).unwrap())
                 .map(|page| cache.eviction_rank(&page.description, page.last_touched))
                 .min()
                 .expect("A cached leaf bound requires a resident leaf");
@@ -1247,8 +1752,7 @@ mod tests {
         let (a, b) = (page(0), page(1));
         let age = |cache: &ResidencyCache| {
             cache
-                .resident
-                .get(&a.key)
+                .resident_get(&a.key)
                 .map(|p| p.last_touched)
                 .or_else(|| cache.retired_touches.get(&a.key).copied())
                 .unwrap_or(0)
@@ -1345,9 +1849,12 @@ mod tests {
             );
             let snapshot = |cache: &ResidencyCache| {
                 cache
-                    .resident
+                    .ordered_keys
                     .iter()
-                    .map(|(key, page)| (*key, page.description, page.resident_slot))
+                    .map(|(key, &slot)| {
+                        let page = cache.slots[slot].as_ref().unwrap();
+                        (*key, page.description, page.resident_slot)
+                    })
                     .collect::<Vec<_>>()
             };
             assert_eq!(
@@ -1356,8 +1863,9 @@ mod tests {
                 "transaction {step}"
             );
             let slots: BTreeSet<_> = incremental
-                .resident
-                .values()
+                .slots
+                .iter()
+                .flatten()
                 .map(|p| p.resident_slot)
                 .collect();
             assert_eq!(slots, (0..incremental.resident_count()).collect());
@@ -1418,7 +1926,7 @@ mod tests {
         // must still avoid another full hierarchy scan.
         cache.touch(near_child);
         assert_eq!(cache.worst_leaf, Some(bound));
-        let touched = &cache.resident[&near_child];
+        let touched = cache.resident_get(&near_child).unwrap();
         assert!(cache.eviction_rank(&touched.description, touched.last_touched) > bound);
         cache.touch(far);
         assert_eq!(cache.worst_leaf, Some(bound));
@@ -1587,9 +2095,12 @@ mod tests {
                 assert_eq!(bounded.admit(&pages), expected);
             }
             let snapshot = |c: &ResidencyCache| {
-                c.resident
+                c.ordered_keys
                     .iter()
-                    .map(|(key, p)| (*key, p.description, p.resident_slot))
+                    .map(|(key, &slot)| {
+                        let p = c.slots[slot].as_ref().unwrap();
+                        (*key, p.description, p.resident_slot)
+                    })
                     .collect::<Vec<_>>()
             };
             assert_eq!(
@@ -1611,11 +2122,16 @@ mod tests {
                 bounded.free_slots, reference.free_slots,
                 "metadata holes at transaction {step}"
             );
+            let bounded_map: BTreeMap<_, _> = bounded
+                .ordered_keys
+                .iter()
+                .map(|(&k, &slot)| (k, bounded.slots[slot].as_ref().unwrap().clone()))
+                .collect();
             assert_eq!(
                 bounded.payload.used_units(),
-                full_pool_payload_units(&bounded.resident)
+                full_pool_payload_units(&bounded_map)
             );
-            for (key, page) in &bounded.resident {
+            for (key, page) in &bounded_map {
                 assert_eq!(
                     page.last_touched,
                     keyed_touch_history.get(key).copied().unwrap_or(0),
