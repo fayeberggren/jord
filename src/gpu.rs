@@ -577,6 +577,8 @@ pub struct Gpu {
     framebuffers: Vec<vk::Framebuffer>,
     finished: Vec<vk::Semaphore>,
     render_pass: vk::RenderPass,
+    swapchain_format: vk::Format,
+    pipeline_cache: vk::PipelineCache,
     graphics: vk::Pipeline,
     scene_layout: vk::PipelineLayout,
     compute: vk::Pipeline,
@@ -599,6 +601,7 @@ pub struct Gpu {
     mode: u32,
     diagnostics: Diagnostics,
     in_flight: bool,
+    host_dirty: bool,
     growth: Option<growth::Growth>,
 }
 impl Gpu {
@@ -635,6 +638,8 @@ impl Gpu {
             framebuffers: Vec::new(),
             finished: Vec::new(),
             render_pass: vk::RenderPass::null(),
+            swapchain_format: vk::Format::UNDEFINED,
+            pipeline_cache: vk::PipelineCache::null(),
             graphics: vk::Pipeline::null(),
             scene_layout: vk::PipelineLayout::null(),
             compute: vk::Pipeline::null(),
@@ -657,6 +662,7 @@ impl Gpu {
             mode,
             diagnostics,
             in_flight: false,
+            host_dirty: true,
             growth: None,
         };
         gpu.initialize()?;
@@ -811,6 +817,8 @@ impl Gpu {
                     }]),
                 None,
             )?;
+            self.pipeline_cache =
+                d.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)?;
             self.compute = self.create_generation_pipeline_from(include_bytes!(concat!(
                 env!("OUT_DIR"),
                 "/page_build.comp.spv"
@@ -867,7 +875,7 @@ impl Gpu {
         unsafe {
             let d = &self.context.device;
             match d.create_compute_pipelines(
-                vk::PipelineCache::null(),
+                self.pipeline_cache,
                 &[vk::ComputePipelineCreateInfo::default()
                     .stage(stage)
                     .layout(self.compute_layout)],
@@ -904,7 +912,7 @@ impl Gpu {
         unsafe {
             let d = &self.context.device;
             match d.create_compute_pipelines(
-                vk::PipelineCache::null(),
+                self.pipeline_cache,
                 &[vk::ComputePipelineCreateInfo::default()
                     .stage(stage)
                     .layout(self.scene_layout)],
@@ -920,7 +928,7 @@ impl Gpu {
             }
         }
     }
-    fn clear_swapchain_views(&mut self) {
+    fn clear_swapchain_views(&mut self, keep_render_pass: bool) {
         // SAFETY: Caller waits for device idle. Null handles are valid to destroy.
         unsafe {
             let d = &self.context.device;
@@ -930,17 +938,20 @@ impl Gpu {
             for s in self.finished.drain(..) {
                 d.destroy_semaphore(s, None);
             }
-            d.destroy_pipeline(self.graphics, None);
-            self.graphics = vk::Pipeline::null();
-            d.destroy_render_pass(self.render_pass, None);
-            self.render_pass = vk::RenderPass::null();
+            if !keep_render_pass {
+                d.destroy_pipeline(self.graphics, None);
+                self.graphics = vk::Pipeline::null();
+                d.destroy_render_pass(self.render_pass, None);
+                self.render_pass = vk::RenderPass::null();
+                self.swapchain_format = vk::Format::UNDEFINED;
+            }
             for v in self.views.drain(..) {
                 d.destroy_image_view(v, None);
             }
         }
     }
     fn clear_swapchain(&mut self) {
-        self.clear_swapchain_views();
+        self.clear_swapchain_views(false);
         // SAFETY: Caller waits for device idle. Null handles are valid to destroy.
         unsafe {
             self.swap_loader.destroy_swapchain(self.swapchain, None);
@@ -1000,7 +1011,10 @@ impl Gpu {
             .find(|a| caps.supported_composite_alpha.contains(*a))
             .ok_or("Surface has no alpha mode")?;
             let current_transform = caps.current_transform;
-            self.clear_swapchain_views();
+            let reuse_pipeline = self.swapchain_format == format.format
+                && self.render_pass != vk::RenderPass::null()
+                && self.graphics != vk::Pipeline::null();
+            self.clear_swapchain_views(reuse_pipeline);
             let c = &self.context;
             let s = &c.surface;
             let d = &c.device;
@@ -1064,35 +1078,40 @@ impl Gpu {
                 self.finished
                     .push(d.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?);
             }
-            let attachments = [vk::AttachmentDescription::default()
-                .format(format.format)
-                .samples(vk::SampleCountFlags::TYPE_1)
-                .load_op(vk::AttachmentLoadOp::CLEAR)
-                .store_op(vk::AttachmentStoreOp::STORE)
-                .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
-                .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
-                .initial_layout(vk::ImageLayout::UNDEFINED)
-                .final_layout(vk::ImageLayout::PRESENT_SRC_KHR)];
-            let colours = [vk::AttachmentReference {
-                attachment: 0,
-                layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-            }];
-            let subpasses = [vk::SubpassDescription::default()
-                .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
-                .color_attachments(&colours)];
-            let dependencies = [vk::SubpassDependency::default()
-                .src_subpass(vk::SUBPASS_EXTERNAL)
-                .dst_subpass(0)
-                .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
-                .dst_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
-                .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)];
-            self.render_pass = d.create_render_pass(
-                &vk::RenderPassCreateInfo::default()
-                    .attachments(&attachments)
-                    .subpasses(&subpasses)
-                    .dependencies(&dependencies),
-                None,
-            )?;
+            if !reuse_pipeline {
+                // The fullscreen triangle writes every pixel without discard, so
+                // DONT_CARE avoids a redundant full-framebuffer clear every frame.
+                let attachments = [vk::AttachmentDescription::default()
+                    .format(format.format)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .load_op(vk::AttachmentLoadOp::DONT_CARE)
+                    .store_op(vk::AttachmentStoreOp::STORE)
+                    .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+                    .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+                    .initial_layout(vk::ImageLayout::UNDEFINED)
+                    .final_layout(vk::ImageLayout::PRESENT_SRC_KHR)];
+                let colours = [vk::AttachmentReference {
+                    attachment: 0,
+                    layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                }];
+                let subpasses = [vk::SubpassDescription::default()
+                    .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+                    .color_attachments(&colours)];
+                let dependencies = [vk::SubpassDependency::default()
+                    .src_subpass(vk::SUBPASS_EXTERNAL)
+                    .dst_subpass(0)
+                    .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+                    .dst_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+                    .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)];
+                self.render_pass = d.create_render_pass(
+                    &vk::RenderPassCreateInfo::default()
+                        .attachments(&attachments)
+                        .subpasses(&subpasses)
+                        .dependencies(&dependencies),
+                    None,
+                )?;
+                self.swapchain_format = format.format;
+            }
             for view in &self.views {
                 self.framebuffers.push(
                     d.create_framebuffer(
@@ -1107,7 +1126,9 @@ impl Gpu {
                 );
             }
         }
-        self.create_graphics_pipeline()?;
+        if self.graphics == vk::Pipeline::null() {
+            self.create_graphics_pipeline()?;
+        }
         eprintln!(
             "Jord: presentation mode fifo, native {}x{}",
             self.extent.width, self.extent.height
@@ -1189,7 +1210,7 @@ impl Gpu {
         // through creation. Failed partial pipelines are destroyed explicitly.
         unsafe {
             self.graphics = match self.context.device.create_graphics_pipelines(
-                vk::PipelineCache::null(),
+                self.pipeline_cache,
                 &[pipeline],
                 None,
             ) {
@@ -1258,57 +1279,117 @@ impl Gpu {
         // Request masks persist until their input parameters, table, or pool change.
         self.buffers.feedback.words(count)
     }
+    #[cfg(test)]
     pub fn upload(
         &mut self,
         table: &[GpuPageEntry],
         jobs: &[GpuGenerationJob],
         edits: &[GpuSparseEdit],
     ) -> Result<()> {
+        self.upload_ranges(table, None, jobs, edits)
+    }
+    /// Upload either the full `table` (`dirty_ranges == None`) or only the dirty
+    /// index ranges of `table`, using sequential bulk writes into mapped memory.
+    /// Time complexity: O(U + J + E) where `U` is uploaded table entries, `J = jobs.len()`, `E = edits.len()`.
+    pub fn upload_ranges(
+        &mut self,
+        table: &[GpuPageEntry],
+        dirty_ranges: Option<&[std::ops::Range<usize>]>,
+        jobs: &[GpuGenerationJob],
+        edits: &[GpuSparseEdit],
+    ) -> Result<()> {
         assert!(!self.in_flight && jobs.len() <= JOB_CAPACITY && edits.len() <= EDIT_CAPACITY);
         assert!(table.len() <= self.capacity);
         assert!(!self.is_growing() || jobs.is_empty());
+        let full_range = 0..table.len();
+        let ranges: &[std::ops::Range<usize>] = match dirty_ranges {
+            Some(ranges) => ranges,
+            None if table.is_empty() => &[],
+            None => std::slice::from_ref(&full_range),
+        };
+        let mut table_written = false;
+        let single_bank_end = self.payload.single_bank_end_word();
+        let mut needs_bank_rewrite = single_bank_end.is_none();
         // Validate payload bank ranges before mutating mapped GPU memory so a
         // failed upload leaves the previously uploaded buffers intact.
-        for &source in table {
-            self.payload.encode_flags(source.data[0], source.data[2])?;
-        }
-        for &source in jobs {
-            if source.page[1] != INVALID_PAGE {
-                self.payload
-                    .encode_generation_flags(source.page[1], source.page[0])?;
+        for range in ranges {
+            assert!(range.end <= table.len());
+            if range.is_empty() {
+                continue;
+            }
+            table_written = true;
+            if let Some(end_word) = single_bank_end {
+                for &source in &table[range.clone()] {
+                    payload_pool::PayloadPool::validate_single_bank_entry(
+                        end_word,
+                        source.data[0],
+                        source.data[2],
+                    )?;
+                    if source.data[2] & payload_pool::BANK_MASK != 0 {
+                        needs_bank_rewrite = true;
+                    }
+                }
+            } else {
+                for &source in &table[range.clone()] {
+                    self.payload.encode_flags(source.data[0], source.data[2])?;
+                }
             }
         }
-        if !table.is_empty() || !jobs.is_empty() || !edits.is_empty() {
-            self.request_cache.invalidate();
-        }
-        // Encode from CPU-owned records. Upload mappings may be write-combined
-        // device memory: reading them back per page introduces PCIe latency.
-        for (index, &source) in table.iter().enumerate() {
-            let mut entry = source;
-            entry.data[2] = self.payload.encode_flags(entry.data[0], entry.data[2])?;
-            self.buffers.table.write(
-                index * size_of::<GpuPageEntry>(),
-                std::slice::from_ref(&entry),
-            );
-        }
-        for (index, &source) in jobs.iter().enumerate() {
+        let mut encoded_jobs = Vec::with_capacity(jobs.len());
+        for &source in jobs {
             let mut job = source;
             if job.page[1] != INVALID_PAGE {
                 job.page[0] = self
                     .payload
                     .encode_generation_flags(job.page[1], job.page[0])?;
             }
-            self.buffers.jobs.write(
-                index * size_of::<GpuGenerationJob>(),
-                std::slice::from_ref(&job),
-            );
+            encoded_jobs.push(job);
         }
-        self.buffers
-            .jobs
-            .write(JOB_CAPACITY * size_of::<GpuGenerationJob>(), edits);
-        let mut counters = [0u32; DIAGNOSTIC_WORDS];
-        counters[5] = 30;
-        self.buffers.diagnostics.write(0, &counters);
+        if table_written || !jobs.is_empty() || !edits.is_empty() {
+            self.request_cache.invalidate();
+            self.host_dirty = true;
+        }
+        // Upload mappings may be write-combined device memory: copy sequential
+        // bursts instead of scattered per-entry writes or readbacks.
+        for range in ranges {
+            if range.is_empty() {
+                continue;
+            }
+            if !needs_bank_rewrite {
+                self.buffers.table.write(
+                    range.start * size_of::<GpuPageEntry>(),
+                    &table[range.clone()],
+                );
+            } else {
+                let mut staging = [GpuPageEntry::default(); 256];
+                let mut offset = range.start;
+                for chunk in table[range.clone()].chunks(staging.len()) {
+                    for (dst, &src) in staging[..chunk.len()].iter_mut().zip(chunk) {
+                        let mut entry = src;
+                        entry.data[2] = self.payload.encode_flags(entry.data[0], entry.data[2])?;
+                        *dst = entry;
+                    }
+                    self.buffers
+                        .table
+                        .write(offset * size_of::<GpuPageEntry>(), &staging[..chunk.len()]);
+                    offset += chunk.len();
+                }
+            }
+        }
+        if !encoded_jobs.is_empty() {
+            self.buffers.jobs.write(0, &encoded_jobs);
+        }
+        if !edits.is_empty() {
+            self.buffers
+                .jobs
+                .write(JOB_CAPACITY * size_of::<GpuGenerationJob>(), edits);
+        }
+        if self.diagnostics != Diagnostics::Disabled || self.mode == 6 {
+            let mut counters = [0u32; DIAGNOSTIC_WORDS];
+            counters[5] = 30;
+            self.buffers.diagnostics.write(0, &counters);
+            self.host_dirty = true;
+        }
         Ok(())
     }
     pub fn diagnostics(&self) -> Result<(Vec<u32>, [f64; 3])> {
@@ -1390,20 +1471,30 @@ impl Gpu {
                 self.queries,
                 0,
             );
-            let host = [vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::HOST_WRITE)
-                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
-            d.cmd_pipeline_barrier(
-                command,
-                vk::PipelineStageFlags::HOST,
-                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER,
-                vk::DependencyFlags::empty(),
-                &host,
-                &[],
-                &[],
-            );
+            if self.host_dirty {
+                let host = [vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::HOST_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
+                d.cmd_pipeline_barrier(
+                    command,
+                    vk::PipelineStageFlags::HOST,
+                    vk::PipelineStageFlags::COMPUTE_SHADER
+                        | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &host,
+                    &[],
+                    &[],
+                );
+                self.host_dirty = false;
+            }
             let terrain_recording_start = std::time::Instant::now();
-            if !payload_moves.is_empty() {
+            let non_empty_batches: Vec<&[PayloadMove]> = payload_moves
+                .iter()
+                .map(Vec::as_slice)
+                .filter(|b| !b.is_empty())
+                .collect();
+            let has_moves = !non_empty_batches.is_empty();
+            if has_moves {
                 let before = [vk::MemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::SHADER_WRITE)
                     .dst_access_mask(
@@ -1419,45 +1510,53 @@ impl Gpu {
                     &[],
                     &[],
                 );
-                for batch in payload_moves {
+                let mut grouped: Vec<(vk::Buffer, vk::Buffer, Vec<vk::BufferCopy>)> = Vec::new();
+                for (batch_idx, batch) in non_empty_batches.iter().enumerate() {
                     // Each allocator transaction selects all source slabs before
                     // choosing destinations, so regions in one batch never overlap.
-                    if batch.is_empty() {
-                        continue;
-                    }
-                    for movement in batch {
+                    grouped.clear();
+                    for movement in *batch {
                         let (source, source_offset) = self
                             .payload
                             .resolve(movement.source_word, movement.word_count as usize)?;
                         let (destination, destination_offset) = self
                             .payload
                             .resolve(movement.destination_word, movement.word_count as usize)?;
-                        d.cmd_copy_buffer(
-                            command,
-                            source,
-                            destination,
-                            &[vk::BufferCopy {
-                                src_offset: source_offset,
-                                dst_offset: destination_offset,
-                                size: u64::from(movement.word_count) * 4,
-                            }],
-                        );
+                        let copy = vk::BufferCopy {
+                            src_offset: source_offset,
+                            dst_offset: destination_offset,
+                            size: u64::from(movement.word_count) * 4,
+                        };
+                        if let Some((_, _, regions)) = grouped
+                            .iter_mut()
+                            .find(|(s, dst, _)| *s == source && *dst == destination)
+                        {
+                            regions.push(copy);
+                        } else {
+                            grouped.push((source, destination, vec![copy]));
+                        }
+                    }
+                    for (source, destination, regions) in &grouped {
+                        d.cmd_copy_buffer(command, *source, *destination, regions);
                     }
                     // A later transaction may move the destination of an earlier one.
-                    let between = [vk::MemoryBarrier::default()
-                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                        .dst_access_mask(
-                            vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE,
-                        )];
-                    d.cmd_pipeline_barrier(
-                        command,
-                        vk::PipelineStageFlags::TRANSFER,
-                        vk::PipelineStageFlags::TRANSFER,
-                        vk::DependencyFlags::empty(),
-                        &between,
-                        &[],
-                        &[],
-                    );
+                    // Skip the trailing TRANSFER->TRANSFER barrier on the final batch.
+                    if batch_idx + 1 < non_empty_batches.len() {
+                        let between = [vk::MemoryBarrier::default()
+                            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                            .dst_access_mask(
+                                vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE,
+                            )];
+                        d.cmd_pipeline_barrier(
+                            command,
+                            vk::PipelineStageFlags::TRANSFER,
+                            vk::PipelineStageFlags::TRANSFER,
+                            vk::DependencyFlags::empty(),
+                            &between,
+                            &[],
+                            &[],
+                        );
+                    }
                 }
                 let after = [vk::MemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
@@ -1516,19 +1615,21 @@ impl Gpu {
                 self.queries,
                 1,
             );
-            // Timestamp writes only wait for earlier work. Keep later consumers
-            // behind this generation endpoint without ordering requests and drawing
-            // against each other. Their payload visibility barriers are above.
-            d.cmd_pipeline_barrier(
-                command,
-                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[],
-            );
-            if dispatch_requests {
+            // Only drain generation consumers when generation or payload moves ran.
+            if has_moves || build_count > 0 {
+                d.cmd_pipeline_barrier(
+                    command,
+                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                    vk::PipelineStageFlags::COMPUTE_SHADER
+                        | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[],
+                );
+            }
+            let ran_requests = dispatch_requests && parameters.page_count > 0;
+            if ran_requests {
                 d.cmd_bind_pipeline(command, vk::PipelineBindPoint::COMPUTE, self.requests);
                 d.cmd_bind_descriptor_sets(
                     command,
@@ -1552,29 +1653,21 @@ impl Gpu {
                     request_groups[2],
                 );
             }
-            {
-                d.cmd_write_timestamp(
-                    command,
-                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-                    self.queries,
-                    2,
-                );
-            }
+            d.cmd_write_timestamp(
+                command,
+                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                self.queries,
+                2,
+            );
             let terrain_command_cpu_ms = terrain_recording_start.elapsed().as_secs_f64() * 1000.0;
             let area = vk::Rect2D {
                 offset: vk::Offset2D { x: 0, y: 0 },
                 extent: self.extent,
             };
-            let clear = [vk::ClearValue {
-                color: vk::ClearColorValue {
-                    float32: [0.0, 0.0, 0.0, 1.0],
-                },
-            }];
             let begin = vk::RenderPassBeginInfo::default()
                 .render_pass(self.render_pass)
                 .framebuffer(self.framebuffers[index as usize])
-                .render_area(area)
-                .clear_values(&clear);
+                .render_area(area);
             d.cmd_begin_render_pass(command, &begin, vk::SubpassContents::INLINE);
             d.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, self.graphics);
             d.cmd_bind_descriptor_sets(
@@ -1607,26 +1700,31 @@ impl Gpu {
             );
             d.cmd_draw(command, 3, 1, 0, 0);
             d.cmd_end_render_pass(command);
-            let readback = [vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                .dst_access_mask(vk::AccessFlags::HOST_READ)];
-            d.cmd_pipeline_barrier(
-                command,
-                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER,
-                vk::PipelineStageFlags::HOST,
-                vk::DependencyFlags::empty(),
-                &readback,
-                &[],
-                &[],
-            );
+            if ran_requests
+                || build_count > 0
+                || self.diagnostics != Diagnostics::Disabled
+                || self.mode == 6
             {
-                d.cmd_write_timestamp(
+                let readback = [vk::MemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::HOST_READ)];
+                d.cmd_pipeline_barrier(
                     command,
-                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-                    self.queries,
-                    3,
+                    vk::PipelineStageFlags::COMPUTE_SHADER
+                        | vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::PipelineStageFlags::HOST,
+                    vk::DependencyFlags::empty(),
+                    &readback,
+                    &[],
+                    &[],
                 );
             }
+            d.cmd_write_timestamp(
+                command,
+                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                self.queries,
+                3,
+            );
             d.end_command_buffer(command)?;
             d.reset_fences(&[self.fence])?;
             let wait = [self.available];
@@ -1709,6 +1807,7 @@ impl Drop for Gpu {
             d.destroy_command_pool(self.command_pool, None);
             d.destroy_pipeline(self.compute, None);
             d.destroy_pipeline(self.requests, None);
+            d.destroy_pipeline_cache(self.pipeline_cache, None);
             d.destroy_pipeline_layout(self.compute_layout, None);
             d.destroy_pipeline_layout(self.scene_layout, None);
             d.destroy_descriptor_pool(self.descriptor_pool, None);

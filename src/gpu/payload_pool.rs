@@ -130,11 +130,26 @@ impl PayloadPool {
             .range(self.starts.size as u64)
     }
 
+    pub(super) fn single_bank_end_word(&self) -> Option<u32> {
+        (self.banks.len() == 1).then(|| self.banks[0].range.end_word)
+    }
+
+    pub(super) fn validate_single_bank_entry(end_word: u32, global_word: u32, flags: u32) -> Result<()> {
+        let count = payload_word_count(flags);
+        if global_word > end_word || count > (end_word - global_word) as usize {
+            return Err("Payload word range crosses its bank boundary".into());
+        }
+        Ok(())
+    }
+
     fn end_word(&self) -> u32 {
         self.banks.last().map_or(0, |bank| bank.range.end_word)
     }
 
     fn bank_index(&self, global_word: u32) -> Result<usize> {
+        if self.banks.len() == 1 {
+            return Ok(0);
+        }
         self.banks
             .partition_point(|bank| bank.range.start_word <= global_word)
             .checked_sub(1)

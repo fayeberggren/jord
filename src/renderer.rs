@@ -609,10 +609,14 @@ fn render(
         let maximum_jobs = budget.job_limit();
         let mut published = false;
         let mut table_changed = activated;
+        let mut anchor_matches_gpu = false;
         if worker.is_pending() {
             if let Some(next) = worker.poll()? {
                 cpu = next.cpu_ms;
                 settled = next.settled.then_some(next.view);
+                anchor_matches_gpu = scene
+                    .as_ref()
+                    .is_some_and(|previous| next.incremental_upload_ranges(previous).is_some());
                 table_changed |= scene
                     .as_ref()
                     .is_none_or(|previous| !next.table_matches_previous(previous));
@@ -664,8 +668,10 @@ fn render(
         {
             capacity_limited_view = scene.as_ref().map(|scene| scene.view);
         }
+        let mut reanchored = false;
         if let Some(scene) = scene.as_mut() {
-            table_changed |= scene.reanchor(&camera);
+            reanchored = scene.reanchor(&camera);
+            table_changed |= reanchored;
         }
         generated = scene
             .as_ref()
@@ -684,8 +690,19 @@ fn render(
             .as_ref()
             .filter(|_| published)
             .map_or(&[][..], |s| &s.builds.payload_moves);
+        let dirty_ranges =
+            if table_changed && published && !activated && !reanchored && anchor_matches_gpu {
+                scene.as_ref().and_then(|s| s.dirty_ranges.as_deref())
+            } else {
+                None
+            };
         let upload_start = Instant::now();
-        gpu.upload(if table_changed { table } else { &[] }, jobs, edits)?;
+        gpu.upload_ranges(
+            if table_changed { table } else { &[] },
+            if table_changed { dirty_ranges } else { None },
+            jobs,
+            edits,
+        )?;
         publication_cpu_ms = if published || activated {
             upload_start.elapsed().as_secs_f64() * 1000.0 + growth_activation_cpu_ms
         } else {

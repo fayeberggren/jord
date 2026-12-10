@@ -73,6 +73,14 @@ impl PreparedScene {
             && self.anchor == previous.anchor
     }
 
+    /// Returns dirty GPU table ranges when `self` was built at the exact same
+    /// horizontal anchor currently resident on the GPU from `previous`.
+    pub fn incremental_upload_ranges(&self, previous: &Self) -> Option<&[Range<usize>]> {
+        (self.anchor == previous.anchor)
+            .then_some(self.dirty_ranges.as_deref())
+            .flatten()
+    }
+
     pub fn reanchor(&mut self, camera: &Camera) -> bool {
         let anchor = HorizontalAnchor {
             x: camera.position[0],
