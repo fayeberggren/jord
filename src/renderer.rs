@@ -592,11 +592,6 @@ fn render(
                 false
             }
         };
-        let growth_activation_cpu_ms = if activated {
-            frame_start.elapsed().as_secs_f64() * 1000.0
-        } else {
-            0.0
-        };
         if activated {
             eprintln!(
                 "Jord: terrain storage grew to {} logical pages and {} payload slabs",
@@ -703,8 +698,9 @@ fn render(
             jobs,
             edits,
         )?;
-        publication_cpu_ms = if published || activated {
-            upload_start.elapsed().as_secs_f64() * 1000.0 + growth_activation_cpu_ms
+        let steady_publication = published && !activated && !reanchored;
+        publication_cpu_ms = if steady_publication {
+            upload_start.elapsed().as_secs_f64() * 1000.0
         } else {
             0.0
         };
@@ -735,7 +731,7 @@ fn render(
         submitted = Some(view);
         settled = settled_after_render(settled, view);
         capacity_limited_view = settled_after_render(capacity_limited_view, view);
-        terrain_publication = published || activated;
+        terrain_publication = steady_publication;
         worker_publication = published;
         payload_work = NonZeroUsize::new(generated)
             .map_or(PayloadWork::None, |jobs| PayloadWork::Generation { jobs });

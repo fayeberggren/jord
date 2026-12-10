@@ -82,18 +82,15 @@ impl GenerationBudget {
         [0.95, 0.99].map(|p| times[(times.len() as f64 * p).ceil() as usize - 1])
     }
 
+    // Time complexity: O(H log H) where H <= HISTORY (120).
     pub fn job_limit(&self) -> usize {
         let Some(available_ms) = self.available_payload_ms() else {
             return 1;
         };
-        let per_job = self
-            .samples
-            .iter()
-            .map(|sample| match sample.work {
-                PayloadWork::Generation { jobs } => sample.generation_ms / jobs.get() as f64,
-                PayloadWork::None => 0.0,
-            })
-            .fold(0.0f64, f64::max);
+        let per_job = self.recent_or_median(|sample| match sample.work {
+            PayloadWork::Generation { jobs } => Some(sample.generation_ms / jobs.get() as f64),
+            PayloadWork::None => None,
+        });
         if per_job == 0.0 {
             return usize::from(available_ms > 0.0);
         }
@@ -104,6 +101,36 @@ impl GenerationBudget {
 
     pub fn can_publish(&self) -> bool {
         self.available_payload_ms().is_none_or(|ms| ms > 0.0)
+    }
+
+    // Time complexity: O(H log H) where H <= HISTORY (120).
+    // Uses the recent window max so spikes throttle immediately, and falls back
+    // to the historical median once a spike ages out of BASELINE_HISTORY so a
+    // single outlier never stalls generation for the entire 120-frame window.
+    fn recent_or_median(&self, mut extract: impl FnMut(&FrameCost) -> Option<f64>) -> f64 {
+        let mut recent_max = None::<f64>;
+        for sample in self.samples.iter().rev().take(BASELINE_HISTORY) {
+            if let Some(value) = extract(sample) {
+                recent_max = Some(recent_max.map_or(value, |cur| cur.max(value)));
+            }
+        }
+        if let Some(value) = recent_max {
+            return value;
+        }
+        let mut buf = [0.0f64; HISTORY];
+        let mut len = 0;
+        for sample in &self.samples {
+            if let Some(value) = extract(sample) {
+                buf[len] = value;
+                len += 1;
+            }
+        }
+        if len == 0 {
+            return 0.0;
+        }
+        let values = &mut buf[..len];
+        values.sort_unstable_by(f64::total_cmp);
+        values[(len - 1) / 2]
     }
 
     fn available_payload_ms(&self) -> Option<f64> {
@@ -138,28 +165,25 @@ impl GenerationBudget {
         let allowance = match self.refresh {
             Some(period) if typical < period.as_secs_f64() * 1000.0 => {
                 let period_ms = period.as_secs_f64() * 1000.0;
-                // Reserve measured tail variation and 5% of the period where
-                // it fits. Near refresh, reserve half the remaining headroom
-                // instead of permanently refusing every affordable batch.
+                // headroom = period_ms - tail already accounts for p99 tail variation
+                // above typical; reserve 5% of the period (capped at half headroom).
                 let headroom = (period_ms - tail).max(0.0);
                 let margin = (period_ms * 0.05).min(headroom * 0.5);
-                (headroom - (tail - typical).max(margin)).max(0.0)
+                (headroom - margin).max(0.0)
             }
             // payload work / (render + payload work) <= 0.2
             _ => typical * 0.25,
         };
-        let mut publication = 0.0f64;
-        for sample in &self.samples {
-            if sample.terrain_publication {
-                let fixed_cost = sample.publication_ms
+        let publication = self.recent_or_median(|sample| {
+            sample.terrain_publication.then_some(
+                sample.publication_ms
                     + if matches!(sample.work, PayloadWork::None) {
                         sample.generation_ms
                     } else {
                         0.0
-                    };
-                publication = publication.max(fixed_cost);
-            }
-        }
+                    },
+            )
+        });
         Some((allowance - publication).max(0.0))
     }
 }
@@ -426,5 +450,59 @@ mod tests {
             }
             assert!(budget.can_publish());
         }
+    }
+
+    #[test]
+    fn single_publication_or_generation_spike_recovers_after_recent_window() {
+        let mut budget = budget(8.0, 1.0);
+        budget.observe(FrameCost {
+            render_ms: 8.0,
+            publication_ms: 3.0,
+            generation_ms: 0.0,
+            terrain_publication: true,
+            work: PayloadWork::None,
+        });
+        assert_eq!(budget.job_limit(), 0);
+        assert!(!budget.can_publish());
+        for _ in 0..BASELINE_HISTORY {
+            budget.observe(FrameCost {
+                render_ms: 8.0,
+                publication_ms: 0.0,
+                generation_ms: 0.0,
+                terrain_publication: false,
+                work: PayloadWork::None,
+            });
+        }
+        assert!(budget.can_publish());
+        assert_eq!(budget.job_limit(), 190);
+    }
+
+    #[test]
+    fn sub_refresh_tail_variation_does_not_double_subtract_headroom() {
+        let mut budget = GenerationBudget::new(2048);
+        budget.set_refresh_period(Some(Duration::from_secs_f64(1.0 / 144.0)));
+        for _ in 0..HISTORY - 2 {
+            budget.observe(FrameCost {
+                render_ms: 4.5,
+                generation_ms: 0.2,
+                publication_ms: 0.05,
+                terrain_publication: true,
+                work: PayloadWork::Generation {
+                    jobs: NonZeroUsize::new(20).unwrap(),
+                },
+            });
+        }
+        for _ in 0..2 {
+            budget.observe(FrameCost {
+                render_ms: 5.8,
+                generation_ms: 0.0,
+                publication_ms: 0.0,
+                terrain_publication: false,
+                work: PayloadWork::None,
+            });
+        }
+        // Two frames at 5.8 ms are still well below 6.944 ms (144 Hz); generation
+        // must keep running smoothly instead of collapsing to zero.
+        assert!(budget.job_limit() > 40);
     }
 }
