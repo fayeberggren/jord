@@ -107,7 +107,7 @@ void main()
             fragment_colour = vec4(1.0, 0.0, 1.0, 1.0);
             return;
         }
-        vec4 perceptual_colour = shade(perceptual);
+        vec4 perceptual_colour = shade(centre_ray, perceptual);
         float perceptual_depth = perceptual.hit
             ? 1.0 / (1.0 + perceptual.distance * 0.01)
             : 0.0;
@@ -123,5 +123,5 @@ void main()
             max(colour_error.rgb, vec3(depth_error, normal_error, coverage_error)), 1.0);
         return;
     }
-    fragment_colour = shade(perceptual);
+    fragment_colour = shade(centre_ray, perceptual);
 }

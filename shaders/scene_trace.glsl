@@ -267,7 +267,98 @@ Ray make_ray(vec2 position)
     return ray;
 }
 
-vec4 shade(Hit hit)
+float voxel_corner_ao(bool side1, bool side2, bool corner)
+{
+    float occlusion = (side1 && side2) ? 3.0 : (float(side1) + float(side2) + float(corner));
+    return 1.0 - occlusion * 0.22;
+}
+
+float surface_ambient_occlusion(Ray ray, Hit hit)
+{
+    if (!hit.hit || hit.page_index == invalid_page) {
+        return 1.0;
+    }
+    PageEntry page = page_table.pages[hit.page_index];
+    uint flags = page.data.z;
+    if ((flags & page_flag_uniform) != 0u) {
+        return 1.0;
+    }
+    vec3 hit_pos = ray.origin + ray.direction * hit.distance;
+    float cell_edge = voxel_edge_length * exp2(float(page.data.y));
+    uvec2 payload_address = page_payload_address(page);
+    if ((flags & page_flag_height_samples) != 0u) {
+        float horizontal = length(hit_pos.xz);
+        float theta = atan(horizontal, hit_pos.y + render_parameters.planet_radius);
+        vec2 logical_horizontal = horizontal > 0.0
+            ? hit_pos.xz * (render_parameters.planet_radius * theta / horizontal)
+            : vec2(0.0);
+        vec2 grid_pos = (logical_horizontal - page.logical_bounds.xy) / cell_edge;
+        ivec2 center = clamp(ivec2(floor(grid_pos + 0.5)), ivec2(0), ivec2(int(brick_edge) - 1));
+        float h0 = page_height_sample(page, center, payload_address);
+        float h_nx = page_height_sample(page, center + ivec2(-1, 0), payload_address);
+        float h_px = page_height_sample(page, center + ivec2(1, 0), payload_address);
+        float h_nz = page_height_sample(page, center + ivec2(0, -1), payload_address);
+        float h_pz = page_height_sample(page, center + ivec2(0, 1), payload_address);
+        float depression = max(0.25 * (h_nx + h_px + h_nz + h_pz) - h0, 0.0) / cell_edge;
+        return clamp(1.0 - depression * 0.35, 0.45, 1.0);
+    }
+    vec3 from_centre = hit_pos - page.centre_and_curvature_error.xyz;
+    vec3 local_pos = vec3(
+        dot(from_centre, page.x_axis_and_half_extent.xyz),
+        dot(from_centre, page.y_axis_and_half_extent.xyz),
+        dot(from_centre, page.z_axis_and_half_extent.xyz)
+    );
+    vec3 local_n = vec3(
+        dot(hit.normal, page.x_axis_and_half_extent.xyz),
+        dot(hit.normal, page.y_axis_and_half_extent.xyz),
+        dot(hit.normal, page.z_axis_and_half_extent.xyz)
+    );
+    vec3 abs_n = abs(local_n);
+    ivec3 n = ivec3(0);
+    ivec3 t1 = ivec3(0);
+    ivec3 t2 = ivec3(0);
+    int u_axis;
+    int v_axis;
+    if (abs_n.y >= abs_n.x && abs_n.y >= abs_n.z) {
+        n.y = local_n.y >= 0.0 ? 1 : -1;
+        t1.x = 1;
+        t2.z = 1;
+        u_axis = 0;
+        v_axis = 2;
+    } else if (abs_n.x >= abs_n.z) {
+        n.x = local_n.x >= 0.0 ? 1 : -1;
+        t1.z = 1;
+        t2.y = 1;
+        u_axis = 2;
+        v_axis = 1;
+    } else {
+        n.z = local_n.z >= 0.0 ? 1 : -1;
+        t1.x = 1;
+        t2.y = 1;
+        u_axis = 0;
+        v_axis = 1;
+    }
+    vec3 grid = (local_pos + page_half_extent(page)) / cell_edge;
+    ivec3 cell = clamp(ivec3(floor(grid - vec3(n) * 0.01)), ivec3(0), ivec3(int(brick_edge) - 1));
+    float u = clamp(grid[u_axis] - float(cell[u_axis]), 0.0, 1.0);
+    float v = clamp(grid[v_axis] - float(cell[v_axis]), 0.0, 1.0);
+    ivec3 base = cell + n;
+    bool s_nu = solid_voxel(page, base - t1, payload_address);
+    bool s_pu = solid_voxel(page, base + t1, payload_address);
+    bool s_nv = solid_voxel(page, base - t2, payload_address);
+    bool s_pv = solid_voxel(page, base + t2, payload_address);
+    bool c00 = solid_voxel(page, base - t1 - t2, payload_address);
+    bool c10 = solid_voxel(page, base + t1 - t2, payload_address);
+    bool c01 = solid_voxel(page, base - t1 + t2, payload_address);
+    bool c11 = solid_voxel(page, base + t1 + t2, payload_address);
+    float ao00 = voxel_corner_ao(s_nu, s_nv, c00);
+    float ao10 = voxel_corner_ao(s_pu, s_nv, c10);
+    float ao01 = voxel_corner_ao(s_nu, s_pv, c01);
+    float ao11 = voxel_corner_ao(s_pu, s_pv, c11);
+    return mix(mix(ao00, ao10, u), mix(ao01, ao11, u), v);
+}
+
+vec4 shade(Ray ray, Hit hit)
 {
     if (!hit.hit) {
         return vec4(0.0, 0.0, 0.0, 1.0);
@@ -275,7 +366,9 @@ vec4 shade(Hit hit)
     const vec3 direction_to_light = normalize(vec3(-0.6, 0.8, -1.0));
     const float ambient_light = 0.18;
     float diffuse_light = max(dot(hit.normal, direction_to_light), 0.0);
-    float brightness = ambient_light + (1.0 - ambient_light) * diffuse_light;
+    float ao = surface_ambient_occlusion(ray, hit);
+    float brightness = ambient_light * ao
+        + (1.0 - ambient_light) * diffuse_light * mix(0.55, 1.0, ao);
     return vec4(vec3(brightness), 1.0);
 }
 
@@ -424,10 +517,10 @@ ExactReference supersampled_exact_reference(vec2 position)
     ExactReference reference = ExactReference(
         vec4(0.0), vec3(0.0), 0.0, 0.0, false);
     for (uint sample_index = 0u; sample_index < 4u; ++sample_index) {
-        TraversalResult traversal = trace_hierarchy(
-            make_ray(position + offsets[sample_index] * pixel_size), true);
+        Ray sample_ray = make_ray(position + offsets[sample_index] * pixel_size);
+        TraversalResult traversal = trace_hierarchy(sample_ray, true);
         Hit hit_sample = traversal.fine;
-        reference.colour += shade(hit_sample) * 0.25;
+        reference.colour += shade(sample_ray, hit_sample) * 0.25;
         if (hit_sample.hit) {
             reference.encoded_normal += (hit_sample.normal * 0.5 + 0.5) * 0.25;
             reference.depth += 1.0 / (1.0 + hit_sample.distance * 0.01) * 0.25;

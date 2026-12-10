@@ -54,5 +54,5 @@ void main()
     Hit perceptual = perceptual_hit(centre_ray);
     record_surface_residual(centre_ray, perceptual);
     record_projected_error(perceptual);
-    fragment_colour = shade(perceptual);
+    fragment_colour = shade(centre_ray, perceptual);
 }
