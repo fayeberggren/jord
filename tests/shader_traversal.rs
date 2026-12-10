@@ -55,8 +55,8 @@ fn production_shader_traversal_contract() {
     assert!(hierarchy.contains("(completed_child ^ near_mask) + 1u"));
     assert!(hierarchy.contains("floatBitsToUint(page.metrics.w)"));
     assert!(hierarchy.contains("next_child < 8u"));
-    assert!(hierarchy.contains("uint cohort = subgroupMin(current)"));
-    assert!(hierarchy.contains("if (cohort == invalid_page)"));
+    assert!(hierarchy.contains("uint cohort_key = subgroupMax("));
+    assert!(hierarchy.contains("if (cohort_key == 0u)"));
     assert!(hierarchy.contains("if (current != cohort)"));
     assert!(hierarchy.contains("page_index = cohort"));
     for term in [

@@ -28,10 +28,11 @@ TraversalResult trace_hierarchy_impl(Ray ray, bool exact_mode,
 #ifndef JORD_INDEPENDENT_REFERENCE
             uint page_index = current;
             if (coherent_schedule) {
-                uint cohort = subgroupMin(current);
-                if (cohort == invalid_page) {
+                uint cohort_key = subgroupMax(current == invalid_page ? 0u : current + 1u);
+                if (cohort_key == 0u) {
                     break;
                 }
+                uint cohort = cohort_key - 1u;
                 if (current != cohort) {
                     continue;
                 }
