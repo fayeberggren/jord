@@ -415,17 +415,16 @@ void surface_shading_terms(Ray ray, Hit hit,
     vec3 grid = (local_pos + page_half_extent(page)) / cell_edge;
     ivec3 cell = clamp(ivec3(floor(grid - vec3(n) * 0.01)), ivec3(0), ivec3(int(brick_edge) - 1));
 
-    // Estimate anisotropic pixel footprint along the terrain surface to filter out
-    // single-voxel step moire/banding at mid-to-far grazing views while keeping
-    // voxels razor-sharp up close.
+    // Filter sub-pixel voxel steps only once a voxel actually approaches sub-pixel
+    // screen size so close and mid-range voxels stay razor-sharp and clearly visible.
     float footprint = jord_shared_pixel_footprint(
         hit.distance,
         render_parameters.vertical_fov_degrees,
         render_parameters.framebuffer_height,
         voxel_edge_length);
-    float ndotv = max(abs(dot(page.y_axis_and_half_extent.xyz, ray.direction)), 0.12);
-    float surface_footprint = footprint / ndotv;
-    float ao_fade = 1.0 - smoothstep(cell_edge * 0.16, cell_edge * 0.70, surface_footprint);
+    float ndotv = max(abs(dot(page.y_axis_and_half_extent.xyz, ray.direction)), 0.45);
+    float filter_footprint = footprint / ndotv;
+    float ao_fade = 1.0 - smoothstep(cell_edge * 0.80, cell_edge * 1.75, filter_footprint);
 
     float voxel_ao = 1.0;
     if (ao_fade > 0.001) {
@@ -447,15 +446,13 @@ void surface_shading_terms(Ray ray, Hit hit,
         voxel_ao = mix(mix(ao00, ao10, u), mix(ao01, ao11, u), v);
 
         // Give each individual 1x1 voxel clear edge definition and subtle tonal
-        // variation when large enough on screen (>~4 px), fading cleanly to 1.0
-        // before sub-pixel aliasing can occur.
-        float detail_fade = 1.0 - smoothstep(cell_edge * 0.06, cell_edge * 0.24, surface_footprint);
+        // variation whenever voxels span multiple pixels on screen.
+        float detail_fade = 1.0 - smoothstep(cell_edge * 0.28, cell_edge * 0.85, footprint);
         if (detail_fade > 0.001) {
             float edge_dist = min(min(u, 1.0 - u), min(v, 1.0 - v));
-            float edge_bevel = mix(0.84, 1.0, smoothstep(0.0, 0.075, edge_dist));
-            float tint = 1.0 + (voxel_cell_hash(cell) - 0.5) * 0.09;
-            // Subtle cardinal-face separation so X, Y, and Z faces stay distinct even in shadow.
-            float face_bias = abs_n.y >= 0.5 ? 1.02 : (abs_n.x >= 0.5 ? 0.94 : 0.87);
+            float edge_bevel = mix(0.80, 1.0, smoothstep(0.0, 0.08, edge_dist));
+            float tint = 1.0 + (voxel_cell_hash(cell) - 0.5) * 0.10;
+            float face_bias = abs_n.y >= 0.5 ? 1.04 : (abs_n.x >= 0.5 ? 0.90 : 0.78);
             micro_detail = mix(1.0, edge_bevel * tint * face_bias, detail_fade);
         }
     }
@@ -463,8 +460,7 @@ void surface_shading_terms(Ray ray, Hit hit,
     ao = mix(1.0, voxel_ao, ao_fade);
     normal_blend = 0.0;
     // Unedited procedural LOD 0 pages have a resident LOD 1 heightfield parent whose
-    // continuous float gradient gives a seamless, quantisation-free macro normal
-    // and macro AO that matches LOD 1 across the transition.
+    // continuous float gradient anti-aliases sub-pixel voxel steps at distance.
     uint parent_index = page.data.w;
     if ((flags & page_flag_packed_columns) != 0u
         && parent_index != invalid_page
@@ -488,7 +484,7 @@ void surface_shading_terms(Ray ray, Hit hit,
                 - parent.z_axis_and_half_extent.xyz * gradient.y);
             float macro_ao = heightfield_macro_ao(parent, logical_horizontal, parent_payload);
             ao *= macro_ao;
-            normal_blend = smoothstep(cell_edge * 0.14, cell_edge * 0.65, surface_footprint);
+            normal_blend = smoothstep(cell_edge * 0.70, cell_edge * 1.55, filter_footprint);
             shading_normal = normalize(mix(hit.normal, macro_normal, normal_blend));
         }
     }
@@ -499,9 +495,7 @@ vec4 shade(Ray ray, Hit hit)
     if (!hit.hit) {
         return vec4(0.0, 0.0, 0.0, 1.0);
     }
-    // Lower sun angle and linear-space values tuned for the sRGB swapchain so
-    // rolling hills, ridges, valleys, and voxel steps read clearly without washing out.
-    const vec3 direction_to_light = normalize(vec3(-0.78, 0.36, -0.78));
+    const vec3 direction_to_light = normalize(vec3(-0.72, 0.52, -0.78));
     vec3 shading_normal;
     vec3 macro_normal;
     float normal_blend;
@@ -513,23 +507,23 @@ vec4 shade(Ray ray, Hit hit)
 
     float sun_diffuse = max(dot(shading_normal, direction_to_light), 0.0);
     float macro_diffuse = max(dot(macro_normal, direction_to_light), 0.0);
-    // Keep close-up flat voxel terraces readable across rolling hills by
-    // modulating sunlight with the macro slope while preserving crisp voxel steps.
+    // Modulate flat voxel tops gently by the macro slope so hills remain readable
+    // without washing out individual voxel face contrast.
     float effective_diffuse = mix(
-        sun_diffuse * mix(0.55, 1.25, macro_diffuse),
+        sun_diffuse * mix(0.78, 1.15, macro_diffuse),
         sun_diffuse,
         normal_blend);
     float slope = 1.0 - clamp(dot(macro_normal, surface_up), 0.0, 1.0);
-    vec3 albedo = mix(vec3(0.72, 0.73, 0.70), vec3(0.46, 0.49, 0.53), smoothstep(0.02, 0.35, slope))
+    vec3 albedo = mix(vec3(0.84, 0.85, 0.82), vec3(0.58, 0.61, 0.64), smoothstep(0.04, 0.40, slope))
         * micro_detail;
     float hemi = dot(shading_normal, surface_up) * 0.5 + 0.5;
-    vec3 ambient = mix(vec3(0.06, 0.07, 0.09), vec3(0.22, 0.27, 0.34), hemi) * ao;
-    vec3 sun = vec3(1.22, 1.16, 1.05) * effective_diffuse * mix(0.32, 1.0, ao);
+    vec3 ambient = mix(vec3(0.08, 0.09, 0.11), vec3(0.26, 0.30, 0.36), hemi) * ao;
+    vec3 sun = vec3(1.10, 1.06, 0.98) * effective_diffuse * mix(0.35, 1.0, ao);
     float back = max(dot(shading_normal, -direction_to_light), 0.0);
     vec3 rim_fill = vec3(0.08, 0.10, 0.13) * back * ao;
     vec3 colour = albedo * (ambient + sun + rim_fill);
-    float haze = min(1.0 - exp(-hit.distance * 0.00045), 0.55);
-    colour = mix(colour, vec3(0.20, 0.25, 0.33), haze);
+    float haze = min(1.0 - exp(-hit.distance * 0.00035), 0.45);
+    colour = mix(colour, vec3(0.26, 0.31, 0.38), haze);
     return vec4(clamp(colour, 0.0, 1.0), 1.0);
 }
 
