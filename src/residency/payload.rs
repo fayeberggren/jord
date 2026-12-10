@@ -158,9 +158,15 @@ impl PayloadAllocator {
             .count();
         let mut full_slabs: Vec<_> = self.empty.iter().copied().take(full_count).collect();
         let mut reclaimed = Vec::new();
-        for count in 1..PACKED_PAGES_PER_SLAB {
+        for (count, partial) in self
+            .partial
+            .iter()
+            .enumerate()
+            .take(PACKED_PAGES_PER_SLAB)
+            .skip(1)
+        {
             let needed = full_count - full_slabs.len();
-            for slab in self.partial[count].iter().copied().take(needed) {
+            for slab in partial.iter().copied().take(needed) {
                 full_slabs.push(slab);
                 reclaimed.push((slab, count));
             }
