@@ -113,3 +113,26 @@ fn curved_parent_contains_all_children() {
         );
     }
 }
+
+#[test]
+fn large_bricks_keep_nonnegative_monotonic_curvature_error() {
+    let c = WorldCoordinateSystem::default();
+    let a = HorizontalAnchor::default();
+    let mut previous = 0.0;
+    for lod in 10..=30 {
+        let edge = (1u64 << lod) as f64;
+        let brick = c.orient_brick(
+            a,
+            LogicalBounds {
+                minimum: Vec3d::new(0.0, 0.0, 0.0),
+                maximum: Vec3d::new(edge, edge, edge),
+            },
+        );
+        assert!(
+            brick.curvature_error.is_finite() && brick.curvature_error >= previous,
+            "LOD {lod}: curvature_error {} dropped below {previous}",
+            brick.curvature_error
+        );
+        previous = brick.curvature_error;
+    }
+}

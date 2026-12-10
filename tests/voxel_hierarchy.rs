@@ -152,3 +152,18 @@ fn logical_page_bounds_reject_overflow() {
     assert!(std::panic::catch_unwind(|| page_bounds(key(0, i64::MAX / 16, 0, 0))).is_err());
     assert!(std::panic::catch_unwind(|| child_page_keys(key(1, i64::MAX, 0, 0))).is_err());
 }
+
+#[test]
+fn edit_invalidates_diagonal_and_corner_border_neighbors() {
+    let mut world = empty();
+    let mut builder = LodBuilder::new(&mut world);
+    let _ = builder.filtered_page(key(0, 0, 0, 0));
+    let invalid = builder.edit(pos(16, 16, 16), Voxel::Solid);
+    assert!(
+        invalid.pages.contains(&key(0, 0, 0, 0)),
+        "Corner-adjacent edit must invalidate page (0,0,0,0)"
+    );
+    let cached_rev = builder.filtered_page(key(0, 0, 0, 0)).revision;
+    let generator_rev = WorldGenerator::new(&world).revision_for(page_bounds(key(0, 0, 0, 0)));
+    assert_eq!(cached_rev, generator_rev);
+}

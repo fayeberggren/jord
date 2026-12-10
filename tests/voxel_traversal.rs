@@ -204,4 +204,23 @@ fn tied_crossings_and_axis_aligned_entry() {
             .voxel,
         p(-1, -1, -1)
     );
+    // Near-zero direction components (< 1e-14) must not produce NaN/Inf in DDA stepping.
+    let mut world = empty();
+    world.set_voxel(p(3, 0, 0), Voxel::Solid);
+    let anchor = HorizontalAnchor::default();
+    let b = coords.orient_brick(anchor, logical_bounds_in_metres(k(0, 0, 0, 0)));
+    let near_parallel = normal(b.frame.x_axis + b.frame.y_axis * 1e-16);
+    let ray = Ray {
+        origin: from_local(
+            b.frame,
+            Vec3d::new(-0.5 - edge, -0.5 + edge * 0.5, -0.5 + edge * 0.5),
+        ),
+        direction: near_parallel,
+    };
+    assert_eq!(
+        trace_exact_hierarchy(&world, &coords, anchor, &[k(0, 0, 0, 0)], ray)
+            .unwrap()
+            .voxel,
+        p(3, 0, 0)
+    );
 }

@@ -72,12 +72,13 @@ impl HorizontalMapping {
     fn new(radius: f64, x: f64, z: f64, distance: f64) -> Self {
         let at_anchor = distance == 0.0;
         let theta = distance / radius;
+        let (sine, cosine) = theta.sin_cos();
         Self {
             radius,
             x: if at_anchor { 0.0 } else { x / distance },
             z: if at_anchor { 0.0 } else { z / distance },
-            sine: theta.sin(),
-            cosine: theta.cos(),
+            sine,
+            cosine,
             sag: -2.0 * radius * (theta * 0.5).sin().powi(2),
             at_anchor,
         }
@@ -165,7 +166,7 @@ impl WorldCoordinateSystem {
             };
         }
         let (x, z) = (mapping.x, mapping.z);
-        let (s, c) = (d / self.radius).sin_cos();
+        let (s, c) = (mapping.sine, mapping.cosine);
         let radial = Vec3d::new(x * c, -s, z * c);
         let circum = Vec3d::new(-z, 0.0, x);
         HorizontalTangentFrame {
@@ -178,11 +179,14 @@ impl WorldCoordinateSystem {
     pub fn orient_brick(&self, a: HorizontalAnchor, b: LogicalBounds) -> OrientedBrick {
         let half = (b.maximum - b.minimum) * 0.5;
         let h = half.x.hypot(half.z);
+        let half_angle = (h / (2.0 * self.radius)).min(std::f64::consts::FRAC_PI_2);
+        let tilt_angle = (h / self.radius).min(std::f64::consts::FRAC_PI_2);
+        let sagitta_ratio = 2.0 * half_angle.sin().powi(2);
         OrientedBrick {
             frame: self.tangent_frame(a, (b.minimum + b.maximum) * 0.5),
             half_extent: half,
-            curvature_error: 2.0 * self.radius * (h / (2.0 * self.radius)).sin().powi(2)
-                + half.y.abs() * (h / self.radius).sin(),
+            curvature_error: self.radius * sagitta_ratio
+                + half.y.abs() * tilt_angle.sin().max(sagitta_ratio),
         }
     }
     pub fn conservative_bounds(&self, a: HorizontalAnchor, b: LogicalBounds) -> CurvedBounds {

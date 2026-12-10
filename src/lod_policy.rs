@@ -60,6 +60,12 @@ pub struct LodDecision {
 pub struct LodPolicy;
 impl LodPolicy {
     pub fn choose(input: LodSelectionInput) -> LodDecision {
+        assert!(
+            input.geometric_error.is_finite()
+                && input.curvature_error.is_finite()
+                && input.emissive_importance.is_finite(),
+            "LOD error and importance inputs must be finite"
+        );
         let footprint = pixel_footprint(
             input.ray_distance,
             input.vertical_fov_degrees,

@@ -59,4 +59,6 @@ fn missing_detail_is_not_parent_filler() {
     assert!(
         LodPolicy::choose(input).refinement_threshold_pixels < missing.refinement_threshold_pixels
     );
+    input.geometric_error = f64::NAN;
+    assert!(std::panic::catch_unwind(|| LodPolicy::choose(input)).is_err());
 }

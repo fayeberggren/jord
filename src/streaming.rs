@@ -27,6 +27,7 @@ pub struct PageStreamer {
     pub gpu_keys: Vec<PageKey>,
     pub frame: u64,
     pub audited_page: Option<PageKey>,
+    resident_root_count: usize,
     job_budget: usize,
     geometry: Vec<Option<CachedGeometry>>,
     geometry_context: Option<(HorizontalAnchor, f64)>,
@@ -53,6 +54,7 @@ impl PageStreamer {
             gpu_keys: Vec::new(),
             frame: 0,
             audited_page: None,
+            resident_root_count: 0,
             job_budget,
             geometry: Vec::new(),
             geometry_context: None,
@@ -68,7 +70,10 @@ impl PageStreamer {
             [0.0, 0.0]
         }
     }
-    pub fn surface_elevation_range(&self) -> [f32; 2] {
+    pub fn resident_root_count(&self) -> usize {
+        self.resident_root_count
+    }
+    fn surface_elevation_range_f64(&self) -> [f64; 2] {
         let [mut min, mut max] = self.generated_height_range();
         for p in self.world.edits().keys() {
             min = min.min((p.y as f64 - 1.0) * VOXEL_EDGE_LENGTH);
@@ -77,10 +82,19 @@ impl PageStreamer {
         if self.world.terrain_generation() != TerrainGeneration::Procedural {
             min = -self.coordinates.planet_radius();
         }
-        [
-            (min - VOXEL_EDGE_LENGTH) as f32,
-            (max + VOXEL_EDGE_LENGTH) as f32,
-        ]
+        [min - VOXEL_EDGE_LENGTH, max + VOXEL_EDGE_LENGTH]
+    }
+    pub fn surface_elevation_range(&self) -> [f32; 2] {
+        let [min, max] = self.surface_elevation_range_f64();
+        let mut lo = min as f32;
+        if f64::from(lo) > min {
+            lo = lo.next_down();
+        }
+        let mut hi = max as f32;
+        if f64::from(hi) < max {
+            hi = hi.next_up();
+        }
+        [lo, hi]
     }
     fn select_roots(&self, camera: &Camera) -> Vec<PageKey> {
         let a = HorizontalAnchor {
@@ -89,7 +103,7 @@ impl PageStreamer {
         };
         let h = camera.position[1];
         let [min, max] = self.generated_height_range();
-        let elevations = self.surface_elevation_range().map(f64::from);
+        let elevations = self.surface_elevation_range_f64();
         let visible = self
             .coordinates
             .visible_surface_radius(h, elevations[1], elevations[0]);
@@ -127,12 +141,13 @@ impl PageStreamer {
                 }
             }
         }
+        let page_voxels = page_edge_voxels(lod);
         for p in self.world.edits().keys() {
             let key = PageKey {
                 lod,
-                x: axis(p.x as f64 * VOXEL_EDGE_LENGTH),
-                y: axis(p.y as f64 * VOXEL_EDGE_LENGTH),
-                z: axis(p.z as f64 * VOXEL_EDGE_LENGTH),
+                x: p.x.div_euclid(page_voxels),
+                y: p.y.div_euclid(page_voxels),
+                z: p.z.div_euclid(page_voxels),
             };
             if self
                 .coordinates
@@ -410,6 +425,8 @@ impl PageStreamer {
                 + (p[2] - p[2].clamp(b.minimum.z, b.maximum.z)).powi(2)
         };
         order.sort_by(|a, b| distance(table[*a].key).total_cmp(&distance(table[*b].key)));
+        let resident_roots = order.len();
+        self.resident_root_count = resident_roots;
         let mut indices = vec![INVALID_PAGE; table.len()];
         self.gpu_keys.clear();
         self.gpu_keys.reserve(table.len());
@@ -473,7 +490,7 @@ impl PageStreamer {
             let mut entry = self.geometry[slot].as_ref().unwrap().entry;
             // Compaction changes the address without changing page geometry or revision.
             entry.data[0] = source.payload_word_offset.word();
-            if i < self.roots.len() {
+            if i < resident_roots {
                 entry.data[2] |= 1 | layout::PAGE_FLAG_CURRENT_ROOT_REACHABLE as u32;
             }
             entry.data[3] = source.parent_slot.map_or(INVALID_PAGE, |s| indices[s]);
@@ -489,11 +506,11 @@ impl PageStreamer {
         }
         // Non-roots retain canonical LOD-ascending order. Validated parents
         // have LOD + 1, so they are later in this suffix or in the seeded prefix.
-        for index in (self.roots.len()..output.len()).rev() {
+        for index in (resident_roots..output.len()).rev() {
             let parent = output[index].data[3];
             if parent != INVALID_PAGE {
                 let parent = parent as usize;
-                debug_assert!(parent < self.roots.len() || parent > index);
+                debug_assert!(parent < resident_roots || parent > index);
                 let reachable =
                     output[parent].data[2] & layout::PAGE_FLAG_CURRENT_ROOT_REACHABLE as u32;
                 output[index].data[2] |= reachable;
@@ -502,7 +519,7 @@ impl PageStreamer {
         output
     }
     pub fn audit_surface_pages(&self, camera: &Camera, radius: i64) -> (usize, usize) {
-        if self.world.terrain_generation() != TerrainGeneration::Procedural {
+        if self.world.terrain_generation() != TerrainGeneration::Procedural || radius <= 0 {
             return (0, 0);
         }
         let px = (camera.position[0] / VOXEL_EDGE_LENGTH).floor() as i64;
@@ -536,10 +553,17 @@ pub(crate) fn audit_voxels(world: &World, page: Option<PageKey>, words: &[u32]) 
         for x in 0..HEIGHT_GRID_EDGE {
             let mask = words[DIAGNOSTIC_WORDS + x + z * HEIGHT_GRID_EDGE];
             for y in 0..HEIGHT_GRID_EDGE {
+                let (Some(vx), Some(vy), Some(vz)) = (
+                    origin.x.checked_add(x as i64 - 1),
+                    origin.y.checked_add(y as i64 - 1),
+                    origin.z.checked_add(z as i64 - 1),
+                ) else {
+                    continue;
+                };
                 let p = VoxelCoordinate {
-                    x: origin.x + x as i64 - 1,
-                    y: origin.y + y as i64 - 1,
-                    z: origin.z + z as i64 - 1,
+                    x: vx,
+                    y: vy,
+                    z: vz,
                 };
                 if (world.voxel_at(p) == Voxel::Solid) != (mask & (1 << y) != 0) {
                     mismatches += 1;
@@ -718,6 +742,7 @@ mod tests {
                 .sum::<f64>()
         };
         table.sort_by(|a, b| distance(a.key).total_cmp(&distance(b.key)));
+        let resident_roots = table.len();
         table.extend(rest);
         let mut indices = vec![INVALID_PAGE; stream.residency.capacity()];
         for (index, source) in table.iter().enumerate() {
@@ -733,7 +758,7 @@ mod tests {
             .map(|(index, source)| {
                 // Recompute geometry so this also checks the production cache.
                 let mut entry = stream.geometry(source, anchor);
-                entry.data[2] |= u32::from(index < stream.roots.len());
+                entry.data[2] |= u32::from(index < resident_roots);
                 entry.data[3] = source
                     .parent_slot
                     .map_or(INVALID_PAGE, |slot| indices[slot]);

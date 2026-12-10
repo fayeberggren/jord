@@ -86,12 +86,12 @@ fn trace_lod0(
     let positions = [entry_position.x, entry_position.y, entry_position.z];
     let lower = [lower.x, lower.y, lower.z];
     let step = directions.map(|d| {
-        if d > 0.0 {
-            1
-        } else if d < 0.0 {
-            -1
-        } else {
+        if d.abs() < 1e-14 {
             0
+        } else if d > 0.0 {
+            1
+        } else {
+            -1
         }
     });
     let mut voxel = [0i32; 3];

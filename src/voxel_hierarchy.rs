@@ -80,19 +80,25 @@ impl VoxelBounds {
             }
         })
     }
-    fn shifted(self, face: VoxelFace) -> Self {
-        let edge = self.maximum.x - self.minimum.x;
+    fn shifted(self, face: VoxelFace) -> Option<Self> {
+        let edge = self.maximum.x.checked_sub(self.minimum.x)?;
         let mut delta = [0; 3];
-        delta[face as usize / 2] = if face as usize & 1 == 0 { -edge } else { edge };
-        let shift = |p: VoxelCoordinate| VoxelCoordinate {
-            x: p.x.checked_add(delta[0]).expect("Face coordinate overflow"),
-            y: p.y.checked_add(delta[1]).expect("Face coordinate overflow"),
-            z: p.z.checked_add(delta[2]).expect("Face coordinate overflow"),
+        delta[face as usize / 2] = if face as usize & 1 == 0 {
+            edge.checked_neg()?
+        } else {
+            edge
         };
-        Self {
-            minimum: shift(self.minimum),
-            maximum: shift(self.maximum),
-        }
+        let shift = |p: VoxelCoordinate| -> Option<VoxelCoordinate> {
+            Some(VoxelCoordinate {
+                x: p.x.checked_add(delta[0])?,
+                y: p.y.checked_add(delta[1])?,
+                z: p.z.checked_add(delta[2])?,
+            })
+        };
+        Some(Self {
+            minimum: shift(self.minimum)?,
+            maximum: shift(self.maximum)?,
+        })
     }
 }
 pub fn cell_edge_voxels(lod: u32) -> i64 {
@@ -432,8 +438,10 @@ impl<'a> WorldGenerator<'a> {
         match self.classify(b) {
             Classification::Empty => make_exact_empty_cell(),
             Classification::Uniform => {
-                let coverages =
-                    FACES.map(|f| self.air_coverage_on_face(b.shifted(f), lod, f.opposite()));
+                let coverages = FACES.map(|f| {
+                    b.shifted(f)
+                        .map_or(0, |neighbor| self.air_coverage_on_face(neighbor, lod, f.opposite()))
+                });
                 let mask = coverages
                     .iter()
                     .enumerate()
@@ -514,26 +522,28 @@ impl<'a> LodBuilder<'a> {
         if self.world.set_voxel(p, v) {
             for lod in 0..=MAXIMUM_LOD {
                 let edge = page_edge_voxels(lod);
-                for d in [
-                    [0, 0, 0],
-                    [-1, 0, 0],
-                    [1, 0, 0],
-                    [0, -1, 0],
-                    [0, 1, 0],
-                    [0, 0, -1],
-                    [0, 0, 1],
-                ] {
-                    if let (Some(x), Some(y), Some(z)) = (
-                        p.x.checked_add(d[0]),
-                        p.y.checked_add(d[1]),
-                        p.z.checked_add(d[2]),
-                    ) {
-                        pages.insert(PageKey {
-                            lod,
-                            x: x.div_euclid(edge),
-                            y: y.div_euclid(edge),
-                            z: z.div_euclid(edge),
-                        });
+                // Match VoxelBounds::expanded() (26-neighbor 1-voxel border).
+                for dx in -1..=1 {
+                    let Some(x) = p.x.checked_add(dx) else {
+                        continue;
+                    };
+                    let px = x.div_euclid(edge);
+                    for dy in -1..=1 {
+                        let Some(y) = p.y.checked_add(dy) else {
+                            continue;
+                        };
+                        let py = y.div_euclid(edge);
+                        for dz in -1..=1 {
+                            let Some(z) = p.z.checked_add(dz) else {
+                                continue;
+                            };
+                            pages.insert(PageKey {
+                                lod,
+                                x: px,
+                                y: py,
+                                z: z.div_euclid(edge),
+                            });
+                        }
                     }
                 }
             }

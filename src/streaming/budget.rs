@@ -117,10 +117,8 @@ impl GenerationBudget {
         };
         let latest = self.samples.back().unwrap();
         // A single recent spike must reduce the next batch even when it lies
-        // outside p99. p95 catches sustained pressure; p99 protects the tail.
-        let tail = percentile(0.95)
-            .max(percentile(0.99))
-            .max(latest.baseline_ms());
+        // outside p99. Because baseline is sorted ascending, p99 >= p95.
+        let tail = percentile(0.99).max(latest.baseline_ms());
         let mut recent: Vec<_> = self
             .samples
             .iter()

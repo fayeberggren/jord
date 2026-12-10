@@ -191,7 +191,7 @@ impl StreamingWorker {
                             residency_config: stream.residency.config(),
                             used_payload_units: stream.residency.used_payload_units(),
                             builds,
-                            root_count: stream.roots.len(),
+                            root_count: stream.resident_root_count(),
                             surface_range: stream.surface_elevation_range(),
                             view: request.view,
                             cpu_ms: [prepare_ms, table_ms],
@@ -261,7 +261,10 @@ impl StreamingWorker {
                 result.map(Some)
             }
             Err(TryRecvError::Empty) => Ok(None),
-            Err(TryRecvError::Disconnected) => Err("Terrain worker stopped unexpectedly".into()),
+            Err(TryRecvError::Disconnected) => {
+                self.pending = false;
+                Err("Terrain worker stopped unexpectedly".into())
+            }
         }
     }
 }
