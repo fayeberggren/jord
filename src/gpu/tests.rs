@@ -1463,3 +1463,317 @@ fn record_request_without_presenting(
     });
     (gpu.feedback(parameters.page_count as usize), elapsed)
 }
+
+fn render_offscreen_pixels(gpu: &mut Gpu, parameters: RenderParameters) -> Vec<[u8; 4]> {
+    use ash::vk;
+    assert!(!gpu.in_flight);
+    let width = gpu.extent.width;
+    let height = gpu.extent.height;
+    let context = std::sync::Arc::clone(&gpu.context);
+    let d = &context.device;
+    let format = gpu.swapchain_format;
+    let byte_len = (width as u64) * (height as u64) * 4;
+    let readback = super::Buffer::new(
+        std::sync::Arc::clone(&gpu.context),
+        byte_len as usize,
+        super::BufferMemory::Readback,
+    )
+    .unwrap();
+    // SAFETY: Standalone offscreen image/view/framebuffer using gpu's live render_pass and pipeline;
+    // GPU is idle on entry and we wait on the fence before reading back and destroying everything.
+    unsafe {
+        let image = d
+            .create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(format)
+                    .extent(vk::Extent3D {
+                        width,
+                        height,
+                        depth: 1,
+                    })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(
+                        vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+                    )
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                    .initial_layout(vk::ImageLayout::UNDEFINED),
+                None,
+            )
+            .unwrap();
+        let req = d.get_image_memory_requirements(image);
+        let memory_type = super::buffer_memory_type(
+            &gpu.context.memory.memory_types[..gpu.context.memory.memory_type_count as usize],
+            req.memory_type_bits,
+            super::BufferMemory::Device,
+        )
+        .unwrap();
+        let memory = d
+            .allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(memory_type),
+                None,
+            )
+            .unwrap();
+        d.bind_image_memory(image, memory, 0).unwrap();
+        let view = d
+            .create_image_view(
+                &vk::ImageViewCreateInfo::default()
+                    .image(image)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(format)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    }),
+                None,
+            )
+            .unwrap();
+        let framebuffer = d
+            .create_framebuffer(
+                &vk::FramebufferCreateInfo::default()
+                    .render_pass(gpu.render_pass)
+                    .attachments(&[view])
+                    .width(width)
+                    .height(height)
+                    .layers(1),
+                None,
+            )
+            .unwrap();
+
+        let command = gpu.command;
+        d.reset_command_buffer(command, vk::CommandBufferResetFlags::empty())
+            .unwrap();
+        d.begin_command_buffer(command, &vk::CommandBufferBeginInfo::default())
+            .unwrap();
+        d.cmd_pipeline_barrier(
+            command,
+            vk::PipelineStageFlags::HOST,
+            vk::PipelineStageFlags::FRAGMENT_SHADER,
+            vk::DependencyFlags::empty(),
+            &[vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::HOST_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ)],
+            &[],
+            &[],
+        );
+        d.cmd_begin_render_pass(
+            command,
+            &vk::RenderPassBeginInfo::default()
+                .render_pass(gpu.render_pass)
+                .framebuffer(framebuffer)
+                .render_area(vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y: 0 },
+                    extent: gpu.extent,
+                }),
+            vk::SubpassContents::INLINE,
+        );
+        d.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, gpu.graphics);
+        d.cmd_set_viewport(
+            command,
+            0,
+            &[vk::Viewport {
+                x: 0.0,
+                y: 0.0,
+                width: width as f32,
+                height: height as f32,
+                min_depth: 0.0,
+                max_depth: 1.0,
+            }],
+        );
+        d.cmd_set_scissor(
+            command,
+            0,
+            &[vk::Rect2D {
+                offset: vk::Offset2D { x: 0, y: 0 },
+                extent: gpu.extent,
+            }],
+        );
+        d.cmd_bind_descriptor_sets(
+            command,
+            vk::PipelineBindPoint::GRAPHICS,
+            gpu.scene_layout,
+            0,
+            &[gpu.descriptor_set],
+            &[],
+        );
+        d.cmd_push_constants(
+            command,
+            gpu.scene_layout,
+            vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE,
+            0,
+            crate::gpu_data::bytes(&[parameters]),
+        );
+        d.cmd_draw(command, 3, 1, 0, 0);
+        d.cmd_end_render_pass(command);
+        // render_pass finalLayout is PRESENT_SRC_KHR; transition to TRANSFER_SRC_OPTIMAL.
+        d.cmd_pipeline_barrier(
+            command,
+            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &[vk::ImageMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                .old_layout(vk::ImageLayout::PRESENT_SRC_KHR)
+                .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .image(image)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })],
+        );
+        d.cmd_copy_image_to_buffer(
+            command,
+            image,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            readback.handle,
+            &[vk::BufferImageCopy {
+                buffer_offset: 0,
+                buffer_row_length: 0,
+                buffer_image_height: 0,
+                image_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+                image_extent: vk::Extent3D {
+                    width,
+                    height,
+                    depth: 1,
+                },
+            }],
+        );
+        d.cmd_pipeline_barrier(
+            command,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::HOST,
+            vk::DependencyFlags::empty(),
+            &[vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::HOST_READ)],
+            &[],
+            &[],
+        );
+        d.end_command_buffer(command).unwrap();
+        d.reset_fences(&[gpu.fence]).unwrap();
+        d.queue_submit(
+            gpu.context.graphics_queue,
+            &[vk::SubmitInfo::default().command_buffers(&[command])],
+            gpu.fence,
+        )
+        .unwrap();
+        gpu.in_flight = true;
+        assert!(gpu.wait(&AtomicBool::new(false)).unwrap());
+
+        d.destroy_framebuffer(framebuffer, None);
+        d.destroy_image_view(view, None);
+        d.destroy_image(image, None);
+        d.free_memory(memory, None);
+    }
+    let bytes = unsafe {
+        std::slice::from_raw_parts(readback.mapped as *const u8, byte_len as usize)
+    };
+    bytes.as_chunks::<4>().0.to_vec()
+}
+
+#[test]
+#[ignore = "opens a headless Vulkan surface; requires an accelerated GPU"]
+fn no_black_missed_voxel_pixels_in_loaded_terrain() {
+    let (surface, mut window) = TestWindow::open(1280, 720);
+    let mut gpu = Gpu::new(surface, 0, super::Diagnostics::Disabled).unwrap();
+    let world = World::default();
+    let camera = crate::renderer::initial_camera(&world, None, -15.0f32.to_radians());
+    let tested_capacity = gpu.capacity.min(gpu.payload_slab_capacity).min(101_800);
+    let config = ResidencyConfig {
+        resident_page_capacity: tested_capacity,
+        payload_slab_capacity: tested_capacity,
+        ..gpu.residency_config()
+    };
+    let mut stream = PageStreamer::new(world, config, gpu.job_budget);
+    let stop = AtomicBool::new(false);
+    let mut feedback = Vec::new();
+    let mut last_parameters = None;
+    for frame in 0..72 {
+        let builds = stream
+            .prepare(&camera, &feedback, true, gpu.job_budget)
+            .unwrap();
+        let table = stream.page_table(&camera);
+        let range = stream.surface_elevation_range();
+        let (width, height) = window.framebuffer_size().unwrap();
+        if gpu.extent.width != width || gpu.extent.height != height {
+            assert!(gpu.resize(width, height).unwrap());
+        }
+        let Acquire::Image { index, .. } = gpu.acquire().unwrap() else {
+            panic!("Framebuffer changed");
+        };
+        gpu.upload(&table, &builds.jobs, &builds.edits).unwrap();
+        let parameters = RenderParameters {
+            camera_position: [0.0, camera.position[1] as f32, 0.0, 0.0],
+            camera_yaw_radians: camera.yaw,
+            camera_pitch_radians: camera.pitch,
+            aspect_ratio: gpu.extent.width as f32 / gpu.extent.height as f32,
+            vertical_fov_degrees: camera.fov,
+            framebuffer_height: gpu.extent.height as f32,
+            maximum_projected_error_pixels: MAXIMUM_ERROR_PIXELS as f32,
+            page_count: table.len() as u32,
+            root_count: stream.roots.len() as u32,
+            frame_index: frame,
+            page_capacity: gpu.capacity as u32,
+            planet_radius: stream.coordinates.planet_radius() as f32,
+            minimum_surface_elevation: range[0],
+            maximum_surface_elevation: range[1],
+        };
+        gpu.submit(index, builds.jobs.len(), &builds.payload_moves, parameters)
+            .unwrap();
+        gpu.wait(&stop).unwrap();
+        last_parameters = Some(parameters);
+        feedback = gpu.feedback(table.len());
+        if builds.jobs.is_empty() && !builds.table_changed && frame > 0 {
+            break;
+        }
+    }
+    let base_parameters = last_parameters.unwrap();
+    // Views covering grazing terrain (-15 deg), sloped (-0.5 rad), and full-screen
+    // downward views (-1.0, -1.5 rad) where every terrain pixel must hit solid ground.
+    let views = [
+        ("default_pitch_-15deg", camera.yaw, camera.pitch, 360usize),
+        ("default_down_0.5", 0.3, -0.5, 360),
+        ("default_down_1.0", 0.3, -1.0, 0),
+        ("default_down_1.5", 0.0, -1.5, 0),
+    ];
+    for (name, yaw, pitch, min_y) in views {
+        let mut params = base_parameters;
+        params.camera_yaw_radians = yaw;
+        params.camera_pitch_radians = pitch;
+        let colour = render_offscreen_pixels(&mut gpu, params);
+        let black: Vec<(usize, usize)> = colour
+            .iter()
+            .enumerate()
+            .filter(|(i, px)| (*i / 1280) >= min_y && px[0] == 0 && px[1] == 0 && px[2] == 0)
+            .map(|(i, _)| (i % 1280, i / 1280))
+            .collect();
+        assert_eq!(
+            black.len(),
+            0,
+            "View {name} rendered {} black missed-voxel pixels (first: {:?})",
+            black.len(),
+            &black[..black.len().min(6)]
+        );
+    }
+    window.close();
+}

@@ -307,6 +307,12 @@ bool logical_horizontal_overlap(vec2 lower, vec2 upper, Ray ray)
         <= min(ray.logical_interval.y, min(exits.x, exits.y));
 }
 
+float page_seam_margin(PageEntry page)
+{
+    float cell_edge = voxel_edge_length * exp2(float(page.data.y));
+    return max(page.centre_and_curvature_error.w, cell_edge * 1.0e-4);
+}
+
 bool intersect_page_interval(PageEntry page,
                              Ray ray,
                              float maximum_distance,
@@ -329,7 +335,7 @@ bool intersect_page_interval(PageEntry page,
     if (lower.y > upper.y) {
         return false;
     }
-    vec3 margin = vec3(page.centre_and_curvature_error.w);
+    vec3 margin = vec3(page_seam_margin(page));
     ivec3 normal;
     if (!intersect_box(local, lower - margin, upper + margin, entry, exit, normal)) {
         return false;
@@ -760,13 +766,8 @@ void trace_coarse_curved_terrain(PageEntry page, Ray ray,
                 minimum + vec2(page_width + horizontal_margin)))
             || terrain_elevation < page_minimum_y
             || terrain_elevation >= page.logical_bounds.w) {
-            trace_coarse_fixed_point(page, ray, result);
-            if (may_intersect_surface) {
-                if (!result.hit) {
-                    set_refinement_surface_proxy(page, nearest_residual_distance, result);
-                }
-            }
-            return;
+            have_above_sample = false;
+            continue;
         }
         result.hit = true;
         result.distance = distance;
@@ -852,8 +853,7 @@ Hit trace_page(PageEntry page, Ray ray, float interval_entry, float interval_exi
     }
     LocalRay local = local_ray(page, ray);
     vec3 half_extent = page_half_extent(page);
-    float seam_margin = max(page.centre_and_curvature_error.w,
-                            voxel_edge_length * exp2(float(page.data.y)) * 1.0e-5);
+    float seam_margin = page_seam_margin(page);
     float entry;
     float exit;
     ivec3 surface_normal;
@@ -911,19 +911,65 @@ Hit trace_page(PageEntry page, Ray ray, float interval_entry, float interval_exi
         }
     }
 
+    uvec2 payload_address = page_payload_address(page);
+    uint stepped_axes = 0u;
     for (uint visited = 0u; visited < brick_edge * 3u; ++visited) {
         record_dda_cell_step();
-        float coverage = cell_face_coverage(page, cell, surface_normal);
-        if (coverage > 0.0 && entry < result.distance) {
-            result.hit = true;
-            result.distance = entry;
-            result.coverage = coverage;
-            result.error_radius = page.metrics.x + page.centre_and_curvature_error.w;
-            result.unsafe_approximation = page.data.y != 0u;
-            result.normal = all(equal(surface_normal, ivec3(0)))
-                ? normalize(-ray.direction)
-                : world_normal(page, surface_normal);
-            return result;
+        if (solid_voxel(page, cell, payload_address)) {
+            bool exposed = all(equal(surface_normal, ivec3(0)))
+                || !solid_voxel(page, cell + surface_normal, payload_address);
+            if (!exposed) {
+                // On a tied multi-axis DDA step or a page-boundary seam/wedge entry,
+                // surface_normal may pick an axis whose neighbour is solid while
+                // another ray-facing face of this voxel is exposed to air.
+                if (visited == 0u) {
+                    float best_distance = maximum_float;
+                    for (int axis = 0; axis < 3; ++axis) {
+                        if (step[axis] == 0) {
+                            continue;
+                        }
+                        ivec3 candidate_normal = ivec3(0);
+                        candidate_normal[axis] = -step[axis];
+                        if (!solid_voxel(page, cell + candidate_normal, payload_address)) {
+                            float face_coord = -half_extent[axis]
+                                + float(cell[axis] + (step[axis] < 0 ? 1 : 0)) * cell_edge;
+                            float face_distance = abs(entry_position[axis] - face_coord);
+                            if (face_distance < best_distance) {
+                                best_distance = face_distance;
+                                surface_normal = candidate_normal;
+                                exposed = true;
+                            }
+                        }
+                    }
+                } else {
+                    for (int axis = 0; axis < 3; ++axis) {
+                        if ((stepped_axes & (1u << uint(axis))) == 0u || step[axis] == 0) {
+                            continue;
+                        }
+                        ivec3 candidate_normal = ivec3(0);
+                        candidate_normal[axis] = -step[axis];
+                        if (!solid_voxel(page, cell + candidate_normal, payload_address)) {
+                            surface_normal = candidate_normal;
+                            exposed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            // After visited == 0, the ray just stepped out of an air cell into a
+            // solid cell, so it must never tunnel through solid geometry even at a
+            // concave corner where all stepped axes have solid neighbours.
+            if ((exposed || visited > 0u) && entry < result.distance) {
+                result.hit = true;
+                result.distance = entry;
+                result.coverage = 1.0;
+                result.error_radius = page.metrics.x + page.centre_and_curvature_error.w;
+                result.unsafe_approximation = page.data.y != 0u;
+                result.normal = all(equal(surface_normal, ivec3(0)))
+                    ? normalize(-ray.direction)
+                    : world_normal(page, surface_normal);
+                return result;
+            }
         }
 
         float next_crossing = min(maximum_t.x, min(maximum_t.y, maximum_t.z));
@@ -933,11 +979,13 @@ Hit trace_page(PageEntry page, Ray ray, float interval_entry, float interval_exi
         float tie_tolerance = max(1.0e-6, abs(next_crossing) * 1.0e-6);
         entry = max(entry, next_crossing);
         surface_normal = ivec3(0);
+        stepped_axes = 0u;
         bool have_surface_normal = false;
         for (int axis = 0; axis < 3; ++axis) {
             if (maximum_t[axis] > next_crossing + tie_tolerance) {
                 continue;
             }
+            stepped_axes |= 1u << uint(axis);
             cell[axis] += step[axis];
             if (cell[axis] < 0 || cell[axis] >= int(brick_edge)) {
                 return result;

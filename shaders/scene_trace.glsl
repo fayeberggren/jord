@@ -150,7 +150,7 @@ TraversalResult trace_hierarchy_impl(Ray ray, bool exact_mode,
                     float entry;
                     if (!intersect_parent_octant(page, ray, ordinal, horizontal_mask,
                                                  result.fine.distance + result.fine.error_radius,
-                                                 page.centre_and_curvature_error.w, entry)) {
+                                                 page_seam_margin(page), entry)) {
                         continue;
                     }
                     uint child = child_index(page, ordinal);
