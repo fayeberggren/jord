@@ -33,11 +33,13 @@ impl Camera {
             self.position[1] += m.upward as f64 * scale;
             self.position[2] += (m.forward as f64 * c - m.rightward as f64 * s) * scale;
         }
-        self.fov = lerp(
-            self.fov,
-            if m.sprinting { 90.0 } else { 85.0 },
-            1.0 - (-8.0 * elapsed).exp(),
-        );
+        let target_fov = if m.sprinting { 90.0 } else { 85.0 };
+        let next_fov = lerp(self.fov, target_fov, 1.0 - (-8.0 * elapsed).exp());
+        self.fov = if (target_fov - next_fov).abs() <= 1e-4 {
+            target_fov
+        } else {
+            next_fov
+        };
     }
     pub fn look(&mut self, right: f32, up: f32) {
         const BASE: f32 = 57.0 / 200.0 * 0.6 + 0.2;
@@ -62,5 +64,31 @@ impl Camera {
         self.yaw = x.atan2(z) as f32;
         self.pitch = y.atan2(x.hypot(z)) as f32;
         self.fov = 85.0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fov_snaps_cleanly_to_target_without_long_decay_tail() {
+        let mut camera = Camera::new(10.0, 0.0);
+        camera.fov = 90.0;
+        for _ in 0..90 {
+            camera.update(Movement::default(), 1.0 / 60.0);
+        }
+        assert_eq!(camera.fov.to_bits(), 85.0f32.to_bits());
+    }
+
+    #[test]
+    fn look_wraps_yaw_and_clamps_pitch() {
+        let mut camera = Camera::new(10.0, 0.0);
+        camera.look(100_000.0, 100_000.0);
+        assert!(camera.yaw.abs() <= PI);
+        assert!((camera.pitch - 89.0 * PI / 180.0).abs() < 1e-6);
+        camera.look(-200_000.0, -200_000.0);
+        assert!(camera.yaw.abs() <= PI);
+        assert!((camera.pitch + 89.0 * PI / 180.0).abs() < 1e-6);
     }
 }

@@ -13,10 +13,10 @@ use glfw::{Action, Key, WindowEvent};
 use std::{
     num::NonZeroUsize,
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    thread,
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
@@ -209,41 +209,72 @@ pub fn run() -> Result<()> {
     window.set_framebuffer_size_polling(true);
     window.set_focus_polling(true);
     let (width, height) = window.get_framebuffer_size();
-    let input = Arc::new(Mutex::new(Input {
-        width: width.max(0) as u32,
-        height: height.max(0) as u32,
-        generation: 1,
-        ..Default::default()
-    }));
+    let input = Arc::new((
+        Mutex::new(Input {
+            width: width.max(0) as u32,
+            height: height.max(0) as u32,
+            generation: 1,
+            ..Default::default()
+        }),
+        Condvar::new(),
+    ));
     let stop = Arc::new(AtomicBool::new(false));
     let surface = SurfaceContext::new(&glfw, &window)?;
     let mut captured = true;
-    let mut previous = window.get_cursor_pos();
+    let mut previous: Option<(f64, f64)> = None;
     window.set_cursor_mode(glfw::CursorMode::Disabled);
     if glfw.supports_raw_motion() {
         window.set_raw_mouse_motion(true);
     }
+    // Ensure the render thread (and its VkSurfaceKHR) always joins before
+    // `window` and `glfw` drop, even if the main loop unwinds.
+    struct RenderThreadGuard {
+        handle: Option<JoinHandle<Result<()>>>,
+        stop: Arc<AtomicBool>,
+        input: Arc<(Mutex<Input>, Condvar)>,
+    }
+    impl Drop for RenderThreadGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            self.input.1.notify_all();
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
     let thread_input = input.clone();
     let thread_stop = stop.clone();
-    let rendering = thread::spawn(move || render(surface, options, &thread_input, &thread_stop));
-    while !rendering.is_finished() {
+    let mut rendering = RenderThreadGuard {
+        handle: Some(thread::spawn(move || {
+            render(surface, options, &thread_input, &thread_stop)
+        })),
+        stop: stop.clone(),
+        input: input.clone(),
+    };
+    while !rendering
+        .handle
+        .as_ref()
+        .is_none_or(JoinHandle::is_finished)
+    {
         if window.should_close() {
             stop.store(true, Ordering::Relaxed);
+            input.1.notify_all();
         }
         glfw.wait_events_timeout(0.05);
         for (_, event) in glfw::flush_messages(&events) {
             match event {
                 WindowEvent::FramebufferSize(w, h) => {
-                    let mut state = input.lock().unwrap();
+                    let mut state = input.0.lock().unwrap();
                     state.width = w.max(0) as u32;
                     state.height = h.max(0) as u32;
                     state.generation += 1;
+                    input.1.notify_one();
                 }
                 WindowEvent::Key(key, _, action, _) => {
                     if key == Key::Escape && action == Action::Press {
                         captured = !captured;
-                        input.lock().unwrap().look.clear();
-                        previous = window.get_cursor_pos();
+                        input.0.lock().unwrap().look.clear();
+                        previous = None;
                         window.set_cursor_mode(if captured {
                             glfw::CursorMode::Disabled
                         } else {
@@ -254,27 +285,38 @@ pub fn run() -> Result<()> {
                         }
                     }
                     if action != Action::Repeat {
-                        input.lock().unwrap().key(key, action == Action::Press);
+                        input.0.lock().unwrap().key(key, action == Action::Press);
+                        input.1.notify_one();
                     }
                 }
                 WindowEvent::CursorPos(x, y) if captured => {
-                    input
-                        .lock()
-                        .unwrap()
-                        .look
-                        .push([(x - previous.0) as f32, (previous.1 - y) as f32]);
-                    previous = (x, y);
+                    if let Some((prev_x, prev_y)) = previous {
+                        input
+                            .0
+                            .lock()
+                            .unwrap()
+                            .look
+                            .push([(x - prev_x) as f32, (prev_y - y) as f32]);
+                        input.1.notify_one();
+                    }
+                    previous = Some((x, y));
                 }
                 WindowEvent::Focus(false) => {
-                    let mut state = input.lock().unwrap();
+                    let mut state = input.0.lock().unwrap();
                     state.keys = [false; 8];
                     state.look.clear();
+                    previous = None;
                 }
                 _ => {}
             }
         }
     }
-    rendering.join().map_err(|_| "Rendering thread panicked")?
+    rendering
+        .handle
+        .take()
+        .unwrap()
+        .join()
+        .map_err(|_| "Rendering thread panicked")?
 }
 fn report(
     gpu: &Gpu,
@@ -374,7 +416,7 @@ fn settled_after_render(
 fn render(
     surface: SurfaceContext,
     options: Options,
-    input: &Mutex<Input>,
+    input: &(Mutex<Input>, Condvar),
     stop: &AtomicBool,
 ) -> Result<()> {
     let mut gpu = Gpu::new(surface, options.mode, options.diagnostics)?;
@@ -403,7 +445,8 @@ fn render(
     let mut configured = 0;
     let mut settled = None;
     let mut capacity_limited_view = None;
-    let mut growth_denied = false;
+    let mut growth_denied_at: Option<Instant> = None;
+    let mut consecutive_resizes = 0u32;
     let mut previous_time = Instant::now();
     let mut generated = 0;
     let mut payload_work = PayloadWork::None;
@@ -411,9 +454,14 @@ fn render(
     let mut worker_publication = false;
     let mut cpu = [0.0; 2];
     let mut reported = 0;
+    const GROWTH_RETRY_COOLDOWN: Duration = Duration::from_secs(10);
     while !stop.load(Ordering::Relaxed) {
+        if growth_denied_at.is_some_and(|at| at.elapsed() >= GROWTH_RETRY_COOLDOWN) {
+            growth_denied_at = None;
+            capacity_limited_view = None;
+        }
         let (width, height, generation) = {
-            let mut state = input.lock().unwrap();
+            let mut state = input.0.lock().unwrap();
             let elapsed = previous_time.elapsed().as_secs_f32().min(0.1);
             previous_time = Instant::now();
             if let Some(frames) = options.frames {
@@ -432,19 +480,12 @@ fn render(
             (state.width, state.height, state.generation)
         };
         if width == 0 || height == 0 {
-            thread::sleep(Duration::from_millis(50));
-            continue;
-        }
-        let view = StreamingView {
-            camera,
-            framebuffer_generation: generation,
-        };
-        if (settled == Some(view) || capacity_limited_view == Some(view))
-            && !gpu.is_growing()
-            && options.frames.is_none()
-            && generation == configured
-        {
-            thread::sleep(Duration::from_millis(8));
+            let state = input.0.lock().unwrap();
+            let _ = input.1.wait_timeout_while(
+                state,
+                Duration::from_millis(50),
+                |s| !stop.load(Ordering::Relaxed) && (s.width == 0 || s.height == 0),
+            );
             continue;
         }
         if !gpu.wait(stop)? {
@@ -481,6 +522,30 @@ fn render(
             report_budget(&budget);
             reported = frame;
         }
+        let view = StreamingView {
+            camera,
+            framebuffer_generation: generation,
+        };
+        if (settled == Some(view) || capacity_limited_view == Some(view))
+            && !worker.is_pending()
+            && !gpu.is_growing()
+            && options.frames.is_none()
+            && generation == configured
+        {
+            let wait_limit = growth_denied_at.map_or(Duration::from_millis(100), |at| {
+                GROWTH_RETRY_COOLDOWN
+                    .saturating_sub(at.elapsed())
+                    .min(Duration::from_millis(100))
+            });
+            let state = input.0.lock().unwrap();
+            let _ = input.1.wait_timeout_while(state, wait_limit, |s| {
+                !stop.load(Ordering::Relaxed)
+                    && s.look.is_empty()
+                    && !s.keys.iter().any(|&pressed| pressed)
+                    && s.generation == generation
+            });
+            continue;
+        }
         if configured != generation {
             if !gpu.resize(width, height)? {
                 thread::sleep(Duration::from_millis(50));
@@ -494,9 +559,16 @@ fn render(
             Acquire::Timeout => continue,
             Acquire::Resize => {
                 configured = 0;
+                consecutive_resizes = consecutive_resizes.saturating_add(1);
+                if consecutive_resizes > 2 {
+                    thread::sleep(Duration::from_millis(10));
+                }
                 continue;
             }
-            Acquire::Image { index, suboptimal } => (index, suboptimal),
+            Acquire::Image { index, suboptimal } => {
+                consecutive_resizes = 0;
+                (index, suboptimal)
+            }
         };
         let current_refresh = gpu.refresh_period()?;
         if current_refresh != refresh_period {
@@ -516,7 +588,7 @@ fn render(
                 eprintln!(
                     "Jord: {error}; retaining loaded terrain, generation remains capacity-limited"
                 );
-                growth_denied = true;
+                growth_denied_at = Some(Instant::now());
                 false
             }
         };
@@ -532,6 +604,7 @@ fn render(
             );
             settled = None;
             capacity_limited_view = None;
+            growth_denied_at = None;
         }
         let maximum_jobs = budget.job_limit();
         let mut published = false;
@@ -548,7 +621,7 @@ fn render(
             }
         } else if !activated
             && !gpu.is_growing()
-            && !growth_denied
+            && growth_denied_at.is_none()
             && budget.can_publish()
             && scene.as_ref().is_some_and(|scene| {
                 scene.residency_config == gpu.residency_config() && needs_capacity_growth(scene)
@@ -563,7 +636,7 @@ fn render(
                     eprintln!(
                         "Jord: {error}; retaining loaded terrain, generation remains capacity-limited"
                     );
-                    growth_denied = true;
+                    growth_denied_at = Some(Instant::now());
                 }
             }
         } else if !activated
@@ -585,7 +658,10 @@ fn render(
             settled = None;
             capacity_limited_view = None;
         }
-        if growth_denied && scene.as_ref().is_some_and(|scene| scene.capacity_limited) {
+        if growth_denied_at.is_some()
+            && !worker.is_pending()
+            && scene.as_ref().is_some_and(|scene| scene.capacity_limited)
+        {
             capacity_limited_view = scene.as_ref().map(|scene| scene.view);
         }
         if let Some(scene) = scene.as_mut() {
