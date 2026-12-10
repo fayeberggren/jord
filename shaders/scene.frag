@@ -33,8 +33,8 @@ void main()
 #endif
     if (selected_render_mode == 6u) {
         uint test_index = uint(gl_FragCoord.x)
-            + uint(gl_FragCoord.y) * uint(render_parameters.framebuffer_height
-                * render_parameters.aspect_ratio);
+            + uint(gl_FragCoord.y) * uint(round(render_parameters.framebuffer_height
+                * render_parameters.aspect_ratio));
         if (test_index < 15625u) {
             // Every combination of origins on, inside, and outside the box,
             // and positive, negative, zero, or nearly parallel directions.

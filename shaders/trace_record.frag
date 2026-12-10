@@ -20,6 +20,9 @@ bool diagnostic_sample()
 
 void record_page_trace(uint page_index, Ray ray, float entry, float exit, Hit hit)
 {
+    if (ray.reference_search) {
+        return;
+    }
     uvec2 pixel = uvec2(gl_FragCoord.xy);
     if ((pixel.x & 7u) != 0u || (pixel.y & 7u) != 0u) {
         return;
@@ -43,6 +46,9 @@ void record_page_trace(uint page_index, Ray ray, float entry, float exit, Hit hi
 
 void main()
 {
+    if (gl_HelperInvocation) {
+        return;
+    }
     // Capture the production ray math and per-ray work with independent scheduling.
     Ray centre_ray = make_ray(screen_position);
     Hit perceptual = perceptual_hit(centre_ray);

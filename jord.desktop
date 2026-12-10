@@ -2,6 +2,6 @@
 Type=Application
 Name=Jord
 Comment=Vulkan voxel game
-Exec=/bin/sh -c "exec ~/.local/bin/jord"
+Exec=/bin/sh -c 'exec "$HOME/.local/bin/jord"'
 Terminal=false
 Categories=Game;

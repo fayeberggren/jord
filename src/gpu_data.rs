@@ -44,7 +44,7 @@ pub struct GpuPageEntry {
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
 pub struct GpuGenerationJob {
-    /// Page flags, physical slot, LOD, and generator kind.
+    /// Page flags, payload word offset, LOD, and generator kind.
     pub page: [u32; 4],
     pub origin_xz: [u32; 4],
     pub origin_y_revision: [u32; 4],

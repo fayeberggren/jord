@@ -64,74 +64,97 @@ fn main() {
         .collect();
     fs::write(out.join("page_layout.rs"), rust).unwrap();
     fs::write(out.join("page_layout.glsl"), glsl).unwrap();
-    for (name, output, defines) in [
-        ("scene.vert", "scene.vert", &[][..]),
-        ("scene.frag", "scene.frag", &[][..]),
+    let shaders: [(&str, &str, &[&str]); 15] = [
+        ("scene.vert", "scene.vert", &[]),
+        ("scene.frag", "scene.frag", &[]),
         (
             "scene.frag",
             "scene.unbanked.frag",
-            &["-DJORD_UNBANKED_PAYLOADS"][..],
+            &["-DJORD_UNBANKED_PAYLOADS"],
         ),
         (
             "scene.frag",
             "scene.banked-array.frag",
-            &["-DJORD_BANKED_ORIGINAL_POOL"][..],
+            &["-DJORD_BANKED_ORIGINAL_POOL"],
         ),
         (
             "scene.frag",
             "scene.uncached-mask.frag",
-            &["-DJORD_UNCACHED_PARENT_MASKS"][..],
+            &["-DJORD_UNCACHED_PARENT_MASKS"],
         ),
-        ("page_build.comp", "page_build.comp", &[][..]),
+        ("page_build.comp", "page_build.comp", &[]),
         (
             "page_build.comp",
             "page_build.unbanked.comp",
-            &["-DJORD_UNBANKED_PAYLOADS"][..],
+            &["-DJORD_UNBANKED_PAYLOADS"],
         ),
         (
             "page_build.comp",
             "page_build.reference.comp",
-            &["-DJORD_INDEPENDENT_COLUMN_EDITS"][..],
+            &["-DJORD_INDEPENDENT_COLUMN_EDITS"],
         ),
-        ("page_requests.comp", "page_requests.comp", &[][..]),
+        ("page_requests.comp", "page_requests.comp", &[]),
         (
             "page_requests.comp",
             "page_requests.unbanked.comp",
-            &["-DJORD_UNBANKED_PAYLOADS"][..],
+            &["-DJORD_UNBANKED_PAYLOADS"],
         ),
         (
             "page_requests.comp",
             "page_requests.reference.comp",
-            &["-DJORD_PARENT_WALK_REFERENCE"][..],
+            &["-DJORD_PARENT_WALK_REFERENCE"],
         ),
         (
             "trace_record.frag",
             "trace_record.frag",
-            &["-DJORD_INDEPENDENT_REFERENCE"][..],
+            &["-DJORD_INDEPENDENT_REFERENCE"],
         ),
-        ("trace_classify.comp", "trace_classify.comp", &[][..]),
-        ("trace_replay.comp", "trace_replay.comp", &[][..]),
+        ("trace_classify.comp", "trace_classify.comp", &[]),
+        ("trace_replay.comp", "trace_replay.comp", &[]),
         (
             "scene.frag",
             "scene.reference.frag",
-            &["-DJORD_INDEPENDENT_REFERENCE"][..],
+            &["-DJORD_INDEPENDENT_REFERENCE"],
         ),
-    ] {
-        let source = format!("shaders/{name}");
-        let status = Command::new(env::var_os("GLSLC").unwrap_or_else(|| "glslc".into()))
-            .args(["-O", "--target-env=vulkan1.1", "-I", "shaders", "-I"])
-            .arg(&out)
-            .args(defines)
-            .arg(&source)
-            .arg("-o")
-            .arg(out.join(format!("{output}.spv")))
-            .status()
-            .expect("glslc is required to compile Vulkan shaders");
-        assert!(status.success(), "Failed to compile {source}");
-        println!("cargo:rerun-if-changed={source}");
-    }
+    ];
+    let glslc = env::var_os("GLSLC").unwrap_or_else(|| "glslc".into());
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = shaders
+            .iter()
+            .map(|&(name, output, defines)| {
+                let glslc = &glslc;
+                let out = &out;
+                scope.spawn(move || {
+                    let source = format!("shaders/{name}");
+                    let status = Command::new(glslc)
+                        .args(["-O", "--target-env=vulkan1.1", "-I", "shaders", "-I"])
+                        .arg(out)
+                        .args(defines)
+                        .arg(&source)
+                        .arg("-o")
+                        .arg(out.join(format!("{output}.spv")))
+                        .status()
+                        .expect("glslc is required to compile Vulkan shaders");
+                    assert!(
+                        status.success(),
+                        "Failed to compile {source} -> {output}.spv with {defines:?}"
+                    );
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+    });
     for source in [
         "terrain.constants",
+        "shaders/scene.vert",
+        "shaders/scene.frag",
+        "shaders/page_build.comp",
+        "shaders/page_requests.comp",
+        "shaders/trace_record.frag",
+        "shaders/trace_classify.comp",
+        "shaders/trace_replay.comp",
         "shaders/lod_policy.glsl",
         "shaders/page_scene.glsl",
         "shaders/payload_banks.glsl",

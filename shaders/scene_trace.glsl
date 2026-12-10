@@ -252,7 +252,7 @@ Ray make_ray(vec2 position)
     ray.maximum_distance = exit;
     float minimum_elevation = render_parameters.minimum_surface_elevation;
     if (minimum_elevation > -render_parameters.planet_radius
-        && ray.origin.y >= minimum_elevation
+        && ray.origin.y > minimum_elevation
         && curved_sphere_interval(ray, minimum_elevation, entry, exit)) {
         ray.maximum_distance = min(ray.maximum_distance, entry);
     }

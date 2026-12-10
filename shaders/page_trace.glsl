@@ -447,7 +447,7 @@ bool intersect_curved_elevation_from_either_side(
     float first_distance = stable_root;
     float second_distance = abs(stable_root) > 1.0e-8
         ? constant / stable_root
-        : maximum_float;
+        : -half_b;
     distance = maximum_float;
     if (first_distance >= 0.0) {
         distance = first_distance;
@@ -883,7 +883,10 @@ Hit trace_page(PageEntry page, Ray ray, float interval_entry, float interval_exi
     vec3 entry_position = clamp(local.origin + local.direction * entry,
                                 -half_extent,
                                 half_extent);
-    ivec3 step = ivec3(sign(local.direction));
+    ivec3 step = ivec3(
+        abs(local.direction.x) < 1.0e-8 ? 0 : (local.direction.x > 0.0 ? 1 : -1),
+        abs(local.direction.y) < 1.0e-8 ? 0 : (local.direction.y > 0.0 ? 1 : -1),
+        abs(local.direction.z) < 1.0e-8 ? 0 : (local.direction.z > 0.0 ? 1 : -1));
     ivec3 cell = ivec3(floor((entry_position + half_extent) / cell_edge));
     for (int axis = 0; axis < 3; ++axis) {
         float boundary = -half_extent[axis] + float(cell[axis]) * cell_edge;
