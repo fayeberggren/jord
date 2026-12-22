@@ -35,11 +35,11 @@ field of view:
 
 | Lines of the window | Sectors along a cube's edge, at 85° |
 | --- | --- |
-| up to 1055 | 20 |
-| 1080 | 22 |
-| 1440 | 28 |
-| 2160 | 42 |
-| from about 3.170 | 60 |
+| up to 1.055 | 20 |
+| 1.080 | 22 |
+| 1.440 | 28 |
+| 2.160 | 42 |
+| from 3.062 | 60 |
 
 A cube has at least 20 sectors along each edge, which keeps the next level away from you, and at
 most 60. In windows of more than 3.170 lines, coarse voxels are slightly larger than 0,45 pixels.
