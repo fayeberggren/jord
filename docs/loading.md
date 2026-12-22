@@ -137,7 +137,8 @@ its voxels round off. Light on voxels smaller than a pixel is computed from this
 | Node | 32 | Two masks, where its children are, and the slab |
 | Leaf | 16 | 64 voxels of one bit each, and the plane |
 
-A sector with ground in it takes about 95 kilobytes on average.
+A sector with ground in it takes about 60 kilobytes on average. Around the start, the full cubes
+hold some 15.600 of them.
 
 ## How a sector is found
 
