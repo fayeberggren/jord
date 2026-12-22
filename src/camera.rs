@@ -18,7 +18,7 @@ const SENSITIVITY: f32 = {
 const STEEPEST: f32 = 89.0 * PI / 180.0;
 
 /// Which way the player wants to go, each part from -1 to 1.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Movement {
     pub rightward: f32,
     pub upward: f32,

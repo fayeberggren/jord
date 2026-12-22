@@ -28,11 +28,13 @@ pub enum Mode {
     Steps,
 }
 
-/// The image a frame ends up in, and the layout to leave it in.
+/// The image a frame ends up in, of [`COLOUR_FORMAT`] and the frame's size, the layout to
+/// leave it in, and the queue family that uses it next.
 #[derive(Clone, Copy)]
 pub struct Output {
     pub image: vk::Image,
     pub layout: vk::ImageLayout,
+    pub next_owner: u32,
 }
 
 /// GPU time of one frame in milliseconds.
@@ -137,6 +139,8 @@ const COPY_READ: Use = (
     vk::AccessFlags2::TRANSFER_READ,
 );
 
+/// Matches `shaders/image.glsl`.
+pub const COLOUR_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
 /// Pixels per side of a group of the passes that cover the image, and pixels per group
 /// of the one that covers a list. Match the shaders.
 const TILE: u32 = 8;
@@ -281,10 +285,7 @@ impl Renderer {
         // In the formats that the shaders declare.
         let targets = Targets {
             extent,
-            colour: image(
-                vk::Format::R8G8B8A8_UNORM,
-                storage | vk::ImageUsageFlags::TRANSFER_SRC,
-            )?,
+            colour: image(COLOUR_FORMAT, storage | vk::ImageUsageFlags::TRANSFER_SRC)?,
             hits: image(vk::Format::R32G32B32A32_UINT, storage)?,
             beams: Image::new(&self.gpu, beams.into(), vk::Format::R32G32_SFLOAT, storage)?,
             results: Buffer::new(
@@ -531,39 +532,19 @@ impl Renderer {
                 layer_count: 1,
                 ..Default::default()
             };
-            let corners = [
-                vk::Offset3D::default(),
-                vk::Offset3D {
-                    x: extent.width as i32,
-                    y: extent.height as i32,
-                    z: 1,
-                },
-            ];
-            // Unlike a plain copy, this puts the colours in the order of the output's format.
-            let region = vk::ImageBlit::default()
+            let region = vk::ImageCopy::default()
                 .src_subresource(layers)
-                .src_offsets(corners)
                 .dst_subresource(layers)
-                .dst_offsets(corners);
-            device.cmd_blit_image(
-                commands,
-                colour,
-                general,
-                output.image,
-                written,
-                &[region],
-                vk::Filter::NEAREST,
-            );
+                .extent(extent.into());
+            device.cmd_copy_image(commands, colour, general, output.image, written, &[region]);
             let after = (
                 vk::PipelineStageFlags2::ALL_COMMANDS,
                 vk::AccessFlags2::MEMORY_READ,
             );
-            images(&[image_barrier(
-                output.image,
-                [written, output.layout],
-                COPY_WRITE,
-                after,
-            )]);
+            let handover = image_barrier(output.image, [written, output.layout], COPY_WRITE, after)
+                .src_queue_family_index(self.gpu.queue_family)
+                .dst_queue_family_index(output.next_owner);
+            images(&[handover]);
             timestamp(vk::PipelineStageFlags2::ALL_COMMANDS, 5);
         }
     }

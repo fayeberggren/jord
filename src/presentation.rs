@@ -1,269 +1,261 @@
-//! Shows finished images in a window, one per display refresh.
+//! Images that the graphics card draws and the window shows, and the fences that keep the
+//! two from using one at the same time.
 
 use crate::{
-    gpu::{Gpu, Instance, Result},
-    renderer::{FRAMES_IN_FLIGHT, Output},
+    gpu::{Gpu, Result},
+    renderer::{COLOUR_FORMAT, FRAMES_IN_FLIGHT, Output},
+    system,
+    window::{BufferId, Offers, SharedImage, Size, Window},
 };
 use ash::vk;
-use std::sync::Arc;
+use std::{
+    os::fd::{AsFd, FromRawFd, IntoRawFd, OwnedFd},
+    sync::Arc,
+    time::Duration,
+};
 
-/// Longest wait for the display, in nanoseconds, so that a hidden window still
-/// closes promptly.
-const PATIENCE: u64 = 100_000_000;
+/// Longest wait for the compositor, so that a window that it does not show still closes
+/// promptly.
+pub const PATIENCE: Duration = Duration::from_millis(100);
+/// One on the display, one queued behind it, and those that are being drawn.
+const IMAGES: usize = 2 + FRAMES_IN_FLIGHT as usize;
+/// Memory planes that an image can have.
+const MAXIMUM_PLANES: usize = 4;
+const USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::TRANSFER_DST;
+const DMA_BUF: vk::ExternalMemoryHandleTypeFlags = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
+const SYNC_FILE: vk::ExternalSemaphoreHandleTypeFlags =
+    vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD;
 
-/// A window as Vulkan sees it.
-pub struct Surface {
-    loader: ash::khr::surface::Instance,
-    handle: vk::SurfaceKHR,
-    pub instance: Arc<Instance>,
-}
-impl Surface {
-    /// # Safety
-    /// `handle` was made with `instance` and has no other owner. Its window lives
-    /// longer than the result.
-    pub unsafe fn new(instance: Arc<Instance>, handle: vk::SurfaceKHR) -> Self {
-        Self {
-            loader: ash::khr::surface::Instance::new(&instance.entry, &instance.handle),
-            handle,
-            instance,
-        }
-    }
+/// A layout of images by its modifier, and how many memory planes it has.
+type Layout = (u64, usize);
 
-    /// The best device that can show images in this window.
-    pub fn gpu(&self) -> Result<Arc<Gpu>> {
-        Gpu::new(self.instance.clone(), Some((&self.loader, self.handle)))
-    }
-}
-impl Drop for Surface {
-    fn drop(&mut self) {
-        // SAFETY: the swapchain goes first; nothing else refers to the surface.
-        unsafe { self.loader.destroy_surface(self.handle, None) };
-    }
-}
-
-struct SwapchainImage {
+struct WindowImage {
     handle: vk::Image,
-    /// Signalled when the frame drawn into this image is ready to be shown.
-    finished: vk::Semaphore,
+    memory: vk::DeviceMemory,
+    dma_buf: OwnedFd,
+    buffer: BufferId,
+    /// The frame it was last used for.
+    frame: u64,
 }
 
 /// An image to draw the next frame into.
 pub struct Acquired {
-    index: u32,
+    index: usize,
     pub output: Output,
     pub acquired: vk::Semaphore,
     pub finished: vk::Semaphore,
 }
 
 pub struct Presenter {
-    format: vk::SurfaceFormatKHR,
-    swapchains: ash::khr::swapchain::Device,
-    present_wait: Option<ash::khr::present_wait::Device>,
-    swapchain: vk::SwapchainKHR,
-    images: Vec<SwapchainImage>,
+    images: Vec<WindowImage>,
     extent: vk::Extent2D,
-    /// The first frame shown by the current swapchain.
-    first_frame: u64,
-    is_outdated: bool,
-    acquired: Vec<vk::Semaphore>,
+    /// What the compositor took when the layouts were chosen.
+    offers: Offers,
+    layouts: Vec<Layout>,
+    /// Signalled when an image may be written and when it has been, for each frame in
+    /// flight.
+    semaphores: Vec<[vk::Semaphore; 2]>,
+    memory_files: ash::khr::external_memory_fd::Device,
+    semaphore_files: ash::khr::external_semaphore_fd::Device,
+    modifiers: ash::ext::image_drm_format_modifier::Device,
     gpu: Arc<Gpu>,
-    surface: Surface,
 }
 impl Presenter {
-    pub fn new(gpu: Arc<Gpu>, surface: Surface) -> Result<Self> {
-        // SAFETY: all handles are live.
-        unsafe {
-            let formats = (surface.loader)
-                .get_physical_device_surface_formats(gpu.physical, surface.handle)?;
-            let format = *formats
-                .iter()
-                .find(|format| {
-                    // The renderer's values are encoded already.
-                    [vk::Format::R8G8B8A8_UNORM, vk::Format::B8G8R8A8_UNORM]
-                        .contains(&format.format)
-                        && format.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
-                })
-                .ok_or("The window cannot show sRGB images")?;
-            let acquired = (0..FRAMES_IN_FLIGHT)
-                .map(|_| (gpu.device).create_semaphore(&vk::SemaphoreCreateInfo::default(), None))
-                .collect::<std::result::Result<_, _>>()?;
-            let instance = &gpu.instance.handle;
-            Ok(Self {
-                format,
-                swapchains: ash::khr::swapchain::Device::new(instance, &gpu.device),
-                present_wait: (gpu.has_present_wait)
-                    .then(|| ash::khr::present_wait::Device::new(instance, &gpu.device)),
-                swapchain: vk::SwapchainKHR::null(),
-                images: Vec::new(),
-                extent: vk::Extent2D::default(),
-                first_frame: 0,
-                is_outdated: true,
-                acquired,
-                gpu,
-                surface,
-            })
-        }
+    pub fn new(gpu: Arc<Gpu>) -> Result<Self> {
+        let (instance, device) = (&gpu.instance.handle, &gpu.device);
+        let semaphore = || {
+            let mut export = vk::ExportSemaphoreCreateInfo::default().handle_types(SYNC_FILE);
+            let info = vk::SemaphoreCreateInfo::default().push_next(&mut export);
+            // SAFETY: the device is live.
+            unsafe { device.create_semaphore(&info, None) }
+        };
+        Ok(Self {
+            images: Vec::new(),
+            extent: vk::Extent2D::default(),
+            offers: Offers::new(),
+            layouts: Vec::new(),
+            semaphores: (0..FRAMES_IN_FLIGHT)
+                .map(|_| Ok([semaphore()?, semaphore()?]))
+                .collect::<Result<_>>()?,
+            memory_files: ash::khr::external_memory_fd::Device::new(instance, device),
+            semaphore_files: ash::khr::external_semaphore_fd::Device::new(instance, device),
+            modifiers: ash::ext::image_drm_format_modifier::Device::new(instance, device),
+            gpu,
+        })
     }
 
-    /// Prepares images for a window of `size` pixels, which must not be empty. Returns
-    /// their actual size and whether they are new, so that the window shows nothing
-    /// until a frame is drawn. `frame` is the number of the next frame.
-    pub fn resize(&mut self, size: [u32; 2], frame: u64) -> Result<(vk::Extent2D, bool)> {
-        // SAFETY: all handles are live.
-        let capabilities = unsafe {
-            (self.surface.loader)
-                .get_physical_device_surface_capabilities(self.gpu.physical, self.surface.handle)?
-        };
-        let (least, most) = (capabilities.min_image_extent, capabilities.max_image_extent);
-        // Wayland leaves the size to the program.
-        let extent = if capabilities.current_extent.width == u32::MAX {
-            vk::Extent2D {
-                width: size[0].clamp(least.width, most.width),
-                height: size[1].clamp(least.height, most.height),
-            }
-        } else {
-            capabilities.current_extent
-        };
-        let is_right = !self.is_outdated && extent == self.extent;
-        if is_right || extent.width == 0 || extent.height == 0 {
+    /// Prepares for images of a window of `size`. Returns the images' size and whether the
+    /// next one is of a new kind.
+    pub fn resize(&mut self, window: &mut Window, size: Size) -> Result<(vk::Extent2D, bool)> {
+        let most = self.gpu.largest_image;
+        let [width, height] = size.pixels.map(|axis| axis.min(most));
+        let extent = vk::Extent2D { width, height };
+        if extent == self.extent && *window.offers() == self.offers {
             return Ok((extent, false));
         }
-        let mut image_count = capabilities.min_image_count.max(FRAMES_IN_FLIGHT as u32) + 1;
-        if capabilities.max_image_count > 0 {
-            image_count = image_count.min(capabilities.max_image_count);
+        // SAFETY: the handle is live.
+        unsafe { self.gpu.device.device_wait_idle()? };
+        for image in self.images.drain(..) {
+            window.remove_buffer(image.buffer);
+            // SAFETY: the device is idle. The memory lives on as long as the compositor
+            // uses it.
+            unsafe { release(&self.gpu, &image) };
         }
-        let opaque = vk::CompositeAlphaFlagsKHR::OPAQUE;
-        let alpha = if capabilities.supported_composite_alpha.contains(opaque) {
-            opaque
-        } else {
-            vk::CompositeAlphaFlagsKHR::INHERIT
-        };
-        // SAFETY: the device is idle before anything is released, and create infos
-        // outlive their calls.
-        unsafe {
-            self.gpu.device.device_wait_idle()?;
-            let old = self.swapchain;
-            let created = self.swapchains.create_swapchain(
-                &vk::SwapchainCreateInfoKHR::default()
-                    .surface(self.surface.handle)
-                    .min_image_count(image_count)
-                    .image_format(self.format.format)
-                    .image_color_space(self.format.color_space)
-                    .image_extent(extent)
-                    .image_array_layers(1)
-                    .image_usage(vk::ImageUsageFlags::TRANSFER_DST)
-                    .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
-                    .pre_transform(capabilities.current_transform)
-                    .composite_alpha(alpha)
-                    .present_mode(vk::PresentModeKHR::FIFO)
-                    .clipped(true)
-                    .old_swapchain(old),
-                None,
-            );
-            self.release();
-            self.swapchain = created?;
-            for handle in self.swapchains.get_swapchain_images(self.swapchain)? {
-                let finished = (self.gpu.device)
-                    .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?;
-                self.images.push(SwapchainImage { handle, finished });
-            }
+        self.layouts = preferred(window.offers(), &supported_layouts(&self.gpu, extent)?);
+        if self.layouts.is_empty() {
+            return Err("The compositor cannot show images from this graphics card".into());
         }
+        self.offers.clone_from(window.offers());
         self.extent = extent;
-        self.first_frame = frame;
-        self.is_outdated = false;
         Ok((extent, true))
     }
 
-    /// The image for frame number `frame`, or `None` when there is none yet: try again
-    /// after [`Self::resize`]. All but the last `FRAMES_IN_FLIGHT - 1` frames must
-    /// have finished.
-    pub fn acquire(&mut self, frame: u64) -> Result<Option<Acquired>> {
-        let acquired = self.acquired[(frame % FRAMES_IN_FLIGHT) as usize];
+    /// The image for frame number `frame`, or `None` when the compositor still uses all of
+    /// them. All but the last `FRAMES_IN_FLIGHT - 1` frames must have finished.
+    pub fn acquire(&mut self, window: &mut Window, frame: u64) -> Result<Option<Acquired>> {
+        let free = |images: &[WindowImage], window: &Window| {
+            (images.iter().enumerate())
+                .filter(|(_, image)| !window.holds(image.buffer))
+                .min_by_key(|(_, image)| image.frame)
+                .map(|(index, _)| index)
+        };
+        let mut index = free(&self.images, window);
+        if index.is_none() && self.images.len() < IMAGES {
+            index = Some(self.images.len());
+            self.images.push(self.create_image(window)?);
+        }
+        if index.is_none() {
+            let images = &self.images;
+            window.wait_while(Some(PATIENCE), |window| free(images, window).is_none())?;
+            index = free(images, window);
+        }
+        let Some(index) = index else {
+            return Ok(None);
+        };
+        let image = &mut self.images[index];
+        image.frame = frame;
+        let [acquired, finished] = self.semaphores[(frame % FRAMES_IN_FLIGHT) as usize];
+        let fence = system::fence_of_use(image.dma_buf.as_fd())
+            .map_err(|error| format!("Cannot wait for the compositor: {error}"))?;
+        // The import takes the descriptor over only when it succeeds.
+        let info = vk::ImportSemaphoreFdInfoKHR::default()
+            .semaphore(acquired)
+            .flags(vk::SemaphoreImportFlags::TEMPORARY)
+            .handle_type(SYNC_FILE)
+            .fd(fence.into_raw_fd());
         // SAFETY: the frame that last waited for this semaphore has finished.
-        let result = unsafe {
-            (self.swapchains).acquire_next_image(
-                self.swapchain,
-                PATIENCE,
-                acquired,
-                vk::Fence::null(),
-            )
-        };
-        let index = match result {
-            Ok((index, is_suboptimal)) => {
-                self.is_outdated |= is_suboptimal;
-                index
-            }
-            Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) => return Ok(None),
-            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                self.is_outdated = true;
-                return Ok(None);
-            }
-            Err(error) => return Err(error.into()),
-        };
-        let image = &self.images[index as usize];
+        unsafe { self.semaphore_files.import_semaphore_fd(&info)? };
         Ok(Some(Acquired {
             index,
             output: Output {
                 image: image.handle,
-                layout: vk::ImageLayout::PRESENT_SRC_KHR,
+                layout: vk::ImageLayout::GENERAL,
+                next_owner: vk::QUEUE_FAMILY_FOREIGN_EXT,
             },
             acquired,
-            finished: image.finished,
+            finished,
         }))
     }
 
-    /// Queues the submitted frame number `frame` for the next free display refresh.
-    pub fn present(&mut self, image: &Acquired, frame: u64) -> Result<()> {
-        let (swapchains, indices) = ([self.swapchain], [image.index]);
-        let finished = [image.finished];
-        // Zero stands for no identifier.
-        let ids = [frame + 1];
-        let mut id = vk::PresentIdKHR::default().present_ids(&ids);
-        let mut info = vk::PresentInfoKHR::default()
-            .wait_semaphores(&finished)
-            .swapchains(&swapchains)
-            .image_indices(&indices);
-        if self.present_wait.is_some() {
-            info = info.push_next(&mut id);
-        }
-        // SAFETY: the image was acquired from this swapchain, and a submitted frame
-        // signals the semaphore.
-        let result = unsafe { (self.swapchains).queue_present(self.gpu.queue, &info) };
-        match result {
-            Ok(is_suboptimal) => self.is_outdated |= is_suboptimal,
-            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => self.is_outdated = true,
-            Err(error) => return Err(error.into()),
-        }
-        Ok(())
-    }
-
-    /// Waits until frame number `frame` is on the display, where that can be known, so
-    /// that finished frames do not queue up and delay the reaction to input.
-    pub fn wait_until_shown(&self, frame: u64) {
-        let Some(present_wait) = &self.present_wait else {
-            return;
+    /// Shows the submitted frame number `frame`, drawn for `size`.
+    pub fn present(
+        &mut self,
+        window: &mut Window,
+        acquired: &Acquired,
+        size: Size,
+        frame: u64,
+    ) -> Result<()> {
+        let image = &self.images[acquired.index];
+        let info = vk::SemaphoreGetFdInfoKHR::default()
+            .semaphore(acquired.finished)
+            .handle_type(SYNC_FILE);
+        // SAFETY: a submitted frame signals the semaphore, and nobody else owns the
+        // resulting descriptor, which is negative if that has happened already.
+        let fence = unsafe {
+            let descriptor = self.semaphore_files.get_semaphore_fd(&info)?;
+            (descriptor >= 0).then(|| OwnedFd::from_raw_fd(descriptor))
         };
-        if self.is_outdated || frame < self.first_frame {
-            return;
+        if let Some(fence) = fence {
+            system::add_write_fence(image.dma_buf.as_fd(), fence.as_fd())
+                .map_err(|error| format!("Cannot let the compositor wait: {error}"))?;
         }
-        // SAFETY: the swapchain is live and has been given this frame. Any failure
-        // only means that there is nothing to wait for; acquiring reports the cause.
-        let _ = unsafe { present_wait.wait_for_present(self.swapchain, frame + 1, PATIENCE) };
+        window.show(image.buffer, size, frame)
     }
 
-    /// Destroys the swapchain and what belongs to it.
-    ///
-    /// # Safety
-    /// The device is idle.
-    unsafe fn release(&mut self) {
-        // SAFETY: guaranteed by the caller.
+    /// Makes an image in the layout that the driver likes best.
+    fn create_image(&self, window: &mut Window) -> Result<WindowImage> {
+        let device = &self.gpu.device;
+        let modifiers: Vec<_> = self.layouts.iter().map(|(modifier, _)| *modifier).collect();
+        let mut list =
+            vk::ImageDrmFormatModifierListCreateInfoEXT::default().drm_format_modifiers(&modifiers);
+        let mut external = vk::ExternalMemoryImageCreateInfo::default().handle_types(DMA_BUF);
+        let info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(COLOUR_FORMAT)
+            .extent(self.extent.into())
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+            .usage(USAGE)
+            .push_next(&mut list)
+            .push_next(&mut external);
+        // SAFETY: all handles are live, and create infos outlive their calls. On an error
+        // the process ends, which releases what was created before it.
         unsafe {
-            for image in self.images.drain(..) {
-                self.gpu.device.destroy_semaphore(image.finished, None);
+            let handle = device.create_image(&info, None)?;
+            let requirements = device.get_image_memory_requirements(handle);
+            let local = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+            let memory_type = (self.gpu)
+                .memory_type(requirements.memory_type_bits, local)
+                .ok_or("No graphics memory for the window's images")?;
+            let mut export = vk::ExportMemoryAllocateInfo::default().handle_types(DMA_BUF);
+            let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(handle);
+            let allocation = vk::MemoryAllocateInfo::default()
+                .allocation_size(requirements.size)
+                .memory_type_index(memory_type)
+                .push_next(&mut export)
+                .push_next(&mut dedicated);
+            let memory = device.allocate_memory(&allocation, None)?;
+            device.bind_image_memory(handle, memory, 0)?;
+            let info = vk::MemoryGetFdInfoKHR::default()
+                .memory(memory)
+                .handle_type(DMA_BUF);
+            let dma_buf = OwnedFd::from_raw_fd(self.memory_files.get_memory_fd(&info)?);
+
+            let mut chosen = vk::ImageDrmFormatModifierPropertiesEXT::default();
+            (self.modifiers).get_image_drm_format_modifier_properties(handle, &mut chosen)?;
+            let modifier = chosen.drm_format_modifier;
+            let count = (self.layouts.iter())
+                .find(|(offered, _)| *offered == modifier)
+                .map(|(_, planes)| *planes)
+                .ok_or("The graphics driver chose an image layout that it was not given")?;
+            let mut planes = [[0; 2]; MAXIMUM_PLANES];
+            for (index, plane) in planes[..count].iter_mut().enumerate() {
+                let aspect = vk::ImageAspectFlags::MEMORY_PLANE_0_EXT.as_raw() << index;
+                let layout = device.get_image_subresource_layout(
+                    handle,
+                    vk::ImageSubresource {
+                        aspect_mask: vk::ImageAspectFlags::from_raw(aspect),
+                        ..Default::default()
+                    },
+                );
+                *plane = [layout.offset.try_into()?, layout.row_pitch.try_into()?];
             }
-            self.swapchains.destroy_swapchain(self.swapchain, None);
+            let buffer = window.add_buffer(&SharedImage {
+                dma_buf: dma_buf.as_fd(),
+                size: [self.extent.width, self.extent.height],
+                modifier,
+                planes: &planes[..count],
+            })?;
+            Ok(WindowImage {
+                handle,
+                memory,
+                dma_buf,
+                buffer,
+                frame: 0,
+            })
         }
-        self.swapchain = vk::SwapchainKHR::null();
     }
 }
 impl Drop for Presenter {
@@ -271,10 +263,108 @@ impl Drop for Presenter {
         // SAFETY: the device is idle afterwards, so nothing uses these handles.
         unsafe {
             let _ = self.gpu.device.device_wait_idle();
-            self.release();
-            for semaphore in self.acquired.drain(..) {
-                self.gpu.device.destroy_semaphore(semaphore, None);
+            for image in &self.images {
+                release(&self.gpu, image);
+            }
+            for semaphore in self.semaphores.as_flattened() {
+                self.gpu.device.destroy_semaphore(*semaphore, None);
             }
         }
+    }
+}
+
+/// # Safety
+/// The image belongs to `gpu`, which no longer uses it.
+unsafe fn release(gpu: &Gpu, image: &WindowImage) {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        gpu.device.destroy_image(image.handle, None);
+        gpu.device.free_memory(image.memory, None);
+    }
+}
+
+/// The layouts from the first of the compositor's groups that has any the graphics card
+/// supports. O(offers · supported).
+fn preferred(offers: &Offers, supported: &[Layout]) -> Vec<Layout> {
+    let known = |modifier: &u64| supported.iter().find(|(known, _)| known == modifier);
+    (offers.iter())
+        .map(|group| group.iter().filter_map(known).copied().collect::<Vec<_>>())
+        .find(|layouts| !layouts.is_empty())
+        .unwrap_or_default()
+}
+
+/// The layouts in which the graphics card can write an image and share it. O(layouts).
+fn supported_layouts(gpu: &Gpu, extent: vk::Extent2D) -> Result<Vec<Layout>> {
+    let instance = &gpu.instance.handle;
+    // SAFETY: plain queries with valid chains; the list has room for the count it holds.
+    unsafe {
+        let mut list = vk::DrmFormatModifierPropertiesListEXT::default();
+        let mut properties = vk::FormatProperties2::default().push_next(&mut list);
+        let physical = gpu.physical;
+        instance.get_physical_device_format_properties2(physical, COLOUR_FORMAT, &mut properties);
+        let mut layouts = vec![
+            vk::DrmFormatModifierPropertiesEXT::default();
+            list.drm_format_modifier_count as usize
+        ];
+        let mut list = vk::DrmFormatModifierPropertiesListEXT::default()
+            .drm_format_modifier_properties(&mut layouts);
+        let mut properties = vk::FormatProperties2::default().push_next(&mut list);
+        instance.get_physical_device_format_properties2(physical, COLOUR_FORMAT, &mut properties);
+
+        layouts.retain(|layout| {
+            let mut modifier = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
+                .drm_format_modifier(layout.drm_format_modifier)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE);
+            let mut external =
+                vk::PhysicalDeviceExternalImageFormatInfo::default().handle_type(DMA_BUF);
+            let info = vk::PhysicalDeviceImageFormatInfo2::default()
+                .format(COLOUR_FORMAT)
+                .ty(vk::ImageType::TYPE_2D)
+                .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+                .usage(USAGE)
+                .push_next(&mut modifier)
+                .push_next(&mut external);
+            let mut sharing = vk::ExternalImageFormatProperties::default();
+            let mut limits = vk::ImageFormatProperties2::default().push_next(&mut sharing);
+            let is_supported = instance
+                .get_physical_device_image_format_properties2(physical, &info, &mut limits)
+                .is_ok();
+            let most = limits.image_format_properties.max_extent;
+            is_supported
+                && layout.drm_format_modifier_plane_count as usize <= MAXIMUM_PLANES
+                && (layout.drm_format_modifier_tiling_features)
+                    .contains(vk::FormatFeatureFlags::TRANSFER_DST)
+                && (extent.width <= most.width && extent.height <= most.height)
+                && (sharing.external_memory_properties.external_memory_features)
+                    .contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE)
+        });
+        Ok((layouts.iter())
+            .map(|layout| {
+                (
+                    layout.drm_format_modifier,
+                    layout.drm_format_modifier_plane_count as usize,
+                )
+            })
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layouts_come_from_the_best_group_that_has_any() {
+        let supported = [(1, 1), (2, 3), (5, 1)];
+        let choose = |offers: &[&[u64]]| {
+            preferred(
+                &offers.iter().map(|group| group.to_vec()).collect(),
+                &supported,
+            )
+        };
+        assert_eq!(choose(&[&[9, 5, 2], &[1]]), [(5, 1), (2, 3)]);
+        assert_eq!(choose(&[&[9], &[], &[8, 1], &[2]]), [(1, 1)]);
+        assert_eq!(choose(&[&[9], &[7]]), []);
+        assert_eq!(choose(&[]), []);
     }
 }

@@ -6,21 +6,20 @@ use crate::{
 };
 use ash::vk;
 use std::{
-    ffi::{CStr, c_char},
+    ffi::CStr,
     ptr::NonNull,
     sync::{Arc, Mutex},
 };
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-/// The Vulkan loader and instance, created before any surface.
+/// The Vulkan loader and instance.
 pub struct Instance {
-    pub entry: ash::Entry,
+    _entry: ash::Entry,
     pub handle: ash::Instance,
 }
 impl Instance {
-    /// `extensions` are the ones the window system needs.
-    pub fn new(extensions: &[*const c_char]) -> Result<Arc<Self>> {
+    pub fn new() -> Result<Arc<Self>> {
         // SAFETY: the loader outlives the instance: both live in `Self`.
         unsafe {
             let entry = ash::Entry::load()?;
@@ -29,12 +28,13 @@ impl Instance {
                 .engine_name(c"Jord")
                 .api_version(vk::API_VERSION_1_3);
             let handle = entry.create_instance(
-                &vk::InstanceCreateInfo::default()
-                    .application_info(&application)
-                    .enabled_extension_names(extensions),
+                &vk::InstanceCreateInfo::default().application_info(&application),
                 None,
             )?;
-            Ok(Arc::new(Self { entry, handle }))
+            Ok(Arc::new(Self {
+                _entry: entry,
+                handle,
+            }))
         }
     }
 }
@@ -48,7 +48,16 @@ impl Drop for Instance {
 /// Storage images that the compute passes use at once.
 pub const STORAGE_IMAGES: u32 = 17;
 
-/// A logical device with one queue that computes, draws, and presents.
+/// What showing images in a window takes: sharing them and their fences as files.
+const WINDOW_EXTENSIONS: [&CStr; 5] = [
+    ash::khr::external_memory_fd::NAME,
+    ash::khr::external_semaphore_fd::NAME,
+    ash::ext::external_memory_dma_buf::NAME,
+    ash::ext::image_drm_format_modifier::NAME,
+    ash::ext::queue_family_foreign::NAME,
+];
+
+/// A logical device with one queue that computes and copies.
 pub struct Gpu {
     pub instance: Arc<Instance>,
     pub physical: vk::PhysicalDevice,
@@ -57,71 +66,59 @@ pub struct Gpu {
     /// Only the render thread may use it.
     pub queue: vk::Queue,
     pub timestamp_period: f32,
-    /// Whether `VK_KHR_present_id` and `VK_KHR_present_wait` are enabled.
-    pub has_present_wait: bool,
+    /// Longest edge of a two-dimensional image.
+    pub largest_image: u32,
     has_memory_budget: bool,
     memory: vk::PhysicalDeviceMemoryProperties,
 }
 
 impl Gpu {
-    /// Picks the best device that can draw, and present to `surface` if given.
-    pub fn new(
-        instance: Arc<Instance>,
-        surface: Option<(&ash::khr::surface::Instance, vk::SurfaceKHR)>,
-    ) -> Result<Arc<Self>> {
+    /// Picks a device: for a window the one that the compositor draws with, by its device
+    /// number, and otherwise the fastest kind.
+    pub fn new(instance: Arc<Instance>, compositor: Option<u64>) -> Result<Arc<Self>> {
         // SAFETY: plain queries and creation on a live instance; the feature
         // chain outlives the call that reads it.
         unsafe {
             let mut candidates = Vec::new();
             for physical in instance.handle.enumerate_physical_devices()? {
-                if let Some(family) = suitable_queue_family(&instance.handle, physical, surface)? {
+                let Some(family) = suitable_queue_family(&instance.handle, physical) else {
+                    continue;
+                };
+                let extensions = Extensions::of(&instance.handle, physical)?;
+                if compositor.is_none() || WINDOW_EXTENSIONS.iter().all(|name| extensions.has(name))
+                {
                     let properties = instance.handle.get_physical_device_properties(physical);
-                    candidates.push((physical, family, properties));
+                    candidates.push((physical, family, extensions, properties));
                 }
             }
-            let (physical, queue_family, properties) = candidates
+            let (physical, queue_family, extensions, properties) = candidates
                 .into_iter()
                 // Of equal devices this takes the last one, but the driver puts the best first.
                 .rev()
-                .max_by_key(|(_, _, properties)| match properties.device_type {
-                    vk::PhysicalDeviceType::DISCRETE_GPU => 3,
-                    vk::PhysicalDeviceType::INTEGRATED_GPU => 2,
-                    vk::PhysicalDeviceType::VIRTUAL_GPU => 1,
-                    _ => 0,
+                .max_by_key(|(physical, _, extensions, properties)| {
+                    let is_shown_on = compositor.is_some_and(|number| {
+                        extensions.has(ash::ext::physical_device_drm::NAME)
+                            && device_numbers(&instance.handle, *physical).contains(&Some(number))
+                    });
+                    let speed = match properties.device_type {
+                        vk::PhysicalDeviceType::DISCRETE_GPU => 3,
+                        vk::PhysicalDeviceType::INTEGRATED_GPU => 2,
+                        vk::PhysicalDeviceType::VIRTUAL_GPU => 1,
+                        _ => 0,
+                    };
+                    (is_shown_on, speed)
                 })
                 .ok_or(
                     "No graphics card supports Vulkan 1.3 with 64-bit shader integers, scalar \
-                     block layout, 18 storage images of 8-bit and other formats, and compute \
-                     groups of 512",
+                     block layout, 18 storage images of 8-bit and other formats, compute \
+                     groups of 512, and, for a window, sharing images with other programs",
                 )?;
 
-            let extensions = instance
-                .handle
-                .enumerate_device_extension_properties(physical)?;
-            let has = |name: &CStr| {
-                extensions
-                    .iter()
-                    .any(|extension| extension.extension_name_as_c_str() == Ok(name))
-            };
-            let mut present_id = vk::PhysicalDevicePresentIdFeaturesKHR::default();
-            let mut present_wait = vk::PhysicalDevicePresentWaitFeaturesKHR::default();
             let mut names = Vec::new();
-            let mut has_present_wait = false;
-            if surface.is_some() {
-                names.push(ash::khr::swapchain::NAME.as_ptr());
-                if has(ash::khr::present_id::NAME) && has(ash::khr::present_wait::NAME) {
-                    let mut supported = vk::PhysicalDeviceFeatures2::default()
-                        .push_next(&mut present_id)
-                        .push_next(&mut present_wait);
-                    (instance.handle).get_physical_device_features2(physical, &mut supported);
-                    has_present_wait = present_id.present_id != 0 && present_wait.present_wait != 0;
-                }
-                if has_present_wait {
-                    names.push(ash::khr::present_id::NAME.as_ptr());
-                    names.push(ash::khr::present_wait::NAME.as_ptr());
-                }
+            if compositor.is_some() {
+                names.extend(WINDOW_EXTENSIONS.map(CStr::as_ptr));
             }
-            let has_memory_budget = has(ash::ext::memory_budget::NAME);
+            let has_memory_budget = extensions.has(ash::ext::memory_budget::NAME);
             if has_memory_budget {
                 names.push(ash::ext::memory_budget::NAME.as_ptr());
             }
@@ -136,9 +133,6 @@ impl Gpu {
                 .timeline_semaphore(true);
             let mut features13 =
                 vk::PhysicalDeviceVulkan13Features::default().synchronization2(true);
-            let mut present_id = vk::PhysicalDevicePresentIdFeaturesKHR::default().present_id(true);
-            let mut present_wait =
-                vk::PhysicalDevicePresentWaitFeaturesKHR::default().present_wait(true);
             let mut features = vk::PhysicalDeviceFeatures2::default()
                 .features(
                     vk::PhysicalDeviceFeatures::default()
@@ -149,11 +143,6 @@ impl Gpu {
                 )
                 .push_next(&mut features12)
                 .push_next(&mut features13);
-            if has_present_wait {
-                features = features
-                    .push_next(&mut present_id)
-                    .push_next(&mut present_wait);
-            }
             let device = instance.handle.create_device(
                 physical,
                 &vk::DeviceCreateInfo::default()
@@ -167,7 +156,7 @@ impl Gpu {
                 queue_family,
                 queue: device.get_device_queue(queue_family, 0),
                 timestamp_period: properties.limits.timestamp_period,
-                has_present_wait,
+                largest_image: properties.limits.max_image_dimension2_d,
                 has_memory_budget,
                 memory: instance
                     .handle
@@ -179,7 +168,7 @@ impl Gpu {
     }
 
     /// The first memory type in `allowed` with all `wanted` properties.
-    fn memory_type(&self, allowed: u32, wanted: vk::MemoryPropertyFlags) -> Option<u32> {
+    pub fn memory_type(&self, allowed: u32, wanted: vk::MemoryPropertyFlags) -> Option<u32> {
         (0..self.memory.memory_type_count).find(|&index| {
             let properties = self.memory.memory_types[index as usize].property_flags;
             allowed >> index & 1 == 1 && properties.contains(wanted)
@@ -219,15 +208,55 @@ impl Drop for Gpu {
     }
 }
 
-/// A queue family that can do everything, if the device qualifies.
+/// The extensions that a device supports.
+struct Extensions(Vec<vk::ExtensionProperties>);
+impl Extensions {
+    /// # Safety
+    /// `physical` belongs to the live `instance`.
+    unsafe fn of(instance: &ash::Instance, physical: vk::PhysicalDevice) -> Result<Self> {
+        // SAFETY: guaranteed by the caller.
+        let extensions = unsafe { instance.enumerate_device_extension_properties(physical)? };
+        Ok(Self(extensions))
+    }
+    /// O(extensions).
+    fn has(&self, name: &CStr) -> bool {
+        (self.0.iter()).any(|extension| extension.extension_name_as_c_str() == Ok(name))
+    }
+}
+
+/// The numbers of the files through which the kernel offers a device: one for all of it,
+/// and one for drawing only.
 ///
 /// # Safety
-/// `physical` and `surface` belong to the live `instance`.
+/// `physical` belongs to the live `instance` and supports `VK_EXT_physical_device_drm`.
+unsafe fn device_numbers(
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+) -> [Option<u64>; 2] {
+    let mut files = vk::PhysicalDeviceDrmPropertiesEXT::default();
+    let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut files);
+    // SAFETY: guaranteed by the caller.
+    unsafe { instance.get_physical_device_properties2(physical, &mut properties) };
+    [
+        (files.has_primary, files.primary_major, files.primary_minor),
+        (files.has_render, files.render_major, files.render_minor),
+    ]
+    .map(|(exists, major, minor)| (exists != 0).then(|| device_number(major as u64, minor as u64)))
+}
+
+/// Linux's number of a device file.
+fn device_number(major: u64, minor: u64) -> u64 {
+    (major >> 12 << 44) | ((major & 0xfff) << 8) | (minor >> 8 << 20) | (minor & 0xff)
+}
+
+/// A queue family that can compute and measure time, if the device qualifies.
+///
+/// # Safety
+/// `physical` belongs to the live `instance`.
 unsafe fn suitable_queue_family(
     instance: &ash::Instance,
     physical: vk::PhysicalDevice,
-    surface: Option<(&ash::khr::surface::Instance, vk::SurfaceKHR)>,
-) -> Result<Option<u32>> {
+) -> Option<u32> {
     // SAFETY: guaranteed by the caller.
     unsafe {
         let properties = instance.get_physical_device_properties(physical);
@@ -235,7 +264,7 @@ unsafe fn suitable_queue_family(
             || properties.limits.max_compute_work_group_invocations < 512
             || properties.limits.max_per_stage_descriptor_storage_images < STORAGE_IMAGES
         {
-            return Ok(None);
+            return None;
         }
         // Vulkan 1.3 guarantees the other features this program enables.
         let mut features12 = vk::PhysicalDeviceVulkan12Features::default();
@@ -250,28 +279,16 @@ unsafe fn suitable_queue_family(
             features12.scalar_block_layout,
         ];
         if needed.contains(&vk::FALSE) {
-            return Ok(None);
+            return None;
         }
-        let families = instance.get_physical_device_queue_family_properties(physical);
-        for (index, family) in families.iter().enumerate() {
-            let needed = vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE;
-            if !family.queue_flags.contains(needed) || family.timestamp_valid_bits == 0 {
-                continue;
-            }
-            let index = index as u32;
-            let presents = match surface {
-                Some((loader, surface)) => {
-                    // A device that cannot answer does not keep the others from being used.
-                    (loader.get_physical_device_surface_support(physical, index, surface))
-                        .unwrap_or(false)
-                }
-                None => true,
-            };
-            if presents {
-                return Ok(Some(index));
-            }
-        }
-        Ok(None)
+        instance
+            .get_physical_device_queue_family_properties(physical)
+            .iter()
+            .position(|family| {
+                family.queue_flags.contains(vk::QueueFlags::COMPUTE)
+                    && family.timestamp_valid_bits > 0
+            })
+            .map(|index| index as u32)
     }
 }
 
@@ -559,4 +576,19 @@ pub fn image_barrier(
         .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
         .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
         .subresource_range(COLOUR)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn device_numbers_match_the_kernel() {
+        let numbers = std::fs::read_to_string("/sys/class/mem/null/dev").unwrap();
+        let (major, minor) = numbers.trim().split_once(':').unwrap();
+        let number = device_number(major.parse().unwrap(), minor.parse().unwrap());
+        assert_eq!(number, std::fs::metadata("/dev/null").unwrap().rdev());
+        assert_eq!(device_number(0x12345, 0x5678), 0x1_2000_0563_4578);
+    }
 }

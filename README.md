@@ -21,7 +21,9 @@ loading, rendering, light, movement, performance, and what is planned.
 
 | File | Responsibility |
 | --- | --- |
-| `src/app.rs` | Window, input, frame loop |
+| `src/app.rs` | Frame loop |
+| `src/window.rs` | Window, input, showing images |
+| `src/wayland.rs`, `src/system.rs` | Messages to the compositor, Linux system calls |
 | `src/camera.rs` | Position, direction, field of view |
 | `src/world.rs`, `src/terrain.rs` | Voxels, edits, generated heights |
 | `src/sector.rs`, `src/surface.rs` | Trees built from the world, planes fitted to its surface |
@@ -30,7 +32,8 @@ loading, rendering, light, movement, performance, and what is planned.
 | `src/frame.rs` | What the shaders know about a frame |
 | `src/openness.rs` | Which parts of the openness cubes to measure |
 | `src/renderer.rs`, `src/pass.rs` | The steps of a frame, their pipelines and bindings |
-| `src/presentation.rs`, `src/gpu.rs` | Swapchain, device, memory |
+| `src/presentation.rs` | Images that the window can show, fences |
+| `src/gpu.rs` | Device, memory |
 | `src/glsl.rs` | Comparing the shaders with Rust in tests |
 | `shaders/world.glsl` | Looking up voxels |
 | `shaders/rays.glsl`, `shaders/search.glsl`, `shaders/trace.glsl` | The way of a ray, searching a line for voxels, following a ray |
@@ -40,12 +43,24 @@ loading, rendering, light, movement, performance, and what is planned.
 
 ## Requirements
 
+- 64-bit Linux 6.0 or newer
 - Rust 1.89 or newer and Cargo
-- CMake and a C compiler for the bundled GLFW
 - `glslc`
-- Linux development files for Wayland and xkbcommon
-- A graphics card and driver with Vulkan 1.3, 64-bit shader integers, and scalar block
-  layout
+- The Vulkan loader, and a graphics card and driver with Vulkan 1.3, 64-bit shader integers,
+  scalar block layout, and images shared as dma-bufs with format modifiers
+- A Wayland compositor with `xdg_wm_base` and version 4 of `zwp_linux_dmabuf_v1`
+
+Jord also uses these Wayland protocols where the compositor has them:
+
+| Protocol | Without it |
+| --- | --- |
+| `wp_fractional_scale_manager_v1`, `wp_viewporter` | One pixel for each unit of the window's size |
+| `wp_fifo_manager_v1` | Frames wait for `wl_surface.frame` |
+| `wp_presentation` | Finished frames may queue up, so input shows a little later |
+| `zwp_relative_pointer_manager_v1` | The mouse only turns the view as far as the cursor can move |
+| `zwp_pointer_constraints_v1` | The hidden cursor can leave the window |
+| `wp_cursor_shape_manager_v1` | The released cursor stays hidden above the window |
+| `zxdg_decoration_manager_v1` | The compositor decides about borders |
 
 ## Build and run
 

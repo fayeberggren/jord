@@ -83,6 +83,21 @@ Filters such as SMAA, FXAA, or CMAA2 look at the finished image and guess where 
 rays measure it. Judged against 64 rays per pixel, a filter after them only does harm: SMAA
 raises the error by about a third on views near the ground.
 
+## On the display
+
+The last step copies the image into one that Jord shares with the compositor, the program
+that draws the desktop. [presentation.rs](../src/presentation.rs) makes up to four of these: one
+on the display, one waiting behind it, and two being drawn. Jord and the compositor each say
+which arrangements of pixels in memory they can use, and the driver picks the best that both
+know. A full-screen image can then go to the display without another copy.
+
+Each image carries fences from the kernel. The compositor waits for Jord's fence before it
+reads an image, and Jord's next frame waits for the compositor's fence before it writes to that
+image again. The processor waits for neither.
+
+Every refresh of the display shows one new image. Jord starts a frame only when the one before
+the last has reached the display, so finished images do not pile up and your input shows soon.
+
 ## Colours
 
 Light is added up in linear units, which is how light behaves. The last step converts it to

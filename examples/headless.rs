@@ -12,7 +12,7 @@ use ash::vk;
 use jord::{
     camera::Camera,
     gpu::{Access, Buffer, Gpu, GpuBlocks, Image, Instance, Result},
-    renderer::{FRAMES_IN_FLIGHT, GpuTime, Mode, Output, Renderer},
+    renderer::{COLOUR_FORMAT, FRAMES_IN_FLIGHT, GpuTime, Mode, Output, Renderer},
     storage::SectorStorage,
     streaming::{Streamer, Update, View},
     world::{VOXEL_EDGE, Voxel, VoxelCoordinate, World},
@@ -80,9 +80,9 @@ impl Headless {
             width: settings.number("width", 2560.0) as u32,
             height: settings.number("height", 1440.0) as u32,
         };
-        let gpu = Gpu::new(Instance::new(&[])?, None)?;
+        let gpu = Gpu::new(Instance::new()?, None)?;
         let usage = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC;
-        let target = Image::new(&gpu, extent.into(), vk::Format::R8G8B8A8_UNORM, usage)?;
+        let target = Image::new(&gpu, extent.into(), COLOUR_FORMAT, usage)?;
         let renderer = Renderer::new(gpu.clone(), settings.mode())?;
         let storage = SectorStorage::new(Box::new(GpuBlocks::new(gpu.clone())));
         let streamer = Streamer::new(
@@ -126,6 +126,7 @@ impl Headless {
         let output = Output {
             image: self.target.handle,
             layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            next_owner: self.gpu.queue_family,
         };
         self.renderer
             .render(camera, &self.streamer, &self.update, output, None, None)?;
