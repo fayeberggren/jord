@@ -76,6 +76,17 @@ Not solved, or not tried:
 - the borders between the boxes of voxels, where the light must not jump
 - the time that either way takes on a graphics card
 
+## Ideas that passed a first test
+
+Small programs outside the game have tried these. None is decided.
+
+| Idea | What it gives | Limit |
+| --- | --- | --- |
+| Generate only the caves that could be seen: a search runs outwards from the camera through the air, in 96 narrow cones | Ground full of caves takes 53 to 373 megabytes at level 0, where storing all of them takes 1.500 to 2.200 | Works for levels 0 to 2, which reach 900 metres. Further away, narrow tunnels fill the ground like a sponge and take 1.100 megabytes or more for a single level. |
+| Keep still water as flat pieces: connected air in one layer of a chunk fills together, so it needs one number | Lakes and flooded caves that hold exactly their water, with 1 piece for 1.159 to 3.570 voxels | Tells where water comes to rest, not how it moves |
+| Tell a player far away about an edit only when a voxel changes at the level that the player sees | With 82.208 people building, 50.000 changes a second instead of 82 million | Does not help where everyone stands in one place |
+| Refine ground from coarse to fine instead of computing a height for each column | Overhangs and rough rock for 2,7 to 5,5 million instructions a sector. Building a sector takes about 2 million now. | Three to four times as much with caves |
+
 ## Networking
 
 Terrain is the same on every computer that knows the seed. A server therefore needs to send
