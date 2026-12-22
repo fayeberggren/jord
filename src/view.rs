@@ -25,7 +25,7 @@ pub struct View {
     /// Sectors along each edge of the boxes that keep voxels small on the screen.
     pub span: i64,
     /// The finest level that is needed: no box of a finer one would hold any ground. From far
-    /// away that is true for all of them.
+    /// away, that is beyond the last level.
     pub finest: u32,
 }
 /// How much wider than the way to the ground a box has to be before it is loaded, so that this
@@ -54,7 +54,7 @@ impl View {
             height: globe.height(distance),
             reach: chart.furthest(Sight::from(terrain, distance).angle),
             span,
-            finest: (finest as u32).min(terrain.levels()),
+            finest: finest as u32,
         }
     }
 }
@@ -125,7 +125,7 @@ mod tests {
             (1e6, 12),
             (2e6, 13),
             (3e6, 14),
-            (1e12, 14),
+            (1e7, 16),
         ];
         for (height, expected) in documented {
             assert_eq!(finest(height), expected, "{height} metres");

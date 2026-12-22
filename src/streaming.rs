@@ -318,7 +318,9 @@ impl Streamer {
             let furthest = 2 * (SPARE_REACH * view.reach / scale + SLACK).ceil() as i64;
             let wanted = furthest.min(view.span).min(limit).max(FIRST_SPAN);
             let camera = in_sectors(index);
-            update.changed |= level.finish_boxes(camera, &mut self.retired);
+            // One that the camera has just risen above may soon be needed again.
+            let is_needed = index + 1 >= view.finest;
+            update.changed |= level.finish_boxes(camera, is_needed, &mut self.retired);
             // A level is needed when it reaches the ground, and the finer boxes end before the
             // horizon as they are now.
             if index < view.finest || is_enough {
@@ -362,6 +364,7 @@ impl Streamer {
 mod tests {
     use super::*;
     use crate::{
+        camera::Camera,
         globe::Face,
         level::{
             GROUP, GROUPS, Patches, SectorPosition, TABLE_ENTRIES, TableEntry, tests::table_index,
@@ -813,6 +816,28 @@ mod tests {
         let far = [5.0e7, 4000.0, -3.0e7];
         fixture.settle(far, 0.0);
         fixture.assert_matches_world(far);
+    }
+
+    #[test]
+    fn no_level_stays_once_the_planet_is_too_far_away_for_its_voxels() {
+        let terrain = Terrain::new(DEFAULT_SEED, 300.0);
+        let mut fixture = Fixture::new(World::new(terrain), 16);
+        let levels = 0..terrain.levels() as usize;
+        for (height, are_voxels_visible) in [(20.0, true), (1e5, false), (300.0, true)] {
+            let camera = Camera::new(UP, 300.0 + height, 0.0);
+            let view = View::new(&camera, terrain, 1440);
+            fixture.show(view);
+            while fixture.streamer.is_loading() {
+                std::thread::sleep(Duration::from_millis(1));
+                fixture.show(view);
+            }
+            let streamer = &fixture.streamer;
+            assert_eq!(streamer.is_covered(), are_voxels_visible);
+            let is_any_visible = levels
+                .clone()
+                .any(|level| streamer.visible(level).is_some());
+            assert_eq!(is_any_visible, are_voxels_visible);
+        }
     }
 
     #[test]

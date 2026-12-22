@@ -869,10 +869,7 @@ pub fn solid_top(height: f32, level: u32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        vector::{Vector, unit},
-        world::EARTH_RADIUS,
-    };
+    use crate::{vector::Vector, world::EARTH_RADIUS};
 
     fn terrain() -> Terrain {
         Terrain::new(DEFAULT_SEED, EARTH_RADIUS)

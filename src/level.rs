@@ -284,29 +284,34 @@ impl Level {
         self.too_wide = None;
     }
 
-    /// Drops the boxes that the camera has left, and publishes the next one once it is
-    /// complete. Returns whether it did either.
+    /// Drops the boxes that the camera has left, or all if they are not `needed` any more, and
+    /// publishes the next one once it is complete. Returns whether it did either.
     /// O(1), and O(SLOTS^2 * GROUPS) when something visible has changed.
-    pub fn finish_boxes(&mut self, camera: [f64; 3], retired: &mut Retired) -> bool {
+    pub fn finish_boxes(
+        &mut self,
+        camera: [f64; 3],
+        is_needed: bool,
+        retired: &mut Retired,
+    ) -> bool {
+        let is_useful = |bounds: LevelBox| is_needed && bounds.is_useful(camera);
         let mut is_changed = false;
         self.is_blocked = false;
         // The box is useless once the camera has left it, and its slots are
         // needed elsewhere.
         if self
             .visible
-            .take_if(|visible| !visible.is_useful(camera))
+            .take_if(|visible| !is_useful(*visible))
             .is_some()
         {
             is_changed = true;
             // What it held is enough for the next box.
             self.too_wide = None;
         }
-        let is_over = |target: &mut Target| {
-            !target.bounds.is_useful(camera) || Arc::weak_count(&target.jobs) == 0
-        };
+        let is_over =
+            |target: &mut Target| !is_useful(target.bounds) || Arc::weak_count(&target.jobs) == 0;
         if let Some(target) = self.target.take_if(is_over) {
             is_changed = true;
-            if target.bounds.is_useful(camera) {
+            if is_useful(target.bounds) {
                 self.visible = Some(target.bounds);
             }
         }
