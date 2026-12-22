@@ -195,6 +195,10 @@ fn torus(axis: i64) -> usize {
 fn column_index(x: i64, z: i64) -> usize {
     torus(z) * SLOTS as usize + torus(x)
 }
+/// The sector that a row of the torus stands for among the [`SLOTS`] from `bottom` upwards.
+fn sector_y(bottom: i64, row: u32) -> i64 {
+    bottom + (i64::from(row) - bottom).rem_euclid(SLOTS)
+}
 
 /// The loaded sectors with one x and z. All are inside the level's visible or target
 /// box, which share the torus, so a row stands for exactly one sector.
@@ -256,8 +260,9 @@ struct Level {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Job {
     column: SectorColumn,
-    /// Lowest sector and a bit for each sector above it that has to be built.
+    /// No sector that has to be built is below this one.
     bottom: i64,
+    /// A bit for each row of the torus that has to be built.
     rows: u64,
     revision: u64,
     /// Whether this replaces sectors that an edit has changed.
@@ -281,10 +286,10 @@ struct BuiltColumn {
     job: Job,
     /// Number of edits the sectors include.
     edits: u64,
-    /// Rows counted like [`Job::rows`].
+    /// The rows of the job that are not air, as [`Job::rows`] has them.
     occupied: u64,
     trees: Vec<Tree>,
-    /// Rows that did not fit in memory.
+    /// The rows that did not fit in memory.
     failed: u64,
 }
 
@@ -620,7 +625,7 @@ impl Streamer {
         let SectorColumn { level: index, x, z } = job.column;
         let index = index as usize;
         let level = &mut self.levels[index];
-        let turn = torus(job.bottom) as u32;
+        let position = |row| (index, [x, sector_y(job.bottom, row), z]);
         let visible = level.visible.map_or(0, |visible| visible.rows(x, z));
         let target = (level.target.as_ref()).map_or(0, |target| target.bounds.rows(x, z));
         let is_wanted = job.is_edit
@@ -630,12 +635,12 @@ impl Streamer {
         } else {
             0
         };
-        let mut accepted = stored.rotate_left(turn) & (visible | target);
+        let mut accepted = stored & (visible | target);
         if !self.rebuilt.is_empty() {
             for row in set_bits(stored) {
-                let position = (index, [x, job.bottom + i64::from(row), z]);
+                let position = position(row);
                 if (self.rebuilt.get(&position)).is_some_and(|edits| *edits > built.edits) {
-                    accepted &= !(1u64 << row).rotate_left(turn);
+                    accepted &= !(1 << row);
                 } else if job.is_edit {
                     self.rebuilt.insert(position, built.edits);
                 }
@@ -650,9 +655,8 @@ impl Streamer {
         (self.retired).extend(replaced.map(|allocation| (submitted, allocation)));
         // Frames in flight may read any slot of an older visible box.
         let is_shared = frames.completed < level.exclusive_after;
-        let occupied = built.occupied.rotate_left(turn) & accepted;
         for tree in built.trees {
-            let row = (tree.row + turn) % SLOTS as u32;
+            let row = tree.row;
             if accepted >> row & 1 == 0 {
                 self.storage.free(tree.allocation);
                 continue;
@@ -669,16 +673,15 @@ impl Streamer {
             } else {
                 self.table.write(slot, entry);
             }
-            column.trees.push(Tree { row, ..tree });
+            column.trees.push(tree);
         }
         column.loaded |= accepted;
-        column.occupied = column.occupied & !accepted | occupied;
+        column.occupied = column.occupied & !accepted | built.occupied & accepted;
 
         if accepted & visible != 0 {
             level.is_stale = true;
             update.changed = true;
-            let rows = set_bits((accepted & visible).rotate_right(turn));
-            (update.replaced).extend(rows.map(|row| (index, [x, job.bottom + i64::from(row), z])));
+            (update.replaced).extend(set_bits(accepted & visible).map(position));
         }
 
         let has_failed = built.failed != 0;
@@ -703,9 +706,7 @@ impl Streamer {
             return;
         }
         if job.is_edit {
-            let rows = set_bits(built.failed);
-            let positions = rows.map(|row| (index, [x, job.bottom + i64::from(row), z]));
-            self.postponed.extend(positions);
+            (self.postponed).extend(set_bits(built.failed).map(position));
         }
         if self.memory_retry.is_none() {
             eprintln!("Jord: graphics memory is full; distant terrain gets less detail");
@@ -738,7 +739,7 @@ impl Streamer {
                         z: position[2],
                     },
                     bottom: position[1],
-                    rows: 1,
+                    rows: 1 << torus(position[1]),
                     revision: self.revision,
                     is_edit: true,
                     priority: (false, index as u32, -1),
@@ -756,8 +757,8 @@ impl Level {
         let mut jobs = Vec::new();
         for z in z0..z0 + bounds.span {
             for x in x0..x0 + bounds.span {
-                let missing = bounds.rows(x, z) & !self.columns[column_index(x, z)].loaded;
-                if missing == 0 {
+                let rows = bounds.rows(x, z) & !self.columns[column_index(x, z)].loaded;
+                if rows == 0 {
                     continue;
                 }
                 let offset = [x as f64 + 0.5 - camera[0], z as f64 + 0.5 - camera[2]];
@@ -768,7 +769,7 @@ impl Level {
                         z,
                     },
                     bottom,
-                    rows: missing.rotate_right(torus(bottom) as u32),
+                    rows,
                     revision,
                     is_edit: false,
                     priority: (
@@ -885,8 +886,10 @@ fn work(
         };
         let (source, edits) = {
             let edited = world.read().unwrap();
-            let rows = job.bottom..job.bottom + i64::from(job.rows.ilog2() + 1);
-            let source = ColumnSource::capture(&edited.world, job.column, rows);
+            // The same rows, but with the one of the sector at the bottom as bit 0.
+            let rows = job.rows.rotate_right(torus(job.bottom) as u32);
+            let sectors_y = job.bottom..job.bottom + i64::from(rows.ilog2() + 1);
+            let source = ColumnSource::capture(&edited.world, job.column, sectors_y);
             (source, edited.edits)
         };
         let mut sectors = builder.begin(source);
@@ -898,7 +901,7 @@ fn work(
             job,
         };
         for row in set_bits(built.job.rows) {
-            match sectors.build(built.job.bottom + i64::from(row)) {
+            match sectors.build(sector_y(built.job.bottom, row)) {
                 SectorContent::Air => continue,
                 SectorContent::Solid => {}
                 SectorContent::Tree(words) => match storage.store(words) {
