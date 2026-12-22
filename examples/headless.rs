@@ -111,7 +111,7 @@ impl Headless {
         })
     }
     fn stream(&mut self, camera: &Camera) -> Result<()> {
-        let view = View::new(camera, self.streamer.globe(), self.extent.height);
+        let view = View::new(camera, self.streamer.terrain(), self.extent.height);
         let update = self.streamer.update(view, self.renderer.progress()?);
         self.update.merge(update);
         Ok(())

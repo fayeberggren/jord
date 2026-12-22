@@ -9,7 +9,6 @@ use crate::{
     level::{Contents, Groups, LEVELS, LevelBox},
     openness::{FillJob, JOBS, SCALES, ScaleUniform},
     streaming::Streamer,
-    terrain::{BASE_HEIGHT, MAXIMUM_HEIGHT},
     torus::slot,
     vector::{Complex, Vector, cross, divide, dot, length, multiply, square_length},
     view::Sight,
@@ -128,7 +127,8 @@ impl FrameUniform {
         let half_height = (camera.fov.to_radians() * 0.5).tan();
         let half_width = half_height * image[0] as f32 / image[1] as f32;
         let distance = length(camera.position);
-        let globe = streamer.globe();
+        let terrain = streamer.terrain();
+        let globe = terrain.globe();
         let chart = globe.chart(streamer.map().tile, camera.up());
         // The camera's directions along the axes of the map.
         let on_map = |way: Vector| chart.axes.map(|axis| dot(way, axis) as f32);
@@ -137,7 +137,7 @@ impl FrameUniform {
         let (pitch_sine, pitch_cosine) = camera.pitch.sin_cos();
         let mixed = |a: f32, b: f32| std::array::from_fn(|i| a * ahead[i] + b * up[i]);
 
-        let sight = Sight::from(globe, distance);
+        let sight = Sight::from(terrain, distance);
         let corner_count = chart.corners_within(sight.angle, PATH_REACH);
         let corners = chart.corners(globe.locate(streamer.map().tile, camera.up()));
         let mut power = [1.0, 0.0];
@@ -157,10 +157,9 @@ impl FrameUniform {
         };
         let bend = bend.hypot(1.0 / globe.radius);
         // Close to the ground, what has not loaded yet stays black: nothing there is smooth.
-        let is_ball_visible =
-            !streamer.is_covered() && streamer.camera()[1] > f64::from(MAXIMUM_HEIGHT);
-        let ball = if is_ball_visible {
-            globe.distance(f64::from(BASE_HEIGHT))
+        let [_, highest] = terrain.range();
+        let ball = if !streamer.is_covered() && streamer.camera()[1] > highest {
+            globe.distance(terrain.middle())
         } else {
             0.0
         };

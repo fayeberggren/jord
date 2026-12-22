@@ -10,11 +10,12 @@
 //! dropped sector is free once they have finished.
 
 use crate::{
-    globe::{Globe, Map},
+    globe::Map,
     level::{Contents, FIRST_SPAN, LEVELS, Level, LevelBox, SLACK, SPANS, Update, square_distance},
     placement::{columns_with, is_shown_alike},
     sector::{Scene, SectorColumn},
     storage::{Retired, SectorStorage},
+    terrain::Terrain,
     torus::slot,
     vector::Vector,
     view::View,
@@ -145,8 +146,8 @@ impl Rebuilds {
 
 pub struct Streamer {
     scene: Arc<RwLock<Scene>>,
-    globe: Globe,
     /// The scene's.
+    terrain: Terrain,
     map: Map,
     /// On the map, in full-size voxels: along x and z, and above sea level along y.
     camera: [f64; 3],
@@ -167,14 +168,14 @@ impl Streamer {
         workers: usize,
         notify: impl Fn() + Send + Sync + 'static,
     ) -> std::io::Result<Self> {
-        let globe = world.globe();
-        let map = Map::new(globe, [0.0, 1.0, 0.0]);
+        let terrain = world.terrain();
+        let map = Map::new(terrain.globe(), [0.0, 1.0, 0.0]);
         let scene = Arc::new(RwLock::new(Scene { world, map }));
         let storage = Arc::new(storage);
         Ok(Self {
             workers: Workers::new(workers, &scene, &storage, notify)?,
             scene,
-            globe,
+            terrain,
             map,
             camera: [0.0; 3],
             storage,
@@ -191,8 +192,8 @@ impl Streamer {
         })
     }
 
-    pub fn globe(&self) -> Globe {
-        self.globe
+    pub fn terrain(&self) -> Terrain {
+        self.terrain
     }
     /// How the planet was rolled out in the last update.
     pub fn map(&self) -> &Map {
@@ -233,9 +234,10 @@ impl Streamer {
     pub fn set_voxel(&mut self, p: VoxelCoordinate, value: Voxel) -> bool {
         let changed = self.scene.write().unwrap().world.set_voxel(p, value);
         if changed {
-            for level in 0..=MAXIMUM_EDIT_LEVEL.min(self.globe.coarsest_level()) {
+            let globe = self.terrain.globe();
+            for level in 0..self.terrain.levels().min(MAXIMUM_EDIT_LEVEL + 1) {
                 let y = (p.y >> level).div_euclid(SECTOR_EDGE as i64);
-                for column in columns_with(self.globe, &self.map, p.face, [p.x, p.z], level) {
+                for column in columns_with(globe, &self.map, p.face, [p.x, p.z], level) {
                     if self.levels[level as usize].holds([column.x, y, column.z]) {
                         self.rebuilds.add(column, 1 << slot(y));
                     }
@@ -249,8 +251,9 @@ impl Streamer {
     /// something else now than `before` are out of the camera's sight, but may come into it
     /// soon. O(1), and O(SLOTS^2 * log columns) for each level if there are any.
     fn follow(&mut self, direction: Vector) -> [f64; 2] {
+        let globe = self.terrain.globe();
         let before = self.map;
-        let place = self.map.follow(self.globe, direction);
+        let place = self.map.follow(globe, direction);
         if self.map == before {
             return place;
         }
@@ -259,8 +262,8 @@ impl Streamer {
             .map(|(square, _)| square)
             .filter(|square| before.tile(*square) != self.map.tile(*square))
             .collect();
-        for (level, state) in (0..=self.globe.coarsest_level()).zip(&self.levels) {
-            let edge = self.globe.edge >> level;
+        for (level, state) in (0..self.terrain.levels()).zip(&self.levels) {
+            let edge = globe.edge >> level;
             for square in &squares {
                 let [first, last] = [0, edge - 1].map(|inside| {
                     square.map(|axis| (axis * edge + inside).div_euclid(SECTOR_EDGE as i64))
@@ -309,7 +312,7 @@ impl Streamer {
         let limit = self.memory.span;
         self.is_covered = false;
         let mut is_enough = false;
-        for (index, level) in (0..=self.globe.coarsest_level()).zip(&mut self.levels) {
+        for (index, level) in (0..self.terrain.levels()).zip(&mut self.levels) {
             let scale = SECTOR_EDGE as f64 * f64::from(1u32 << index);
             // No further than to behind the horizon.
             let furthest = 2 * (SPARE_REACH * view.reach / scale + SLACK).ceil() as i64;
@@ -337,7 +340,7 @@ impl Streamer {
     /// O(SLOTS^2) when a box did not fit in memory.
     fn accept(&mut self, built: BuiltColumn, update: &mut Update) {
         let maps = [&built.map, &self.map];
-        if maps[0] != maps[1] && !is_shown_alike(self.globe, maps, built.job.column) {
+        if maps[0] != maps[1] && !is_shown_alike(self.terrain.globe(), maps, built.job.column) {
             // The map has changed since the job began, so it has to be done again.
             let trees = built.trees.into_iter();
             self.retired.extend(trees.map(|tree| tree.allocation));
@@ -365,7 +368,7 @@ mod tests {
         },
         sector::SectorContent,
         storage::tests::{exhaust, host_storage, read},
-        terrain::{DEFAULT_SEED, Terrain, solid_top},
+        terrain::{DEFAULT_SEED, solid_top},
         tree::tree_voxel,
         vector::unit,
         workers::Tree,
@@ -420,7 +423,7 @@ mod tests {
         fn frame(&mut self, [x, height, z]: [f64; 3], reach: f64) {
             let tile = Face::of(UP).tile();
             self.show(View {
-                direction: self.streamer.globe().direction(tile, [x, z]),
+                direction: self.streamer.terrain().globe().direction(tile, [x, z]),
                 height,
                 reach,
                 span: self.span,
@@ -583,7 +586,7 @@ mod tests {
         }
         /// The column of a face that is shown at a place, if that is in sight.
         fn column(&self, place: [i64; 2]) -> Option<(Face, [i64; 2])> {
-            let edge = self.streamer.globe().edge;
+            let edge = self.streamer.terrain().globe().edge;
             let place = place.map(|axis| axis + self.middle);
             let tile = (self.streamer.map()).tile(place.map(|axis| axis.div_euclid(edge)))?;
             let inside = place.map(|axis| axis.rem_euclid(edge));
@@ -814,12 +817,7 @@ mod tests {
 
     #[test]
     fn the_way_around_a_corner_shows_every_face_in_its_place() {
-        let globe = Globe::new(2000.0);
-        let world = World::new(Terrain {
-            seed: DEFAULT_SEED,
-            globe,
-        });
-        let mut fixture = Fixture::new(world, 16);
+        let mut fixture = Fixture::new(World::new(Terrain::new(DEFAULT_SEED, 2000.0)), 16);
         let mut changes = 0;
         for step in 0..24 {
             // Around the corner where the three axes are alike, a few sectors away.

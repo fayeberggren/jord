@@ -143,7 +143,7 @@ mod tests {
     #[test]
     fn pieces_cover_every_column_that_can_be_seen_once() {
         for (radius, levels) in [(30.0, 0..4), (3000.0, 5..8)] {
-            let globe = Globe::new(radius);
+            let globe = Globe::new(radius, 8);
             // Close to a corner, so that sectors show parts of three faces.
             let map = Map::new(globe, unit([0.52, 0.6, 0.55]));
             for level in levels {
@@ -191,7 +191,7 @@ mod tests {
 
     #[test]
     fn neighbouring_columns_of_the_map_are_neighbours_on_the_planet() {
-        let globe = Globe::new(300.0);
+        let globe = Globe::new(300.0, 0);
         let map = Map::new(globe, unit([0.9, 1.0, 0.2]));
         let place = |column: [i64; 2]| {
             let square = column.map(|axis| axis.div_euclid(globe.edge));

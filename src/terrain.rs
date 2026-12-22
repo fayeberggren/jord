@@ -65,15 +65,16 @@ const RIDGE_ONSET: [f32; 2] = [-0.25, 0.55];
 
 // In voxels.
 const WARP_AMPLITUDE: f32 = 4096.0;
-/// Of all ground from [`FLAT_LEVEL`] on.
-pub const BASE_HEIGHT: f32 = 1024.0;
+const BASE_HEIGHT: f32 = 1024.0;
 const BROAD_AMPLITUDE: f32 = 4608.0;
 const RIDGE_AMPLITUDE: f32 = 2560.0;
 const DETAIL_AMPLITUDE: f32 = 320.0;
-/// Between these heights lies all ground.
-pub const MINIMUM_HEIGHT: f32 = BASE_HEIGHT - HIGHEST_NOISE * (BROAD_AMPLITUDE + DETAIL_AMPLITUDE);
-pub const MAXIMUM_HEIGHT: f32 =
+const MINIMUM_HEIGHT: f32 = BASE_HEIGHT - HIGHEST_NOISE * (BROAD_AMPLITUDE + DETAIL_AMPLITUDE);
+const MAXIMUM_HEIGHT: f32 =
     BASE_HEIGHT + HIGHEST_NOISE * (BROAD_AMPLITUDE + DETAIL_AMPLITUDE) + RIDGE_AMPLITUDE;
+
+/// Planets with a smaller radius than this, in metres, have smaller hills too.
+const LARGE_RADIUS: f64 = 10_000.0;
 
 /// The height of columns that have no ground at all.
 pub const NO_GROUND: f32 = -((1u32 << 28) as f32);
@@ -93,21 +94,71 @@ pub struct Block {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Terrain {
-    pub seed: u32,
-    pub globe: Globe,
+    seed: u32,
+    globe: Globe,
+    /// Binary logarithm of how many times smaller the hills are than those of large planets.
+    shrink: u32,
+    /// The planet as many times larger, on which the hills have their full size. Its grid is that
+    /// of this planet with voxels that are so much larger.
+    large: Globe,
 }
 impl Terrain {
-    /// Writes the surface heights of a block in voxels, row by row along x, each for the middle
-    /// of a column. O(BLOCK_EDGE^2).
-    pub fn heights(self, block: Block, out: &mut [f32]) {
-        self.part_heights(Part::new(block), out);
+    /// Of a planet with some radius in metres, which is no less than two.
+    pub fn new(seed: u32, radius: f64) -> Self {
+        let shrink = (LARGE_RADIUS / radius).log2().ceil().max(0.0) as u32;
+        let coarsest = FLAT_LEVEL - 1;
+        Self {
+            seed,
+            globe: Globe::new(radius, coarsest - shrink),
+            shrink,
+            large: Globe::new(radius * f64::from(1u32 << shrink), coarsest),
+        }
     }
-    /// Writes the heights of part of a block, of which `out` begins with the first column.
-    /// O(BLOCK_EDGE * part.size), and that for each of O(log(part.size)) smaller parts if a
-    /// corner of the cube is close by.
+    pub fn globe(self) -> Globe {
+        self.globe
+    }
+    /// How many levels show hills. The voxels of all others are too large for that.
+    pub fn levels(self) -> u32 {
+        FLAT_LEVEL - self.shrink
+    }
+    /// What a height on the larger planet is on this one.
+    fn shrunk(self, height: f32) -> f32 {
+        height / (1u32 << self.shrink) as f32
+    }
+    /// Between these heights, in voxels, lies all ground.
+    pub fn range(self) -> [f64; 2] {
+        [MINIMUM_HEIGHT, MAXIMUM_HEIGHT].map(|height| f64::from(self.shrunk(height)))
+    }
+    /// The height in voxels around which the hills lie.
+    pub fn middle(self) -> f64 {
+        f64::from(self.shrunk(BASE_HEIGHT))
+    }
+
+    /// Writes the surface heights of a block in voxels, row by row along x, each for the middle
+    /// of a column. Columns beyond the face may keep what they had. O(BLOCK_EDGE^2).
+    pub fn heights(self, block: Block, out: &mut [f32]) {
+        self.part_heights(self.enlarged(block), out);
+        if self.shrink > 0 {
+            for height in out {
+                *height = self.shrunk(*height);
+            }
+        }
+    }
+    /// The same block of the larger planet.
+    fn enlarged(self, block: Block) -> Part {
+        Part::new(Block {
+            level: block.level + self.shrink,
+            ..block
+        })
+    }
+    /// Writes the heights of part of a block of the larger planet, of which `out` begins with
+    /// the first column. O(BLOCK_EDGE * part.size), and that for each of O(log(part.size))
+    /// smaller parts if a corner of the cube is close by, or a side of the face inside.
     fn part_heights(self, part: Part, out: &mut [f32]) {
-        let patch = Patch::new(self.globe, part);
-        if patch.reaches(part) {
+        if part.origin.iter().any(|axis| *axis >= self.large.edge) {
+            return;
+        }
+        if let Some(patch) = self.patch(part) {
             self.row_heights(&patch, part, 0..part.size, out);
             return;
         }
@@ -115,6 +166,15 @@ impl Terrain {
             let first = (z * BLOCK_EDGE + x) * part.size / 2;
             self.part_heights(part.quarter([x, z]), &mut out[first..]);
         }
+    }
+    /// Where the grid of a part is in space, unless that takes several smaller parts.
+    fn patch(self, part: Part) -> Option<Patch> {
+        // The terms are those around the middle, which has to lie on the face.
+        let edge = self.large.edge as f64;
+        if part.middle().iter().any(|axis| *axis > edge) {
+            return None;
+        }
+        Some(Patch::new(self.large, part)).filter(|patch| patch.reaches(part))
     }
     /// Writes the heights of some rows of a part. O(BLOCK_EDGE * rows).
     fn row_heights(self, patch: &Patch, part: Part, rows: Range<usize>, out: &mut [f32]) {
@@ -131,21 +191,21 @@ impl Terrain {
         let edge = BLOCK_EDGE as i64;
         let position = column.map(|axis| axis.div_euclid(edge));
         let [mut x, mut z] = column.map(|axis| axis.rem_euclid(edge) as usize);
-        let mut part = Part::new(Block {
+        let mut part = self.enlarged(Block {
             face,
             level: 0,
             position,
         });
-        let mut patch = Patch::new(self.globe, part);
-        while !patch.reaches(part) {
+        let mut heights = [0.0; BLOCK_EDGE];
+        loop {
+            if let Some(patch) = self.patch(part) {
+                self.row_heights(&patch, part, z..z + 1, &mut heights);
+                return self.shrunk(heights[x]);
+            }
             let half = part.size / 2;
             part = part.quarter([x / half, z / half]);
-            patch = Patch::new(self.globe, part);
             (x, z) = (x % half, z % half);
         }
-        let mut heights = [0.0; BLOCK_EDGE];
-        self.row_heights(&patch, part, z..z + 1, &mut heights);
-        heights[x]
     }
 }
 
@@ -177,6 +237,11 @@ impl Part {
             size,
             ..self
         }
+    }
+    /// In full-size voxels from the lowest corner of the face.
+    fn middle(self) -> [f64; 2] {
+        let half = (self.size as i64) << self.stride_shift;
+        self.origin.map(|axis| axis as f64 + half as f64 * 0.5)
     }
     /// Voxels from the middle of the part to its outermost columns.
     fn radius(self) -> f64 {
@@ -321,8 +386,7 @@ const PATCH_REACH: f64 = 0.45;
 const PATCH_EXTENT: f64 = 8.0;
 impl Patch {
     fn new(globe: Globe, part: Part) -> Self {
-        let half = (part.size as i64) << part.stride_shift;
-        let middle = part.origin.map(|axis| axis as f64 + half as f64 * 0.5);
+        let middle = part.middle();
         let from_middle = middle.map(|axis| axis - globe.edge as f64 * 0.5);
         let tile = part.face.tile();
         let chart = globe.chart(tile, globe.direction(tile, from_middle));
@@ -805,13 +869,13 @@ pub fn solid_top(height: f32, level: u32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vector::{Vector, unit};
+    use crate::{
+        vector::{Vector, unit},
+        world::EARTH_RADIUS,
+    };
 
     fn terrain() -> Terrain {
-        Terrain {
-            seed: DEFAULT_SEED,
-            globe: Globe::new(6_371_000.0),
-        }
+        Terrain::new(DEFAULT_SEED, EARTH_RADIUS)
     }
     fn top() -> Face {
         Face::of([0.0, 1.0, 0.0])
@@ -819,6 +883,7 @@ mod tests {
 
     /// The generator's definition written out for one direction.
     fn reference(terrain: Terrain, direction: Vector, level: u32) -> f64 {
+        let level = level + terrain.shrink;
         let noise = |place: Vector, wave: Wave, salt: u32| {
             if wave.length < level + 2 {
                 return 0.0;
@@ -844,7 +909,7 @@ mod tests {
             }
             value * f64::from(NOISE_SCALE)
         };
-        let place = direction.map(|axis| axis * terrain.globe.radius / VOXEL_EDGE);
+        let place = direction.map(|axis| axis * terrain.large.radius / VOXEL_EDGE);
         let warped = [0, 1, 2]
             .map(|i| place[i] + f64::from(WARP_AMPLITUDE) * noise(place, WARP_WAVE, WARP_SEEDS[i]));
         let broad: f64 = (0..2)
@@ -854,10 +919,11 @@ mod tests {
         let [begin, end] = RIDGE_ONSET.map(f64::from);
         let mask = ((broad - begin) / (end - begin)).clamp(0.0, 1.0);
         let mask = mask * mask * (3.0 - 2.0 * mask);
-        f64::from(BASE_HEIGHT)
+        let height = f64::from(BASE_HEIGHT)
             + broad * f64::from(BROAD_AMPLITUDE)
             + ridge * ridge * mask * f64::from(RIDGE_AMPLITUDE)
-            + noise(warped, DETAIL_WAVE, DETAIL_SEED) * f64::from(DETAIL_AMPLITUDE)
+            + noise(warped, DETAIL_WAVE, DETAIL_SEED) * f64::from(DETAIL_AMPLITUDE);
+        height / f64::from(1u32 << terrain.shrink)
     }
     /// The direction of the middle of a block's column.
     fn direction(globe: Globe, block: Block, column: [usize; 2]) -> Vector {
@@ -873,7 +939,7 @@ mod tests {
     fn heights_match_the_reference_on_every_level_and_close_to_corners() {
         let terrain = terrain();
         let mut heights = vec![0.0; BLOCK_EDGE * BLOCK_EDGE];
-        for level in 0..16 {
+        for level in 0..=terrain.levels() {
             let last = (terrain.globe.edge >> level) / BLOCK_EDGE as i64;
             for position in [[last / 2, last / 3], [0, 0], [last - 1, 1], [0, last / 2]] {
                 for face in [top(), Face::of([-1.0, 0.0, 0.0])] {
@@ -899,31 +965,61 @@ mod tests {
     }
 
     #[test]
-    fn surfaces_go_on_across_the_edges_of_faces() {
-        let terrain = terrain();
-        let globe = terrain.globe;
-        // Whole faces have no whole number of these blocks, so the last one reaches further.
-        let (level, edge) = (15, globe.edge >> 15);
-        let last = edge / BLOCK_EDGE as i64;
-        let inside = (edge % BLOCK_EDGE as i64) as usize;
-        assert_eq!(inside, 64);
-        for level in [level, 4, 0] {
-            let position = [(globe.edge >> level) / BLOCK_EDGE as i64, last / 2];
-            let block = Block {
-                face: top(),
-                level,
-                position,
-            };
-            let mut heights = vec![0.0; BLOCK_EDGE * BLOCK_EDGE];
-            terrain.heights(block, &mut heights);
-            for i in (0..heights.len()).step_by(311) {
-                let column = [i % BLOCK_EDGE, i / BLOCK_EDGE];
-                let direction = direction(globe, block, column);
-                let is_beyond = Face::of(unit(direction)) != top();
-                assert_eq!(is_beyond, level < 15 || column[0] >= inside);
-                let expected = reference(terrain, direction, level);
-                let error = (f64::from(heights[i]) - expected).abs();
-                assert!(error < 0.2 * f64::from(1u32 << level));
+    fn planets_of_every_size_have_hills_in_proportion() {
+        for (radius, levels, highest) in [
+            (2.0, 1, 0.071),
+            (20.0, 5, 1.14),
+            (300.0, 8, 9.1),
+            (2000.0, 11, 73.1),
+            (9999.0, 13, 292.5),
+            (10_000.0, 14, 585.0),
+            (1e6, 14, 585.0),
+        ] {
+            let terrain = Terrain::new(DEFAULT_SEED, radius);
+            assert_eq!(terrain.levels(), levels);
+            let [lowest, summit] = terrain.range();
+            assert!(
+                (summit * VOXEL_EDGE / highest - 1.0).abs() < 0.01,
+                "{summit}"
+            );
+            // The grids are the same, but for the size of their voxels.
+            let globe = terrain.globe();
+            assert_eq!(terrain.large.edge, globe.edge << terrain.shrink);
+            for level in 0..=levels {
+                let edge = (globe.edge >> level) as usize;
+                // The last block of a side, which reaches beyond the face.
+                let position = [(edge - 1) / BLOCK_EDGE, edge / 2 / BLOCK_EDGE];
+                let block = Block {
+                    face: top(),
+                    level,
+                    position: position.map(|axis| axis as i64),
+                };
+                let mut heights = vec![f32::NAN; BLOCK_EDGE * BLOCK_EDGE];
+                terrain.heights(block, &mut heights);
+                let mut spread = [f64::INFINITY, f64::NEG_INFINITY];
+                for (i, height) in heights.iter().enumerate() {
+                    let column = [i % BLOCK_EDGE, i / BLOCK_EDGE];
+                    let height = f64::from(*height);
+                    if (0..2).any(|axis| position[axis] * BLOCK_EDGE + column[axis] >= edge) {
+                        continue;
+                    }
+                    assert!(
+                        lowest <= height && height <= summit,
+                        "{radius} {level}: {height}"
+                    );
+                    spread = [spread[0].min(height), spread[1].max(height)];
+                    if i % 31 == 0 {
+                        let expected = reference(terrain, direction(globe, block, column), level);
+                        let voxel = f64::from(1u32 << level);
+                        assert!((height - expected).abs() < 0.2 * voxel);
+                    }
+                }
+                // Hills are gone where levels end, and not before.
+                assert_eq!(
+                    spread[1] - spread[0] < 1e-3,
+                    level == levels,
+                    "{radius} {level}"
+                );
             }
         }
     }

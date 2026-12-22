@@ -2,9 +2,9 @@
 
 use crate::{
     camera::Camera,
-    globe::{Face, Globe},
-    level::{LEVELS, SPANS},
-    terrain::{MAXIMUM_HEIGHT, MINIMUM_HEIGHT},
+    globe::Face,
+    level::SPANS,
+    terrain::Terrain,
     vector::{Vector, length},
     world::{SECTOR_EDGE, VOXEL_EDGE},
 };
@@ -33,7 +33,8 @@ pub struct View {
 const HEADSTART: f64 = 1.25;
 impl View {
     /// What a camera sees of a planet in an image of that many rows of pixels.
-    pub fn new(camera: &Camera, globe: Globe, image_height: u32) -> Self {
+    pub fn new(camera: &Camera, terrain: Terrain, image_height: u32) -> Self {
+        let globe = terrain.globe();
         let half_height = f64::from(camera.fov.to_radians() * 0.5).tan();
         // Pixels covered by something as large as it is far away.
         let focal = f64::from(image_height) * 0.5 / half_height;
@@ -44,15 +45,16 @@ impl View {
         let direction = camera.position.map(|axis| axis / distance);
         let chart = globe.chart(Face::of(direction).tile(), direction);
         let span = ((span / 2.0).ceil() as i64 * 2).clamp(*SPANS.start(), *SPANS.end());
-        let above_ground = distance - globe.distance(f64::from(MAXIMUM_HEIGHT));
+        let [_, summit] = terrain.range();
+        let above_ground = distance - globe.distance(summit);
         let reach = 0.5 * span as f64 * SECTOR_EDGE as f64 * VOXEL_EDGE;
         let finest = (above_ground / (HEADSTART * reach)).max(1.0).log2().ceil();
         Self {
             direction,
             height: globe.height(distance),
-            reach: chart.furthest(Sight::from(globe, distance).angle),
+            reach: chart.furthest(Sight::from(terrain, distance).angle),
             span,
-            finest: (finest as u32).min(LEVELS as u32),
+            finest: (finest as u32).min(terrain.levels()),
         }
     }
 }
@@ -68,9 +70,8 @@ pub struct Sight {
 }
 impl Sight {
     /// From some metres from the planet's centre.
-    pub fn from(globe: Globe, distance: f64) -> Self {
-        let [floor, summit] =
-            [MINIMUM_HEIGHT, MAXIMUM_HEIGHT].map(|height| globe.distance(f64::from(height)));
+    pub fn from(terrain: Terrain, distance: f64) -> Self {
+        let [floor, summit] = (terrain.range()).map(|height| terrain.globe().distance(height));
         let lowest = floor.min(distance);
         let ends = [distance, summit];
         Self {
@@ -86,16 +87,19 @@ impl Sight {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{vector::unit, world::EARTH_RADIUS};
+    use crate::{terrain::DEFAULT_SEED, vector::unit, world::EARTH_RADIUS};
 
     const UP: Vector = [0.0, 1.0, 0.0];
 
+    fn terrain() -> Terrain {
+        Terrain::new(DEFAULT_SEED, EARTH_RADIUS)
+    }
+
     #[test]
     fn terrain_is_in_sight_up_to_the_horizon() {
-        let globe = Globe::new(EARTH_RADIUS);
         let metres = |height: f64| {
-            let sight = Sight::from(globe, globe.radius + height);
-            let metres = sight.angle * globe.radius;
+            let sight = Sight::from(terrain(), EARTH_RADIUS + height);
+            let metres = sight.angle * EARTH_RADIUS;
             assert!((metres / sight.range - 1.0).abs() < 0.01);
             metres
         };
@@ -107,10 +111,9 @@ mod tests {
 
     #[test]
     fn no_level_is_loaded_that_ends_above_the_ground() {
-        let globe = Globe::new(EARTH_RADIUS);
         let finest = |height: f64| {
-            let camera = Camera::new(UP, globe.radius + height, 0.0);
-            View::new(&camera, globe, 1440).finest
+            let camera = Camera::new(UP, EARTH_RADIUS + height, 0.0);
+            View::new(&camera, terrain(), 1440).finest
         };
         // From some metres above sea level on.
         let documented = [
@@ -121,8 +124,8 @@ mod tests {
             (100_000.0, 9),
             (1e6, 12),
             (2e6, 13),
-            (3e6, LEVELS as u32),
-            (1e12, LEVELS as u32),
+            (3e6, 14),
+            (1e12, 14),
         ];
         for (height, expected) in documented {
             assert_eq!(finest(height), expected, "{height} metres");
@@ -131,9 +134,8 @@ mod tests {
 
     #[test]
     fn boxes_are_as_wide_as_the_pixels_call_for() {
-        let globe = Globe::new(EARTH_RADIUS);
-        let mut camera = Camera::new(unit([0.2, 0.3, 1.0]), globe.radius + 10.0, 0.0);
-        let span = |camera: &Camera, lines| View::new(camera, globe, lines).span;
+        let mut camera = Camera::new(unit([0.2, 0.3, 1.0]), EARTH_RADIUS + 10.0, 0.0);
+        let span = |camera: &Camera, lines| View::new(camera, terrain(), lines).span;
         let documented = [
             (100, 20),
             (1055, 20),
@@ -148,7 +150,7 @@ mod tests {
         }
         camera.fov = 90.0;
         assert_eq!(span(&camera, 1440), 26);
-        let height = View::new(&camera, globe, 1440).height;
+        let height = View::new(&camera, terrain(), 1440).height;
         assert!((height - 160.0).abs() < 0.01, "{height}");
     }
 }

@@ -115,8 +115,8 @@ pub fn run() -> Result<()> {
     let mut presenter = Presenter::new(gpu.clone(), &mut window)?;
     let mut renderer = Renderer::new(gpu.clone(), Mode::Normal)?;
     let world = World::default();
-    let globe = world.globe();
-    let core = globe.core();
+    let terrain = world.terrain();
+    let core = terrain.globe().core();
     let mut camera = first_camera(&world);
     let mut streamer = Streamer::new(
         world,
@@ -169,7 +169,7 @@ pub fn run() -> Result<()> {
             drawn = None;
         }
         update.merge(streamer.update(
-            View::new(&camera, globe, extent.height),
+            View::new(&camera, terrain, extent.height),
             renderer.progress()?,
         ));
         let is_changed = update.changed || renderer.is_unfinished();

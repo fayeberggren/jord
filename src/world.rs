@@ -160,10 +160,7 @@ pub struct World {
 }
 impl Default for World {
     fn default() -> Self {
-        Self::new(Terrain {
-            seed: DEFAULT_SEED,
-            globe: Globe::new(EARTH_RADIUS),
-        })
+        Self::new(Terrain::new(DEFAULT_SEED, EARTH_RADIUS))
     }
 }
 impl World {
@@ -174,7 +171,7 @@ impl World {
         }
     }
     pub fn globe(&self) -> Globe {
-        self.terrain.globe
+        self.terrain.globe()
     }
     pub fn terrain(&self) -> Terrain {
         self.terrain

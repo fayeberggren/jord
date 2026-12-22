@@ -20,9 +20,7 @@ use std::f64::consts::{FRAC_1_SQRT_2, PI, SQRT_2};
 
 /// Metres along a cube's edge for each metre of the planet's radius. Half of all cells are
 /// wider than they are high then, and most others are nearly as wide.
-const EDGE_SHARE: f64 = 1.511;
-/// Most cells along an edge at the coarsest level.
-const COARSEST_EDGE: f64 = 128.0;
+const EDGE_SHARE: f64 = 1.501;
 
 // Seen from the middle of a face, a direction is the point z = tan(angle / 2) in the plane,
 // turned by where it lies. On the grid it is w, with dw = (1 + 14 z^4 + z^8)^(-1/4) dz. Seen
@@ -298,18 +296,14 @@ pub struct Globe {
     pub edge: i64,
 }
 impl Globe {
-    pub fn new(radius: f64) -> Self {
+    /// A planet whose faces the voxels of every level up to the `coarsest` fill without a rest.
+    pub fn new(radius: f64, coarsest: u32) -> Self {
         let ideal = EDGE_SHARE * radius / VOXEL_EDGE;
-        let step = (ideal / COARSEST_EDGE).log2().ceil().max(0.0).exp2();
-        let edge = (ideal / step).round().max(1.0) * step;
+        let step = f64::from(1u32 << coarsest);
         Self {
             radius,
-            edge: edge as i64,
+            edge: ((ideal / step).round().max(1.0) * step) as i64,
         }
-    }
-    /// The coarsest level whose voxels still fill the faces without a rest.
-    pub fn coarsest_level(self) -> u32 {
-        self.edge.trailing_zeros()
     }
 
     /// How close to the planet's centre anything gets, in metres. Voxels would become ever
@@ -797,8 +791,7 @@ mod tests {
 
     #[test]
     fn places_on_faces_and_directions_lead_to_each_other() {
-        let globe = Globe::new(6_371_000.0);
-        assert_eq!((globe.edge, globe.coarsest_level()), (73 << 21, 21));
+        let globe = Globe::new(6_371_000.0, 13);
         let half = globe.edge as f64 / 2.0;
         for direction in directions(20_000) {
             let tile = Face::of(direction).tile();
@@ -839,7 +832,7 @@ mod tests {
     #[test]
     fn charts_describe_the_grid_around_them() {
         for radius in [30.0, 3000.0, 6_371_000.0] {
-            let globe = Globe::new(radius);
+            let globe = Globe::new(radius, 4);
             for direction in directions(500) {
                 let tile = Face::of(direction).tile();
                 let place = globe.uncapped(globe.locate(tile, direction));
@@ -877,7 +870,7 @@ mod tests {
 
     #[test]
     fn voxels_are_nearly_cubes_almost_everywhere() {
-        let globe = Globe::new(6_371_000.0);
+        let globe = Globe::new(6_371_000.0, 13);
         // How much shorter the shortest way across a voxel is than its height, and how much
         // longer the longest one than that.
         let sizes = |direction: Vector| {
@@ -915,7 +908,7 @@ mod tests {
 
     #[test]
     fn heights_and_distances_lead_to_each_other() {
-        let globe = Globe::new(6_371_000.0);
+        let globe = Globe::new(6_371_000.0, 13);
         assert!((globe.height(globe.radius + 1.0) - 16.0).abs() < 1e-5);
         for height in [-1e8, -5e3, -0.01, 0.0, 0.3, 1e4, 1e9] {
             let found = globe.height(globe.distance(height));
@@ -937,7 +930,7 @@ mod tests {
 
     #[test]
     fn straight_ways_lead_to_what_the_map_shows() {
-        let globe = Globe::new(1000.0);
+        let globe = Globe::new(1000.0, 4);
         let mut seen = std::collections::BTreeSet::new();
         // Where several corners are equally close, too.
         let even = [
