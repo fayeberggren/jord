@@ -32,6 +32,8 @@ struct Events {
     look: [f32; 2],
     size: [u32; 2],
     has_new_terrain: bool,
+    /// The window lost what it showed.
+    is_blank: bool,
     is_closing: bool,
 }
 impl Events {
@@ -80,7 +82,8 @@ impl Mailbox {
             let is_hidden = events.size.contains(&0);
             let is_still = settled == Some((events.keys, events.size))
                 && events.look == [0.0; 2]
-                && !events.has_new_terrain;
+                && !events.has_new_terrain
+                && !events.is_blank;
             !events.is_closing && (is_hidden || is_still)
         };
         let events = self.events.lock().unwrap();
@@ -280,6 +283,7 @@ pub fn run() -> Result<()> {
     window.set_cursor_pos_polling(true);
     window.set_framebuffer_size_polling(true);
     window.set_focus_polling(true);
+    window.set_refresh_polling(true);
 
     let to_size = |width: i32, height: i32| [width, height].map(|axis| axis.max(0) as u32);
     let (width, height) = window.get_framebuffer_size();
@@ -315,6 +319,7 @@ pub fn run() -> Result<()> {
                 WindowEvent::FramebufferSize(width, height) => {
                     mailbox.post(|events| events.size = to_size(width, height));
                 }
+                WindowEvent::Refresh => mailbox.post(|events| events.is_blank = true),
                 WindowEvent::Key(Key::Escape, _, Action::Press, _) => {
                     is_captured = !is_captured;
                     cursor = None;
@@ -408,6 +413,9 @@ fn render(surface: Surface, mailbox: &Arc<Mailbox>) -> Result<()> {
             look = std::mem::take(&mut events.look);
             held = (events.keys, events.size);
             events.has_new_terrain = false;
+            if std::mem::take(&mut events.is_blank) {
+                drawn = None;
+            }
         }
         is_hidden = held.1.contains(&0);
         if is_hidden {
