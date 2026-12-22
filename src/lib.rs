@@ -15,4 +15,5 @@ pub mod streaming;
 mod surface;
 pub mod terrain;
 mod vectorised;
+mod workers;
 pub mod world;
