@@ -576,37 +576,15 @@ mod tests {
         }
     }
 
-    /// Compares every voxel of full-resolution sectors with the world.
-    fn assert_exact(world: &World, column: SectorColumn, heights: std::ops::Range<i64>) {
-        let mut builder = SectorBuilder::default();
-        let mut sectors = builder.begin(ColumnSource::capture(world, column, heights.clone()));
-        for y in heights {
-            let content = sectors.build(y);
-            for z in 0..SECTOR_EDGE {
-                for x in 0..SECTOR_EDGE {
-                    // The generated part of a column is known from two samples.
-                    for local_y in (0..SECTOR_EDGE).step_by(7).chain([255]) {
-                        let local = [x, local_y, z];
-                        if (x + z) % 5 == 0 {
-                            assert_eq!(
-                                solid(content, local),
-                                world.voxel_at(voxel(column, y, local)) == Voxel::Solid,
-                                "{column:?} y {y} {local:?}"
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     #[test]
     fn sectors_reproduce_the_world_exactly() {
         let mut world = World::default();
         let height = i64::from(world.terrain().height(700, -300) as i32);
+        let mut edits = Vec::new();
         // A floating slab, a shaft into the ground, and isolated voxels.
         for i in 0..90 {
             let mut set = |x, y, z, value| {
+                edits.push([x, y, z]);
                 world.set_voxel(VoxelCoordinate { x, y, z }, value);
             };
             set(690 + i, height + 40, -300, Voxel::Solid);
@@ -624,7 +602,27 @@ mod tests {
             z: (-300i64).div_euclid(256),
         };
         let y = height.div_euclid(256);
-        assert_exact(&world, column, y - 1..y + 2);
+        let heights = y - 1..y + 2;
+        let mut builder = SectorBuilder::default();
+        let mut sectors = builder.begin(ColumnSource::capture(&world, column, heights.clone()));
+        for y in heights {
+            let content = sectors.build(y);
+            // Columns spread over the sector, then every edit and what is above and below it.
+            let sampled = (0..SECTOR_COLUMNS).step_by(211).flat_map(|i| {
+                let rows = (0..SECTOR_EDGE).step_by(7).chain([255]);
+                rows.map(move |row| voxel(column, y, [i % SECTOR_EDGE, row, i / SECTOR_EDGE]))
+            });
+            let edited = (edits.iter()).flat_map(|[x, y, z]| {
+                [y - 1, *y, y + 1].map(|y| VoxelCoordinate { x: *x, y, z: *z })
+            });
+            for p in sampled.chain(edited) {
+                if [p.x >> 8, p.y >> 8, p.z >> 8] == [column.x, y, column.z] {
+                    let local = [p.x, p.y, p.z].map(|axis| (axis & 255) as usize);
+                    let expected = world.voxel_at(p) == Voxel::Solid;
+                    assert_eq!(solid(content, local), expected, "{p:?}");
+                }
+            }
+        }
     }
 
     #[test]
