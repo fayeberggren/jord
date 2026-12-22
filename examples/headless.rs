@@ -149,10 +149,9 @@ impl Headless {
                 &[region],
             );
             device.end_command_buffer(commands[0])?;
-            let queue = self.gpu.queue.lock().unwrap();
             let submit = vk::SubmitInfo::default().command_buffers(&commands);
-            device.queue_submit(*queue, &[submit], vk::Fence::null())?;
-            device.queue_wait_idle(*queue)?;
+            device.queue_submit(self.gpu.queue, &[submit], vk::Fence::null())?;
+            device.queue_wait_idle(self.gpu.queue)?;
             device.destroy_command_pool(pool, None);
             std::slice::from_raw_parts(buffer.mapped.as_ptr(), pixels * 4)
         };

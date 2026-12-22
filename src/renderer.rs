@@ -429,7 +429,7 @@ impl Renderer {
         }
         let commands = self.commands[slot];
         // SAFETY: the slot's command buffer and queries are idle, all handles are
-        // live, and the queue is locked while it is used.
+        // live, and only this thread uses the queue.
         unsafe {
             let device = &self.gpu.device;
             device.begin_command_buffer(
@@ -465,11 +465,7 @@ impl Renderer {
                 .wait_semaphore_infos(&wait)
                 .command_buffer_infos(&command_infos)
                 .signal_semaphore_infos(&signal);
-            device.queue_submit2(
-                *self.gpu.queue.lock().unwrap(),
-                &[submit],
-                vk::Fence::null(),
-            )?;
+            device.queue_submit2(self.gpu.queue, &[submit], vk::Fence::null())?;
         }
         self.submitted += 1;
         Ok(())
@@ -783,9 +779,8 @@ unsafe fn run_now(
         device.end_command_buffer(commands)?;
         let infos = [vk::CommandBufferSubmitInfo::default().command_buffer(commands)];
         let submit = vk::SubmitInfo2::default().command_buffer_infos(&infos);
-        let queue = gpu.queue.lock().unwrap();
-        device.queue_submit2(*queue, &[submit], vk::Fence::null())?;
-        device.queue_wait_idle(*queue)?;
+        device.queue_submit2(gpu.queue, &[submit], vk::Fence::null())?;
+        device.queue_wait_idle(gpu.queue)?;
     }
     Ok(())
 }

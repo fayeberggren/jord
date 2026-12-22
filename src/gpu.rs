@@ -54,8 +54,8 @@ pub struct Gpu {
     pub physical: vk::PhysicalDevice,
     pub device: ash::Device,
     pub queue_family: u32,
-    /// The queue is externally synchronised.
-    pub queue: Mutex<vk::Queue>,
+    /// Only the render thread may use it.
+    pub queue: vk::Queue,
     pub timestamp_period: f32,
     /// Whether `VK_KHR_present_id` and `VK_KHR_present_wait` are enabled.
     pub has_present_wait: bool,
@@ -167,7 +167,7 @@ impl Gpu {
             Ok(Arc::new(Self {
                 physical,
                 queue_family,
-                queue: Mutex::new(device.get_device_queue(queue_family, 0)),
+                queue: device.get_device_queue(queue_family, 0),
                 timestamp_period: properties.limits.timestamp_period,
                 has_present_wait,
                 has_memory_budget,
@@ -450,11 +450,9 @@ impl BlockMemory for GpuBlocks {
 impl Drop for GpuBlocks {
     fn drop(&mut self) {
         // Frames in flight may still read the blocks.
-        // SAFETY: the lock keeps other threads from submitting meanwhile.
-        unsafe {
-            let _queue = self.gpu.queue.lock().unwrap();
-            let _ = self.gpu.device.device_wait_idle();
-        }
+        // SAFETY: the render thread owns the streamer and with it the blocks, so nobody
+        // submits meanwhile.
+        let _ = unsafe { self.gpu.device.device_wait_idle() };
     }
 }
 

@@ -245,10 +245,7 @@ impl Presenter {
         }
         // SAFETY: the image was acquired from this swapchain, and a submitted frame
         // signals the semaphore.
-        let result = unsafe {
-            let queue = self.gpu.queue.lock().unwrap();
-            self.swapchains.queue_present(*queue, &info)
-        };
+        let result = unsafe { (self.swapchains).queue_present(self.gpu.queue, &info) };
         match result {
             Ok(is_suboptimal) => self.is_outdated |= is_suboptimal,
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => self.is_outdated = true,
