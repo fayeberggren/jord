@@ -13,18 +13,14 @@ use crate::{
     bits::{low_bits, set_bits},
     sector::{SECTOR_EDGE, SectorColumn},
     storage::{Allocation, SectorStorage},
-    torus::{self, SLOTS, slot},
+    torus::{SLOTS, slot},
     view::View,
-    workers::{BuiltColumn, Job, Queue, Tree, work},
+    workers::{BuiltColumn, ColumnJob, Tree, Workers},
     world::{MAXIMUM_EDIT_LEVEL, Voxel, VoxelCoordinate, World},
 };
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::{
-        Arc, RwLock,
-        mpsc::{self, Receiver},
-    },
-    thread::JoinHandle,
+    sync::{Arc, RwLock},
     time::{Duration, Instant},
 };
 
@@ -190,11 +186,17 @@ impl Column {
     }
 }
 
+/// A box that is being loaded.
 struct Target {
     bounds: LevelBox,
-    revision: u64,
-    outstanding: usize,
-    failed: bool,
+    /// Each job for the box refers to this until its result has been stored. The box is
+    /// complete when no job does any more, and dropping it cancels those that are left.
+    jobs: Arc<()>,
+}
+impl Target {
+    fn has(&self, job: &ColumnJob) -> bool {
+        (job.target.as_ref()).is_some_and(|target| target.as_ptr() == Arc::as_ptr(&self.jobs))
+    }
 }
 
 struct Level {
@@ -216,12 +218,7 @@ pub struct Streamer {
     world: Arc<RwLock<World>>,
     storage: Arc<SectorStorage>,
     levels: Vec<Level>,
-    queue: Arc<Queue>,
-    results: Receiver<BuiltColumn>,
-    workers: Vec<JoinHandle<()>>,
-    revision: u64,
-    /// Jobs submitted and not yet accepted or dropped.
-    jobs: usize,
+    workers: Workers,
     /// Sectors that have to be rebuilt after edits.
     edited: BTreeSet<(usize, SectorPosition)>,
     /// Those with a job. Further edits wait for it, so that a sector which changes all
@@ -251,10 +248,11 @@ impl Streamer {
         workers: usize,
         notify: impl Fn() + Send + Sync + 'static,
     ) -> std::io::Result<Self> {
-        let (sender, results) = mpsc::channel();
-        let mut streamer = Self {
-            world: Arc::new(RwLock::new(world)),
-            storage: Arc::new(storage),
+        let (world, storage) = (Arc::new(RwLock::new(world)), Arc::new(storage));
+        Ok(Self {
+            workers: Workers::new(workers, &world, &storage, notify)?,
+            world,
+            storage,
             levels: (0..LEVELS)
                 .map(|_| Level {
                     columns: (0..SLOTS * SLOTS).map(|_| Column::default()).collect(),
@@ -266,11 +264,6 @@ impl Streamer {
                     too_wide: None,
                 })
                 .collect(),
-            queue: Arc::new(Queue::default()),
-            results,
-            workers: Vec::new(),
-            revision: 0,
-            jobs: 0,
             edited: BTreeSet::new(),
             rebuilding: BTreeSet::new(),
             postponed: BTreeSet::new(),
@@ -281,20 +274,7 @@ impl Streamer {
             retry_delay: MEMORY_RETRY,
             is_starved: false,
             is_blocked: false,
-        };
-        let notify = Arc::new(notify);
-        for index in 0..workers.max(1) {
-            let queue = streamer.queue.clone();
-            let world = streamer.world.clone();
-            let storage = streamer.storage.clone();
-            let (sender, notify) = (sender.clone(), notify.clone());
-            streamer.workers.push(
-                std::thread::Builder::new()
-                    .name(format!("jord-world-{index}"))
-                    .spawn(move || work(&queue, &world, &storage, &sender, &*notify))?,
-            );
-        }
-        Ok(streamer)
+        })
     }
 
     pub fn visible(&self, level: usize) -> Option<LevelBox> {
@@ -309,8 +289,7 @@ impl Streamer {
     }
     /// Whether more will appear without a change of the view.
     pub fn is_loading(&self) -> bool {
-        self.jobs > 0
-            || !self.edited.is_empty()
+        !(self.edited.is_empty() && self.rebuilding.is_empty())
             || self.is_blocked
             || self.may_grow()
             || self.levels.iter().any(|level| level.target.is_some())
@@ -341,8 +320,8 @@ impl Streamer {
     }
 
     /// Advances streaming without blocking.
-    /// O(finished, freed, and edited sectors * log jobs), and
-    /// O(SLOTS^2 * GROUPS + pending jobs) for each level that changes.
+    /// O((finished, freed, and edited sectors) * log pending jobs), and
+    /// O(SLOTS^2 * (GROUPS + log pending jobs)) for each level that changes.
     pub fn update(&mut self, view: View, frames: FrameProgress) -> Update {
         let mut update = Update::default();
         while self
@@ -353,7 +332,7 @@ impl Streamer {
             let (_, allocation) = self.retired.pop_front().unwrap();
             self.storage.free(allocation);
         }
-        while let Ok(built) = self.results.try_recv() {
+        while let Some(built) = self.workers.finished() {
             self.accept(built, frames.submitted, &mut update);
         }
         for level in self.levels.iter_mut().filter(|level| level.is_stale) {
@@ -397,8 +376,7 @@ impl Streamer {
     }
 
     /// Drops a level's boxes that the camera has left, and publishes its next one once
-    /// that is complete. O(1), and O(SLOTS^2 * GROUPS + pending jobs) when one of these
-    /// happens.
+    /// that is complete. O(1), and O(SLOTS^2 * GROUPS) when one of these happens.
     fn finish_boxes(
         &mut self,
         index: usize,
@@ -418,26 +396,20 @@ impl Streamer {
             // What it held is enough for its next box.
             level.too_wide = None;
         }
-        if let Some(target) = level.target.take() {
-            if !is_useful(&target.bounds) {
-                self.jobs -= self.queue.cancel(target.revision);
-                is_smaller = true;
-            } else if target.outstanding > 0 {
-                level.target = Some(target);
-            } else {
-                if !target.failed {
-                    level.visible = Some(target.bounds);
-                    if self.span_limit >= self.wanted_span {
-                        self.retry_delay = MEMORY_RETRY;
-                    }
+        let is_over =
+            |target: &mut Target| !is_useful(&target.bounds) || Arc::weak_count(&target.jobs) == 0;
+        if let Some(target) = level.target.take_if(is_over) {
+            is_smaller = true;
+            if is_useful(&target.bounds) {
+                level.visible = Some(target.bounds);
+                if self.span_limit >= self.wanted_span {
+                    self.retry_delay = MEMORY_RETRY;
                 }
-                is_smaller = true;
             }
         }
         if is_smaller {
             level.evict(frames.submitted, &mut self.retired);
             level.summarise();
-            level.freed_after = frames.submitted;
             update.changed = true;
         }
     }
@@ -483,49 +455,37 @@ impl Streamer {
             self.is_blocked = true;
             return;
         }
-        self.revision += 1;
-        let revision = self.revision;
-        let jobs = level.missing(index, bounds, camera, revision);
-        level.target = Some(Target {
+        let target = Target {
             bounds,
-            revision,
-            outstanding: jobs.len(),
-            failed: false,
-        });
-        self.submit(jobs);
+            jobs: Arc::new(()),
+        };
+        self.workers.submit(level.missing(index, &target, camera));
+        level.target = Some(target);
     }
 
-    /// Leaves jobs to the workers. O(jobs * log pending jobs).
-    fn submit(&mut self, jobs: Vec<Job>) {
-        self.jobs += jobs.len();
-        self.queue.submit(jobs);
-    }
-
-    /// Stores the sectors of a finished job that are still wanted. O(sectors), and
-    /// O(pending jobs) when memory has run out.
+    /// Stores the sectors of a finished job that are still wanted. O(sectors), and O(SLOTS^2)
+    /// when a box did not fit in memory.
     fn accept(&mut self, built: BuiltColumn, submitted: u64, update: &mut Update) {
-        self.jobs -= 1;
         let job = built.job;
+        if built.failed != 0 && !job.is_cancelled() {
+            self.run_out_of_memory(&job, submitted);
+        }
         let SectorColumn { level: index, x, z } = job.column;
         let index = index as usize;
         let level = &mut self.levels[index];
-        let position = |row| (index, [x, torus::sector(job.bottom, row), z]);
         let visible = level.visible.map_or(0, |visible| visible.rows(x, z));
         let target = (level.target.as_ref()).map_or(0, |target| target.bounds.rows(x, z));
-        let is_wanted = job.is_edit
-            || (level.target.as_ref()).is_some_and(|target| target.revision == job.revision);
-        let stored = if is_wanted {
-            job.rows & !built.failed
-        } else {
-            0
-        };
         let column = &mut level.columns[column_index(x, z)];
-        let mut accepted = stored & (visible | target);
-        if !job.is_edit {
+        let wanted = if job.target.is_none() {
+            visible | target
+        } else if job.is_cancelled() {
+            0
+        } else {
             // What is loaded by now has been built again after an edit, which this job may
             // have missed.
-            accepted &= !column.loaded;
-        }
+            target & !column.loaded
+        };
+        let accepted = wanted & job.rows & !built.failed;
         let replaced = column.take_trees(accepted);
         (self.retired).extend(replaced.map(|allocation| (submitted, allocation)));
         for tree in built.trees {
@@ -548,36 +508,24 @@ impl Streamer {
         if accepted & visible != 0 {
             level.is_stale = true;
             update.changed = true;
-            (update.replaced).extend(set_bits(accepted & visible).map(position));
+            let replaced = set_bits(accepted & visible).map(|row| (index, job.position(row)));
+            update.replaced.extend(replaced);
         }
 
-        if let Some(target) = &mut level.target
-            && target.revision == job.revision
-        {
-            target.outstanding -= 1;
-        }
-        if job.is_edit {
+        if job.target.is_none() {
             for row in set_bits(job.rows) {
-                self.rebuilding.remove(&position(row));
+                self.rebuilding.remove(&(index, job.position(row)));
             }
-            (self.postponed).extend(set_bits(built.failed).map(position));
-        }
-        if built.failed != 0 {
-            self.run_out_of_memory(index, job.revision);
+            (self.postponed).extend(set_bits(built.failed).map(|row| (index, job.position(row))));
         }
     }
 
     /// Gives up a level's next box if that is what a job without room was for, and waits
-    /// before more memory is asked for. O(pending jobs).
-    fn run_out_of_memory(&mut self, index: usize, revision: u64) {
-        let level = &mut self.levels[index];
-        if let Some(target) = &mut level.target
-            && target.revision == revision
-        {
-            target.failed = true;
-            let cancelled = self.queue.cancel(revision);
-            target.outstanding -= cancelled;
-            self.jobs -= cancelled;
+    /// before more memory is asked for. O(1), and O(SLOTS^2) if so.
+    fn run_out_of_memory(&mut self, job: &ColumnJob, submitted: u64) {
+        let level = &mut self.levels[job.column.level as usize];
+        if let Some(target) = level.target.take_if(|target| target.has(job)) {
+            level.evict(submitted, &mut self.retired);
             let span = target.bounds.span;
             level.too_wide = Some(span);
             // The next box is as large as the one that fitted, or a quarter smaller.
@@ -599,7 +547,6 @@ impl Streamer {
         if self.edited.is_empty() {
             return;
         }
-        self.revision += 1;
         let mut jobs = Vec::new();
         let (waiting, idle) = (std::mem::take(&mut self.edited).into_iter())
             .partition(|sector| self.rebuilding.contains(sector));
@@ -613,9 +560,8 @@ impl Streamer {
                 .any(|bounds| bounds.contains(position))
             {
                 self.rebuilding.insert((index, position));
-                jobs.push(Job {
+                jobs.push(ColumnJob {
                     priority: (false, index as u32, -1),
-                    revision: self.revision,
                     column: SectorColumn {
                         level: index as u32,
                         x: position[0],
@@ -623,16 +569,17 @@ impl Streamer {
                     },
                     bottom: position[1],
                     rows: 1 << slot(position[1]),
-                    is_edit: true,
+                    target: None,
                 });
             }
         }
-        self.submit(jobs);
+        self.workers.submit(jobs);
     }
 }
 impl Level {
     /// Jobs for the sectors of a box that are not loaded. O(SLOTS^2).
-    fn missing(&self, index: usize, bounds: LevelBox, camera: [f64; 3], revision: u64) -> Vec<Job> {
+    fn missing(&self, index: usize, target: &Target, camera: [f64; 3]) -> Vec<ColumnJob> {
+        let bounds = target.bounds;
         let [x0, bottom, z0] = bounds.minimum;
         let is_growth = (self.visible).is_some_and(|visible| visible.span < bounds.span);
         let mut jobs = Vec::new();
@@ -643,13 +590,12 @@ impl Level {
                     continue;
                 }
                 let offset = [x as f64 + 0.5 - camera[0], z as f64 + 0.5 - camera[2]];
-                jobs.push(Job {
+                jobs.push(ColumnJob {
                     priority: (
                         is_growth,
                         index as u32,
                         (offset[0] * offset[0] + offset[1] * offset[1]) as i64,
                     ),
-                    revision,
                     column: SectorColumn {
                         level: index as u32,
                         x,
@@ -657,7 +603,7 @@ impl Level {
                     },
                     bottom,
                     rows,
-                    is_edit: false,
+                    target: Some(Arc::downgrade(&target.jobs)),
                 });
             }
         }
@@ -682,6 +628,7 @@ impl Level {
             column.loaded &= kept;
             column.occupied &= kept;
         }
+        self.freed_after = submitted;
     }
 
     /// Recomputes what the visible box's sectors add up to. O(SLOTS^2 * GROUPS).
@@ -733,14 +680,6 @@ impl Level {
         contents.buried = buried * SECTOR_EDGE as u32;
     }
 }
-impl Drop for Streamer {
-    fn drop(&mut self) {
-        self.queue.close();
-        for worker in self.workers.drain(..) {
-            let _ = worker.join();
-        }
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -749,7 +688,10 @@ mod tests {
         glsl::{self, fields},
         sector::{SectorContent, tree_voxel},
         storage::tests::{exhaust, host_storage, read},
+        torus,
     };
+
+    use std::sync::Weak;
 
     const SPAN: i64 = 28;
     /// After which something waits for what never comes, however busy the computer is.
@@ -850,17 +792,16 @@ mod tests {
         fn finish(
             &mut self,
             [x, y, z]: SectorPosition,
-            target: Option<u64>,
+            target: Option<Weak<()>>,
             content: SectorContent,
         ) {
             let row = slot(y) as u32;
-            let job = Job {
+            let job = ColumnJob {
                 priority: Default::default(),
-                revision: target.unwrap_or(0),
                 column: SectorColumn { level: 0, x, z },
                 bottom: y,
                 rows: 1 << row,
-                is_edit: target.is_none(),
+                target,
             };
             let tree = match content {
                 SectorContent::Tree(words) => Some(Tree {
@@ -877,8 +818,11 @@ mod tests {
                 failed: 0,
                 job,
             };
-            self.streamer.jobs += 1;
             (self.streamer).accept(built, self.frames.submitted, &mut self.update);
+        }
+        /// What a job for the next box of level 0 holds.
+        fn next_job(&self) -> Weak<()> {
+            Arc::downgrade(&self.streamer.levels[0].target.as_ref().unwrap().jobs)
         }
         /// Submits frames until something has happened.
         fn wait(&mut self, camera: [f64; 3], reach: f64, is_done: impl Fn(&Self) -> bool) {
@@ -1027,17 +971,11 @@ mod tests {
             fixture.finish(sector, None, SectorContent::Tree(&[version; 4]));
         };
 
-        // The next box lacks nothing but one job that never ends.
+        // The next box lacks nothing but one job that does not end.
         camera[0] += 3.0 * SECTOR_EDGE as f64;
         fixture.frame(camera, 0.0);
-        let target = |fixture: &mut Fixture| fixture.streamer.levels[0].target.take();
-        let mut next = target(&mut fixture).unwrap();
-        next.outstanding += 1;
-        fixture.streamer.levels[0].target = Some(next);
-        fixture.wait(camera, 0.0, |fixture| {
-            let target = fixture.streamer.levels[0].target.as_ref();
-            target.unwrap().outstanding == 1
-        });
+        let endless = fixture.next_job();
+        fixture.wait(camera, 0.0, |_| endless.weak_count() == 1);
         for _ in 0..3 {
             edit(&mut fixture);
             fixture.frame(camera, 0.0);
@@ -1049,9 +987,7 @@ mod tests {
             fixture.frame(camera, 0.0);
             assert_eq!(fixture.streamer.visible(0), None);
         }
-        let mut next = target(&mut fixture).unwrap();
-        next.outstanding -= 1;
-        fixture.streamer.levels[0].target = Some(next);
+        drop(endless);
         for _ in 0..5 {
             fixture.frame(camera, 0.0);
             assert!(fixture.streamer.visible(0).is_some());
@@ -1106,23 +1042,20 @@ mod tests {
         let mut fixture = Fixture::new(World::default(), 16);
         let camera = [0.0, ground(0, 0), 0.0];
         fixture.settle(camera, 0.0);
-        // Without workers, jobs stay where they are.
-        fixture.streamer.queue.close();
         let y = ground(5, 5) as i64 + 20;
         let voxel = VoxelCoordinate { x: 5, y, z: 5 };
         fixture.streamer.set_voxel(voxel, Voxel::Solid);
-        fixture.frame(camera, 0.0);
-        assert_eq!(fixture.streamer.jobs, 1);
+        fixture.streamer.rebuild_edited();
+        assert!(fixture.streamer.edited.is_empty());
         fixture.streamer.set_voxel(voxel, Voxel::Air);
-        fixture.frame(camera, 0.0);
-        assert_eq!(fixture.streamer.jobs, 1);
+        fixture.streamer.rebuild_edited();
+        let waiting = fixture.streamer.edited.first().copied().unwrap();
+        assert!(fixture.streamer.rebuilding.contains(&waiting));
 
-        let sector = fixture.streamer.rebuilding.first().unwrap().1;
-        fixture.finish(sector, None, SectorContent::Solid);
-        fixture.streamer.jobs -= 1;
-        assert_eq!(fixture.streamer.jobs, 0);
-        fixture.frame(camera, 0.0);
-        assert_eq!(fixture.streamer.jobs, 1);
+        fixture.finish(waiting.1, None, SectorContent::Solid);
+        fixture.streamer.rebuild_edited();
+        assert!(!fixture.streamer.edited.contains(&waiting));
+        assert!(fixture.streamer.rebuilding.contains(&waiting));
     }
 
     #[test]
@@ -1134,13 +1067,10 @@ mod tests {
         fixture.frame(camera, 0.0);
         let target = fixture.streamer.levels[0].target.as_ref().unwrap();
         let sector = (target.bounds.minimum).map(|axis| axis + target.bounds.span - 1);
-        let revision = target.revision;
+        let job = fixture.next_job();
         // A job from before the edit finishes after the one that the edit has caused.
         fixture.finish(sector, None, SectorContent::Solid);
-        fixture.finish(sector, Some(revision), SectorContent::Air);
-        let target = fixture.streamer.levels[0].target.as_mut();
-        // The workers still build that sector, too.
-        target.unwrap().outstanding += 1;
+        fixture.finish(sector, Some(job), SectorContent::Air);
         fixture.settle(camera, 0.0);
         let voxel = sector.map(|axis| axis * SECTOR_EDGE as i64);
         assert_eq!(fixture.voxel(0, voxel), Some(true));

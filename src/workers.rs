@@ -10,29 +10,44 @@ use crate::{
     world::World,
 };
 use std::{
-    cmp::Reverse,
-    collections::BinaryHeap,
-    sync::{Condvar, Mutex, RwLock, mpsc::Sender},
+    collections::BTreeMap,
+    io,
+    sync::{
+        Arc, Condvar, Mutex, RwLock, Weak,
+        mpsc::{self, Receiver, Sender},
+    },
+    thread::JoinHandle,
 };
 
-/// Jobs are done in ascending order.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Job {
-    /// Boxes that only grow come last, then nearest sectors of the finest level first.
-    pub priority: (bool, u32, i64),
-    pub revision: u64,
+/// Boxes that only grow come last, then the nearest columns of the finest level first.
+pub type Priority = (bool, u32, i64);
+
+/// Sectors above each other that have to be built.
+pub struct ColumnJob {
+    pub priority: Priority,
     pub column: SectorColumn,
-    /// No sector that has to be built is below this one.
+    /// None of the sectors is below this one.
     pub bottom: i64,
     /// A bit for each row of the torus that has to be built.
     pub rows: u64,
-    /// Whether this replaces sectors that an edit has changed.
-    pub is_edit: bool,
+    /// The box that the sectors are for, which cancels the job by going away. `None` if they
+    /// replace what an edit has changed.
+    pub target: Option<Weak<()>>,
+}
+impl ColumnJob {
+    /// The sector that a row stands for.
+    pub fn position(&self, row: u32) -> [i64; 3] {
+        let SectorColumn { x, z, .. } = self.column;
+        [x, torus::sector(self.bottom, row), z]
+    }
+    pub fn is_cancelled(&self) -> bool {
+        (self.target.as_ref()).is_some_and(|target| target.strong_count() == 0)
+    }
 }
 
 pub struct BuiltColumn {
-    pub job: Job,
-    /// The rows of the job that are not air, as [`Job::rows`] has them.
+    pub job: ColumnJob,
+    /// The rows of the job that are not air, as [`ColumnJob::rows`] has them.
     pub occupied: u64,
     pub trees: Vec<Tree>,
     /// The rows that did not fit in memory.
@@ -49,58 +64,109 @@ pub struct Tree {
     pub occupied: [u32; 2],
 }
 
+/// Threads that build sectors until this is dropped.
+pub struct Workers {
+    queue: Arc<Queue>,
+    results: Receiver<BuiltColumn>,
+    threads: Vec<JoinHandle<()>>,
+}
+impl Workers {
+    /// `notify` runs on one of the threads whenever a result is waiting.
+    pub fn new(
+        count: usize,
+        world: &Arc<RwLock<World>>,
+        storage: &Arc<SectorStorage>,
+        notify: impl Fn() + Send + Sync + 'static,
+    ) -> io::Result<Self> {
+        let (sender, results) = mpsc::channel();
+        let mut workers = Self {
+            queue: Arc::default(),
+            results,
+            threads: Vec::new(),
+        };
+        let notify = Arc::new(notify);
+        for index in 0..count.max(1) {
+            let (queue, world, storage) = (workers.queue.clone(), world.clone(), storage.clone());
+            let (sender, notify) = (sender.clone(), notify.clone());
+            let thread = std::thread::Builder::new()
+                .name(format!("jord-world-{index}"))
+                .spawn(move || work(&queue, &world, &storage, &sender, &*notify))?;
+            workers.threads.push(thread);
+        }
+        Ok(workers)
+    }
+    /// O(jobs * log pending jobs).
+    pub fn submit(&self, jobs: Vec<ColumnJob>) {
+        if !jobs.is_empty() {
+            self.queue.submit(jobs);
+        }
+    }
+    /// The next finished job, if there is one.
+    pub fn finished(&self) -> Option<BuiltColumn> {
+        self.results.try_recv().ok()
+    }
+}
+impl Drop for Workers {
+    fn drop(&mut self) {
+        self.queue.close();
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// The jobs that no worker has begun.
 #[derive(Default)]
-pub struct Queue {
+struct Queue {
     state: Mutex<QueueState>,
     /// Told when there are jobs, or will be none any more.
     changed: Condvar,
 }
 #[derive(Default)]
 struct QueueState {
-    pending: BinaryHeap<Reverse<Job>>,
+    /// In the order in which they are done: jobs of one priority as they came.
+    pending: BTreeMap<(Priority, u64), ColumnJob>,
+    /// Jobs submitted so far.
+    count: u64,
     is_closed: bool,
 }
 impl Queue {
-    /// Leaves jobs to the workers. O(jobs * log pending jobs).
-    pub fn submit(&self, jobs: Vec<Job>) {
-        let jobs = jobs.into_iter().map(Reverse);
-        self.state.lock().unwrap().pending.extend(jobs);
+    /// O(jobs * log pending jobs).
+    fn submit(&self, jobs: Vec<ColumnJob>) {
+        let mut state = self.state.lock().unwrap();
+        for job in jobs {
+            state.count += 1;
+            let place = (job.priority, state.count);
+            state.pending.insert(place, job);
+        }
         self.changed.notify_all();
     }
-    /// Waits for the first job; `None` once the queue is closed. O(log pending jobs).
-    fn next(&self) -> Option<Job> {
+    /// Waits for the first job; `None` once the queue is closed. O(log pending jobs), also for
+    /// each cancelled job that it finds first.
+    fn next(&self) -> Option<ColumnJob> {
         let mut state = self.state.lock().unwrap();
         loop {
             if state.is_closed {
                 return None;
             }
-            match state.pending.pop() {
-                Some(Reverse(job)) => return Some(job),
+            match state.pending.pop_first() {
+                Some((_, job)) if job.is_cancelled() => {}
+                Some((_, job)) => return Some(job),
                 None => state = self.changed.wait(state).unwrap(),
             }
         }
     }
-    /// Drops the jobs of a target that no worker has begun, and counts them.
-    /// O(pending jobs).
-    pub fn cancel(&self, revision: u64) -> usize {
-        let mut state = self.state.lock().unwrap();
-        let before = state.pending.len();
-        state
-            .pending
-            .retain(|Reverse(job)| job.revision != revision);
-        before - state.pending.len()
-    }
     /// Sends the workers home once they have finished what they are doing.
-    pub fn close(&self) {
+    fn close(&self) {
         self.state.lock().unwrap().is_closed = true;
         self.changed.notify_all();
     }
 }
 
-/// Builds the sectors of one job after the other until the queue is closed. `notify` runs
-/// whenever a result has been sent.
-pub fn work(
+/// Builds the sectors of one job after the other until the queue is closed. Each job costs
+/// O(SECTOR_EDGE^2), and [`ColumnBuilder::build`](crate::sector::ColumnBuilder::build) for
+/// each of its sectors.
+fn work(
     queue: &Queue,
     world: &RwLock<World>,
     storage: &SectorStorage,
