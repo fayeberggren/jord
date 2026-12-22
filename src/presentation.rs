@@ -17,6 +17,8 @@ use std::{
 const IMAGES: usize = 2 + FRAMES_IN_FLIGHT as usize;
 /// Memory planes that an image can have.
 const MAXIMUM_PLANES: usize = 4;
+/// The modifier of rows of pixels one after the other, which means the same to every card.
+const LINEAR: u64 = 0;
 const USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::TRANSFER_DST;
 const DMA_BUF: vk::ExternalMemoryHandleTypeFlags = vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
 const SYNC_FILE: vk::ExternalSemaphoreHandleTypeFlags =
@@ -293,7 +295,8 @@ fn preferred(offers: &Offers, supported: &[Layout]) -> Vec<Layout> {
         .unwrap_or_default()
 }
 
-/// The layouts in which the graphics card can write an image and share it. O(layouts).
+/// The layouts in which the graphics card can write an image and share it with the one that
+/// the compositor draws with. O(layouts).
 fn supported_layouts(gpu: &Gpu, extent: vk::Extent2D) -> Result<Vec<Layout>> {
     let instance = &gpu.instance.handle;
     // SAFETY: plain queries with valid chains; the list has room for the count it holds.
@@ -312,6 +315,9 @@ fn supported_layouts(gpu: &Gpu, extent: vk::Extent2D) -> Result<Vec<Layout>> {
         instance.get_physical_device_format_properties2(physical, COLOUR_FORMAT, &mut properties);
 
         layouts.retain(|layout| {
+            if !gpu.is_compositors && layout.drm_format_modifier != LINEAR {
+                return false;
+            }
             let mut modifier = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
                 .drm_format_modifier(layout.drm_format_modifier)
                 .sharing_mode(vk::SharingMode::EXCLUSIVE);

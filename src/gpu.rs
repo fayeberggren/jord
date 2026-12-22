@@ -68,6 +68,8 @@ pub struct Gpu {
     pub timestamp_period: f32,
     /// Longest edge of a two-dimensional image.
     pub largest_image: u32,
+    /// The compositor draws with this device too.
+    pub is_compositors: bool,
     has_memory_budget: bool,
     memory: vk::PhysicalDeviceMemoryProperties,
 }
@@ -91,22 +93,24 @@ impl Gpu {
                     candidates.push((physical, family, extensions, properties));
                 }
             }
+            let is_compositors = |physical, extensions: &Extensions| {
+                compositor.is_some_and(|number| {
+                    extensions.has(ash::ext::physical_device_drm::NAME)
+                        && device_numbers(&instance.handle, physical).contains(&Some(number))
+                })
+            };
             let (physical, queue_family, extensions, properties) = candidates
                 .into_iter()
                 // Of equal devices this takes the last one, but the driver puts the best first.
                 .rev()
                 .max_by_key(|(physical, _, extensions, properties)| {
-                    let is_shown_on = compositor.is_some_and(|number| {
-                        extensions.has(ash::ext::physical_device_drm::NAME)
-                            && device_numbers(&instance.handle, *physical).contains(&Some(number))
-                    });
                     let speed = match properties.device_type {
                         vk::PhysicalDeviceType::DISCRETE_GPU => 3,
                         vk::PhysicalDeviceType::INTEGRATED_GPU => 2,
                         vk::PhysicalDeviceType::VIRTUAL_GPU => 1,
                         _ => 0,
                     };
-                    (is_shown_on, speed)
+                    (is_compositors(*physical, extensions), speed)
                 })
                 .ok_or(
                     "No graphics card supports Vulkan 1.3 with 64-bit shader integers, scalar \
@@ -157,6 +161,7 @@ impl Gpu {
                 queue: device.get_device_queue(queue_family, 0),
                 timestamp_period: properties.limits.timestamp_period,
                 largest_image: properties.limits.max_image_dimension2_d,
+                is_compositors: is_compositors(physical, &extensions),
                 has_memory_budget,
                 memory: instance
                     .handle
