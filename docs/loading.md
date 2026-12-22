@@ -25,15 +25,16 @@ about 3.170 lines at 85°. Taller ones show slightly larger coarse voxels.
 1. `Streamer::update` compares the camera with each level's cube. When the camera is more
    than one sector from the middle, the cube has to move.
 2. The missing sectors become jobs, one for each column of them. Background threads take
-   the nearest jobs of the finest level first.
+   the job with the finest level first, and of one level the nearest. Sectors changed by edits
+   come before the others of their level. Jobs that only make a cube larger come last of all.
 3. A thread computes the heights of the column's 256×256 voxel columns once, then builds
    each sector the ground passes through.
 4. It writes the finished sector straight into graphics memory.
 5. When every sector of the new cube is ready, the cube replaces the old one.
 
 What is visible therefore never has holes, and nothing appears piece by piece. If
-the camera leaves a level's cube before the next one is ready, that level disappears and
-the next coarser one shows in its place.
+the camera comes within a sector of a cube's side before the next cube is ready, that level
+disappears and the next coarser one shows in its place.
 
 A level always starts with a cube of only 12 sectors, less than a fifth of the work of a
 full one. The whole view up to the horizon is there early, and gets sharper as the cubes
