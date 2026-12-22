@@ -14,6 +14,7 @@
 | `src/camera.rs` | Position, direction, field of view |
 | `src/world.rs`, `src/terrain.rs` | Voxels, edits, generated heights |
 | `src/sector.rs`, `src/surface.rs` | Trees built from the world, planes fitted to its surface |
+| `src/view.rs` | What a camera needs loaded |
 | `src/streaming.rs`, `src/torus.rs`, `src/storage.rs` | What is loaded, and where |
 | `src/workers.rs` | Building sectors in the background |
 | `src/bits.rs`, `src/vectorised.rs` | Masks of 64 bits, loops compiled for each kind of processor |
@@ -47,7 +48,7 @@ flowchart LR
     renderer --> presentation
     protocol --> offers --> window
     fences --> window
-    camera --> streaming
+    camera --> view --> streaming
 ```
 
 Each arrow leads from a part to one that builds on it. `app` also uses most of them directly.

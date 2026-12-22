@@ -7,8 +7,9 @@ use crate::{
     presentation::Presenter,
     renderer::{FRAMES_IN_FLIGHT, Mode, Renderer},
     storage::SectorStorage,
-    streaming::{Streamer, Update, View},
+    streaming::{Streamer, Update},
     system::processor_time,
+    view::View,
     window::Window,
     world::{VOXEL_EDGE, World},
 };

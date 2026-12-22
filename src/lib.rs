@@ -22,6 +22,7 @@ mod system;
 mod terrain;
 mod torus;
 mod vectorised;
+pub mod view;
 mod wayland;
 mod window;
 mod workers;

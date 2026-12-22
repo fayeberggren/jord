@@ -14,7 +14,8 @@ use jord::{
     gpu::{Buffer, Gpu, GpuBlocks, Image, Instance, Reader, Result},
     renderer::{COLOUR_FORMAT, FRAMES_IN_FLIGHT, GpuTime, Mode, Output, Renderer},
     storage::SectorStorage,
-    streaming::{Streamer, Update, View},
+    streaming::{Streamer, Update},
+    view::View,
     world::{VOXEL_EDGE, Voxel, VoxelCoordinate, World},
 };
 use std::{
