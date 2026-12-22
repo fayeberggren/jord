@@ -250,6 +250,8 @@ struct Job {
     bottom: i64,
     rows: u64,
     revision: u64,
+    /// Whether this replaces sectors that an edit has changed.
+    is_edit: bool,
     /// Boxes that only grow come last, then nearest sectors of the finest level first.
     priority: (bool, u32, i64),
 }
@@ -257,12 +259,6 @@ impl Ord for Job {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         (Reverse(self.priority), Reverse(self.revision))
             .cmp(&(Reverse(other.priority), Reverse(other.revision)))
-    }
-}
-impl Job {
-    /// Whether this replaces sectors that an edit has changed.
-    fn is_edit(&self) -> bool {
-        self.priority.2 < 0
     }
 }
 impl PartialOrd for Job {
@@ -603,7 +599,7 @@ impl Streamer {
         let turn = torus(job.bottom) as u32;
         let visible = level.visible.map_or(0, |visible| visible.rows(x, z));
         let target = (level.target.as_ref()).map_or(0, |target| target.bounds.rows(x, z));
-        let is_wanted = job.is_edit()
+        let is_wanted = job.is_edit
             || (level.target.as_ref()).is_some_and(|target| target.revision == job.revision);
         let stored = if is_wanted {
             job.rows & !built.failed
@@ -616,7 +612,7 @@ impl Streamer {
                 let position = (index, [x, job.bottom + i64::from(row), z]);
                 if (self.rebuilt.get(&position)).is_some_and(|edits| *edits > built.edits) {
                     accepted &= !(1u64 << row).rotate_left(turn);
-                } else if job.is_edit() {
+                } else if job.is_edit {
                     self.rebuilt.insert(position, built.edits);
                 }
             }
@@ -681,7 +677,7 @@ impl Streamer {
         if !has_failed {
             return;
         }
-        if job.is_edit() {
+        if job.is_edit {
             let rows = bits(built.failed);
             let positions = rows.map(|row| (index, [x, job.bottom + i64::from(row), z]));
             self.postponed.extend(positions);
@@ -717,6 +713,7 @@ impl Streamer {
                     bottom: position[1],
                     rows: 1,
                     revision: self.revision,
+                    is_edit: true,
                     priority: (false, index as u32, -1),
                 });
             }
@@ -746,6 +743,7 @@ impl Level {
                     bottom,
                     rows: missing.rotate_right(torus(bottom) as u32),
                     revision,
+                    is_edit: false,
                     priority: (
                         is_growth,
                         index as u32,
