@@ -1,6 +1,6 @@
 use std::{env, fs, path::PathBuf, process::Command};
 
-const SHADERS: [&str; 11] = [
+const SHADERS: [&str; 7] = [
     "openness.comp",
     "trace_beams.comp",
     "trace.comp",
@@ -8,10 +8,6 @@ const SHADERS: [&str; 11] = [
     "find_edges.comp",
     "trace_edges.comp",
     "inspect.comp",
-    "smaa/fullscreen.vert",
-    "smaa/edges.frag",
-    "smaa/weights.frag",
-    "smaa/blend.frag",
 ];
 
 fn main() {
@@ -19,7 +15,7 @@ fn main() {
     fs::write(out.join("terrain_constants.rs"), terrain_constants()).unwrap();
     let glslc = env::var_os("GLSLC").unwrap_or_else(|| "glslc".into());
     for name in SHADERS {
-        let output = out.join(name.replace('/', "_") + ".spv");
+        let output = out.join(format!("{name}.spv"));
         let status = Command::new(&glslc)
             .args(["-O", "--target-env=vulkan1.3", "-I", "shaders", "-o"])
             .arg(output)

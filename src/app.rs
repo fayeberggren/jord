@@ -371,7 +371,7 @@ fn worker_count() -> usize {
 fn render(surface: Surface, mailbox: &Arc<Mailbox>) -> Result<()> {
     let gpu = surface.gpu()?;
     let mut presenter = Presenter::new(gpu.clone(), surface)?;
-    let mut renderer = Renderer::new(gpu.clone(), presenter.format(), Mode::Normal)?;
+    let mut renderer = Renderer::new(gpu.clone(), Mode::Normal)?;
     let world = World::default();
     let mut camera = first_camera(&world);
     let mut streamer = Streamer::new(

@@ -1,7 +1,7 @@
 //! Shows finished images in a window, one per display refresh.
 
 use crate::{
-    gpu::{COLOUR, Gpu, Instance, Result},
+    gpu::{Gpu, Instance, Result},
     renderer::{FRAMES_IN_FLIGHT, Output},
 };
 use ash::vk;
@@ -43,7 +43,6 @@ impl Drop for Surface {
 
 struct SwapchainImage {
     handle: vk::Image,
-    view: vk::ImageView,
     /// Signalled when the frame drawn into this image is ready to be shown.
     finished: vk::Semaphore,
 }
@@ -79,9 +78,10 @@ impl Presenter {
             let format = *formats
                 .iter()
                 .find(|format| {
-                    let is_srgb = [vk::Format::B8G8R8A8_SRGB, vk::Format::R8G8B8A8_SRGB]
-                        .contains(&format.format);
-                    is_srgb && format.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
+                    // The renderer's values are encoded already.
+                    [vk::Format::R8G8B8A8_UNORM, vk::Format::B8G8R8A8_UNORM]
+                        .contains(&format.format)
+                        && format.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR
                 })
                 .ok_or("The window cannot show sRGB images")?;
             let acquired = (0..FRAMES_IN_FLIGHT)
@@ -103,10 +103,6 @@ impl Presenter {
                 surface,
             })
         }
-    }
-
-    pub fn format(&self) -> vk::Format {
-        self.format.format
     }
 
     /// Prepares images for a window of `size` pixels, which must not be empty. Returns
@@ -155,7 +151,7 @@ impl Presenter {
                     .image_color_space(self.format.color_space)
                     .image_extent(extent)
                     .image_array_layers(1)
-                    .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+                    .image_usage(vk::ImageUsageFlags::TRANSFER_DST)
                     .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
                     .pre_transform(capabilities.current_transform)
                     .composite_alpha(alpha)
@@ -167,21 +163,9 @@ impl Presenter {
             self.release();
             self.swapchain = created?;
             for handle in self.swapchains.get_swapchain_images(self.swapchain)? {
-                let view = self.gpu.device.create_image_view(
-                    &vk::ImageViewCreateInfo::default()
-                        .image(handle)
-                        .view_type(vk::ImageViewType::TYPE_2D)
-                        .format(self.format.format)
-                        .subresource_range(COLOUR),
-                    None,
-                )?;
                 let finished = (self.gpu.device)
                     .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?;
-                self.images.push(SwapchainImage {
-                    handle,
-                    view,
-                    finished,
-                });
+                self.images.push(SwapchainImage { handle, finished });
             }
         }
         self.extent = extent;
@@ -221,7 +205,6 @@ impl Presenter {
             index,
             output: Output {
                 image: image.handle,
-                view: image.view,
                 layout: vk::ImageLayout::PRESENT_SRC_KHR,
             },
             acquired,
@@ -276,7 +259,6 @@ impl Presenter {
         // SAFETY: guaranteed by the caller.
         unsafe {
             for image in self.images.drain(..) {
-                self.gpu.device.destroy_image_view(image.view, None);
                 self.gpu.device.destroy_semaphore(image.finished, None);
             }
             self.swapchains.destroy_swapchain(self.swapchain, None);

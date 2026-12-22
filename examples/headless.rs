@@ -61,10 +61,9 @@ impl Headless {
             height: settings.number("height", 1440.0) as u32,
         };
         let gpu = Gpu::new(Instance::new(&[])?, None)?;
-        let format = vk::Format::R8G8B8A8_SRGB;
-        let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC;
-        let target = Image::new(&gpu, extent.into(), &[(format, usage)])?;
-        let renderer = Renderer::new(gpu.clone(), format, settings.mode())?;
+        let usage = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC;
+        let target = Image::new(&gpu, extent.into(), vk::Format::R8G8B8A8_UNORM, usage)?;
+        let renderer = Renderer::new(gpu.clone(), settings.mode())?;
         let storage = SectorStorage::new(Box::new(GpuBlocks::new(gpu.clone())));
         let streamer = Streamer::new(
             World::default(),
@@ -106,7 +105,6 @@ impl Headless {
         self.renderer.resize(extent)?;
         let output = Output {
             image: self.target.handle,
-            view: self.target.views[0],
             layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
         };
         self.renderer

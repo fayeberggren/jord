@@ -134,10 +134,8 @@ impl Gpu {
                 .buffer_device_address(true)
                 .scalar_block_layout(true)
                 .timeline_semaphore(true);
-            let mut features13 = vk::PhysicalDeviceVulkan13Features::default()
-                .synchronization2(true)
-                .dynamic_rendering(true)
-                .shader_demote_to_helper_invocation(true);
+            let mut features13 =
+                vk::PhysicalDeviceVulkan13Features::default().synchronization2(true);
             let mut present_id = vk::PhysicalDevicePresentIdFeaturesKHR::default().present_id(true);
             let mut present_wait =
                 vk::PhysicalDevicePresentWaitFeaturesKHR::default().present_wait(true);
@@ -461,54 +459,40 @@ pub struct Image {
     gpu: Arc<Gpu>,
     pub handle: vk::Image,
     memory: vk::DeviceMemory,
-    /// One view for each format given to [`Self::new`].
-    pub views: Vec<vk::ImageView>,
+    pub view: vk::ImageView,
 }
 impl Image {
-    /// The image has the first format; each format gets a view for the usage next
-    /// to it.
     pub fn new(
         gpu: &Arc<Gpu>,
         extent: vk::Extent3D,
-        formats: &[(vk::Format, vk::ImageUsageFlags)],
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
     ) -> Result<Self> {
         let (image_type, view_type) = if extent.depth > 1 {
             (vk::ImageType::TYPE_3D, vk::ImageViewType::TYPE_3D)
         } else {
             (vk::ImageType::TYPE_2D, vk::ImageViewType::TYPE_2D)
         };
-        let usage = formats
-            .iter()
-            .fold(vk::ImageUsageFlags::empty(), |all, (_, usage)| all | *usage);
-        let flags = if formats.len() > 1 {
-            vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE
-        } else {
-            vk::ImageCreateFlags::empty()
-        };
-        let names: Vec<_> = formats.iter().map(|(format, _)| *format).collect();
-        let mut list = vk::ImageFormatListCreateInfo::default().view_formats(&names);
         // SAFETY: every handle is live; `image` releases whatever was created when
         // a later step fails.
         unsafe {
             let handle = gpu.device.create_image(
                 &vk::ImageCreateInfo::default()
-                    .flags(flags)
                     .image_type(image_type)
-                    .format(formats[0].0)
+                    .format(format)
                     .extent(extent)
                     .mip_levels(1)
                     .array_layers(1)
                     .samples(vk::SampleCountFlags::TYPE_1)
                     .tiling(vk::ImageTiling::OPTIMAL)
-                    .usage(usage)
-                    .push_next(&mut list),
+                    .usage(usage),
                 None,
             )?;
             let mut image = Self {
                 gpu: gpu.clone(),
                 handle,
                 memory: vk::DeviceMemory::null(),
-                views: Vec::new(),
+                view: vk::ImageView::null(),
             };
             let requirements = gpu.device.get_image_memory_requirements(handle);
             let memory_type = gpu
@@ -524,20 +508,14 @@ impl Image {
                 None,
             )?;
             gpu.device.bind_image_memory(handle, image.memory, 0)?;
-            for (format, usage) in formats {
-                let mut usage = vk::ImageViewUsageCreateInfo::default().usage(*usage);
-                image.views.push(
-                    gpu.device.create_image_view(
-                        &vk::ImageViewCreateInfo::default()
-                            .image(handle)
-                            .view_type(view_type)
-                            .format(*format)
-                            .subresource_range(COLOUR)
-                            .push_next(&mut usage),
-                        None,
-                    )?,
-                );
-            }
+            image.view = gpu.device.create_image_view(
+                &vk::ImageViewCreateInfo::default()
+                    .image(handle)
+                    .view_type(view_type)
+                    .format(format)
+                    .subresource_range(COLOUR),
+                None,
+            )?;
             Ok(image)
         }
     }
@@ -546,9 +524,7 @@ impl Drop for Image {
     fn drop(&mut self) {
         // SAFETY: owners drop images only after the GPU has finished with them.
         unsafe {
-            for view in &self.views {
-                self.gpu.device.destroy_image_view(*view, None);
-            }
+            self.gpu.device.destroy_image_view(self.view, None);
             self.gpu.device.destroy_image(self.handle, None);
             self.gpu.device.free_memory(self.memory, None);
         }

@@ -41,16 +41,11 @@ pub struct Bindings {
     kinds: Vec<Kind>,
     pub layout: vk::PipelineLayout,
     pub set: vk::DescriptorSet,
-    pub stage: vk::ShaderStageFlags,
 }
 impl Bindings {
     /// `kinds` gives the images of each binding and how many there are.
-    pub fn new(
-        gpu: &Arc<Gpu>,
-        stage: vk::ShaderStageFlags,
-        kinds: &[(Kind, u32)],
-        push_bytes: usize,
-    ) -> Result<Self> {
+    pub fn new(gpu: &Arc<Gpu>, kinds: &[(Kind, u32)], push_bytes: usize) -> Result<Self> {
+        let stage = vk::ShaderStageFlags::COMPUTE;
         let sizes: Vec<_> = kinds
             .iter()
             .map(|(kind, count)| vk::DescriptorPoolSize {
@@ -79,7 +74,6 @@ impl Bindings {
                 kinds: kinds.iter().map(|(kind, _)| *kind).collect(),
                 layout: vk::PipelineLayout::null(),
                 set: vk::DescriptorSet::null(),
-                stage,
             };
             result.pool = device.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default()
@@ -111,11 +105,12 @@ impl Bindings {
         }
     }
 
-    /// Fills a binding with images, which are in `layout` when a pipeline uses them.
+    /// Fills a binding with images, which are in the general layout when a pipeline uses
+    /// them.
     ///
     /// # Safety
     /// No submitted frame uses the set, and the images outlive those that will.
-    pub unsafe fn write(&self, binding: u32, images: &[vk::ImageView], layout: vk::ImageLayout) {
+    pub unsafe fn write(&self, binding: u32, images: &[vk::ImageView]) {
         let kind = self.kinds[binding as usize];
         let sampler = match kind {
             Kind::Storage => vk::Sampler::null(),
@@ -126,7 +121,7 @@ impl Bindings {
             .map(|image_view| vk::DescriptorImageInfo {
                 sampler,
                 image_view: *image_view,
-                image_layout: layout,
+                image_layout: vk::ImageLayout::GENERAL,
             })
             .collect();
         let write = vk::WriteDescriptorSet::default()
@@ -186,69 +181,6 @@ impl Pipeline {
             })
         }
     }
-
-    /// Covers the whole of a colour attachment with a fragment shader.
-    pub fn fullscreen(
-        bindings: &Bindings,
-        vertex: &[u32],
-        fragment: &[u32],
-        format: vk::Format,
-    ) -> Result<Self> {
-        let gpu = &bindings.gpu;
-        let vertices = vk::PipelineVertexInputStateCreateInfo::default();
-        let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
-            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
-        let viewport = vk::PipelineViewportStateCreateInfo::default()
-            .viewport_count(1)
-            .scissor_count(1);
-        let rasterisation = vk::PipelineRasterizationStateCreateInfo::default().line_width(1.0);
-        let multisampling = vk::PipelineMultisampleStateCreateInfo::default()
-            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-        let attachments = [vk::PipelineColorBlendAttachmentState::default()
-            .color_write_mask(vk::ColorComponentFlags::RGBA)];
-        let blending = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
-        let states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
-        let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states);
-        let formats = [format];
-        let mut rendering =
-            vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
-        // SAFETY: as in `compute`.
-        unsafe {
-            let module = |code: &[u32]| {
-                let info = vk::ShaderModuleCreateInfo::default().code(code);
-                gpu.device.create_shader_module(&info, None)
-            };
-            let modules = [module(vertex)?, module(fragment)?];
-            let kinds = [vk::ShaderStageFlags::VERTEX, vk::ShaderStageFlags::FRAGMENT];
-            let stages: [_; 2] = std::array::from_fn(|i| {
-                vk::PipelineShaderStageCreateInfo::default()
-                    .stage(kinds[i])
-                    .module(modules[i])
-                    .name(c"main")
-            });
-            let info = vk::GraphicsPipelineCreateInfo::default()
-                .stages(&stages)
-                .vertex_input_state(&vertices)
-                .input_assembly_state(&assembly)
-                .viewport_state(&viewport)
-                .rasterization_state(&rasterisation)
-                .multisample_state(&multisampling)
-                .color_blend_state(&blending)
-                .dynamic_state(&dynamic)
-                .layout(bindings.layout)
-                .push_next(&mut rendering);
-            let created =
-                gpu.device
-                    .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None);
-            for module in modules {
-                gpu.device.destroy_shader_module(module, None);
-            }
-            Ok(Self {
-                gpu: gpu.clone(),
-                handle: created.map_err(|(_, error)| error)?[0],
-            })
-        }
-    }
 }
 impl Drop for Pipeline {
     fn drop(&mut self) {
@@ -257,13 +189,14 @@ impl Drop for Pipeline {
     }
 }
 
-/// A sampler that blends neighbouring texels.
+/// A sampler that blends neighbouring texels and wraps around.
 pub struct Sampler {
     gpu: Arc<Gpu>,
     pub handle: vk::Sampler,
 }
 impl Sampler {
-    pub fn new(gpu: &Arc<Gpu>, at_border: vk::SamplerAddressMode) -> Result<Self> {
+    pub fn new(gpu: &Arc<Gpu>) -> Result<Self> {
+        let at_border = vk::SamplerAddressMode::REPEAT;
         let info = vk::SamplerCreateInfo::default()
             .mag_filter(vk::Filter::LINEAR)
             .min_filter(vk::Filter::LINEAR)

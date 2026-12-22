@@ -12,13 +12,13 @@
 
 Milliseconds on the reference card, with everything loaded and a camera that stands still:
 
-| View | Rays | Shading | Edges | SMAA | Total |
+| View | Rays | Shading | Edges | Copy | Total |
 | --- | --- | --- | --- | --- | --- |
-| Standing, looking level | 1,41 | 0,38 | 1,05 | 0,18 | 3,02 |
-| Standing, looking 15° down | 1,71 | 0,54 | 1,08 | 0,20 | 3,53 |
-| Standing, looking 30° down | 1,96 | 0,58 | 0,97 | 0,18 | 3,69 |
-| 150 m up, looking 15° down | 2,07 | 0,25 | 0,48 | 0,13 | 2,93 |
-| 10 m underground, looking level | 3,20 | 0,11 | 1,20 | 0,13 | 4,64 |
+| Standing, looking level | 1,48 | 0,43 | 1,29 | 0,03 | 3,23 |
+| Standing, looking 15° down | 1,73 | 0,59 | 1,38 | 0,03 | 3,73 |
+| Standing, looking 30° down | 1,98 | 0,64 | 1,20 | 0,03 | 3,85 |
+| 150 m up, looking 15° down | 2,07 | 0,31 | 0,51 | 0,02 | 2,91 |
+| 10 m underground, looking level | 3,50 | 0,13 | 1,65 | 0,02 | 5,30 |
 
 The card ran at 1,64 GHz during these measurements, well below the 2,4 GHz it can reach. At
 full speed the times shrink to about two thirds. The goal is therefore met in most views, and

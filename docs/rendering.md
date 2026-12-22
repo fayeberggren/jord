@@ -13,7 +13,6 @@ the voxels until it meets one. The graphics card does all of it in compute shade
 | Shading | [shade.comp](../shaders/shade.comp) | Turns that face into a colour |
 | Finding edges | [find_edges.comp](../shaders/find_edges.comp) | Lists the pixels that an edge crosses |
 | Tracing edges | [trace_edges.comp](../shaders/trace_edges.comp) | Follows four more rays for each listed pixel |
-| SMAA | [smaa/](../shaders/smaa) | Smooths the steps that are left |
 
 The steps only meet in the images they hand on. The rays leave behind which voxel face each
 pixel shows, and nothing in that step knows about light. Shadows, reflections, or materials
@@ -70,8 +69,13 @@ all five rays. On a connected surface, the average counts only as far as the pix
 voxels. [Smaller voxels](light.md#voxels-smaller-than-a-pixel) are averaged already, and
 averaging them twice would blur them in a visible ring around you.
 
-SMAA then looks for the steps that remain in the finished image. It is used as its authors
-published it.
+The five rays divide the pixel's width and its height evenly, so an edge at any angle gets five
+shades. This is all the anti-aliasing there is. Each frame stands alone: nothing is taken from
+earlier frames, so nothing smears or leaves a trail.
+
+Filters such as SMAA, FXAA, or CMAA2 look at the finished image and guess where an edge ran. The
+rays measure it. Judged against 64 rays per pixel, a filter after them only does harm: SMAA
+raises the error by about a third on views near the ground.
 
 ## Colours
 
