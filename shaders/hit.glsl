@@ -59,8 +59,9 @@ uvec4 packed_hit(Hit hit)
         return uvec4(0u);
     }
     uvec3 cell = uvec3(hit.cell);
-    return uvec4(cell.x | cell.y << 14 | uint(hit.level) << 28,
-        cell.z | uint(hit.axis) << 14 | 1u << 16, floatBitsToUint(hit.t), hit.plane);
+    return uvec4(cell.x | cell.y << 14,
+        cell.z | uint(hit.axis) << 14 | uint(hit.level) << 16 | 1u << 31, floatBitsToUint(hit.t),
+        hit.plane);
 }
 bool is_hit(uvec4 stored)
 {
@@ -68,11 +69,11 @@ bool is_hit(uvec4 stored)
 }
 int hit_level(uvec4 stored)
 {
-    return int(stored.x >> 28);
+    return int(stored.y >> 16 & 31u);
 }
 ivec3 hit_cell(uvec4 stored)
 {
-    return ivec3(stored.x & 0x3fffu, stored.x >> 14 & 0x3fffu, stored.y & 0x3fffu);
+    return ivec3(stored.x & 0x3fffu, stored.x >> 14, stored.y & 0x3fffu);
 }
 int hit_axis(uvec4 stored)
 {

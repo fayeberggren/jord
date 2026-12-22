@@ -14,7 +14,8 @@ use crate::{
 };
 use std::{collections::BTreeMap, sync::Arc};
 
-pub const LEVELS: usize = 12;
+/// At the coarsest one, no more than a sector is as wide as a planet like the Earth.
+pub const LEVELS: usize = 24;
 const LEVEL_SLOTS: usize = (SLOTS * SLOTS * SLOTS) as usize;
 /// Entries in the sector tables of all levels.
 pub const TABLE_ENTRIES: usize = LEVELS * LEVEL_SLOTS;

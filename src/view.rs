@@ -3,10 +3,10 @@
 use crate::{
     camera::Camera,
     globe::{Face, Globe},
-    level::SPANS,
+    level::{LEVELS, SPANS},
     terrain::{MAXIMUM_HEIGHT, MINIMUM_HEIGHT},
     vector::{Vector, length},
-    world::SECTOR_EDGE,
+    world::{SECTOR_EDGE, VOXEL_EDGE},
 };
 
 /// Largest edge of a voxel on the screen, in pixels at the image's centre, where a level
@@ -24,7 +24,12 @@ pub struct View {
     pub reach: f64,
     /// Sectors along each edge of the boxes that keep voxels small on the screen.
     pub span: i64,
+    /// The finest level that is needed: no box of a finer one would hold any ground.
+    pub finest: u32,
 }
+/// How much wider than the way to the ground a box has to be before it is loaded, so that this
+/// is over when the box is needed.
+const HEADSTART: f64 = 1.25;
 impl View {
     /// What a camera sees of a planet in an image of that many rows of pixels.
     pub fn new(camera: &Camera, globe: Globe, image_height: u32) -> Self {
@@ -37,11 +42,18 @@ impl View {
         let distance = length(camera.position);
         let direction = camera.position.map(|axis| axis / distance);
         let chart = globe.chart(Face::of(direction).tile(), direction);
+        let span = ((span / 2.0).ceil() as i64 * 2).clamp(*SPANS.start(), *SPANS.end());
+        let above_ground = distance - globe.distance(f64::from(MAXIMUM_HEIGHT));
+        let reach = 0.5 * span as f64 * SECTOR_EDGE as f64 * VOXEL_EDGE;
+        let finest = (above_ground / (HEADSTART * reach)).max(1.0).log2().ceil();
         Self {
             direction,
             height: globe.height(distance),
             reach: chart.furthest(Sight::from(globe, distance).angle),
-            span: ((span / 2.0).ceil() as i64 * 2).clamp(*SPANS.start(), *SPANS.end()),
+            span,
+            finest: (finest as u32)
+                .min(globe.coarsest_level())
+                .min(LEVELS as u32 - 1),
         }
     }
 }
@@ -75,10 +87,9 @@ impl Sight {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        vector::unit,
-        world::{EARTH_RADIUS, VOXEL_EDGE},
-    };
+    use crate::{vector::unit, world::EARTH_RADIUS};
+
+    const UP: Vector = [0.0, 1.0, 0.0];
 
     #[test]
     fn terrain_is_in_sight_up_to_the_horizon() {
@@ -93,9 +104,30 @@ mod tests {
         assert!((160_000.0..175_000.0).contains(&sea_level), "{sea_level}");
         assert!(metres(500.0) > sea_level);
         assert!(metres(-10_000.0) > 90_000.0);
-        // Every level together reaches the horizon from any mountain.
-        let covered = *SPANS.start() as f64 / 2.0 * SECTOR_EDGE as f64 * VOXEL_EDGE * 2048.0;
-        assert!(covered > metres(2_000.0));
+    }
+
+    #[test]
+    fn no_level_is_loaded_that_ends_above_the_ground() {
+        let globe = Globe::new(EARTH_RADIUS);
+        let finest = |height: f64| {
+            let camera = Camera::new(UP, globe.radius + height, 0.0);
+            View::new(&camera, globe, 1440).finest
+        };
+        // From some metres above sea level on.
+        let documented = [
+            (0.0, 0),
+            (800.0, 0),
+            (1000.0, 1),
+            (10_000.0, 6),
+            (100_000.0, 9),
+            (1e6, 12),
+            (1e7, 16),
+            (1e8, 19),
+            (1e9, 21),
+        ];
+        for (height, expected) in documented {
+            assert_eq!(finest(height), expected, "{height} metres");
+        }
     }
 
     #[test]

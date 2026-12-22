@@ -15,7 +15,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_control_flow_attributes : require
 
-const int level_count = 12;
+const int level_count = 24;
 const int scale_count = 14;
 const int path_terms = 7;
 const float path_reach = 0.25;
@@ -95,7 +95,11 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Fra
     vec3 forward;
     float pixel;             // Edge of a pixel at distance one, at the image centre.
     vec2 image;
-    float range;             // No ray meets terrain further away, in metres.
+    float range;             // No ray meets terrain further away, in metres,
+    float top;               // or further than this from the planet's centre.
+    // Only these levels are loaded, up to but without the last one.
+    uint first_level;
+    uint end_level;
     uint corner_count;       // Of the corners that rays may get close to, closest first.
     Table table;
     // For places closer than any corner: a power series of how far it is to the closest one.
@@ -256,7 +260,7 @@ uvec2 read_leaf_near(Place place, ivec3 near, int level, uint origin_slot, ivec3
 // O(levels).
 bool is_solid_at(vec3 position)
 {
-    [[dont_unroll]] for (int index = 0; index < level_count; ++index) {
+    [[dont_unroll]] for (int index = int(frame.first_level); index < int(frame.end_level); ++index) {
         if (frame.levels[index].loaded != 0u) {
             Level level = frame.levels[index];
             ivec3 cell = level.camera_cell

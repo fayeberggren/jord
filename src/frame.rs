@@ -92,6 +92,9 @@ pub struct FrameUniform {
     pixel: f32,
     image: [f32; 2],
     range: f32,
+    top: f32,
+    first_level: u32,
+    end_level: u32,
     corner_count: u32,
     table: u64,
     chart: [[f32; 2]; PATH_TERMS],
@@ -140,6 +143,7 @@ impl FrameUniform {
         });
 
         let mut levels = [LevelUniform::default(); LEVELS];
+        let (mut first_level, mut end_level) = (0, 0);
         let (mut summit, mut bedrock) = (f32::NEG_INFINITY, f32::INFINITY);
         // Close to a corner, shaders work out themselves how much it bends rays.
         let bend = if corner_count == 0 {
@@ -156,6 +160,8 @@ impl FrameUniform {
                     streamer.camera(),
                     bend,
                 );
+                first_level = index;
+                end_level = end_level.max(index + 1);
                 summit = summit.max(uniform.summit);
                 bedrock = bedrock.min(uniform.bedrock);
                 *level = LevelUniform {
@@ -174,6 +180,9 @@ impl FrameUniform {
             pixel: 2.0 * half_height / image[1] as f32,
             image: image.map(|axis| axis as f32),
             range: sight.range as f32,
+            top: globe.distance(streamer.camera()[1] + f64::from(summit)) as f32,
+            first_level: first_level as u32,
+            end_level: end_level as u32,
             corner_count: corner_count as u32,
             table,
             chart: chart_terms,
@@ -254,8 +263,9 @@ mod tests {
         );
         assert_eq!(glsl::layout("Level"), (level, size_of::<LevelUniform>()));
         let mut frame = fields!(
-            FrameUniform: right, radius, up, distance, forward, pixel, image, range,
-            corner_count, table, chart, corners, cap, cap_angle, from_corner, levels, scales
+            FrameUniform: right, radius, up, distance, forward, pixel, image, range, top,
+            first_level, end_level, corner_count, table, chart, corners, cap, cap_angle,
+            from_corner, levels, scales
         );
         for (name, offset) in [("groups", GROUPS_OFFSET), ("jobs", JOBS_OFFSET)] {
             frame.push(Field {

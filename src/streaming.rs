@@ -310,12 +310,14 @@ impl Streamer {
             let wanted = (view.span.min(limit).max(least)).clamp(*SPANS.start(), *SPANS.end());
             let camera = in_sectors(index);
             update.changed |= level.finish_boxes(camera, &mut self.retired);
-            // A level is needed when the finer boxes end before the horizon as they are now.
-            if !is_covered {
-                (self.workers).submit(level.start_box(camera, wanted, limit, frames.completed));
+            // A level is needed when it reaches the ground, and the finer boxes end before the
+            // horizon as they are now.
+            if index < view.finest || is_covered {
+                continue;
             }
+            (self.workers).submit(level.start_box(camera, wanted, limit, frames.completed));
             let shown = level.visible().map_or(FIRST_SPAN, |visible| visible.span);
-            is_covered |= (shown as f64 / 2.0 - SLACK) * scale >= view.reach;
+            is_covered = (shown as f64 / 2.0 - SLACK) * scale >= view.reach;
         }
         if self.memory.retry.is_none() && !self.is_loading() {
             self.memory.delay = MEMORY_RETRY;
@@ -412,6 +414,7 @@ mod tests {
                 height,
                 reach,
                 span: self.span,
+                finest: 0,
             });
         }
         /// Submits one frame, with one more still in flight.
@@ -820,6 +823,7 @@ mod tests {
                 height: 1000.0,
                 reach: 0.0,
                 span: *SPANS.start(),
+                finest: 0,
             };
             let start = Instant::now();
             fixture.show(view);

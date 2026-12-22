@@ -30,16 +30,31 @@ float margin_at(vec3 direction, float t)
     return sqrt(3.0) * edge + 2.0 / ground.rise;
 }
 
+// How far the rays around a beam can go through space before they may meet anything, in metres,
+// or `endless` if they pass the planet. O(1).
+float way_through_space(vec3 direction)
+{
+    // How far away and how far from the centre the closest place is.
+    float closest = -direction.y * frame.distance;
+    float height = length(direction.xz) * frame.distance;
+    float top = frame.top + node_width * max(closest, 0.0);
+    if (frame.distance <= top) {
+        return 0.0;
+    }
+    return closest <= 0.0 || height >= top ? endless
+        : max(closest - sqrt((top - height) * (top + height)), 0.0);
+}
+
 // How far the rays around a beam can go without seeing anything, in metres. Ends at the first
 // child not empty that is up to `node_width` wide, relative to its distance. O(children of any
 // size crossed).
 float first_contact(vec3 direction, bool starts_inside)
 {
     Walk walk = Walk(starts_inside, ample_steps);
-    Reached place = reached_after(direction, 0.0);
+    Reached place = reached_after(direction, starts_inside ? 0.0 : way_through_space(direction));
     // How deep the beam is when it leaves the largest box.
     float last_height = starts_inside ? ray_path(direction, frame.range).y : 0.0;
-    for (int index = 0; index < level_count; ++index) {
+    for (int index = int(frame.first_level); index < int(frame.end_level); ++index) {
         if (frame.levels[index].loaded == 0u) {
             continue;
         }
@@ -96,7 +111,7 @@ int finer_level(int index)
 // size crossed).
 float last_contact(vec3 direction, float nearest)
 {
-    int index = finer_level(level_count);
+    int index = finer_level(int(frame.end_level));
     float t = frame.range;
     Walk walk = Walk(ray_path(direction, t).y < frame.levels[index].bedrock, ample_steps);
     while (index >= 0) {

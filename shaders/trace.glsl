@@ -69,7 +69,7 @@ Hit trace(vec3 direction, float start, float limit, inout uint steps_left)
     float lowest_point = -direction.y * frame.distance;
     // How deep the ray is when it leaves the largest box.
     float last_height = walk.is_inside ? ray_path(direction, frame.range).y : 0.0;
-    for (int index = 0; index < level_count; ++index) {
+    for (int index = int(frame.first_level); index < int(frame.end_level); ++index) {
         if (frame.levels[index].loaded == 0u) {
             continue;
         }
