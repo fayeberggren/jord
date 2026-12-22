@@ -50,16 +50,16 @@ Where a card has only queues that also draw, the compositor has to wait for whol
 
 ## Loading
 
-The whole view takes about 20 seconds of processor time to generate, spread over a
+The whole view at the start takes about 5 seconds of processor time to generate, spread over a
 [quarter of the processor's threads](loading.md#what-happens-when-you-move).
 
 ## Memory
 
-At the reference settings the game uses about 1,1 gigabytes of graphics memory:
+At the reference settings the game uses about 1,3 gigabytes of graphics memory at the start:
 
 | What | Megabytes | Grows with |
 | --- | --- | --- |
-| Sectors | the rest, in blocks of 67 | The area of ground in the cubes |
+| Sectors | 1.006, in blocks of 67 | The area of ground in the cubes |
 | Images and lists between the steps of a frame | 118 | Pixels, 32 bytes for each |
 | Up to four images shared with the compositor | 59 | Pixels, 4 bytes for each in each image |
 | Table of sectors | 50 | Levels, 64³ entries of 16 bytes for each |
