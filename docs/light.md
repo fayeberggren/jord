@@ -30,8 +30,8 @@ caves and hollows are darker while a sunlit wall next to them keeps its full bri
 | +z | 0 | 0,18 |
 | -z | 0,58 | 0,18 |
 
-A face that looks up from open, flat ground therefore gets up to 0,65, where 1 is the brightest white.
-Nothing casts a shadow. The numbers are in [lighting.glsl](../shaders/lighting.glsl).
+A face that looks up from open, flat ground therefore gets up to 0,65, where 1 is the brightest
+white. Nothing casts a shadow. The numbers are in [lighting.glsl](../shaders/lighting.glsl).
 
 ## Openness
 
@@ -88,7 +88,8 @@ faces it covers.
 
 The voxels themselves are always stored one by one. In addition, each leaf stores the plane
 that its voxels round off. That is enough to work out how full-size voxels would form steps
-along it, which sides of them you see, and how much of the pixel each side fills. [shading.glsl](../shaders/shading.glsl) does it in three ways:
+along it, which sides of them you see, and how much of the pixel each side fills.
+[shading.glsl](../shaders/shading.glsl) does it in three ways:
 
 | Voxel width on screen | Function | Method |
 | --- | --- | --- |
@@ -96,14 +97,14 @@ along it, which sides of them you see, and how much of the pixel each side fills
 | 1,1 to 2,5 pixels | `stepped_light` | Eight short rays through the steps along the plane |
 | under 0,8 pixels | `plane_light` | A formula for the average of all steps |
 
-The grain is averaged over the pixel as well. Four voxels stand for all that the pixel covers, and
-their difference from the mean shrinks as more voxels share the pixel. Beyond 256 voxels only the
-mean remains.
-
 Between these widths, two methods are mixed. On ground seen at a very flat angle, the formula
 also takes the place of the short rays. The width is always that of a full-size voxel, and no
 method but the first knows which level a ray ended in. Voxels of 128 metres are therefore lit as
 the full-size voxels they stand for.
+
+The grain is averaged over the pixel as well. Four voxels stand for all that the pixel covers, and
+their difference from the mean shrinks as more voxels share the pixel. Beyond 256 voxels only the
+mean remains.
 
 | Method | Cost for one pixel |
 | --- | --- |
