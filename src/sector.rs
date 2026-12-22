@@ -195,7 +195,7 @@ impl ColumnBuilder<'_> {
                     tiles: &self.memory.tiles[(offset[2] * SECTOR_LEAVES + offset[0]) * LEAVES..],
                     bricks: &bricks[(offset[2] * SECTOR_BRICKS + offset[0]) * BRICKS..],
                     chunk: &chunks[offset[2] * CHUNKS + offset[0]],
-                    bottom: ((base + offset[1] as i64) * CHUNK_EDGE as i64) as i32,
+                    bottom: surface_row((base + offset[1] as i64) * CHUNK_EDGE as i64),
                     before_edits,
                 };
                 match compress(&self.memory.dense, &surface, &mut self.memory.words) {
@@ -222,7 +222,7 @@ impl ColumnBuilder<'_> {
                 } else {
                     &self.memory.slabs[2][0]
                 };
-                let centre = (y * SECTOR_EDGE as i64) as i32 + SECTOR_EDGE as i32 / 2;
+                let centre = surface_row(y * SECTOR_EDGE as i64) + SECTOR_EDGE as i32 / 2;
                 self.memory.words[..NODE_WORDS].copy_from_slice(&node_words(
                     [occupied_mask, mixed_mask],
                     NODE_WORDS,
@@ -259,7 +259,7 @@ impl ColumnBuilder<'_> {
         let bottom = (base + offset[1] as i64) * CHUNK_EDGE as i64;
         let first = offset[2] * CHUNK_EDGE * SECTOR_EDGE + offset[0] * CHUNK_EDGE;
         let dense = &mut self.memory.dense;
-        fill_below(&self.memory.tops[first..], bottom as i32, dense);
+        fill_below(&self.memory.tops[first..], surface_row(bottom), dense);
         let mut edits = self.source.edits_inside(offset, base).peekable();
         if edits.peek().is_none() {
             return false;
@@ -286,6 +286,12 @@ enum Uniform {
     Air,
     Solid,
     Mixed,
+}
+
+/// A voxel row in the 32 bits that the surface is computed in. The ground is so far from
+/// the clamped rows that it does not matter which one it is.
+fn surface_row(row: i64) -> i32 {
+    row.clamp(-(1 << 30), 1 << 30) as i32
 }
 
 fn chunk_offset(child: usize) -> [usize; 3] {
@@ -1055,6 +1061,24 @@ mod tests {
         };
         let voxel = [20, (height + 9 - y * 256) as usize, 40];
         assert_eq!(stored_plane(words, voxel), Some(Plane::NONE));
+    }
+
+    #[test]
+    fn edits_far_above_the_ground_bring_no_ground_with_them() {
+        let mut world = World::default();
+        // On level 1, 2^32 rows above the ground.
+        let y = (1 << 33) + world.terrain().height(20, 40) as i64;
+        world.set_voxel(VoxelCoordinate { x: 20, y, z: 40 }, Voxel::Solid);
+        let column = SectorColumn {
+            level: 1,
+            x: 0,
+            z: 0,
+        };
+        let y = (y >> 1).div_euclid(256);
+        let mut builder = SectorBuilder::default();
+        let mut sectors = builder.begin(ColumnSource::capture(&world, column, y..y + 1));
+        // The edit covers an eighth of a coarse voxel, which stays air.
+        assert_eq!(sectors.build(y), SectorContent::Air);
     }
 
     #[test]
