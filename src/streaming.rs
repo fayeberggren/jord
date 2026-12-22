@@ -240,6 +240,8 @@ struct Level {
     is_stale: bool,
     /// Slots outside `visible` may be written once this many frames completed.
     exclusive_after: u64,
+    /// The memory of dropped sectors is free once this many frames completed.
+    freed_after: u64,
     target: Option<Target>,
 }
 
@@ -330,7 +332,7 @@ pub struct Streamer {
     memory_retry: Option<Instant>,
     retry_delay: Duration,
     /// Whether a level should load something but cannot yet, for lack of memory or
-    /// because a frame in flight may still read the slots.
+    /// because frames in flight may still read what has to make room.
     is_starved: bool,
     is_blocked: bool,
 }
@@ -364,6 +366,7 @@ impl Streamer {
                     version: 0,
                     is_stale: false,
                     exclusive_after: 0,
+                    freed_after: 0,
                     target: None,
                 })
                 .collect(),
@@ -537,6 +540,7 @@ impl Streamer {
             level.evict(frames.submitted, &mut self.retired);
             level.summarise();
             level.exclusive_after = level.exclusive_after.max(frames.submitted);
+            level.freed_after = frames.submitted;
             update.changed = true;
         }
         let Some(mut span) = span else { return };
@@ -572,8 +576,7 @@ impl Streamer {
             self.is_starved = true;
             return;
         }
-        // Frames that still read an older box may read any slot outside this one.
-        if frames.completed < level.exclusive_after {
+        if frames.completed < level.freed_after {
             self.is_blocked = true;
             return;
         }
@@ -1275,6 +1278,30 @@ mod tests {
         let span = fixture.streamer.visible(0).unwrap().span;
         assert!(span > SPAN && span < 60, "{span}");
         assert_eq!(fixture.streamer.span_limit, span);
+        fixture.assert_matches_world(camera);
+    }
+
+    #[test]
+    fn boxes_follow_the_camera_while_voxels_change_every_frame() {
+        let mut fixture = Fixture::new(World::default(), 16);
+        let mut camera = [0.0, ground(0, 0), 0.0];
+        fixture.settle(camera, 0.0);
+        let before = fixture.streamer.visible(0).unwrap();
+        camera[0] += 4.0 * SECTOR_EDGE as f64;
+        let y = ground(5, 5) as i64 + 20;
+        let start = Instant::now();
+        for i in 0.. {
+            let voxel = VoxelCoordinate { x: 5, y, z: 5 };
+            let value = [Voxel::Solid, Voxel::Air][i % 2];
+            assert!(fixture.streamer.set_voxel(voxel, value));
+            fixture.frame(camera, 0.0);
+            if fixture.streamer.visible(0) != Some(before) {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(60), "never moved");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        fixture.settle(camera, 0.0);
         fixture.assert_matches_world(camera);
     }
 }
