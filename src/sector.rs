@@ -864,7 +864,8 @@ mod tests {
                 let x = (column.x * 256 + (i % 256) as i64) * stride + stride / 2;
                 let z = (column.z * 256 + (i / 256) as i64) * stride + stride / 2;
                 let height = f64::from(terrain.height(x, z)) / stride as f64;
-                assert!((*top as f64 - height).abs() <= 0.5 + 1e-3);
+                // Each level follows the terrain within a twentieth of its voxels.
+                assert!((*top as f64 - height).abs() <= 0.5 + 0.05);
             }
         }
     }

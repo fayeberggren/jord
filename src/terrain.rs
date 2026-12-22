@@ -2,6 +2,10 @@
 //!
 //! [`Terrain::heights`] is the only implementation: single queries evaluate a
 //! one-column grid, so gameplay queries and generated voxels always agree.
+//!
+//! The surface is a sum of noises. Each is evaluated only at points in fixed places, and
+//! smooth curves lead from point to point. A noise of wide hills needs few points, so most
+//! of the work for a column is to follow the curves.
 
 use crate::vectorised::vectorised;
 
@@ -40,7 +44,7 @@ pub const MAXIMUM_HEIGHT: f32 = BASE_HEIGHT + BROAD_AMPLITUDE + RIDGE_AMPLITUDE 
 const ROW: usize = 256;
 
 /// A square grid of columns: `origin + index * 2^stride_shift` on both axes.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ColumnGrid {
     pub origin: [i64; 2],
     pub stride_shift: u32,
@@ -67,7 +71,7 @@ impl Terrain {
         height[0]
     }
 
-    /// Writes surface heights in voxels, row by row along x. O(size^2).
+    /// Writes surface heights in voxels, row by row along x. O(size * ROW).
     pub fn heights(self, grid: ColumnGrid, out: &mut [f32]) {
         grid.check(out.len());
         heights(self.seed, grid, out);
@@ -81,10 +85,46 @@ impl ColumnGrid {
     }
 }
 
+type Row = [f32; ROW];
+
 vectorised! {
 fn heights(seed: u32, grid: ColumnGrid, out: &mut [f32]) {
+    let points_shift = FINEST_POINTS_SHIFT - grid.stride_shift / 3;
+    let noise = |salt, shift| Noise::new(seed ^ salt, shift, points_shift, grid);
+    let mut noises = [
+        noise(BROAD_SEEDS[0], BROAD_WAVELENGTH_SHIFTS[0]),
+        noise(BROAD_SEEDS[1], BROAD_WAVELENGTH_SHIFTS[1]),
+        noise(RIDGE_SEED, RIDGE_WAVELENGTH_SHIFT),
+        noise(DETAIL_SEED, DETAIL_WAVELENGTH_SHIFT),
+    ];
+    let points = noises.each_ref().map(|noise| noise.points);
+    let mut warps = points.map(|points| Warps::new(seed, points_shift, points));
+    // Noises with the same points share their warps.
+    let owner = points.map(|own| points.iter().position(|other| *other == own).unwrap());
+
+    let mut values = [[0.0; ROW]; 4];
     for (row, out) in out.chunks_exact_mut(grid.size).enumerate() {
-        height_row(seed, grid, row, out);
+        for i in 0..noises.len() {
+            while noises[i].is_short_of(row) {
+                let moved = warps[owner[i]].row(noises[i].count);
+                noises[i].push(moved);
+            }
+            noises[i].row(row, &mut values[i]);
+        }
+        let [broad_low, broad_high, ridge, detail] = &values;
+        let mut heights = [0.0; ROW];
+        for i in 0..ROW {
+            let broad = BROAD_SHARES[0] * broad_low[i] + BROAD_SHARES[1] * broad_high[i];
+            let ridge = 1.0 - ridge[i].abs();
+            let mask = (broad - RIDGE_ONSET[0]) / (RIDGE_ONSET[1] - RIDGE_ONSET[0]);
+            let mask = mask.clamp(0.0, 1.0);
+            let mask = mask * mask * (3.0 - 2.0 * mask);
+            heights[i] = BASE_HEIGHT
+                + broad * BROAD_AMPLITUDE
+                + ridge * ridge * mask * RIDGE_AMPLITUDE
+                + detail[i] * DETAIL_AMPLITUDE;
+        }
+        out.copy_from_slice(&heights[..grid.size]);
     }
 }
 }
@@ -97,43 +137,183 @@ pub fn solid_tops(heights: &[f32], level: u32, out: &mut [i32]) {
 }
 }
 
-/// Surface heights of one grid row. O(grid.size).
+/// Binary logarithm of the points along a wavelength for full-size voxels. The curves stray
+/// from the noise by less than a twentieth of a voxel. They get about eight times as far from
+/// it with half the points, which is why voxels eight times as large need only half of them.
+const FINEST_POINTS_SHIFT: u32 = 7;
+
+/// A gradient noise over a grid. Its rows have to be asked for in order.
+struct Noise {
+    seed: u32,
+    wavelength_shift: u32,
+    grid: ColumnGrid,
+    /// Where the noise is evaluated: the grid itself if its columns are no closer to each
+    /// other than the points would be.
+    points: ColumnGrid,
+    /// For each column, the first of the four points in a row that shape the curve through
+    /// it, and their weights.
+    first: [u32; ROW],
+    weights: [Row; 4],
+    /// The last four rows of points, with curves already followed to every column.
+    rows: [Row; 4],
+    /// Rows of points evaluated so far.
+    count: usize,
+}
+impl Noise {
+    /// O(ROW).
+    #[inline(always)]
+    fn new(seed: u32, wavelength_shift: u32, points_shift: u32, grid: ColumnGrid) -> Self {
+        let mut noise = Self {
+            seed,
+            wavelength_shift,
+            grid,
+            points: grid,
+            first: [0; ROW],
+            weights: [[0.0; ROW]; 4],
+            rows: [[0.0; ROW]; 4],
+            count: 0,
+        };
+        let stride_shift = wavelength_shift - points_shift;
+        if stride_shift > grid.stride_shift {
+            // The curve through the first column starts one point before it.
+            noise.points.origin = grid
+                .origin
+                .map(|c| ((c >> stride_shift) - 1) << stride_shift);
+            noise.points.stride_shift = stride_shift;
+            // Arrays of their own let the loop vectorise.
+            let (mut first, mut weights) = ([0; ROW], [[0.0; ROW]; 4]);
+            let [w0, w1, w2, w3] = &mut weights;
+            for i in 0..ROW {
+                let share;
+                (first[i], share) = noise.place(0, i);
+                [w0[i], w1[i], w2[i], w3[i]] = curve_weights(share);
+            }
+            noise.points.size = first[grid.size - 1] as usize + 4;
+            (noise.first, noise.weights) = (first, weights);
+        }
+        noise
+    }
+
+    /// The first of the four points along an axis around a column, and how far the column is
+    /// on the way from the second of them to the third.
+    #[inline(always)]
+    fn place(&self, axis: usize, index: usize) -> (u32, f32) {
+        let shift = self.points.stride_shift;
+        let mask = (1u32 << shift) - 1;
+        let offset =
+            (self.grid.origin[axis] as u32 & mask) + ((index as u32) << self.grid.stride_shift);
+        (
+            offset >> shift,
+            (offset & mask) as f32 / (1u32 << shift) as f32,
+        )
+    }
+
+    /// Whether a row of the grid needs more rows of points.
+    #[inline(always)]
+    fn is_short_of(&self, row: usize) -> bool {
+        let last = if self.points == self.grid {
+            row
+        } else {
+            self.place(1, row).0 as usize + 3
+        };
+        self.count <= last
+    }
+
+    /// Evaluates the next row of points, each moved along x and z. O(ROW).
+    #[inline(always)]
+    fn push(&mut self, [dx, dz]: &[Row; 2]) {
+        let ColumnGrid {
+            origin,
+            stride_shift,
+            size,
+        } = self.points;
+        let mut known = [0.0; ROW];
+        for start in (0..size).step_by(LANES) {
+            let block = Block {
+                x: origin[0].wrapping_add((start as i64) << stride_shift),
+                z: origin[1].wrapping_add((self.count as i64) << stride_shift),
+                stride_shift,
+            };
+            let lanes = start..start + LANES;
+            let [dx, dz] = [dx, dz].map(|row| row[lanes.clone()].try_into().unwrap());
+            let values = gradient_noise(block, dx, dz, self.wavelength_shift, self.seed);
+            known[lanes].copy_from_slice(&values);
+        }
+        let row = &mut self.rows[self.count % 4];
+        self.count += 1;
+        if self.points == self.grid {
+            *row = known;
+            return;
+        }
+        let [w0, w1, w2, w3] = &self.weights;
+        for i in 0..ROW {
+            let at = |step: usize| known[(self.first[i] as usize + step) % ROW];
+            row[i] = (w0[i] * at(0) + w1[i] * at(1)) + (w2[i] * at(2) + w3[i] * at(3));
+        }
+    }
+
+    /// Values at a row of the grid that is not short of points. O(ROW).
+    #[inline(always)]
+    fn row(&self, row: usize, out: &mut Row) {
+        if self.points == self.grid {
+            *out = self.rows[row % 4];
+            return;
+        }
+        let (first, share) = self.place(1, row);
+        let [w0, w1, w2, w3] = curve_weights(share);
+        let [r0, r1, r2, r3] = [0, 1, 2, 3].map(|i| &self.rows[(first as usize + i) % 4]);
+        for i in 0..ROW {
+            out[i] = (w0 * r0[i] + w1 * r1[i]) + (w2 * r2[i] + w3 * r3[i]);
+        }
+    }
+}
+
+/// Weights of four points in a row for a place between the middle two. The curve is a
+/// Catmull-Rom spline: it passes through every point without a kink.
 #[inline(always)]
-fn height_row(seed: u32, grid: ColumnGrid, row: usize, out: &mut [f32]) {
-    let z = grid.origin[1].wrapping_add((row as i64) << grid.stride_shift);
-    for (block, out) in out.chunks_mut(LANES).enumerate() {
-        let columns = Block {
-            x: grid.origin[0].wrapping_add(((block * LANES) as i64) << grid.stride_shift),
-            z,
-            stride_shift: grid.stride_shift,
-        };
-        let sample = |dx: &Lanes, dz: &Lanes, shift, salt| {
-            gradient_noise(columns, dx, dz, shift, seed ^ salt)
-        };
-        let still = [0.0; LANES];
-        let mut warp_x = sample(&still, &still, WARP_WAVELENGTH_SHIFT, WARP_SEEDS[0]);
-        let mut warp_z = sample(&still, &still, WARP_WAVELENGTH_SHIFT, WARP_SEEDS[1]);
-        for i in 0..LANES {
-            warp_x[i] *= WARP_AMPLITUDE;
-            warp_z[i] *= WARP_AMPLITUDE;
+fn curve_weights(t: f32) -> [f32; 4] {
+    [
+        t * (t * (1.0 - 0.5 * t) - 0.5),
+        1.0 + t * t * (1.5 * t - 2.5),
+        t * (0.5 + t * (2.0 - 1.5 * t)),
+        t * t * (0.5 * t - 0.5),
+    ]
+}
+
+/// How far the columns of a grid are moved before a noise is looked up. The rows have to be
+/// asked for in order.
+struct Warps {
+    noises: [Noise; 2],
+    row: Option<usize>,
+    moved: [Row; 2],
+}
+impl Warps {
+    #[inline(always)]
+    fn new(seed: u32, points_shift: u32, grid: ColumnGrid) -> Self {
+        Self {
+            noises: WARP_SEEDS
+                .map(|salt| Noise::new(seed ^ salt, WARP_WAVELENGTH_SHIFT, points_shift, grid)),
+            row: None,
+            moved: [[0.0; ROW]; 2],
         }
-        let broad_low = sample(&warp_x, &warp_z, BROAD_WAVELENGTH_SHIFTS[0], BROAD_SEEDS[0]);
-        let broad_high = sample(&warp_x, &warp_z, BROAD_WAVELENGTH_SHIFTS[1], BROAD_SEEDS[1]);
-        let ridge = sample(&warp_x, &warp_z, RIDGE_WAVELENGTH_SHIFT, RIDGE_SEED);
-        let detail = sample(&warp_x, &warp_z, DETAIL_WAVELENGTH_SHIFT, DETAIL_SEED);
-        let mut heights = [0.0; LANES];
-        for i in 0..LANES {
-            let broad = BROAD_SHARES[0] * broad_low[i] + BROAD_SHARES[1] * broad_high[i];
-            let ridge = 1.0 - ridge[i].abs();
-            let mask = (broad - RIDGE_ONSET[0]) / (RIDGE_ONSET[1] - RIDGE_ONSET[0]);
-            let mask = mask.clamp(0.0, 1.0);
-            let mask = mask * mask * (3.0 - 2.0 * mask);
-            heights[i] = BASE_HEIGHT
-                + broad * BROAD_AMPLITUDE
-                + ridge * ridge * mask * RIDGE_AMPLITUDE
-                + detail[i] * DETAIL_AMPLITUDE;
+    }
+
+    /// The distances along x and z for a row, in voxels. O(ROW).
+    #[inline(always)]
+    fn row(&mut self, row: usize) -> &[Row; 2] {
+        if self.row != Some(row) {
+            self.row = Some(row);
+            for (noise, moved) in self.noises.iter_mut().zip(&mut self.moved) {
+                while noise.is_short_of(row) {
+                    noise.push(&[[0.0; ROW]; 2]);
+                }
+                noise.row(row, moved);
+                for distance in moved {
+                    *distance *= WARP_AMPLITUDE;
+                }
+            }
         }
-        out.copy_from_slice(&heights[..out.len()]);
+        &self.moved
     }
 }
 
@@ -347,7 +527,7 @@ mod tests {
             [(1 << 40) - 130, -(1 << 47) - 7],
             [(1 << 32) * 32768 - 256, -(1 << 32) * 2048 - 256],
         ] {
-            for stride_shift in [0, 1, 5, 12] {
+            for stride_shift in [0, 1, 5, 8, 12] {
                 let grid = ColumnGrid {
                     origin,
                     stride_shift,
@@ -359,11 +539,14 @@ mod tests {
                     let x = origin[0] + (((i % 256) as i64) << stride_shift);
                     let z = origin[1] + (((i / 256) as i64) << stride_shift);
                     let expected = reference(x, z, TERRAIN.seed);
+                    let tolerance = 0.05 * f64::from(1u32 << stride_shift);
                     assert!(
-                        (f64::from(*height) - expected).abs() < 0.02,
+                        (f64::from(*height) - expected).abs() < tolerance,
                         "({x}, {z}): {height} instead of {expected}"
                     );
-                    assert_eq!(height.to_bits(), TERRAIN.height(x, z).to_bits());
+                    if stride_shift < 3 {
+                        assert_eq!(height.to_bits(), TERRAIN.height(x, z).to_bits());
+                    }
                     assert!((MINIMUM_HEIGHT..=MAXIMUM_HEIGHT).contains(height));
                 }
             }

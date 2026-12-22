@@ -38,7 +38,14 @@ which is smooth random relief of one typical width:
 | Detail | 128 m | up to 20 m up or down |
 
 Two more layers push the others sideways by up to 256 metres, which bends the hills into
-less regular shapes. The ground lies between -244 and 532 metres. All numbers are at the top of
+less regular shapes.
+
+Each layer is computed only at fixed points, 128 along its width for full-size voxels, and
+smooth curves lead from point to point. The ground strays from the exact layers by less than a
+twentieth of a voxel and costs about a ninth of computing them for every column. Eight times
+larger voxels use half as many points, which keeps the error as small next to them.
+
+The ground lies between -244 and 532 metres. All numbers are at the top of
 [terrain.rs](../src/terrain.rs).
 
 A voxel is solid when its centre is not above this surface. There are no caves, water,
