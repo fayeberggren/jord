@@ -15,7 +15,7 @@ the voxels until it meets one. The graphics card does all of it in compute shade
 | Smoothing edges | [smooth_edges.comp](../shaders/smooth_edges.comp) | Works out from the faces around such a pixel how much of it each one fills |
 | Tracing edges | [trace_edges.comp](../shaders/trace_edges.comp) | Follows four more rays for each pixel that the faces do not explain |
 
-The steps only meet in the images they hand on. The rays leave behind which voxel face each
+The steps only meet in the images and lists they hand on. The rays leave behind which voxel face each
 pixel shows, and nothing in that step knows about light. Shadows, reflections, or materials
 can become steps of their own.
 
@@ -129,5 +129,7 @@ the last has reached the display, so finished images do not pile up and your inp
 
 ## Colours
 
-Light is added up in linear units, which is how light behaves. The last step converts it to
-sRGB for the display. There is no fog, and distance changes no colour.
+Light is added up in linear units, which is how light behaves. Each step stores its colours as
+sRGB, the display's own scale, with 8 bits for each of red, green, and blue. Smoothing turns them
+back into linear units before it averages them. There is no fog, and distance changes no colour.
+The sky is black.
