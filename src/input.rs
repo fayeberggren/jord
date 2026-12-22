@@ -15,6 +15,7 @@ const ESCAPE: u32 = 1;
 // Numbers of requests and, with `ON_`, of events, by interface.
 const SEAT_GET_POINTER: u16 = 0;
 const SEAT_GET_KEYBOARD: u16 = 1;
+const SEAT_RELEASE: u16 = 3;
 const SEAT_ON_CAPABILITIES: u16 = 0;
 const SEAT_POINTER: u32 = 1;
 const SEAT_KEYBOARD: u32 = 2;
@@ -90,7 +91,7 @@ impl Input {
     /// Input for a surface.
     pub(crate) fn new(
         connection: &mut Connection<Object>,
-        globals: &Globals,
+        globals: &mut Globals,
         surface: u32,
     ) -> Self {
         let mut bind = |interface| globals.bind(connection, interface, [1, 1]);
@@ -106,14 +107,27 @@ impl Input {
             keys: Vec::new(),
             look: [0.0; 2],
         };
-        input.find_seat(connection, globals);
+        input.choose_seat(connection, globals);
         input
     }
 
-    /// Listens to the first seat that there is.
-    pub(crate) fn find_seat(&mut self, connection: &mut Connection<Object>, globals: &Globals) {
+    /// Listens to the first seat that there is, until the compositor removes it.
+    /// O(interfaces + keys down).
+    pub(crate) fn choose_seat(
+        &mut self,
+        connection: &mut Connection<Object>,
+        globals: &mut Globals,
+    ) {
+        if let Some(seat) = self.seat
+            && !globals.has(seat)
+        {
+            self.use_keyboard(connection, false);
+            self.use_pointer(connection, false);
+            connection.destroy(seat, SEAT_RELEASE);
+            self.seat = None;
+        }
         if self.seat.is_none() {
-            self.seat = globals.bind(connection, "wl_seat", [3, 5]);
+            self.seat = globals.bind(connection, "wl_seat", [5, 5]);
         }
     }
 
@@ -375,14 +389,41 @@ mod tests {
     }
 
     #[test]
-    fn a_seat_may_appear_later() {
+    fn seats_may_come_and_go() {
         let mut scene = Scene::new(&[]);
-        scene.offer("wl_seat");
-        let seat = scene.id(Object::Seat);
-        scene.offer("wl_seat");
-        assert_eq!(scene.id(Object::Seat), seat);
-        let keyboard = [Uint(SEAT_KEYBOARD)];
-        scene.send(seat, SEAT_ON_CAPABILITIES, &keyboard).unwrap();
+        scene.offer(20, "wl_seat");
+        let first = scene.id(Object::Seat);
+        scene.offer(21, "wl_seat");
+        assert_eq!(scene.id(Object::Seat), first);
+        let capabilities = [Uint(SEAT_KEYBOARD | SEAT_POINTER)];
+        (scene.send(first, SEAT_ON_CAPABILITIES, &capabilities)).unwrap();
+        let [keyboard, pointer] =
+            [Object::Keyboard, Object::Pointer].map(|object| scene.id(object));
+        let press = [Uint(0), Uint(0), Uint(ESCAPE + 1), Uint(1)];
+        scene.send(keyboard, KEYBOARD_ON_KEY, &press).unwrap();
+        assert!(scene.window.input.is_down(ESCAPE + 1));
+
+        scene.requests();
+        scene.withdraw(20);
+        assert!(!scene.window.input.is_down(ESCAPE + 1));
+        let released = [
+            (keyboard, KEYBOARD_RELEASE, vec![]),
+            (pointer, POINTER_RELEASE, vec![]),
+            (first, SEAT_RELEASE, vec![]),
+        ];
+        assert_eq!(scene.requests()[..3], released);
+        let second = scene.id(Object::Seat);
+        assert_ne!(second, first);
+        // One that nobody listens to makes no difference.
+        scene.offer(22, "wl_seat");
+        scene.withdraw(22);
+        assert_eq!(scene.requests(), []);
+
+        scene.withdraw(21);
+        scene.offer(23, "wl_seat");
+        let third = scene.id(Object::Seat);
+        assert_ne!(third, second);
+        (scene.send(third, SEAT_ON_CAPABILITIES, &capabilities)).unwrap();
         press_escape(&mut scene).unwrap();
         assert!(!scene.window.input.is_captured);
     }

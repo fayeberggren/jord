@@ -5,7 +5,7 @@ use crate::{
     gpu::Result,
     input::{Input, KEYBOARD_ON_KEYMAP},
     offers::{FORMAT, FORMATS_ON_FORMAT_TABLE, Formats, Offers},
-    protocol::{Globals, Object, REGISTRY_ON_GLOBAL, words},
+    protocol::{Globals, Object, words},
     system::Waker,
     wayland::{
         Argument::{Int, Text, Uint},
@@ -161,7 +161,7 @@ impl Window {
     /// Asks the compositor on a connection for a window.
     fn on(mut connection: Connection<Object>, title: &str, app_id: &str) -> Result<Self> {
         let waker = Waker::new()?;
-        let globals = Globals::of(&mut connection, &waker)?;
+        let mut globals = Globals::of(&mut connection, &waker)?;
         let mut need = |interface, version| {
             (globals.bind(&mut connection, interface, [version; 2]))
                 .ok_or_else(|| format!("The compositor does not support {interface} {version}"))
@@ -193,8 +193,8 @@ impl Window {
         }
         let object = Object::Silent("wp_fifo_v1");
         let fifo = extend("wp_fifo_manager_v1", FIFO_GET_FIFO, object);
-        let input = Input::new(&mut connection, &globals, surface);
-        describe(&mut connection, &globals, shell_surface, title, app_id);
+        let input = Input::new(&mut connection, &mut globals, surface);
+        describe(&mut connection, &mut globals, shell_surface, title, app_id);
         connection.request(surface, SURFACE_COMMIT, &[]);
 
         Ok(Self {
@@ -445,9 +445,9 @@ impl Window {
             return Ok(());
         }
         match (event.object, event.opcode) {
-            (Object::Registry, REGISTRY_ON_GLOBAL) => {
-                self.globals.add(event)?;
-                (self.input).find_seat(&mut self.connection, &self.globals);
+            (Object::Registry, _) => {
+                self.globals.handle(event)?;
+                (self.input).choose_seat(&mut self.connection, &mut self.globals);
             }
             (Object::Shell, SHELL_ON_PING) => {
                 let serial = [Uint(event.uint()?)];
@@ -504,7 +504,7 @@ impl Window {
 /// Makes a surface a window with a title and without borders.
 fn describe(
     connection: &mut Connection<Object>,
-    globals: &Globals,
+    globals: &mut Globals,
     shell_surface: u32,
     title: &str,
     app_id: &str,
@@ -527,6 +527,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::{
         offers::FORMATS_ON_DONE,
+        protocol::{REGISTRY_ON_GLOBAL, REGISTRY_ON_GLOBAL_REMOVE},
         wayland::{
             Argument,
             tests::{connected, id_of, requests, temporary_file},
@@ -556,11 +557,17 @@ pub(crate) mod tests {
             scene.requests();
             scene
         }
-        /// Adds an interface.
-        pub fn offer(&mut self, interface: &str) {
-            let global = [Uint(99), Text(interface), Uint(9)];
+        /// Adds an interface under a number.
+        pub fn offer(&mut self, number: u32, interface: &str) {
+            let global = [Uint(number), Text(interface), Uint(9)];
             let registry = self.id(Object::Registry);
             self.send(registry, REGISTRY_ON_GLOBAL, &global).unwrap();
+        }
+        /// Removes the interface with a number.
+        pub fn withdraw(&mut self, number: u32) {
+            let registry = self.id(Object::Registry);
+            let number = [Uint(number)];
+            (self.send(registry, REGISTRY_ON_GLOBAL_REMOVE, &number)).unwrap();
         }
         pub fn id(&self, object: Object) -> u32 {
             id_of(&self.window.connection, object)
