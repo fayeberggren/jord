@@ -1,9 +1,6 @@
 //! The Vulkan device, and the buffers and images made on it.
 
-use crate::{
-    storage::{BLOCK_BYTES, BlockMemory, Place},
-    tree::NODE_WORDS,
-};
+use crate::storage::{BLOCK_BYTES, BlockMemory, Place};
 use ash::vk;
 use std::{
     ffi::CStr,
@@ -510,9 +507,7 @@ impl GpuBlocks {
 }
 impl BlockMemory for GpuBlocks {
     fn allocate_block(&self) -> Option<Place> {
-        // The shader reads a whole tree node even where only a leaf's word is stored.
-        let size = (BLOCK_BYTES + NODE_WORDS * size_of::<u64>()) as u64;
-        let buffer = Buffer::if_room(&self.gpu, size).ok()??;
+        let buffer = Buffer::if_room(&self.gpu, BLOCK_BYTES as u64).ok()??;
         let block = Place {
             words: buffer.mapped.as_ptr().cast(),
             address: buffer.address,

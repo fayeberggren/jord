@@ -3,10 +3,14 @@
 //! Workers write finished sectors straight into mapped blocks. A sector's address on
 //! the GPU goes into the table.
 
+use crate::tree::NODE_WORDS;
 use std::{collections::VecDeque, sync::Mutex};
 
-const UNIT_WORDS: usize = 4;
+const UNIT_WORDS: usize = NODE_WORDS;
 const BLOCK_UNITS: u32 = 1 << 21;
+/// The last unit of a block stays empty, because the shaders read a whole node even where
+/// only the word of a leaf is stored.
+const USED_UNITS: u32 = BLOCK_UNITS - 1;
 pub const BLOCK_BYTES: usize = (BLOCK_UNITS as usize) * UNIT_WORDS * 8;
 
 /// Mapped memory, as the CPU and the GPU address it.
@@ -128,7 +132,7 @@ impl SectorStorage {
     /// no more memory is to be had. O(size classes).
     fn reserve(&self, class: usize) -> Option<(Place, usize)> {
         let units = class_units(class);
-        assert!(units < BLOCK_UNITS, "a sector never fills a block");
+        assert!(units <= USED_UNITS, "a sector never fills a block");
         {
             let mut free = self.free.lock().unwrap();
             if free.len() <= class {
@@ -139,7 +143,7 @@ impl SectorStorage {
             }
         }
         let mut newest = self.newest.lock().unwrap();
-        if (newest.as_ref()).is_none_or(|block| block.next_unit + units > BLOCK_UNITS) {
+        if (newest.as_ref()).is_none_or(|block| block.next_unit + units > USED_UNITS) {
             let Some(place) = self.memory.allocate_block() else {
                 drop(newest);
                 let mut free = self.free.lock().unwrap();

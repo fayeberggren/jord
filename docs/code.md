@@ -44,6 +44,7 @@
 flowchart LR
     terrain --> world --> sector --> workers --> level --> streaming
     surface --> tree --> sector
+    tree --> storage
     storage --> workers
     streaming --> frame --> renderer
     level --> openness --> renderer
