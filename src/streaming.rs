@@ -636,14 +636,12 @@ impl Streamer {
             0
         };
         let mut accepted = stored & (visible | target);
-        if !self.rebuilt.is_empty() {
-            for row in set_bits(stored) {
-                let position = position(row);
-                if (self.rebuilt.get(&position)).is_some_and(|edits| *edits > built.edits) {
-                    accepted &= !(1 << row);
-                } else if job.is_edit {
-                    self.rebuilt.insert(position, built.edits);
-                }
+        for row in set_bits(stored) {
+            let position = position(row);
+            if (self.rebuilt.get(&position)).is_some_and(|edits| *edits > built.edits) {
+                accepted &= !(1 << row);
+            } else if job.is_edit {
+                self.rebuilt.insert(position, built.edits);
             }
         }
         if self.jobs == 0 {
@@ -731,7 +729,6 @@ impl Streamer {
                 .flatten()
                 .any(|bounds| bounds.contains(position))
             {
-                self.rebuilt.entry((index, position)).or_default();
                 jobs.push(Job {
                     column: SectorColumn {
                         level: index as u32,
