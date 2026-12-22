@@ -139,39 +139,25 @@ impl Headless {
         self.renderer.wait_until_unfinished(0)?;
         let pixels = self.extent.width as usize * self.extent.height as usize;
         let buffer = Buffer::new(&self.gpu, pixels as u64 * 4, Access::Readback)?;
-        // SAFETY: the target is idle in the transfer layout, and the queue is
-        // drained before anything is released or read.
+        let region = vk::BufferImageCopy::default()
+            .image_subresource(vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                layer_count: 1,
+                ..Default::default()
+            })
+            .image_extent(self.extent.into());
+        // SAFETY: the target is idle in the transfer layout, and the buffer has room for it.
+        // Nothing writes to the buffer afterwards.
         let bytes = unsafe {
-            let device = &self.gpu.device;
-            let pool = device.create_command_pool(
-                &vk::CommandPoolCreateInfo::default().queue_family_index(self.gpu.queue_family),
-                None,
-            )?;
-            let commands = device.allocate_command_buffers(
-                &vk::CommandBufferAllocateInfo::default()
-                    .command_pool(pool)
-                    .command_buffer_count(1),
-            )?;
-            device.begin_command_buffer(commands[0], &vk::CommandBufferBeginInfo::default())?;
-            let region = vk::BufferImageCopy::default()
-                .image_subresource(vk::ImageSubresourceLayers {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    layer_count: 1,
-                    ..Default::default()
-                })
-                .image_extent(self.extent.into());
-            device.cmd_copy_image_to_buffer(
-                commands[0],
-                self.target.handle,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                buffer.handle,
-                &[region],
-            );
-            device.end_command_buffer(commands[0])?;
-            let submit = vk::SubmitInfo::default().command_buffers(&commands);
-            device.queue_submit(self.gpu.queue, &[submit], vk::Fence::null())?;
-            device.queue_wait_idle(self.gpu.queue)?;
-            device.destroy_command_pool(pool, None);
+            self.gpu.run_now(|device, commands| {
+                device.cmd_copy_image_to_buffer(
+                    commands,
+                    self.target.handle,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    buffer.handle,
+                    &[region],
+                );
+            })?;
             std::slice::from_raw_parts(buffer.mapped.as_ptr(), pixels * 4)
         };
         let mut file = std::io::BufWriter::new(std::fs::File::create(path)?);

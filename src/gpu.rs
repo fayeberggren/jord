@@ -213,6 +213,37 @@ impl Gpu {
         }
         budget.heap_usage[heap] + size <= budget.heap_budget[heap] / 10 * 9
     }
+
+    /// Submits what `record` records and waits until the device has done it, and all else
+    /// that was submitted before.
+    ///
+    /// # Safety
+    /// The commands are valid, and only this thread uses the queue.
+    pub unsafe fn run_now(
+        &self,
+        record: impl FnOnce(&ash::Device, vk::CommandBuffer),
+    ) -> Result<()> {
+        // SAFETY: create infos outlive their calls, the pool is released only after its
+        // commands have run, and the caller guarantees the rest. On an error the process
+        // ends, which releases the pool.
+        unsafe {
+            let device = &self.device;
+            let info = vk::CommandPoolCreateInfo::default().queue_family_index(self.queue_family);
+            let pool = device.create_command_pool(&info, None)?;
+            let info = vk::CommandBufferAllocateInfo::default()
+                .command_pool(pool)
+                .command_buffer_count(1);
+            let commands = device.allocate_command_buffers(&info)?;
+            device.begin_command_buffer(commands[0], &vk::CommandBufferBeginInfo::default())?;
+            record(device, commands[0]);
+            device.end_command_buffer(commands[0])?;
+            let submit = vk::SubmitInfo::default().command_buffers(&commands);
+            device.queue_submit(self.queue, &[submit], vk::Fence::null())?;
+            device.queue_wait_idle(self.queue)?;
+            device.destroy_command_pool(pool, None);
+        }
+        Ok(())
+    }
 }
 impl Drop for Gpu {
     fn drop(&mut self) {

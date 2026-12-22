@@ -207,7 +207,7 @@ impl Renderer {
                 &vk::SemaphoreCreateInfo::default().push_next(&mut timeline),
                 None,
             )?;
-            let cubes = openness_cubes(&gpu, commands[0])?;
+            let cubes = openness_cubes(&gpu)?;
             let views: Vec<_> = cubes.iter().map(|cube| cube.view).collect();
             for binding in [SAMPLED_CUBES_BINDING, WRITTEN_CUBES_BINDING] {
                 (compute.bindings).write(binding, &views);
@@ -613,38 +613,8 @@ impl Drop for Renderer {
     }
 }
 
-/// Records commands, submits them, and waits until the GPU has run them.
-///
-/// # Safety
-/// `commands` belongs to `gpu` and is idle, and what `record` records is valid.
-unsafe fn run_now(
-    gpu: &Gpu,
-    commands: vk::CommandBuffer,
-    record: impl FnOnce(&ash::Device),
-) -> Result<()> {
-    // SAFETY: guaranteed by the caller.
-    unsafe {
-        let device = &gpu.device;
-        device.begin_command_buffer(
-            commands,
-            &vk::CommandBufferBeginInfo::default()
-                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-        )?;
-        record(device);
-        device.end_command_buffer(commands)?;
-        let infos = [vk::CommandBufferSubmitInfo::default().command_buffer(commands)];
-        let submit = vk::SubmitInfo2::default().command_buffer_infos(&infos);
-        device.queue_submit2(gpu.queue, &[submit], vk::Fence::null())?;
-        device.queue_wait_idle(gpu.queue)?;
-    }
-    Ok(())
-}
-
 /// The images of [`Openness`], in the layout they always stay in.
-///
-/// # Safety
-/// `commands` belongs to `gpu` and is idle.
-unsafe fn openness_cubes(gpu: &Arc<Gpu>, commands: vk::CommandBuffer) -> Result<Vec<Image>> {
+fn openness_cubes(gpu: &Arc<Gpu>) -> Result<Vec<Image>> {
     let extent = vk::Extent3D {
         width: CUBE_EDGE,
         height: CUBE_EDGE,
@@ -658,12 +628,8 @@ unsafe fn openness_cubes(gpu: &Arc<Gpu>, commands: vk::CommandBuffer) -> Result<
     let barriers: Vec<_> = (cubes.iter())
         .map(|cube| image_barrier(cube.handle, layouts, Use::default(), COMPUTE_WRITE))
         .collect();
-    // SAFETY: guaranteed by the caller.
-    unsafe {
-        run_now(gpu, commands, |device| {
-            let info = vk::DependencyInfo::default().image_memory_barriers(&barriers);
-            device.cmd_pipeline_barrier2(commands, &info);
-        })?;
-    }
+    let info = vk::DependencyInfo::default().image_memory_barriers(&barriers);
+    // SAFETY: the images are new, and the renderer that uses the queue does not exist yet.
+    unsafe { gpu.run_now(|device, commands| device.cmd_pipeline_barrier2(commands, &info))? };
     Ok(cubes)
 }
