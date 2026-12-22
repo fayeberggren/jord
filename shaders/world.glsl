@@ -74,7 +74,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) buffer Results {
     uvec3 edge_groups;       // The dispatch of `trace_edges.comp`.
     uint edge_count;
     uint is_camera_inside;   // Solid ground.
-    uint edge_pixels[];      // x and y in 16 bits each.
+    uint edge_pixels[];      // As `packed_edge` stores them.
 };
 
 layout(push_constant, scalar) uniform Push {

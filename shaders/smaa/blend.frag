@@ -23,7 +23,7 @@ void main()
     float top = own.x;
 
     if (right + bottom + left + top < 1e-5) {
-        colour = textureLod(colour_texture, texcoord, 0.0);
+        colour = vec4(textureLod(colour_texture, texcoord, 0.0).rgb, 1.0);
         return;
     }
 
@@ -34,6 +34,6 @@ void main()
     vec2 towards_left_top = texcoord - weight.y * axis;
 
     weight /= weight.x + weight.y;
-    colour = weight.x * textureLod(colour_texture, towards_right_bottom, 0.0)
-        + weight.y * textureLod(colour_texture, towards_left_top, 0.0);
+    colour = vec4(weight.x * textureLod(colour_texture, towards_right_bottom, 0.0).rgb
+        + weight.y * textureLod(colour_texture, towards_left_top, 0.0).rgb, 1.0);
 }

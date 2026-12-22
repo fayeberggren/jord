@@ -27,7 +27,7 @@ vec3 point_sample(vec2 pixel)
     if (!hit.found) {
         return vec3(0.0);
     }
-    return point_colour(hit, openness_at(light_position(hit, hit_plane(hit))));
+    return point_colour(hit, point_grain(hit), openness_at(light_position(hit, hit_plane(hit))));
 }
 
 void main()

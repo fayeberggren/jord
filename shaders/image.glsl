@@ -1,11 +1,11 @@
 // The image being drawn, and the rays through it.
 
-// The image's colours, sRGB-encoded.
+// The image's colours, sRGB-encoded, and the share of each that belongs to a single point
+// and not to all that the pixel covers.
 layout(set = 0, binding = 0, rgba8) uniform image2D colours;
 // What the ray through each pixel's centre hit, as `packed_hit` stores it.
 layout(set = 0, binding = 5, rgba32ui) uniform uimage2D hits;
-// Distance along that ray in metres, negative where the colour belongs to a single point,
-// not to all that the pixel covers.
+// Distance along that ray in metres.
 layout(set = 0, binding = 1, r32f) uniform image2D depths;
 
 const float sky_depth = 1e30;
@@ -63,3 +63,16 @@ vec3 decoded(vec3 value)
 // How `trace_edges.comp` goes through the list of pixels on edges. Matches src/renderer.rs.
 const uint edges_per_group = 64u;
 const uint greatest_group_count = 65535u;
+// A pixel on an edge, and whether the edge is one between near and far.
+uint packed_edge(ivec2 pixel, bool has_gap)
+{
+    return uint(pixel.x) | uint(pixel.y) << 16 | (has_gap ? 1u << 31 : 0u);
+}
+ivec2 edge_pixel(uint edge)
+{
+    return ivec2(edge & 0xffffu, edge >> 16 & 0x7fffu);
+}
+bool edge_has_gap(uint edge)
+{
+    return edge >> 31 != 0u;
+}

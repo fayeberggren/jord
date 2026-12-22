@@ -26,6 +26,6 @@ void main()
     }
     vec3 direction = view_ray(vec2(pixel) + 0.5);
     Sample middle = sample_of(unpacked_hit(imageLoad(hits, pixel), direction), direction);
-    imageStore(colours, pixel, vec4(encoded(middle.colour), 1.0));
+    imageStore(colours, pixel, vec4(encoded(middle.colour), middle.sharpness));
     imageStore(depths, pixel, vec4(middle.depth));
 }

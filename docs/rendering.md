@@ -63,8 +63,12 @@ steps along such an edge are what makes an image look jagged.
 [find_edges.comp](../shaders/find_edges.comp) lists the pixels on an edge. An edge is a
 visible step in colour next to a single voxel face, or together with a step in distance.
 It can also be a wall between two steps that is thinner than a pixel, so that no ray has met it.
-Smooth ground therefore costs nothing extra. Each listed pixel gets four more rays, and its
-colour becomes the average of all five.
+Smooth ground therefore costs nothing extra. Each listed pixel gets four more rays.
+
+Where something near ends in front of something far, the pixel's colour becomes the average of
+all five rays. On a connected surface, the average counts only as far as the pixel shows single
+voxels. [Smaller voxels](light.md#voxels-smaller-than-a-pixel) are averaged already, and
+averaging them twice would blur them in a visible ring around you.
 
 SMAA then looks for the steps that remain in the finished image. It is used as its authors
 published it.

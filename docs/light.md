@@ -79,6 +79,9 @@ side fills. [shading.glsl](../shaders/shading.glsl) does it in three ways:
 | 1 to 3 pixels | `stepped_light` | Eight points on the steps along the plane |
 | under 1 pixel | `plane_light` | A formula for the average of all steps |
 
+The grain of the voxels is averaged over the pixel in the same way, and it evens out as more
+voxels share a pixel.
+
 Neighbouring methods are mixed where they meet. On ground seen at a very flat angle, the formula
 also serves voxels up to 3 pixels wide. The formula does not know which level a ray
 ended in, so voxels of 128 metres are lit as the full-size voxels they stand for.

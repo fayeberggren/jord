@@ -2,14 +2,15 @@
 
 struct Sample {
     vec3 colour;
+    float sharpness;         // As in `colours`.
     float depth;             // As in `depths`.
 };
 Sample sample_of(Hit hit, vec3 direction)
 {
-    if (!hit.found) {
-        return Sample(vec3(0.0), sky_depth);
+    Sample pixel = Sample(vec3(0.0), 0.0, sky_depth);
+    if (hit.found) {
+        pixel.depth = hit.t;
+        pixel.colour = surface_colour(hit, direction, pixel.sharpness);
     }
-    bool is_sharp;
-    vec3 colour = surface_colour(hit, direction, is_sharp);
-    return Sample(colour, is_sharp ? -hit.t : hit.t);
+    return pixel;
 }
