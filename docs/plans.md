@@ -51,6 +51,31 @@ a galaxy is computed from the same density as its stars.
 The [steps of a frame](rendering.md#the-steps-of-a-frame) are separate so that these can be
 added without changing how voxels are found.
 
+### Light that bounces
+
+Every voxel face keeps its one brightness, worked out once and kept until something around it
+changes. A frame then only looks it up. There is no noise and nothing to smooth over time.
+Two ways have been tried in programs that run on the processor alone. Their error is the root
+mean square of the difference to a slow and exact reference, in steps of brightness from 0 to 255.
+Both took the shadows of the direct light from that reference. A closed room behind a wall one
+voxel thick stays completely black in both.
+
+| | Probes near surfaces | Light carried through cells |
+| --- | --- | --- |
+| How | Each face looks 3 voxels far in 192 directions, and leaves what is further away to probes 2, 4, and 8 voxels apart. | A coarse grid passes light on in 64 directions. Each face looks 8 voxels far and takes the rest from the grid. |
+| Error outdoors | 0,6 to 0,8 | 0,9 to 1,0 |
+| Error in a room | 2,0 | 1,7 |
+| Error in a tunnel with a lamp | 3,6 | 4,5 |
+| Cost | O(faces · levels of probes) | O(cells · directions · bounces) |
+| Memory (estimated) | 34 megabytes for 256³ voxels | 12 megabytes for 512³ voxels |
+
+Not solved, or not tried:
+
+- light through small openings far away, which gets blotches or comes out too dark
+- many lamps, as each one has to be checked from every face it reaches
+- the borders between the boxes of voxels, where the light must not jump
+- the time that either way takes on a graphics card
+
 ## Networking
 
 Terrain is the same on every computer that knows the seed. A server therefore needs to send
