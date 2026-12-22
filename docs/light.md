@@ -76,15 +76,16 @@ side fills. [shading.glsl](../shaders/shading.glsl) does it in three ways:
 | Voxel width on screen | Function | Method |
 | --- | --- | --- |
 | over 3,5 pixels | `face_light` | The face itself |
-| 1 to 3 pixels | `stepped_light` | Eight points on the steps along the plane |
-| under 1 pixel | `plane_light` | A formula for the average of all steps |
+| 1,1 to 2,5 pixels | `stepped_light` | Eight short rays through the steps along the plane |
+| under 0,8 pixels | `plane_light` | A formula for the average of all steps |
 
 The grain of the voxels is averaged over the pixel in the same way, and it evens out as more
 voxels share a pixel.
 
-Neighbouring methods are mixed where they meet. On ground seen at a very flat angle, the formula
-also serves voxels up to 3 pixels wide. The formula does not know which level a ray
-ended in, so voxels of 128 metres are lit as the full-size voxels they stand for.
+Between these widths, two methods are mixed. On ground seen at a very flat angle, the formula
+also takes the place of the short rays. The width is always that of a full-size voxel, and no
+method but the first knows which level a ray ended in. Voxels of 128 metres are therefore lit as
+the full-size voxels they stand for.
 
 The edge of a hill is thinner than any pixel far away, but the coarse voxels there are not. A
 ray that meets such a voxel on the slope behind the edge gets the light of a slope that rises
