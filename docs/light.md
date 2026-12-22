@@ -65,8 +65,9 @@ This fits a voxel world better than the usual methods:
 - **It ignores what is on the screen.** Darkness does not change when you turn around, as it
   does with screen-space ambient occlusion.
 - **It costs little.** Only what the camera's movement or an edit has changed is measured
-  again, in blocks of 8³ and at most 256 blocks per frame. When you stand still it costs
-  only the lookups.
+  again, in blocks of 8³ and at most 256 blocks per frame. Blocks that no pixel needs yet take at
+  most 32 of these places, so moving never makes one frame much longer than the others. When you
+  stand still it costs only the lookups.
 - **It shows no borders.** On average each cube adds nothing, and each fades out over the outer
   30 % of its reach, so no ring is visible where one ends.
 
