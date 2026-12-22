@@ -45,7 +45,7 @@ of graphics memory, of which most holds sectors.
 | Heights of a sector column | O(256²) | [terrain.rs](../src/terrain.rs) |
 | Building a sector | O(chunks the ground crosses · 64³ / 64) | [sector.rs](../src/sector.rs) |
 | Storing or freeing a sector | O(words), O(1) | [storage.rs](../src/storage.rs) |
-| Moving a level's cube | O(64²) sector columns | [streaming.rs](../src/streaming.rs) |
+| Moving a level's cube | O(64² sector columns · 16 groups + waiting jobs) | [streaming.rs](../src/streaming.rs) |
 | Looking up a voxel in the world | O(log edited chunks) | [world.rs](../src/world.rs) |
 
 The number of levels grows with the logarithm of the viewing distance, so seeing twice as far

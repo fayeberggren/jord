@@ -58,7 +58,8 @@ pub struct ColumnSource {
     edits: Vec<(ChunkPosition, EditSnapshot)>,
 }
 impl ColumnSource {
-    /// Captures the vertical sector range `sectors_y`. O(edited chunks near it).
+    /// Captures the vertical sector range `sectors_y`.
+    /// O(log n + edited chunks sharing the x range), at any y and z, of n edited chunks.
     pub fn capture(world: &World, column: SectorColumn, sectors_y: Range<i64>) -> Self {
         let mut edits = Vec::new();
         if column.level <= MAXIMUM_EDIT_LEVEL {

@@ -385,7 +385,8 @@ impl Streamer {
     }
 
     /// Advances streaming without blocking.
-    /// O(finished sectors + SLOTS^2 per level that changes).
+    /// O(finished sectors), and O(SLOTS^2 * GROUPS + pending jobs) for each level that
+    /// changes.
     pub fn update(&mut self, view: View, frames: FrameProgress) -> Update {
         let mut update = Update::default();
         while self
@@ -437,7 +438,8 @@ impl Streamer {
     }
 
     /// Drops a level's boxes that the camera has left, and publishes its next one once
-    /// that is complete. O(1), and O(SLOTS^2) when one of these happens.
+    /// that is complete. O(1), and O(SLOTS^2 * GROUPS + pending jobs) when one of these
+    /// happens.
     fn finish_boxes(
         &mut self,
         index: usize,
@@ -483,7 +485,8 @@ impl Streamer {
     }
 
     /// Starts loading a level's next box, of about `span` sectors along each edge, if the
-    /// camera or the span calls for one and there is room. O(1), and O(SLOTS^2) if so.
+    /// camera or the span calls for one and there is room.
+    /// O(1), and O(SLOTS^2 * log pending jobs) if so.
     fn start_box(&mut self, index: usize, camera: [f64; 3], mut span: i64, frames: FrameProgress) {
         let level = &mut self.levels[index];
         if level.target.is_some() {
@@ -730,7 +733,7 @@ impl Level {
         }
     }
 
-    /// Recomputes what the visible box's sectors add up to. O(SLOTS^2 GROUPS).
+    /// Recomputes what the visible box's sectors add up to. O(SLOTS^2 * GROUPS).
     fn summarise(&mut self) {
         self.is_stale = false;
         let contents = &mut self.contents;

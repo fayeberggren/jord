@@ -69,6 +69,7 @@ pub struct Openness {
     is_unfinished: bool,
 }
 impl Default for Openness {
+    /// O(blocks * log blocks), where blocks are those of one cube.
     fn default() -> Self {
         let mut order: Vec<_> = offsets().collect();
         order.sort_by_key(|offset| {
@@ -86,7 +87,8 @@ impl Openness {
     /// Follows the camera, in metres, and returns the blocks to fill before the next
     /// frame, grouped by scale. `visible` gives the visible box of a level, and
     /// `replaced` lists the sectors inside those that have changed.
-    /// O(jobs + blocks of every cube that moves or is incomplete).
+    /// O(blocks of every cube that moves or is incomplete + blocks that take part in each
+    /// replaced sector + jobs * log jobs).
     pub fn advance(
         &mut self,
         camera: [f64; 3],
