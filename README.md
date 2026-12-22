@@ -103,3 +103,15 @@ threads, at most eight, with lowered priority.
 
 `JORD_TIMING=1 ./target/release/jord` prints the frame rate, the time between frames,
 and the processor and graphics card time per frame once a second.
+
+The `headless` example renders without a window:
+
+```sh
+cargo run --release --example headless -- image view.ppm above=30 pitch=-20
+cargo run --release --example headless -- benchmark
+```
+
+`mode=reference` renders 64 rays per pixel through the voxels themselves, which is what
+the normal mode has to match. `mode=steps` shows the work done for each pixel. The
+source lists the other settings. The benchmark keeps the graphics card fully busy for
+several seconds.
