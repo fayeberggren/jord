@@ -95,7 +95,8 @@ impl CoarseChunk {
 pub struct EditSnapshot(Arc<EditedChunk>);
 impl EditSnapshot {
     /// Columns of the chunk in voxels of `level`, up to [`MAXIMUM_EDIT_LEVEL`]:
-    /// `z * edge + x`, bits along y. O(1) once the coarse copies exist.
+    /// `z * edge + x`, bits along y. O(1), but O(CHUNK_EDGE^3) for the first coarse
+    /// level asked for.
     pub fn columns(&self, level: u32) -> &[u64] {
         let chunk = &*self.0;
         match level {

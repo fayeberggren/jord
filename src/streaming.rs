@@ -381,8 +381,8 @@ impl Streamer {
     }
 
     /// Advances streaming without blocking.
-    /// O(finished sectors), and O(SLOTS^2 * GROUPS + pending jobs) for each level that
-    /// changes.
+    /// O(finished, freed, and edited sectors * log jobs), and
+    /// O(SLOTS^2 * GROUPS + pending jobs) for each level that changes.
     pub fn update(&mut self, view: View, frames: FrameProgress) -> Update {
         let mut update = Update::default();
         while self
@@ -646,7 +646,7 @@ impl Streamer {
     }
 
     /// Starts building the sectors that edits have changed again.
-    /// O(changed sectors * log pending jobs).
+    /// O(changed sectors * log(sectors being rebuilt + pending jobs)).
     fn rebuild_edited(&mut self) {
         if self.edited.is_empty() {
             return;

@@ -59,7 +59,7 @@ pub struct ColumnSource {
 }
 impl ColumnSource {
     /// Captures the vertical sector range `sectors_y`.
-    /// O(log n + edited chunks sharing the x range), at any y and z, of n edited chunks.
+    /// O(log edited chunks + edited chunks with the column's x, whatever their y and z).
     pub fn capture(world: &World, column: SectorColumn, sectors_y: Range<i64>) -> Self {
         let mut edits = Vec::new();
         if column.level <= MAXIMUM_EDIT_LEVEL {
@@ -173,8 +173,9 @@ pub struct ColumnBuilder<'a> {
     memory: &'a mut SectorBuilder,
 }
 impl ColumnBuilder<'_> {
-    /// Builds the sector at height `y`. O(CHUNK_EDGE^2) for each chunk that the surface
-    /// crosses and each edited one, and O(edited chunks near the column) for each chunk.
+    /// Builds the sector at height `y`. O(edited chunks near the column) for each of its
+    /// chunks, and the cost of [`Self::fill`] for each that the surface crosses or that
+    /// has edits.
     pub fn build(&mut self, y: i64) -> SectorContent<'_> {
         let base = y * CHUNKS as i64;
         let expected: [Uniform; CHUNKS * CHUNKS * CHUNKS] =
@@ -257,7 +258,8 @@ impl ColumnBuilder<'_> {
 
     /// Writes one chunk's voxels into the dense buffer and returns whether it has
     /// edits. Every kind of content enters the world here.
-    /// O(CHUNK_EDGE^2 * (1 + edited chunks inside) + edited chunks near the column).
+    /// O(CHUNK_EDGE^2 + edited chunks near the column), and O((CHUNK_EDGE >> level)^2) for
+    /// each edited chunk inside.
     fn fill(&mut self, offset: [usize; 3], base: i64) -> bool {
         let level = self.source.column.level;
         let bottom = (base + offset[1] as i64) * CHUNK_EDGE as i64;

@@ -1,5 +1,6 @@
 // The loaded world as the GPU sees it, and lookups into it. The layouts match
-// src/frame.rs, src/openness.rs, src/renderer.rs, src/streaming.rs, and src/sector.rs.
+// src/frame.rs, src/openness.rs, src/renderer.rs, src/streaming.rs, src/sector.rs, and
+// src/surface.rs.
 //
 // Positions inside a level are "cells": voxels of that level, counted from the
 // level box's origin, always in 0..cell_limit.

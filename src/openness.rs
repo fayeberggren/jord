@@ -219,7 +219,8 @@ impl Scale {
         order: &[[i64; 3]],
         jobs: &mut Vec<(usize, Job)>,
     ) -> bool {
-        // A copy, because it changes on the way: only for blocks that have had their turn.
+        // A copy, because jobs clear bits of the original. They never clear one that this
+        // loop has yet to reach.
         let mask = if is_outdated {
             self.outdated
         } else {
