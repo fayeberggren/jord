@@ -189,18 +189,14 @@ impl ColumnBuilder<'_> {
                 let offset = chunk_offset(child);
                 let edited = self.fill(offset, base);
                 is_edited |= edited;
+                let before_edits = edited.then_some(&*self.memory.generated);
                 let [bricks, chunks, _] = &self.memory.slabs;
                 let surface = Surface {
                     tiles: &self.memory.tiles[(offset[2] * SECTOR_LEAVES + offset[0]) * LEAVES..],
                     bricks: &bricks[(offset[2] * SECTOR_BRICKS + offset[0]) * BRICKS..],
                     chunk: &chunks[offset[2] * CHUNKS + offset[0]],
                     bottom: ((base + offset[1] as i64) * CHUNK_EDGE as i64) as i32,
-                    unedited: if edited {
-                        &self.memory.generated
-                    } else {
-                        &self.memory.dense
-                    },
-                    is_edited: edited,
+                    before_edits,
                 };
                 match compress(&self.memory.dense, &surface, &mut self.memory.words) {
                     Compressed::Node(node) => {
@@ -483,9 +479,8 @@ struct Surface<'a> {
     chunk: &'a Slab,
     /// Row of the chunk's lowest voxel.
     bottom: i32,
-    /// The chunk's voxels before edits.
-    unedited: &'a DenseChunk,
-    is_edited: bool,
+    /// The chunk's voxels before edits, if it has any.
+    before_edits: Option<&'a DenseChunk>,
 }
 
 vectorised! {
@@ -611,7 +606,7 @@ fn compress(dense: &DenseChunk, surface: &Surface, words: &mut Vec<u64>) -> Comp
     }
 
     // Slabs only describe the generated surface.
-    let enclosed = (!surface.is_edited).then_some(surface);
+    let enclosed = surface.before_edits.is_none().then_some(surface);
     let nodes = words.len();
     words.resize(nodes + mixed_bricks.count_ones() as usize * NODE_WORDS, 0);
     let mut node = nodes;
@@ -632,7 +627,9 @@ fn compress(dense: &DenseChunk, surface: &Surface, words: &mut Vec<u64>) -> Comp
             let [lx, ly, lz] = [bx * 4 + lx, by * 4 + ly, bz * 4 + lz];
             let mask = leaf_mask(dense, [lx, ly, lz]);
             words[leaves + rank] = mask;
-            words[leaves + count + rank] = if mask == leaf_mask(surface.unedited, [lx, ly, lz]) {
+            let is_generated = (surface.before_edits)
+                .is_none_or(|before| mask == leaf_mask(before, [lx, ly, lz]));
+            words[leaves + count + rank] = if is_generated {
                 let tile = &surface.tiles[lz * SECTOR_LEAVES + lx];
                 let centre = surface.bottom + (ly * LEAF_EDGE + LEAF_EDGE / 2) as i32;
                 let distance = (tile.height - centre as f32) * tile.normal[1];
