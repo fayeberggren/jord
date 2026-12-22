@@ -4,7 +4,7 @@
 use crate::{
     camera::Camera,
     frame::{FRAME_BYTES, FrameUniform, GROUPS_OFFSET, JOBS_OFFSET},
-    gpu::{Buffer, COLOUR, Gpu, Image, Reader, Result, STORAGE_IMAGES, Use, image_barrier},
+    gpu::{Buffer, COLOUR, Gpu, Image, Reader, Result, STORAGE_IMAGES},
     openness::{self, CUBE_EDGE, FillJob, Openness},
     pass::{Bindings, Kind, Pipeline, Sampler, shader},
     streaming::{FrameProgress, LEVELS, Patches, SectorTable, Streamer, TableEntry, Update},
@@ -134,6 +134,8 @@ pub struct Renderer {
     gpu: Arc<Gpu>,
 }
 
+/// How a pipeline stage uses an image or buffer.
+type Use = (vk::PipelineStageFlags2, vk::AccessFlags2);
 const COMPUTE_READ: Use = (
     vk::PipelineStageFlags2::COMPUTE_SHADER,
     vk::AccessFlags2::SHADER_READ,
@@ -702,6 +704,26 @@ impl Recording<'_> {
         // SAFETY: guaranteed by the maker.
         unsafe { device.cmd_write_timestamp2(self.commands, stage, queries, index) };
     }
+}
+
+/// A barrier that moves an image between layouts.
+fn image_barrier(
+    image: vk::Image,
+    [old, new]: [vk::ImageLayout; 2],
+    before: Use,
+    after: Use,
+) -> vk::ImageMemoryBarrier2<'static> {
+    vk::ImageMemoryBarrier2::default()
+        .image(image)
+        .old_layout(old)
+        .new_layout(new)
+        .src_stage_mask(before.0)
+        .src_access_mask(before.1)
+        .dst_stage_mask(after.0)
+        .dst_access_mask(after.1)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .subresource_range(COLOUR)
 }
 
 /// The images of [`Openness`], in the layout they always stay in.
