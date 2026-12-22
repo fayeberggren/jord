@@ -353,13 +353,11 @@ pub fn run() -> Result<()> {
 /// Where the game starts: above the ground, looking slightly down.
 fn first_camera(world: &World) -> Camera {
     let mut camera = Camera::new(40.0, f32::to_radians(-15.0));
-    if let Some(terrain) = world.terrain() {
-        let [x, _, z] = camera
-            .position
-            .map(|axis| (axis / VOXEL_EDGE).floor() as i64);
-        let ground = f64::from(terrain.height(x, z)) * VOXEL_EDGE;
-        camera.position[1] = camera.position[1].max(ground + 2.0);
-    }
+    let [x, _, z] = camera
+        .position
+        .map(|axis| (axis / VOXEL_EDGE).floor() as i64);
+    let ground = f64::from(world.terrain().height(x, z)) * VOXEL_EDGE;
+    camera.position[1] = camera.position[1].max(ground + 2.0);
     camera
 }
 

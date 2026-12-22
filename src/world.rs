@@ -113,39 +113,32 @@ impl EditSnapshot {
     }
 }
 
+/// A height above all ground, at the lower border of a sector on every level with edits.
+#[cfg(test)]
+pub const SKY: i64 = 16_384;
+
 pub struct World {
-    terrain: Option<Terrain>,
+    terrain: Terrain,
     edits: BTreeMap<ChunkPosition, EditSnapshot>,
 }
 impl Default for World {
     fn default() -> Self {
-        Self::procedural(DEFAULT_SEED)
+        Self {
+            terrain: Terrain { seed: DEFAULT_SEED },
+            edits: BTreeMap::new(),
+        }
     }
 }
 impl World {
-    pub fn procedural(seed: u32) -> Self {
-        Self {
-            terrain: Some(Terrain { seed }),
-            edits: BTreeMap::new(),
-        }
-    }
-    #[cfg(test)]
-    pub fn empty() -> Self {
-        Self {
-            terrain: None,
-            edits: BTreeMap::new(),
-        }
-    }
-    pub fn terrain(&self) -> Option<Terrain> {
+    pub fn terrain(&self) -> Terrain {
         self.terrain
     }
     /// The voxel before any edit. O(1).
     pub fn generated_voxel_at(&self, p: VoxelCoordinate) -> Voxel {
-        match self.terrain {
-            Some(terrain) if p.y < i64::from(solid_top(terrain.height(p.x, p.z), 0)) => {
-                Voxel::Solid
-            }
-            _ => Voxel::Air,
+        if p.y < i64::from(solid_top(self.terrain.height(p.x, p.z), 0)) {
+            Voxel::Solid
+        } else {
+            Voxel::Air
         }
     }
     /// O(log edited chunks).
@@ -233,22 +226,20 @@ fn local(p: VoxelCoordinate) -> (usize, u32) {
 }
 
 /// Generated occupancy of one chunk. O(CHUNK_EDGE^2).
-fn generate_chunk(terrain: Option<Terrain>, position: ChunkPosition) -> Box<DenseChunk> {
+fn generate_chunk(terrain: Terrain, position: ChunkPosition) -> Box<DenseChunk> {
     let mut occupancy = Box::new([0; CHUNK_COLUMNS]);
-    if let Some(terrain) = terrain {
-        let edge = CHUNK_EDGE as i64;
-        let mut heights = [0.0; CHUNK_COLUMNS];
-        let mut tops = [0; CHUNK_COLUMNS];
-        let grid = ColumnGrid {
-            origin: [position.x * edge, position.z * edge],
-            stride_shift: 0,
-            size: CHUNK_EDGE,
-        };
-        terrain.heights(grid, &mut heights);
-        solid_tops(&heights, 0, &mut tops);
-        for (column, top) in occupancy.iter_mut().zip(tops) {
-            *column = low_bits((i64::from(top) - position.y * edge).clamp(0, 64) as i32);
-        }
+    let edge = CHUNK_EDGE as i64;
+    let mut heights = [0.0; CHUNK_COLUMNS];
+    let mut tops = [0; CHUNK_COLUMNS];
+    let grid = ColumnGrid {
+        origin: [position.x * edge, position.z * edge],
+        stride_shift: 0,
+        size: CHUNK_EDGE,
+    };
+    terrain.heights(grid, &mut heights);
+    solid_tops(&heights, 0, &mut tops);
+    for (column, top) in occupancy.iter_mut().zip(tops) {
+        *column = low_bits((i64::from(top) - position.y * edge).clamp(0, 64) as i32);
     }
     occupancy
 }
@@ -260,11 +251,17 @@ mod tests {
     fn at(x: i64, y: i64, z: i64) -> VoxelCoordinate {
         VoxelCoordinate { x, y, z }
     }
+    /// The edited chunk whose lowest voxel is at x 0, y [`SKY`], z 0.
+    fn snapshot_at_sky(world: &World) -> EditSnapshot {
+        let start = at(0, SKY, 0).chunk();
+        let end = at(64, SKY + 64, 64).chunk();
+        world.edited_chunks(start, end).next().unwrap().1.clone()
+    }
 
     #[test]
     fn edits_override_terrain_and_disappear_when_reverted() {
         let mut world = World::default();
-        let height = i64::from(solid_top(world.terrain().unwrap().height(-65, 130), 0));
+        let height = i64::from(solid_top(world.terrain().height(-65, 130), 0));
         let ground = at(-65, height - 1, 130);
         assert_eq!(world.voxel_at(ground), Voxel::Solid);
         assert_eq!(world.voxel_at(at(-65, height, 130)), Voxel::Air);
@@ -281,29 +278,25 @@ mod tests {
 
     #[test]
     fn a_held_snapshot_does_not_see_later_edits() {
-        let mut world = World::empty();
-        world.set_voxel(at(1, 2, 3), Voxel::Solid);
-        let chunk = at(0, 0, 0).chunk();
-        let end = ChunkPosition { x: 1, y: 1, z: 1 };
-        let snapshot = world.edited_chunks(chunk, end).next().unwrap().1.clone();
-        world.set_voxel(at(1, 5, 3), Voxel::Solid);
+        let mut world = World::default();
+        world.set_voxel(at(1, SKY + 2, 3), Voxel::Solid);
+        let snapshot = snapshot_at_sky(&world);
+        world.set_voxel(at(1, SKY + 5, 3), Voxel::Solid);
         assert_eq!(snapshot.occupancy()[3 * 64 + 1], 1 << 2);
-        assert_eq!(world.voxel_at(at(1, 5, 3)), Voxel::Solid);
+        assert_eq!(world.voxel_at(at(1, SKY + 5, 3)), Voxel::Solid);
     }
 
     #[test]
     fn coarse_chunks_keep_the_majority() {
-        let mut world = World::empty();
+        let mut world = World::default();
         for x in 0..8 {
             for z in 0..8 {
-                for y in 0..5 {
+                for y in SKY..SKY + 5 {
                     world.set_voxel(at(x, y, z), Voxel::Solid);
                 }
             }
         }
-        let start = at(0, 0, 0).chunk();
-        let end = ChunkPosition { x: 1, y: 1, z: 1 };
-        let snapshot = world.edited_chunks(start, end).next().unwrap().1.clone();
+        let snapshot = snapshot_at_sky(&world);
         // Five solid layers: two and a half coarse voxels, rounded up on ties.
         assert_eq!(snapshot.coarse().columns(1)[0], 0b111);
         assert_eq!(snapshot.coarse().columns(1)[4], 0);
@@ -314,18 +307,19 @@ mod tests {
 
     #[test]
     fn edited_chunk_queries_respect_all_axes() {
-        let mut world = World::empty();
-        for p in [at(0, 0, 0), at(64, 0, 0), at(0, -1, 0), at(0, 0, 200)] {
-            world.set_voxel(p, Voxel::Solid);
+        let mut world = World::default();
+        for (x, y, z) in [(0, 0, 0), (64, 0, 0), (0, -1, 0), (0, 0, 200)] {
+            world.set_voxel(at(x, SKY + y, z), Voxel::Solid);
         }
-        let start = at(0, 0, 0).chunk();
-        let count = |x, y, z| {
+        let start = at(0, SKY, 0).chunk();
+        let y = start.y + 1;
+        let count = |x, z| {
             world
                 .edited_chunks(start, ChunkPosition { x, y, z })
                 .count()
         };
-        assert_eq!(count(1, 1, 1), 1);
-        assert_eq!(count(2, 1, 1), 2);
-        assert_eq!(count(2, 1, 4), 3);
+        assert_eq!(count(1, 1), 1);
+        assert_eq!(count(2, 1), 2);
+        assert_eq!(count(2, 4), 3);
     }
 }

@@ -52,7 +52,7 @@ pub enum SectorContent<'a> {
 /// to it: edits are shared snapshots.
 pub struct ColumnSource {
     column: SectorColumn,
-    terrain: Option<Terrain>,
+    terrain: Terrain,
     edits: Vec<(ChunkPosition, EditSnapshot)>,
 }
 impl ColumnSource {
@@ -118,30 +118,28 @@ impl SectorBuilder {
     /// Evaluates the surface of a column. O(SECTOR_EDGE^2).
     pub fn begin(&mut self, source: ColumnSource) -> ColumnBuilder<'_> {
         let column = source.column;
-        if let Some(terrain) = source.terrain {
-            let edge = (SECTOR_EDGE as i64) << column.level;
-            // Coarse columns sample the middle of the voxels they stand for.
-            let centre = (1i64 << column.level) >> 1;
-            let grid = ColumnGrid {
-                origin: [
-                    column.x.wrapping_mul(edge).wrapping_add(centre),
-                    column.z.wrapping_mul(edge).wrapping_add(centre),
-                ],
-                stride_shift: column.level,
-                size: SECTOR_EDGE,
-            };
-            terrain.heights(grid, &mut self.heights);
-            solid_tops(&self.heights, column.level, &mut self.tops);
-            summarise(&self.heights, &self.tops, column.level, &mut self.tiles);
-            for (edge, slabs) in SLAB_EDGES.into_iter().zip(&mut self.slabs) {
-                enclose(&self.tiles, &self.tops, edge, slabs);
-            }
-            self.ranges = [[i32::MAX, i32::MIN]; _];
-            for (i, tile) in self.tiles.iter().enumerate() {
-                let (x, z) = (i % SECTOR_LEAVES, i / SECTOR_LEAVES);
-                let range = &mut self.ranges[z / LEAVES * CHUNKS + x / LEAVES];
-                *range = [range[0].min(tile.rows[0]), range[1].max(tile.rows[1])];
-            }
+        let edge = (SECTOR_EDGE as i64) << column.level;
+        // Coarse columns sample the middle of the voxels they stand for.
+        let centre = (1i64 << column.level) >> 1;
+        let grid = ColumnGrid {
+            origin: [
+                column.x.wrapping_mul(edge).wrapping_add(centre),
+                column.z.wrapping_mul(edge).wrapping_add(centre),
+            ],
+            stride_shift: column.level,
+            size: SECTOR_EDGE,
+        };
+        source.terrain.heights(grid, &mut self.heights);
+        solid_tops(&self.heights, column.level, &mut self.tops);
+        summarise(&self.heights, &self.tops, column.level, &mut self.tiles);
+        for (edge, slabs) in SLAB_EDGES.into_iter().zip(&mut self.slabs) {
+            enclose(&self.tiles, &self.tops, edge, slabs);
+        }
+        self.ranges = [[i32::MAX, i32::MIN]; _];
+        for (i, tile) in self.tiles.iter().enumerate() {
+            let (x, z) = (i % SECTOR_LEAVES, i / SECTOR_LEAVES);
+            let range = &mut self.ranges[z / LEAVES * CHUNKS + x / LEAVES];
+            *range = [range[0].min(tile.rows[0]), range[1].max(tile.rows[1])];
         }
         ColumnBuilder {
             source,
@@ -185,7 +183,7 @@ impl ColumnBuilder<'_> {
                 let edited = self.fill(offset, base);
                 is_edited |= edited;
                 let [bricks, chunks, _] = &self.memory.slabs;
-                let surface = self.source.terrain.map(|_| Surface {
+                let surface = Surface {
                     tiles: &self.memory.tiles[(offset[2] * SECTOR_LEAVES + offset[0]) * LEAVES..],
                     bricks: &bricks[(offset[2] * SECTOR_BRICKS + offset[0]) * BRICKS..],
                     chunk: &chunks[offset[2] * CHUNKS + offset[0]],
@@ -196,8 +194,8 @@ impl ColumnBuilder<'_> {
                         &self.memory.dense
                     },
                     is_edited: edited,
-                });
-                match compress(&self.memory.dense, surface.as_ref(), &mut self.memory.words) {
+                };
+                match compress(&self.memory.dense, &surface, &mut self.memory.words) {
                     Compressed::Node(node) => {
                         self.memory.words[next_node..next_node + NODE_WORDS].copy_from_slice(&node);
                         next_node += NODE_WORDS;
@@ -216,7 +214,7 @@ impl ColumnBuilder<'_> {
             (0, _) => SectorContent::Air,
             (u64::MAX, 0) => SectorContent::Solid,
             _ => {
-                let slab = if is_edited || self.source.terrain.is_none() {
+                let slab = if is_edited {
                     &Slab::NONE
                 } else {
                     &self.memory.slabs[2][0]
@@ -239,9 +237,6 @@ impl ColumnBuilder<'_> {
         let y = base + cy as i64;
         if !self.source.edits.is_empty() && self.edits_inside([cx, cy, cz], base).next().is_some() {
             return Uniform::Mixed;
-        }
-        if self.source.terrain.is_none() {
-            return Uniform::Air;
         }
         let [low, high] = self.memory.ranges[cz * CHUNKS + cx];
         let bottom = y * CHUNK_EDGE as i64;
@@ -275,17 +270,13 @@ impl ColumnBuilder<'_> {
     /// O(CHUNK_EDGE^2 * (1 + edited chunks inside) + edited chunks near the column).
     fn fill(&mut self, offset: [usize; 3], base: i64) -> bool {
         let level = self.source.column.level;
-        if self.source.terrain.is_some() {
-            let bottom = (base + offset[1] as i64) * CHUNK_EDGE as i64;
-            let first = offset[2] * CHUNK_EDGE * SECTOR_EDGE + offset[0] * CHUNK_EDGE;
-            fill_below(
-                &self.memory.tops[first..],
-                bottom as i32,
-                &mut self.memory.dense,
-            );
-        } else {
-            self.memory.dense.fill(0);
-        }
+        let bottom = (base + offset[1] as i64) * CHUNK_EDGE as i64;
+        let first = offset[2] * CHUNK_EDGE * SECTOR_EDGE + offset[0] * CHUNK_EDGE;
+        fill_below(
+            &self.memory.tops[first..],
+            bottom as i32,
+            &mut self.memory.dense,
+        );
         if self.edits_inside(offset, base).next().is_none() {
             return false;
         }
@@ -591,7 +582,7 @@ const NIBBLES: u64 = 0x1111_1111_1111_1111;
 vectorised! {
 /// Appends the bricks and leaves of a dense chunk to `words` and returns the
 /// node describing them. O(CHUNK_EDGE^2 + stored leaves).
-fn compress(dense: &DenseChunk, surface: Option<&Surface>, words: &mut Vec<u64>) -> Compressed {
+fn compress(dense: &DenseChunk, surface: &Surface, words: &mut Vec<u64>) -> Compressed {
     // For each 4x4 group of columns, one flag per leaf: any voxel, all voxels.
     let mut any = [0u64; LEAVES * LEAVES];
     let mut all = [!0u64; LEAVES * LEAVES];
@@ -608,14 +599,12 @@ fn compress(dense: &DenseChunk, surface: Option<&Surface>, words: &mut Vec<u64>)
         *all &= *all >> 2;
         *all = (*all & *all >> 1) & NIBBLES;
     }
-    if let Some(surface) = surface {
-        // Solid leaves on the surface count as mixed, which stores them.
-        for (index, all) in all.iter_mut().enumerate() {
-            let [low, high] = surface.tiles[index / LEAVES * SECTOR_LEAVES + index % LEAVES].rows;
-            let row = |row: i32| (row - surface.bottom).clamp(0, CHUNK_EDGE as i32);
-            let first = row(low) & !(LEAF_EDGE as i32 - 1);
-            *all &= !(low_bits(row(high)) & !low_bits(first));
-        }
+    // Solid leaves on the surface count as mixed, which stores them.
+    for (index, all) in all.iter_mut().enumerate() {
+        let [low, high] = surface.tiles[index / LEAVES * SECTOR_LEAVES + index % LEAVES].rows;
+        let row = |row: i32| (row - surface.bottom).clamp(0, CHUNK_EDGE as i32);
+        let first = row(low) & !(LEAF_EDGE as i32 - 1);
+        *all &= !(low_bits(row(high)) & !low_bits(first));
     }
 
     let mut occupied_bricks = 0u64;
@@ -641,8 +630,7 @@ fn compress(dense: &DenseChunk, surface: Option<&Surface>, words: &mut Vec<u64>)
     }
 
     // Slabs only describe the generated surface.
-    let enclosed = surface.filter(|surface| !surface.is_edited);
-    let bottom = surface.map_or(0, |surface| surface.bottom);
+    let enclosed = (!surface.is_edited).then_some(surface);
     let nodes = words.len();
     words.resize(nodes + mixed_bricks.count_ones() as usize * NODE_WORDS, 0);
     let mut node = nodes;
@@ -651,7 +639,7 @@ fn compress(dense: &DenseChunk, surface: Option<&Surface>, words: &mut Vec<u64>)
         let [occupied, mixed] = bricks[index];
         let leaves = words.len();
         let slab = enclosed.map_or(&Slab::NONE, |surface| &surface.bricks[bz * SECTOR_BRICKS + bx]);
-        let centre = bottom + (by * 16 + 8) as i32;
+        let centre = surface.bottom + (by * 16 + 8) as i32;
         words[node..node + NODE_WORDS]
             .copy_from_slice(&node_words([occupied, mixed], leaves, slab, centre));
         node += NODE_WORDS;
@@ -662,19 +650,18 @@ fn compress(dense: &DenseChunk, surface: Option<&Surface>, words: &mut Vec<u64>)
             let [lx, ly, lz] = [bx * 4 + lx, by * 4 + ly, bz * 4 + lz];
             let mask = leaf_mask(dense, [lx, ly, lz]);
             words[leaves + rank] = mask;
-            words[leaves + count + rank] = match surface {
-                Some(surface) if mask == leaf_mask(surface.unedited, [lx, ly, lz]) => {
-                    let tile = &surface.tiles[lz * SECTOR_LEAVES + lx];
-                    let centre = surface.bottom + (ly * LEAF_EDGE + LEAF_EDGE / 2) as i32;
-                    let distance = (tile.height - centre as f32) * tile.normal[1];
-                    Plane { normal: tile.normal, distance }.packed()
-                }
-                _ => Plane::NONE,
+            words[leaves + count + rank] = if mask == leaf_mask(surface.unedited, [lx, ly, lz]) {
+                let tile = &surface.tiles[lz * SECTOR_LEAVES + lx];
+                let centre = surface.bottom + (ly * LEAF_EDGE + LEAF_EDGE / 2) as i32;
+                let distance = (tile.height - centre as f32) * tile.normal[1];
+                Plane { normal: tile.normal, distance }.packed()
+            } else {
+                Plane::NONE
             };
         }
     }
     let slab = enclosed.map_or(&Slab::NONE, |surface| surface.chunk);
-    let centre = bottom + CHUNK_EDGE as i32 / 2;
+    let centre = surface.bottom + CHUNK_EDGE as i32 / 2;
     Compressed::Node(node_words([occupied_bricks, mixed_bricks], nodes, slab, centre))
 }
 }
@@ -777,7 +764,7 @@ fn child_index([x, y, z]: [usize; 3], scale: u32) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::world::{Voxel, VoxelCoordinate};
+    use crate::world::{SKY, Voxel, VoxelCoordinate};
 
     fn solid(content: SectorContent, voxel: [usize; 3]) -> bool {
         match content {
@@ -822,7 +809,7 @@ mod tests {
     #[test]
     fn sectors_reproduce_the_world_exactly() {
         let mut world = World::default();
-        let height = i64::from(world.terrain().unwrap().height(700, -300) as i32);
+        let height = i64::from(world.terrain().height(700, -300) as i32);
         // A floating slab, a shaft into the ground, and isolated voxels.
         for i in 0..90 {
             let mut set = |x, y, z, value| {
@@ -849,7 +836,7 @@ mod tests {
     #[test]
     fn coarse_sectors_follow_the_surface_within_one_voxel() {
         let world = World::default();
-        let terrain = world.terrain().unwrap();
+        let terrain = world.terrain();
         let mut builder = SectorBuilder::default();
         for level in [1, 4, 9] {
             let column = SectorColumn { level, x: -2, z: 1 };
@@ -967,10 +954,7 @@ mod tests {
     #[test]
     fn slabs_enclose_the_surface_of_every_node() {
         let mut world = World::default();
-        let ground = world
-            .terrain()
-            .unwrap()
-            .height(3 * 256 + 100, -2 * 256 + 30) as i64;
+        let ground = world.terrain().height(3 * 256 + 100, -2 * 256 + 30) as i64;
         let edited = VoxelCoordinate {
             x: 3 * 256 + 100,
             y: ground + 9,
@@ -1036,7 +1020,7 @@ mod tests {
     #[test]
     fn stored_planes_follow_the_unrounded_surface() {
         let world = World::default();
-        let terrain = world.terrain().unwrap();
+        let terrain = world.terrain();
         let mut builder = SectorBuilder::default();
         for level in 0..3 {
             let stride = 1i64 << level;
@@ -1083,7 +1067,7 @@ mod tests {
     #[test]
     fn edited_leaves_store_no_plane() {
         let mut world = World::default();
-        let height = i64::from(world.terrain().unwrap().height(20, 40) as i32);
+        let height = i64::from(world.terrain().height(20, 40) as i32);
         world.set_voxel(
             VoxelCoordinate {
                 x: 20,
@@ -1109,8 +1093,9 @@ mod tests {
 
     #[test]
     fn vertical_extents_match_a_scan() {
-        let mut world = World::empty();
+        let mut world = World::default();
         for (x, y, z) in [(3, 70, 9), (200, 71, 100), (31, 201, 77), (32, 200, 78)] {
+            let y = SKY + y;
             world.set_voxel(VoxelCoordinate { x, y, z }, Voxel::Solid);
         }
         let column = SectorColumn {
@@ -1119,8 +1104,9 @@ mod tests {
             z: 0,
         };
         let mut builder = SectorBuilder::default();
-        let mut sectors = builder.begin(ColumnSource::capture(&world, column, 0..1));
-        let SectorContent::Tree(words) = sectors.build(0) else {
+        let y = SKY / 256;
+        let mut sectors = builder.begin(ColumnSource::capture(&world, column, y..y + 1));
+        let SectorContent::Tree(words) = sectors.build(y) else {
             panic!("the sector has four voxels");
         };
         assert_eq!(vertical_extent(words), [70, 202]);
@@ -1128,17 +1114,18 @@ mod tests {
 
     #[test]
     fn edits_reach_coarser_levels() {
-        let mut world = World::empty();
+        let mut world = World::default();
         for i in 0..32 * 32 * 32 {
-            let (x, y, z) = (i % 32, i / 32 % 32, i / 1024);
-            world.set_voxel(VoxelCoordinate { x: x - 32, y, z }, Voxel::Solid);
+            let (x, y, z) = (i % 32 - 32, SKY + i / 32 % 32, i / 1024);
+            world.set_voxel(VoxelCoordinate { x, y, z }, Voxel::Solid);
         }
         let mut builder = SectorBuilder::default();
         for level in 0..=5 {
             let edge = 32usize >> level;
             let column = SectorColumn { level, x: -1, z: 0 };
-            let mut sectors = builder.begin(ColumnSource::capture(&world, column, 0..1));
-            let content = sectors.build(0);
+            let y = (SKY / 256) >> level;
+            let mut sectors = builder.begin(ColumnSource::capture(&world, column, y..y + 1));
+            let content = sectors.build(y);
             assert!(solid(content, [256 - edge, 0, 0]));
             assert!(solid(content, [255, edge - 1, edge - 1]));
             assert!(!solid(content, [255, edge, 0]));
@@ -1149,7 +1136,8 @@ mod tests {
             x: 0,
             z: 0,
         };
-        let mut sectors = builder.begin(ColumnSource::capture(&world, column, 0..1));
-        assert_eq!(sectors.build(0), SectorContent::Air);
+        let y = SKY / 256;
+        let mut sectors = builder.begin(ColumnSource::capture(&world, column, y..y + 1));
+        assert_eq!(sectors.build(y), SectorContent::Air);
     }
 }

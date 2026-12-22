@@ -1053,10 +1053,7 @@ mod tests {
             for i in 0..400i64 {
                 let x = camera[0] as i64 + (i * 7919) % 6000 - 3000;
                 let z = camera[2] as i64 + (i * 104_729) % 6000 - 3000;
-                let height = i64::from(crate::terrain::solid_top(
-                    world.terrain().unwrap().height(x, z),
-                    0,
-                ));
+                let height = i64::from(crate::terrain::solid_top(world.terrain().height(x, z), 0));
                 for y in [height - 1, height, camera[1] as i64 + (i % 41) * 100 - 2000] {
                     if let Some(solid) = self.voxel(0, [x, y, z]) {
                         let expected = world.voxel_at(VoxelCoordinate { x, y, z });
@@ -1068,7 +1065,7 @@ mod tests {
     }
 
     fn ground(x: i64, z: i64) -> f64 {
-        f64::from(World::default().terrain().unwrap().height(x, z))
+        f64::from(World::default().terrain().height(x, z))
     }
 
     #[test]

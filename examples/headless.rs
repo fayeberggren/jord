@@ -174,7 +174,7 @@ impl Headless {
 }
 
 fn ground(x: f64, z: f64) -> f64 {
-    let terrain = World::default().terrain().unwrap();
+    let terrain = World::default().terrain();
     let voxel = |axis: f64| (axis / VOXEL_EDGE).floor() as i64;
     f64::from(terrain.height(voxel(x), voxel(z))) * VOXEL_EDGE
 }
