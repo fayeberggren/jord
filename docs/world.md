@@ -95,6 +95,12 @@ voxels. A layer with fewer than 4 voxels along a wave is left out there, as it w
 random dots. Its mean height remains. From voxels of 1.024 metres on, all ground would lie 86
 metres high, and the planet would be a [smooth ball](loading.md#which-levels-are-loaded).
 
+What a level leaves out still changes the [light](light.md#ground-rougher-than-its-voxels-show).
+`Terrain::roughness` says how far the slopes of that are spread, in metres for each metre. It comes
+from a table with a row for each level and a column for every 64 metres of height, as only high
+ground has steep ridges. The numbers are measured on the terrain. When its layers change, they have
+to be measured again, and a test fails until then.
+
 There are no caves, water, or plants, and all ground is of one [material](light.md#material).
 
 The heights of a grid of columns cost O(columns). The code for them exists three times in the

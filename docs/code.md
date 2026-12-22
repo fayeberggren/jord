@@ -47,7 +47,7 @@
 ```mermaid
 flowchart LR
     globe --> terrain --> world --> sector --> workers --> level --> streaming
-    surface --> tree --> sector
+    terrain --> surface --> tree --> sector
     tree --> storage
     storage --> workers
     streaming --> frame --> renderer
@@ -88,7 +88,7 @@ edits can go on meanwhile.
 | What is tested | How |
 | --- | --- |
 | The planet's grid | The way to the grid and back. Rows of voxels run on across the edges between faces. Voxels are as large as documented, everywhere on the planet. The map shows what a straight way over the ground leads to, also around corners. The shaders' series against the exact function |
-| Terrain | Against a second, plain version of the same function with more exact numbers, on every level, on all faces, and close to corners |
+| Terrain | Against a second, plain version of the same function with more exact numbers, on every level, on all faces, and close to corners. The roughness of each level against the slopes that it shows |
 | Sectors | Voxel by voxel against the world, with edits. The planes in the trees must never call air solid or solid air |
 | Loading | A camera flies through the world while every visible box has to be complete and correct. Memory runs out on purpose. Every frame is drawn as late as possible, and still has to find all that it was made for |
 | Openness cubes | Every block that claims to be measured has to hold the right place |

@@ -49,7 +49,7 @@ Hit make_hit(int index, ivec3 cell, int axis, bool is_upper, float t, uint plane
 Plane hit_plane(Hit hit)
 {
     if (hit.plane == 0u) {
-        return Plane(vec3(0.0), 0.0);
+        return Plane(vec3(0.0), 0.0, 0.0);
     }
     uint origin_slot = frame.levels[hit.level].origin_slot;
     return read_plane(Words(read_sector(hit.level, origin_slot, hit.cell).tree), hit.plane);

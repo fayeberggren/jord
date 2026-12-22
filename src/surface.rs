@@ -4,6 +4,7 @@
 //! Every square under a node has a [`Slab`], which encloses the voxels' surface there.
 
 use crate::{
+    terrain::Roughness,
     vectorised::vectorised,
     world::{CHUNK_EDGE, SECTOR_EDGE},
 };
@@ -20,18 +21,28 @@ pub const SECTOR_LEAVES: usize = SECTOR_EDGE / LEAF_EDGE;
 pub struct Plane {
     pub normal: [f32; 3],
     pub distance: f32,
+    /// As [`Tile::roughness`].
+    pub roughness: f32,
 }
 const PLANE_NORMAL_SCALE: f32 = 32767.0;
+const ROUGHNESS_SCALE: f32 = 512.0;
+/// The bits that hold the roughness.
+const ROUGHNESS_BITS: u32 = 0xff;
 impl Plane {
     /// The stored form of voxels that approximate no plane.
     pub const NONE: u64 = 0x8000_8000;
 
     /// The normal as two signed 16-bit octahedral coordinates, x then z, below the
-    /// distance as a 32-bit float.
+    /// distance as a 32-bit float. That has eight binary digits more than it needs, and the
+    /// roughness takes their place: the distance is still exact to 1 / 32768 of itself.
     #[inline(always)]
     pub fn packed(self) -> u64 {
         let [x, z] = octahedral(self.normal, PLANE_NORMAL_SCALE).map(|axis| axis as u32 & 0xffff);
-        u64::from(x | z << 16) | u64::from(self.distance.to_bits()) << 32
+        let roughness = (self.roughness * ROUGHNESS_SCALE + 0.5).min(ROUGHNESS_BITS as f32);
+        // SAFETY: no roughness is negative.
+        let roughness: u32 = unsafe { roughness.to_int_unchecked() };
+        let upper = self.distance.to_bits() & !ROUGHNESS_BITS | roughness;
+        u64::from(x | z << 16) | u64::from(upper) << 32
     }
 
     /// The plane whose [`Self::packed`] form is `stored`.
@@ -41,13 +52,15 @@ impl Plane {
             [stored as i16, (stored >> 16) as i16].map(|axis| f32::from(axis) / PLANE_NORMAL_SCALE);
         let y = 1.0 - u.abs() - v.abs();
         let fold = |a: f32, b: f32| (1.0 - b.abs()).copysign(a);
+        let upper = (stored >> 32) as u32;
         Self {
             normal: if y >= 0.0 {
                 [u, y, v]
             } else {
                 [fold(u, v), y, fold(v, u)]
             },
-            distance: f32::from_bits((stored >> 32) as u32),
+            distance: f32::from_bits(upper),
+            roughness: (upper & ROUGHNESS_BITS) as f32 / ROUGHNESS_SCALE,
         }
     }
 }
@@ -119,12 +132,21 @@ pub struct Tile {
     pub height: f32,
     /// From the lowest voxel that can have an exposed face to the highest top.
     pub rows: [i32; 2],
+    /// How far the slopes of the ground that the level leaves out are spread around those of the
+    /// tile, as in [`Roughness`].
+    pub roughness: f32,
 }
 
 vectorised! {
 /// Fits a plane to every leaf-sized tile of columns. The heights must be ones that the
 /// terrain can have. O(SECTOR_EDGE^2).
-pub fn fit_tiles(heights: &[f32], tops: &[i32], level: u32, tiles: &mut [Tile]) {
+pub fn fit_tiles(
+    heights: &[f32],
+    tops: &[i32],
+    level: u32,
+    roughness: &Roughness,
+    tiles: &mut [Tile],
+) {
     let scale = 1.0 / (1u32 << level) as f32;
     let (heights, tops) = (heights.as_chunks::<SECTOR_EDGE>().0, tops.as_chunks::<SECTOR_EDGE>().0);
     let rows = heights.as_chunks::<LEAF_EDGE>().0.iter().zip(tops.as_chunks::<LEAF_EDGE>().0);
@@ -154,9 +176,11 @@ pub fn fit_tiles(heights: &[f32], tops: &[i32], level: u32, tiles: &mut [Tile]) 
             // ground, so slopes are numbers far below 2^31.
             let hidden: i32 = unsafe { steepest.to_int_unchecked() };
             let (low, high) = (lowest[x], highest[x]);
+            let height = (a + b) * 0.25;
             *tile = Tile {
                 normal: [-slope_x * share, share, -slope_z * share],
-                height: (a + b) * 0.25 * scale,
+                height: height * scale,
+                roughness: roughness.at(height),
                 rows: [
                     low[0].min(low[1]).min(low[2].min(low[3])) - 1 - hidden,
                     high[0].max(high[1]).max(high[2].max(high[3])),
@@ -244,6 +268,7 @@ mod tests {
         glsl::assert_constants(&[
             ("no_plane", Plane::NONE as f64),
             ("plane_normal_scale", PLANE_NORMAL_SCALE.into()),
+            ("roughness_scale", ROUGHNESS_SCALE.into()),
             ("slab_normal_scale", SLAB_NORMAL_SCALE.into()),
             ("cone_spread_scale", SPREAD_SCALE.into()),
         ]);
@@ -259,9 +284,11 @@ mod tests {
             let plane = Plane {
                 normal: direction.map(|axis| axis / length),
                 distance: b * 7.0,
+                roughness: i as f32 / 4000.0 * 0.49,
             };
             let result = Plane::unpacked(plane.packed());
-            assert_eq!(result.distance, plane.distance);
+            assert!((result.distance - plane.distance).abs() <= plane.distance.abs() / 32768.0);
+            assert!((result.roughness - plane.roughness).abs() <= 0.5 / ROUGHNESS_SCALE);
             for axis in 0..3 {
                 assert!((result.normal[axis] - plane.normal[axis]).abs() < 1e-4);
             }

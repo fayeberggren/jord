@@ -187,7 +187,12 @@ pub fn compress(dense: &DenseChunk, surface: &Surface, words: &mut Vec<u64>) -> 
             let tile = &surface.tiles[lz * SECTOR_LEAVES + lx];
             let centre = surface.bottom + (ly * LEAF_EDGE + LEAF_EDGE / 2) as i32;
             let distance = (tile.height - centre as f32) * tile.normal[1];
-            words[leaves + count + rank] = Plane { normal: tile.normal, distance }.packed();
+            words[leaves + count + rank] = Plane {
+                normal: tile.normal,
+                distance,
+                roughness: tile.roughness,
+            }
+            .packed();
         }
         if let Some(before) = surface.before_edits {
             // Changed leaves no longer approximate the surface.

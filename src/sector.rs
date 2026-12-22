@@ -175,7 +175,14 @@ impl SectorBuilder {
     pub fn begin(&mut self, source: ColumnSource) -> ColumnBuilder<'_> {
         source.heights(&mut self.block, &mut self.heights);
         solid_tops(&self.heights, source.level, &mut self.tops);
-        fit_tiles(&self.heights, &self.tops, source.level, &mut self.tiles);
+        let roughness = source.terrain.roughness(source.level);
+        fit_tiles(
+            &self.heights,
+            &self.tops,
+            source.level,
+            &roughness,
+            &mut self.tiles,
+        );
         for (edge, slabs) in SLAB_EDGES.into_iter().zip(&mut self.slabs) {
             fit_slabs(&self.tiles, &self.tops, edge, slabs);
         }

@@ -155,7 +155,11 @@ lower one everything is solid, and above the upper one everything is air. Rays u
 over the space where nothing can be found.
 
 Each leaf of 4×4×4 voxels near the surface has a *plane* next to it: the smooth surface that
-its voxels round off. Light on voxels smaller than a pixel is computed from this plane.
+its voxels round off. Light on voxels smaller than a pixel is computed from this plane. It takes 8
+bytes: two for each of two numbers that give its direction, and four for its distance from the
+middle of the leaf. The last 8 bits of the distance hold how
+[rough](light.md#ground-rougher-than-its-voxels-show) the ground is instead, in steps of 1/512. That
+moves the plane by at most 1/32.768 of its distance.
 
 | Part | Bytes | Holds |
 | --- | --- | --- |

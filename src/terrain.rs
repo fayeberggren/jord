@@ -87,6 +87,29 @@ const MEAN_RIDGE: f32 = (1.0 - FLAT_RIDGE) * (1.0 - FLAT_RIDGE);
 /// Of all ground from [`FLAT_LEVEL`] on.
 const FLAT_HEIGHT: f32 = BASE_HEIGHT + ridge_share(0.0) * MEAN_RIDGE * RIDGE_AMPLITUDE;
 
+/// How far the slopes that a level leaves out are spread around those that it shows, as in
+/// [`Roughness`], for levels from [`FIRST_ROUGH_LEVEL`] on. Columns stand for the heights that the
+/// level shows, from 0 on in steps of [`ROUGHNESS_STEP`] voxels: ridges are steep, and only high
+/// ground has them. Measured on the terrain, as a test does again.
+const ROUGHNESS: [[f32; ROUGHNESS_STEPS]; 8] = [
+    [0.015, 0.017, 0.026, 0.041, 0.066, 0.103, 0.180],
+    [0.030, 0.033, 0.046, 0.068, 0.104, 0.159, 0.260],
+    [0.060, 0.063, 0.080, 0.109, 0.158, 0.231, 0.346],
+    [0.098, 0.102, 0.128, 0.169, 0.231, 0.316, 0.406],
+    [0.130, 0.138, 0.178, 0.238, 0.307, 0.384, 0.400],
+    [0.139, 0.153, 0.207, 0.282, 0.353, 0.393, 0.409],
+    [0.162, 0.183, 0.230, 0.295, 0.366, 0.418, 0.427],
+    [0.197, 0.229, 0.256, 0.300, 0.346, 0.390, 0.390],
+];
+/// Finer levels leave out too little to be seen.
+const FIRST_ROUGH_LEVEL: u32 = 6;
+const ROUGHNESS_STEPS: usize = 7;
+const ROUGHNESS_STEP: f32 = 1024.0;
+/// The same for [`FLAT_LEVEL`], which leaves out all slopes at all heights. Most ground is less
+/// rough than the standard deviation of all, 0.260, and some much more. This value gives the slopes
+/// their true mean size instead, which decides how much a view sees of the sides of voxels.
+const FLAT_ROUGHNESS: f32 = 0.247;
+
 /// Planets with a smaller radius than this, in metres, have smaller hills too.
 const LARGE_RADIUS: f64 = 10_000.0;
 
@@ -149,6 +172,18 @@ impl Terrain {
     /// The height in voxels of all ground on levels that show no hills.
     pub fn middle(self) -> f64 {
         f64::from(self.shrunk(FLAT_HEIGHT))
+    }
+
+    /// How rough the ground is that a level leaves out.
+    pub fn roughness(self, level: u32) -> Roughness {
+        let steps = match (level + self.shrink).checked_sub(FIRST_ROUGH_LEVEL) {
+            None => [0.0; _],
+            Some(row) => *ROUGHNESS.get(row as usize).unwrap_or(&[FLAT_ROUGHNESS; _]),
+        };
+        Roughness {
+            steps,
+            per_voxel: (1u32 << self.shrink) as f32 / ROUGHNESS_STEP,
+        }
     }
 
     /// Writes the surface heights of a block in voxels, row by row along x, each for the middle
@@ -229,6 +264,30 @@ impl Terrain {
     pub fn ground(self, direction: Vector) -> f64 {
         let (face, column) = self.globe.column(direction);
         self.globe.distance(f64::from(self.height(face, column)))
+    }
+}
+
+/// How far the slopes of the ground are spread around those that a level shows: the standard
+/// deviation along each axis, in metres for each metre.
+pub struct Roughness {
+    /// At heights some distance apart.
+    steps: [f32; ROUGHNESS_STEPS],
+    /// How many of these distances a voxel is.
+    per_voxel: f32,
+}
+impl Roughness {
+    /// Where the level shows ground at a height in full-size voxels. O(1).
+    #[inline(always)]
+    pub fn at(&self, height: f32) -> f32 {
+        const LAST: usize = ROUGHNESS_STEPS - 1;
+        let place = (height * self.per_voxel).clamp(0.0, LAST as f32);
+        // SAFETY: the clamp keeps it in range, as heights are numbers.
+        let below = unsafe { place.to_int_unchecked::<usize>() }.min(LAST - 1);
+        lerp(
+            self.steps[below],
+            self.steps[below + 1],
+            place - below as f32,
+        )
     }
 }
 
@@ -977,6 +1036,87 @@ mod tests {
         });
         let mean = heights.sum::<f64>() / f64::from(count);
         assert!((mean - f64::from(MEAN_RIDGE)).abs() < 0.002, "{mean}");
+    }
+
+    /// Over blocks spread over the planet, the mean square of the slopes along x and z that a level
+    /// shows, the same with those that it leaves out, and the mean size of those that it shows.
+    /// O(blocks * BLOCK_EDGE^2).
+    fn slopes(terrain: Terrain, level: u32, blocks: i64) -> [f64; 3] {
+        let across = (terrain.globe.edge >> level) / BLOCK_EDGE as i64;
+        let roughness = terrain.roughness(level);
+        let mut heights = vec![0.0; BLOCK_EDGE * BLOCK_EDGE];
+        let mut sum = [0.0; 3];
+        for i in 0..blocks {
+            let block = Block {
+                face: [top(), Face::of([1.0, 0.0, 0.0])][(i % 2) as usize],
+                level,
+                position: [i * 7919 % across, i * 104_729 % across],
+            };
+            terrain.heights(block, &mut heights);
+            // Slopes are in metres for each metre, but voxels are not everywhere as wide as high.
+            let [left, right] = [100, 101].map(|x| direction(terrain.globe, block, [x, 100]));
+            let apart: f64 = (0..3).map(|axis| (left[axis] - right[axis]).powi(2)).sum();
+            let run = 6.0 * apart.sqrt() * terrain.globe.radius / VOXEL_EDGE;
+            for tile in 0..(BLOCK_EDGE / 4).pow(2) {
+                // As `fit_tiles` in surface.rs.
+                let first = (tile / (BLOCK_EDGE / 4) * BLOCK_EDGE + tile % (BLOCK_EDGE / 4)) * 4;
+                let at = |x: usize, z: usize| f64::from(heights[first + z * BLOCK_EDGE + x]);
+                let x = (at(3, 1) + at(3, 2) - at(0, 1) - at(0, 2)) / run;
+                let z = (at(1, 3) + at(2, 3) - at(1, 0) - at(2, 0)) / run;
+                let height = (at(1, 1) + at(2, 1) + at(1, 2) + at(2, 2)) / 4.0;
+                let shown = (x * x + z * z) / 2.0;
+                sum[0] += shown;
+                sum[1] += shown + f64::from(roughness.at(height as f32)).powi(2);
+                sum[2] += (x.abs() + z.abs()) / 2.0;
+            }
+        }
+        sum.map(|sum| sum / (blocks as usize * (BLOCK_EDGE / 4).pow(2)) as f64)
+    }
+
+    #[test]
+    fn levels_are_as_much_rougher_as_the_slopes_that_they_leave_out() {
+        let terrain = terrain();
+        let last = terrain.levels();
+        // Finer levels show rarer places in as many blocks.
+        for (level, blocks, expected) in [
+            (last - 9, 1000, 1.0),
+            (last - 6, 200, 0.87),
+            (last - 5, 100, 0.70),
+            (last - 4, 100, 0.47),
+            (last - 3, 100, 0.32),
+            (last - 2, 100, 0.20),
+            (last - 1, 100, 0.08),
+            (last, 1, 0.0),
+        ] {
+            let [shown, whole, size] = slopes(terrain, level, blocks);
+            let [shown, whole] = [shown, whole].map(|square| square / 0.260f64.powi(2));
+            assert!((shown - expected).abs() < 0.03, "level {level}: {shown}");
+            if level < last {
+                assert!((whole - 1.0).abs() < 0.03, "level {level}: {whole}");
+            }
+            if level == last - 9 {
+                // The mean size of values with a standard deviation of 1 is the root of 2 / pi.
+                let spread = size / std::f64::consts::FRAC_2_PI.sqrt();
+                assert!(
+                    (spread / f64::from(FLAT_ROUGHNESS) - 1.0).abs() < 0.03,
+                    "{spread}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn smaller_planets_are_as_rough_as_the_large_ones_they_come_from() {
+        let [large, small] =
+            [EARTH_RADIUS, 1000.0].map(|radius| Terrain::new(DEFAULT_SEED, radius));
+        let scale = (1u32 << small.shrink) as f32;
+        for level in 0..=small.levels() {
+            let enlarged = level + small.shrink;
+            for height in [0.0, 100.0, 1500.0, 9000.0] {
+                let expected = large.roughness(enlarged).at(height);
+                assert_eq!(small.roughness(level).at(height / scale), expected);
+            }
+        }
     }
 
     #[test]

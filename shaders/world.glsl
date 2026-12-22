@@ -299,14 +299,18 @@ bool is_solid_at(vec3 position)
 struct Plane {
     vec3 normal;
     float distance;
+    // How far the slopes of the ground that the level leaves out are spread around the plane's,
+    // along x and z: the standard deviation, in metres for each metre.
+    float roughness;
 };
 const uint no_plane = 0x80008000u;
 const float plane_normal_scale = 32767.0;
+const float roughness_scale = 512.0;
 Plane read_plane(Words sector, uint offset)
 {
     uvec2 stored = sector.at[offset];
     if (stored.x == no_plane) {
-        return Plane(vec3(0.0), 0.0);
+        return Plane(vec3(0.0), 0.0, 0.0);
     }
     // The normal is folded onto an octahedron, whose lower half lies outside its upper one.
     vec2 folded = low_and_high(stored.x, 16) / plane_normal_scale;
@@ -314,7 +318,9 @@ Plane read_plane(Words sector, uint offset)
     if (y < 0.0) {
         folded = (1.0 - abs(folded.yx)) * mix(vec2(-1.0), vec2(1.0), greaterThanEqual(folded, vec2(0.0)));
     }
-    return Plane(vec3(folded.x, y, folded.y), uintBitsToFloat(stored.y));
+    // The roughness takes the last digits of the distance, which are too small to matter.
+    return Plane(vec3(folded.x, y, folded.y), uintBitsToFloat(stored.y),
+        float(stored.y & 255u) / roughness_scale);
 }
 
 const float slab_normal_scale = 2047.0;
