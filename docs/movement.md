@@ -47,8 +47,8 @@ The display shows frames at even intervals, but the moments at which the game st
 them are uneven. Moving the camera by the time between two such moments would make steady
 flight stutter.
 
-`FrameClock` in [app.rs](../src/app.rs) fits a straight line to the start times of about the last
-40 frames and moves the camera along that line:
+`FrameClock` in [clock.rs](../src/clock.rs) fits a straight line to the start times of about the
+last 40 frames and moves the camera along that line:
 
 - A frame that starts a little early or late barely disturbs the line.
 - A frame that is off by more than three quarters of the usual interval is a hitch. The camera

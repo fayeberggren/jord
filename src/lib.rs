@@ -1,6 +1,7 @@
 pub mod app;
 mod bits;
 pub mod camera;
+mod clock;
 mod fences;
 mod frame;
 #[cfg(test)]

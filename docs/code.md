@@ -6,6 +6,7 @@
 | --- | --- |
 | `src/main.rs`, `src/lib.rs` | Start, list of modules |
 | `src/app.rs` | Frame loop |
+| `src/clock.rs` | How long each frame moves the camera for |
 | `src/window.rs`, `src/input.rs` | Window, showing images, keyboard and mouse |
 | `src/wayland.rs`, `src/protocol.rs` | Messages to the compositor, the objects they are about |
 | `src/offers.rs` | Which images the compositor takes, and with which card it draws |
