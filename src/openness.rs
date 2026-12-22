@@ -18,8 +18,11 @@ pub const CUBE_EDGE: u32 = 128;
 const BLOCK: i64 = 8;
 /// Blocks along each edge of a cube.
 const BLOCKS: i64 = CUBE_EDGE as i64 / BLOCK;
-/// Blocks filled per frame, which bounds the work: a cube's side has 256.
+/// Blocks filled per frame, which bounds the work.
 pub const JOBS: usize = 256;
+/// Blocks filled per frame that no pixel needs yet. A cube's side has 256, and filling it at
+/// once would make that frame late.
+const EARLY_JOBS: usize = 32;
 /// Blocks the camera may drift from a cube's centre before the cube follows.
 const SLACK: f64 = 1.0;
 /// Texels around the camera that a complete cube always covers, less one for filtering.
@@ -230,6 +233,7 @@ impl Scale {
             return false;
         };
         let corner = visible.origin().map(|axis| axis * SECTOR_EDGE as i64);
+        let mut is_unfinished = false;
         for offset in order {
             let block: [i64; 3] = std::array::from_fn(|i| self.origin[i] + offset[i]);
             if !is_set(&mask, block) || !self.can_fill(block) {
@@ -237,6 +241,12 @@ impl Scale {
             }
             if jobs.len() == JOBS {
                 return true;
+            }
+            // The outermost blocks matter only once the camera has moved a block further.
+            let is_early = offset.iter().any(|axis| [0, BLOCKS - 1].contains(axis));
+            if is_early && jobs.len() >= EARLY_JOBS {
+                is_unfinished = true;
+                continue;
             }
             let first = |i: usize| (block[i] * BLOCK * self.cells - corner[i]) as i32;
             let texel = block.map(|axis| (axis.rem_euclid(BLOCKS) * BLOCK) as u32);
@@ -250,7 +260,7 @@ impl Scale {
             set(&mut self.missing, block, false);
             set(&mut self.outdated, block, false);
         }
-        false
+        is_unfinished
     }
 
     /// Texels in every direction from a camera position, in blocks, without a gap.
@@ -366,20 +376,29 @@ mod tests {
         let mut openness = Openness::default();
         let mut texture = Texture::default();
         let mut camera = [-1234.5, 77.0, 98765.4];
-        for frame in 0..400 {
+        let advance = |openness: &mut Openness, texture: &mut Texture, camera| {
             let visible = |level| Some(around(camera, level));
             let jobs = openness.advance(camera, visible, &[]);
             texture.fill(&jobs, visible);
+            jobs.len()
+        };
+        let nearly_complete = |scale: &ScaleUniform| scale.reach > REACH - 9.0;
+        for _ in 0..200 {
+            advance(&mut openness, &mut texture, camera);
             texture.assert_covers(&openness, camera);
-            if frame == 250 {
-                assert!(!openness.is_unfinished());
-            }
-            if frame > 250 {
-                // Six times sprinting speed at 60 frames per second.
-                camera = [camera[0] + 0.4, camera[1] - 0.1, camera[2] - 0.5];
-                let is_complete = |scale: &ScaleUniform| scale.reach > REACH - 9.0;
-                assert!(openness.uniform(camera).iter().all(is_complete));
-            }
+        }
+        // What is left lies on the outside, which takes its time.
+        assert!(openness.uniform(camera).iter().all(nearly_complete));
+        assert!(openness.is_unfinished());
+        while openness.is_unfinished() {
+            assert!(advance(&mut openness, &mut texture, camera) <= EARLY_JOBS);
+        }
+        for _ in 0..150 {
+            // Three times sprinting speed at 60 frames per second.
+            camera = [camera[0] + 0.2, camera[1] - 0.05, camera[2] - 0.25];
+            advance(&mut openness, &mut texture, camera);
+            texture.assert_covers(&openness, camera);
+            assert!(openness.uniform(camera).iter().all(nearly_complete));
         }
     }
 
