@@ -114,6 +114,7 @@ impl Presenter {
 
     /// The image for frame number `frame`, or `None` when the compositor still uses all of
     /// them. All but the last `FRAMES_IN_FLIGHT - 1` frames must have finished.
+    /// O(images · buffers in use) for each event that it waits for.
     pub fn acquire(&mut self, window: &mut Window, frame: u64) -> Result<Option<Acquired>> {
         let free = |images: &[WindowImage], window: &Window| {
             (images.iter().enumerate())
@@ -184,7 +185,7 @@ impl Presenter {
         window.show(image.buffer, size, frame)
     }
 
-    /// Makes an image in the layout that the driver likes best.
+    /// Makes an image in the layout that the driver likes best. O(layouts + planes).
     fn create_image(&self, window: &mut Window) -> Result<WindowImage> {
         let device = &self.gpu.device;
         let modifiers: Vec<_> = self.layouts.iter().map(|(modifier, _)| *modifier).collect();

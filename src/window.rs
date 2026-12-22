@@ -571,7 +571,7 @@ pub(crate) struct Globals {
     offered: Vec<(u32, String, u32)>,
 }
 impl Globals {
-    /// Asks for all interfaces.
+    /// Asks for all interfaces. O(bytes of their names).
     fn of(connection: &mut Connection<Object>, waker: &Waker) -> Result<Self> {
         let registry = connection.make(DISPLAY, DISPLAY_GET_REGISTRY, Object::Registry, &[]);
         connection.make(DISPLAY, DISPLAY_SYNC, Object::Sync, &[]);
@@ -599,7 +599,7 @@ impl Globals {
     }
 
     /// Makes an object for an interface, if the compositor has it in one of the versions
-    /// from `least` on. It uses none after `most`.
+    /// from `least` on. It uses none after `most`. O(interfaces).
     pub(crate) fn bind(
         &self,
         connection: &mut Connection<Object>,
@@ -620,7 +620,7 @@ impl Globals {
     }
 }
 
-/// The 32-bit numbers in an array.
+/// The 32-bit numbers in an array. O(numbers).
 pub(crate) fn words(bytes: &[u8]) -> impl Iterator<Item = u32> {
     (bytes.as_chunks::<4>().0.iter()).map(|word| u32::from_ne_bytes(*word))
 }
