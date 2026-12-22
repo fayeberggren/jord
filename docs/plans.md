@@ -54,7 +54,7 @@ added without changing how voxels are found.
 ## Networking
 
 Terrain is the same on every computer that knows the seed. A server therefore needs to send
-only the seed, the edits, and what moves. A chunk with edits is at most 32 kilobytes: 64³
+only the seed, the edits, and what moves. A chunk with edits is at most 33 kilobytes: 64³
 voxels of one bit each.
 
 Undecided are:

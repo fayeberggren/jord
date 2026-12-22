@@ -59,7 +59,7 @@ A sector with ground in it takes about 95 kilobytes on average.
 
 ## Memory
 
-Sectors live in blocks of 64 megabytes that the graphics card reads and the processor
+Sectors live in blocks of 67 megabytes that the graphics card reads and the processor
 writes. Freed places are reused by size, with at most an eighth of each wasted. A sector is
 freed only once no frame still reads it.
 
