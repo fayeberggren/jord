@@ -364,18 +364,46 @@ fn open_socket() -> Result<UnixStream> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::{
         fs::File,
         io::{Read, Write},
         os::unix::fs::FileExt,
+        sync::atomic::{AtomicU32, Ordering::Relaxed},
     };
 
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Object {
         Surface,
         Keyboard,
+    }
+
+    /// Two connections that each send what the other one receives.
+    pub fn connected<O: Copy + Debug>() -> (Connection<O>, Connection<O>) {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        (Connection::new(ours), Connection::new(theirs))
+    }
+    /// The id that an object has or had last. O(ids).
+    pub fn id_of<O: Copy + PartialEq>(connection: &Connection<O>, object: O) -> u32 {
+        let index = (connection.objects.iter()).rposition(
+            |slot| matches!(slot, Slot::Live(known) | Slot::Destroyed(known) if *known == object),
+        );
+        FIRST_FREE_ID + index.unwrap() as u32
+    }
+    /// What has arrived at a compositor: the object, the number and the arguments of each
+    /// request, in words. O(bytes).
+    pub fn requests<O: Copy + Debug>(connection: &mut Connection<O>) -> Vec<(u32, u16, Vec<u32>)> {
+        connection.read().unwrap();
+        let bytes = connection.incoming.make_contiguous();
+        let mut words = (bytes.as_chunks::<4>().0.iter()).map(|word| u32::from_ne_bytes(*word));
+        let mut requests = Vec::new();
+        while let (Some(id), Some(header)) = (words.next(), words.next()) {
+            let count = (header >> 16) as usize / 4 - 2;
+            requests.push((id, header as u16, words.by_ref().take(count).collect()));
+        }
+        connection.incoming.clear();
+        requests
     }
 
     fn pair() -> (Connection<Object>, UnixStream) {
@@ -388,8 +416,14 @@ mod tests {
         connection.request(id, opcode, arguments);
         connection.outgoing
     }
-    fn temporary_file(content: &[u8]) -> OwnedFd {
-        let path = env::temp_dir().join(format!("jord-{}-{content:?}", std::process::id()));
+    pub fn temporary_file(content: &[u8]) -> OwnedFd {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let name = format!(
+            "jord-{}-{}",
+            std::process::id(),
+            COUNT.fetch_add(1, Relaxed)
+        );
+        let path = env::temp_dir().join(name);
         let mut file = File::create_new(&path).unwrap();
         file.write_all(content).unwrap();
         let file = File::open(&path).unwrap();

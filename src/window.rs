@@ -588,3 +588,196 @@ fn format_table(file: File, size: u32) -> Result<Vec<(u32, u64)>> {
         })
         .collect())
 }
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::wayland::{
+        Argument,
+        tests::{connected, id_of, requests, temporary_file},
+    };
+
+    /// A window and the compositor that it runs under.
+    pub struct Scene {
+        pub window: Window,
+        compositor: Connection<Object>,
+    }
+    impl Scene {
+        /// Opens a window under a compositor that has these interfaces besides the needed
+        /// ones.
+        pub fn new(interfaces: &[&str]) -> Self {
+            let (ours, mut compositor) = connected();
+            let needed = ["wl_compositor", "xdg_wm_base", "zwp_linux_dmabuf_v1"];
+            let [registry, sync] = [2, 3];
+            for (name, interface) in (0..).zip(needed.iter().chain(interfaces)) {
+                let global = [Uint(name), Text(interface), Uint(9)];
+                compositor.request(registry, REGISTRY_ON_GLOBAL, &global);
+            }
+            compositor.request(sync, 0, &[Uint(0)]);
+            compositor.flush().unwrap();
+            let window = Window::on(ours, "", "").unwrap();
+            let mut scene = Self { window, compositor };
+            scene.requests();
+            scene
+        }
+        pub fn id(&self, object: Object) -> u32 {
+            id_of(&self.window.connection, object)
+        }
+        /// Sends an event of an object, by its id.
+        pub fn send(&mut self, id: u32, opcode: u16, arguments: &[Argument]) -> Result<()> {
+            self.compositor.request(id, opcode, arguments);
+            self.compositor.flush()?;
+            self.window.receive(Some(Duration::ZERO))
+        }
+        /// What the window has asked for since the last call.
+        pub fn requests(&mut self) -> Vec<(u32, u16, Vec<u32>)> {
+            self.window.connection.flush().unwrap();
+            requests(&mut self.compositor)
+        }
+
+        fn configure(&mut self, serial: u32, [width, height]: [i32; 2], states: &[u32]) {
+            let toplevel = self.id(Object::Toplevel);
+            let length = size_of_val(states) as u32;
+            let mut arguments = vec![Int(width), Int(height), Uint(length)];
+            arguments.extend(states.iter().copied().map(Uint));
+            let configure = TOPLEVEL_ON_CONFIGURE;
+            self.send(toplevel, configure, &arguments).unwrap();
+            let shell_surface = self.window.shell_surface;
+            let configure = SHELL_SURFACE_ON_CONFIGURE;
+            (self.send(shell_surface, configure, &[Uint(serial)])).unwrap();
+        }
+        /// The sizes that the window has answered since the last call, by their events,
+        /// and how often it has shown a buffer and committed.
+        fn answers(&mut self) -> (Vec<u32>, [usize; 2]) {
+            let requests = self.requests();
+            let (surface, shell_surface) = (self.window.surface, self.window.shell_surface);
+            let count = |opcode| {
+                let is_it = |(id, number, _): &&(u32, u16, _)| (*id, *number) == (surface, opcode);
+                requests.iter().filter(is_it).count()
+            };
+            let answered = (requests.iter())
+                .filter(|(id, opcode, _)| {
+                    (*id, *opcode) == (shell_surface, SHELL_SURFACE_ACK_CONFIGURE)
+                })
+                .map(|(_, _, arguments)| arguments[0])
+                .collect();
+            (answered, [count(SURFACE_ATTACH), count(SURFACE_COMMIT)])
+        }
+        fn add_buffer(&mut self) -> BufferId {
+            let file = temporary_file(&[]);
+            let image = SharedImage {
+                dma_buf: file.as_fd(),
+                size: [1, 1],
+                modifier: 0,
+                planes: &[[0, 4]],
+            };
+            self.window.add_buffer(&image).unwrap()
+        }
+
+        /// Sends the format table with pairs of a format and a modifier.
+        fn send_table(&mut self, entries: &[(u32, u64)]) {
+            let content: Vec<u8> = (entries.iter())
+                .flat_map(|(format, modifier)| {
+                    (u128::from(*format) | u128::from(*modifier) << 64).to_le_bytes()
+                })
+                .collect();
+            self.compositor.attach(temporary_file(&content));
+            let formats = self.id(Object::Formats);
+            let size = Uint(content.len() as u32);
+            self.send(formats, FORMATS_ON_FORMAT_TABLE, &[size])
+                .unwrap();
+        }
+        /// Sends a group with one entry of the table.
+        fn send_group(&mut self, index: u32) -> Result<()> {
+            let formats = self.id(Object::Formats);
+            self.send(formats, FORMATS_ON_TRANCHE_FORMATS, &[Uint(2), Uint(index)])?;
+            self.send(formats, FORMATS_ON_TRANCHE_DONE, &[])
+        }
+    }
+
+    #[test]
+    fn each_frame_answers_the_size_it_was_drawn_for() {
+        let mut scene = Scene::new(&[]);
+        let buffer = scene.add_buffer();
+        scene.configure(1, [800, 600], &[]);
+        scene.configure(2, [900, 600], &[]);
+        let second = scene.window.size();
+        scene.configure(3, [1000, 600], &[]);
+        let third = scene.window.size();
+        assert_eq!(scene.answers(), (vec![], [0, 0]));
+        // The answer to an event covers those before it.
+        scene.window.show(buffer, second, 0).unwrap();
+        assert_eq!(scene.answers(), (vec![2], [1, 1]));
+        scene.window.show(buffer, second, 1).unwrap();
+        assert_eq!(scene.answers(), (vec![], [1, 1]));
+
+        // Hidden, no frame answers.
+        scene.configure(4, [1000, 600], &[TOPLEVEL_SUSPENDED]);
+        assert!(scene.window.is_hidden);
+        assert_eq!(scene.answers(), (vec![4], [0, 1]));
+        // This frame was begun before.
+        scene.window.show(buffer, third, 2).unwrap();
+        assert_eq!(scene.answers(), (vec![], [1, 1]));
+        scene.configure(5, [0, 0], &[]);
+        assert!(!scene.window.is_hidden);
+        assert_eq!(scene.window.size().pixels, [1280, 720]);
+    }
+
+    #[test]
+    fn removed_buffers_live_until_the_compositor_releases_them() {
+        let mut scene = Scene::new(&[]);
+        let size = scene.window.size();
+        let [shown, unused] = [scene.add_buffer(), scene.add_buffer()];
+        scene.window.show(shown, size, 0).unwrap();
+        scene.requests();
+        scene.window.remove_buffer(unused);
+        assert_eq!(scene.requests(), [(unused, BUFFER_DESTROY, vec![])]);
+        scene.window.remove_buffer(shown);
+        assert!(scene.window.holds(shown));
+        assert_eq!(scene.requests(), []);
+        scene.send(shown, BUFFER_ON_RELEASE, &[]).unwrap();
+        assert_eq!(scene.requests(), [(shown, BUFFER_DESTROY, vec![])]);
+        assert!(!scene.window.holds(shown));
+    }
+
+    #[test]
+    fn pixels_are_the_scaled_size_rounded() {
+        let interfaces = ["wp_viewporter", "wp_fractional_scale_manager_v1"];
+        let mut scene = Scene::new(&interfaces);
+        scene.configure(1, [1282, 721], &[]);
+        let mut pixels = |scale| {
+            let object = scene.id(Object::Scale);
+            let scale = [Uint(scale)];
+            scene
+                .send(object, SCALE_ON_PREFERRED_SCALE, &scale)
+                .unwrap();
+            scene.window.size().pixels
+        };
+        assert_eq!(pixels(120), [1282, 721]);
+        assert_eq!(pixels(150), [1603, 901]);
+        assert_eq!(pixels(144), [1538, 865]);
+    }
+
+    #[test]
+    fn offers_refer_to_the_last_table() {
+        let mut scene = Scene::new(&[]);
+        let formats = scene.id(Object::Formats);
+        scene.send_table(&[(FORMAT, 7), (1, 8), (FORMAT, 9)]);
+        for index in [2, 1, 0] {
+            scene.send_group(index).unwrap();
+        }
+        assert!(scene.window.offers().is_empty());
+        scene.send(formats, FORMATS_ON_DONE, &[]).unwrap();
+        assert_eq!(*scene.window.offers(), [vec![9], vec![], vec![7]]);
+        // Later offers may come without a table.
+        scene.send_group(0).unwrap();
+        scene.send(formats, FORMATS_ON_DONE, &[]).unwrap();
+        assert_eq!(*scene.window.offers(), [[7]]);
+
+        let error = scene.send_group(3).unwrap_err().to_string();
+        assert!(error.contains("does not name"), "{error}");
+        let short = File::from(temporary_file(&[0; 24]));
+        let error = format_table(short, 32).unwrap_err().to_string();
+        assert!(error.contains("Cannot read"), "{error}");
+    }
+}
