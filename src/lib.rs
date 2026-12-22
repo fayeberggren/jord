@@ -12,6 +12,7 @@ pub mod renderer;
 pub mod sector;
 pub mod storage;
 pub mod streaming;
+mod surface;
 pub mod terrain;
 mod vectorised;
 pub mod world;

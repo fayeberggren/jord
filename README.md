@@ -24,7 +24,7 @@ loading, rendering, light, movement, performance, and what is planned.
 | `src/app.rs` | Window, input, frame loop |
 | `src/camera.rs` | Position, direction, field of view |
 | `src/world.rs`, `src/terrain.rs` | Voxels, edits, generated heights |
-| `src/sector.rs` | Trees built from the world |
+| `src/sector.rs`, `src/surface.rs` | Trees built from the world, planes fitted to its surface |
 | `src/streaming.rs`, `src/storage.rs` | What is loaded, and where |
 | `src/frame.rs` | What the shaders know about a frame |
 | `src/openness.rs` | Which parts of the openness cubes to measure |
