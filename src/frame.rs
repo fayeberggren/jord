@@ -5,9 +5,10 @@
 
 use crate::{
     camera::Camera,
+    level::{Contents, Groups, LEVELS, LevelBox},
     openness::{FillJob, JOBS, SCALES, ScaleUniform},
     sector::SECTOR_EDGE,
-    streaming::{Contents, Groups, LEVELS, LevelBox, Streamer},
+    streaming::Streamer,
     torus::slot,
     world::{PLANET_RADIUS, VOXEL_EDGE},
 };

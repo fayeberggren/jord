@@ -5,9 +5,10 @@ use crate::{
     camera::Camera,
     frame::{FRAME_BYTES, FrameUniform, GROUPS_OFFSET, JOBS_OFFSET},
     gpu::{Buffer, COLOUR, Gpu, Image, Reader, Result, STORAGE_IMAGES},
+    level::{LEVELS, Patches, TABLE_ENTRIES, TableEntry, Update},
     openness::{self, CUBE_EDGE, FillJob, Openness},
     pass::{Bindings, Kind, Pipeline, Sampler, shader},
-    streaming::{FrameProgress, LEVELS, Patches, Streamer, TABLE_ENTRIES, TableEntry, Update},
+    streaming::{FrameProgress, Streamer},
 };
 use ash::vk;
 use std::sync::Arc;

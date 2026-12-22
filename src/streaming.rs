@@ -1,133 +1,35 @@
 //! Keeps nested boxes of voxels loaded around the camera.
 //!
-//! Level `n` is a cube of sectors whose voxels have an edge of 2^n base voxels.
-//! [`workers`](crate::workers) build sectors; [`Streamer::update`] only moves and resizes
-//! boxes, and publishes a new box once every sector in it is ready, so a visible box
-//! never has holes.
+//! [`Level`] `n` is a cube of sectors whose voxels have an edge of 2^n base voxels.
+//! [`Workers`] build the sectors; [`Streamer::update`] only decides what to load, and in how
+//! much memory.
 //!
-//! Each level's sector table is a torus of [`SLOTS`]^3 entries. It changes only as part of a
+//! Each level has a table of sectors that the shaders read. It changes only as part of a
 //! frame, by [`Update::patches`], so frames in flight never see a change. The memory of a
 //! dropped sector is free once they have finished.
 
 use crate::{
-    bits::{low_bits, set_bits},
+    bits::set_bits,
+    level::{BoxChange, Contents, FIRST_SPAN, LEVELS, Level, LevelBox, SLACK, SPANS, Update},
     sector::{SECTOR_EDGE, SectorColumn},
-    storage::{Allocation, SectorStorage},
-    torus::{SLOTS, slot},
+    storage::{Retired, SectorStorage},
+    torus::slot,
     view::View,
-    workers::{BuiltColumn, ColumnJob, Tree, Workers},
+    workers::{BuiltColumn, ColumnJob, Workers},
     world::{MAXIMUM_EDIT_LEVEL, Voxel, VoxelCoordinate, World},
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::BTreeSet,
     sync::{Arc, RwLock},
     time::{Duration, Instant},
 };
 
-pub const LEVELS: usize = 12;
-const LEVEL_SLOTS: usize = (SLOTS * SLOTS * SLOTS) as usize;
-/// Entries in the sector tables of all levels.
-pub const TABLE_ENTRIES: usize = LEVELS * LEVEL_SLOTS;
-/// Sectors along each edge of the smallest and largest visible boxes. The largest
-/// leaves room in the torus for the sectors that enter when it moves.
-pub const SPANS: std::ops::RangeInclusive<i64> = 20..=SLOTS - 4;
-/// Sectors along each edge of the box a level starts with, which shows something of every
-/// level early on.
-const FIRST_SPAN: i64 = 12;
-/// Sectors the camera may drift from a box's centre before the box follows.
-const SLACK: f64 = 1.0;
-/// Sectors along each edge of a [`Group`].
-pub const GROUP: i64 = 4;
-/// Groups along each edge of a level.
-pub const GROUPS: usize = (SLOTS / GROUP) as usize;
 /// How long to wait before asking for more memory again. The wait doubles each time
 /// there is still none.
 const MEMORY_RETRY: Duration = Duration::from_secs(5);
 const LONGEST_MEMORY_RETRY: Duration = Duration::from_secs(320);
 /// How often to look after a box that is loading.
 const LOADING_CHECK: Duration = Duration::from_millis(10);
-/// In sectors of a level, from the centre of the world.
-pub type SectorPosition = [i64; 3];
-
-/// A box in sector coordinates of its level.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LevelBox {
-    pub minimum: SectorPosition,
-    /// Sectors along each edge.
-    pub span: i64,
-}
-impl LevelBox {
-    /// Lowest sector of the group that contains the box's lowest sector.
-    pub fn origin(&self) -> SectorPosition {
-        self.minimum.map(|axis| axis & !(GROUP - 1))
-    }
-    fn contains(&self, position: SectorPosition) -> bool {
-        (0..3).all(|i| (0..self.span).contains(&(position[i] - self.minimum[i])))
-    }
-    fn encloses(&self, other: &Self) -> bool {
-        self.contains(other.minimum)
-            && self.contains(other.minimum.map(|axis| axis + other.span - 1))
-    }
-    /// The rows of a column that are inside, as a mask of its torus.
-    fn rows(&self, x: i64, z: i64) -> u64 {
-        if self.contains([x, self.minimum[1], z]) {
-            low_bits(self.span as u32).rotate_left(slot(self.minimum[1]) as u32)
-        } else {
-            0
-        }
-    }
-    /// Whether the camera, in sectors, is at most `distance` from the centre.
-    fn is_near(&self, camera: [f64; 3], distance: f64) -> bool {
-        (0..3).all(|i| {
-            (camera[i] - self.minimum[i] as f64 - self.span as f64 / 2.0).abs() <= distance
-        })
-    }
-}
-
-/// What [`GROUP`]^3 sectors contain: a bit for each that is not air, and for each that
-/// has a tree. Bits are ordered y, x, z, fastest first, like in a tree node.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Group {
-    pub occupied: u64,
-    pub mixed: u64,
-}
-/// The groups of a visible box, counted from [`LevelBox::origin`] and ordered y, x, z.
-pub type Groups = [Group; GROUPS * GROUPS * GROUPS];
-
-/// What the sectors of a level's visible box add up to.
-pub struct Contents {
-    pub groups: Box<Groups>,
-    /// Voxel rows above the bottom of the box that hold everything solid.
-    pub occupied: [u32; 2],
-    /// Voxel rows above the bottom of the box that hold no air at all.
-    pub buried: u32,
-    /// Changes whenever the rest does.
-    pub version: u64,
-}
-impl Default for Contents {
-    fn default() -> Self {
-        Self {
-            groups: Box::new([Group::default(); _]),
-            occupied: [0; 2],
-            buried: 0,
-            version: 0,
-        }
-    }
-}
-
-/// New entries of the sector table, by index.
-pub type Patches = BTreeMap<u32, TableEntry>;
-
-/// What rays need to know about a mixed sector before they look inside.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct TableEntry {
-    /// Address on the GPU.
-    pub tree: u64,
-    /// The slab of the tree's root, as [`root_slab`](crate::sector::root_slab) packs it.
-    pub slab: u64,
-}
 
 /// Frames are counted from one; `completed` never exceeds `submitted`.
 #[derive(Clone, Copy, Debug)]
@@ -136,110 +38,103 @@ pub struct FrameProgress {
     pub completed: u64,
 }
 
+/// How wide boxes may be in the memory there is.
+struct MemoryLimit {
+    /// Span asked for last, and the widest one to try.
+    wanted: i64,
+    span: i64,
+    /// When to try again after memory ran out, and how long to wait the next time.
+    retry: Option<Instant>,
+    delay: Duration,
+}
+impl MemoryLimit {
+    /// Whether memory has kept boxes small and may be tried again.
+    fn may_grow(&self) -> bool {
+        self.span < self.wanted && self.retry.is_none()
+    }
+    /// Waits before more memory is asked for. `fitting` is the span that may still fit.
+    fn run_out(&mut self, fitting: Option<i64>) {
+        if let Some(fitting) = fitting {
+            self.span = self.span.min(fitting).max(*SPANS.start());
+        }
+        if self.retry.is_none() {
+            eprintln!("Jord: graphics memory is full; distant terrain gets less detail");
+            self.retry = Some(Instant::now() + self.delay);
+            self.delay = (self.delay * 2).min(LONGEST_MEMORY_RETRY);
+        }
+    }
+}
+
+/// A sector: its column and its height in that.
+type Sector = (SectorColumn, i64);
+
+/// The sectors that have to be built again after edits.
 #[derive(Default)]
-pub struct Update {
-    /// To be written after the last frame has read the table and before the next one does.
-    pub patches: Patches,
-    /// Levels and positions of visible sectors that hold something else now.
-    pub replaced: Vec<(usize, SectorPosition)>,
-    /// Something visible changed, so that the last image is no longer right.
-    pub changed: bool,
+struct Rebuilds {
+    waiting: BTreeSet<Sector>,
+    /// Those with a job. Further edits wait for it, so that a sector which changes all
+    /// the time never takes more than one worker.
+    building: BTreeSet<Sector>,
+    /// Those that did not fit in memory. They look as before until there is room.
+    postponed: BTreeSet<Sector>,
 }
-impl Update {
-    /// Adds what a later update returned.
-    pub fn merge(&mut self, later: Self) {
-        self.patches.extend(later.patches);
-        self.replaced.extend(later.replaced);
-        self.changed |= later.changed;
+impl Rebuilds {
+    /// Adds the sectors that a voxel is in, one of each level with edits. O(log sectors).
+    fn add(&mut self, p: VoxelCoordinate) {
+        for level in 0..=MAXIMUM_EDIT_LEVEL {
+            let shift = level + SECTOR_EDGE.trailing_zeros();
+            let [x, y, z] = [p.x, p.y, p.z].map(|axis| axis >> shift);
+            self.waiting.insert((SectorColumn { level, x, z }, y));
+        }
     }
-}
-
-fn column_index(x: i64, z: i64) -> usize {
-    slot(z) * SLOTS as usize + slot(x)
-}
-
-/// The loaded sectors with one x and z. All are inside the level's visible or target
-/// box, which share the torus, so a row stands for exactly one sector.
-#[derive(Default)]
-struct Column {
-    /// A bit for each row of the torus.
-    loaded: u64,
-    occupied: u64,
-    trees: Vec<Tree>,
-}
-impl Column {
-    /// The rows that have a tree. O(trees), of which a surface needs one or two.
-    fn mixed(&self) -> u64 {
-        self.trees.iter().fold(0, |rows, tree| rows | 1 << tree.row)
+    /// Jobs for the waiting sectors. Those that no level holds are forgotten. O(sectors * log sectors).
+    fn start(&mut self, is_held: impl Fn(&Sector) -> bool) -> Vec<ColumnJob> {
+        let (blocked, mut ready): (BTreeSet<_>, BTreeSet<_>) = (std::mem::take(&mut self.waiting)
+            .into_iter())
+        .partition(|sector| self.building.contains(sector));
+        self.waiting = blocked;
+        ready.retain(is_held);
+        let jobs = (ready.iter())
+            .map(|(column, y)| ColumnJob {
+                // Before the boxes of the level.
+                priority: (false, column.level, -1),
+                column: *column,
+                bottom: *y,
+                rows: 1 << slot(*y),
+                target: None,
+            })
+            .collect();
+        self.building.append(&mut ready);
+        jobs
     }
-    /// Takes the trees in a mask of rows out. O(trees).
-    fn take_trees(&mut self, rows: u64) -> impl Iterator<Item = Allocation> {
-        (self
-            .trees
-            .extract_if(.., move |tree| rows >> tree.row & 1 == 1))
-        .map(|tree| tree.allocation)
+    /// Takes in what became of a job from here. O(sectors * log sectors).
+    fn finish(&mut self, built: &BuiltColumn) {
+        for row in set_bits(built.job.rows) {
+            let sector = (built.job.column, built.job.position(row)[1]);
+            self.building.remove(&sector);
+            if built.failed >> row & 1 == 1 {
+                self.postponed.insert(sector);
+            }
+        }
     }
-    /// Voxel rows of one occupied sector that hold everything solid. O(trees).
-    fn extent(&self, row: u32) -> [u32; 2] {
-        (self.trees.iter().find(|tree| tree.row == row))
-            .map_or([0, SECTOR_EDGE as u32], |tree| tree.occupied)
+    /// Lets sectors try again that did not fit in memory. O(postponed sectors).
+    fn retry(&mut self) {
+        self.waiting.append(&mut self.postponed);
     }
-}
-
-/// A box that is being loaded.
-struct Target {
-    bounds: LevelBox,
-    /// Each job for the box refers to this until its result has been stored. The box is
-    /// complete when no job does any more, and dropping it cancels those that are left.
-    jobs: Arc<()>,
-}
-impl Target {
-    fn has(&self, job: &ColumnJob) -> bool {
-        (job.target.as_ref()).is_some_and(|target| target.as_ptr() == Arc::as_ptr(&self.jobs))
+    fn is_loading(&self) -> bool {
+        !(self.waiting.is_empty() && self.building.is_empty())
     }
-}
-
-struct Level {
-    columns: Vec<Column>,
-    visible: Option<LevelBox>,
-    /// Of `visible`.
-    contents: Contents,
-    /// A visible sector changed since `contents` was computed.
-    is_stale: bool,
-    /// The memory of dropped sectors is free once this many frames completed.
-    freed_after: u64,
-    target: Option<Target>,
-    /// Span of the last box that did not fit in memory. Others at least as wide wait until
-    /// more memory is asked for.
-    too_wide: Option<i64>,
 }
 
 pub struct Streamer {
     world: Arc<RwLock<World>>,
     storage: Arc<SectorStorage>,
-    levels: Vec<Level>,
     workers: Workers,
-    /// Sectors that have to be rebuilt after edits.
-    edited: BTreeSet<(usize, SectorPosition)>,
-    /// Those with a job. Further edits wait for it, so that a sector which changes all
-    /// the time never takes more than one worker.
-    rebuilding: BTreeSet<(usize, SectorPosition)>,
-    /// Those that did not fit in memory. They look as before until there is room.
-    postponed: BTreeSet<(usize, SectorPosition)>,
-    /// Allocations to free once the given number of frames has completed.
-    retired: VecDeque<(u64, Allocation)>,
-    /// Span asked for last, and the largest one to try in the memory there is.
-    wanted_span: i64,
-    span_limit: i64,
-    /// When to try again after memory ran out, and how long to wait the next time.
-    memory_retry: Option<Instant>,
-    retry_delay: Duration,
-    /// Whether a level should load something but cannot yet, for lack of memory or
-    /// because frames in flight may still read what has to make room.
-    is_starved: bool,
-    is_blocked: bool,
+    levels: [Level; LEVELS],
+    rebuilds: Rebuilds,
+    retired: Retired,
+    memory: MemoryLimit,
 }
-
 impl Streamer {
     /// `notify` runs on a worker thread whenever a result is waiting.
     pub fn new(
@@ -253,46 +148,29 @@ impl Streamer {
             workers: Workers::new(workers, &world, &storage, notify)?,
             world,
             storage,
-            levels: (0..LEVELS)
-                .map(|_| Level {
-                    columns: (0..SLOTS * SLOTS).map(|_| Column::default()).collect(),
-                    visible: None,
-                    contents: Contents::default(),
-                    is_stale: false,
-                    freed_after: 0,
-                    target: None,
-                    too_wide: None,
-                })
-                .collect(),
-            edited: BTreeSet::new(),
-            rebuilding: BTreeSet::new(),
-            postponed: BTreeSet::new(),
-            retired: VecDeque::new(),
-            wanted_span: 0,
-            span_limit: *SPANS.end(),
-            memory_retry: None,
-            retry_delay: MEMORY_RETRY,
-            is_starved: false,
-            is_blocked: false,
+            levels: std::array::from_fn(Level::new),
+            rebuilds: Rebuilds::default(),
+            retired: Retired::default(),
+            memory: MemoryLimit {
+                wanted: 0,
+                span: *SPANS.end(),
+                retry: None,
+                delay: MEMORY_RETRY,
+            },
         })
     }
 
     pub fn visible(&self, level: usize) -> Option<LevelBox> {
-        self.levels[level].visible
+        self.levels[level].visible()
     }
     pub fn contents(&self, level: usize) -> &Contents {
-        &self.levels[level].contents
-    }
-    /// Whether memory has kept boxes small and may be tried again.
-    fn may_grow(&self) -> bool {
-        self.span_limit < self.wanted_span && self.memory_retry.is_none()
+        self.levels[level].contents()
     }
     /// Whether more will appear without a change of the view.
     pub fn is_loading(&self) -> bool {
-        !(self.edited.is_empty() && self.rebuilding.is_empty())
-            || self.is_blocked
-            || self.may_grow()
-            || self.levels.iter().any(|level| level.target.is_some())
+        self.rebuilds.is_loading()
+            || self.memory.may_grow()
+            || self.levels.iter().any(Level::is_loading)
     }
     /// How soon [`Self::update`] should run again even if the view stays the same;
     /// `None` when everything that should be visible is.
@@ -300,61 +178,45 @@ impl Streamer {
         if self.is_loading() {
             return Some(LOADING_CHECK);
         }
-        let is_short = self.is_starved || self.span_limit < self.wanted_span;
-        (self.memory_retry)
-            .filter(|_| is_short || !self.postponed.is_empty())
-            .map(|retry| retry.saturating_duration_since(Instant::now()))
+        (self.memory.retry).map(|retry| retry.saturating_duration_since(Instant::now()))
     }
 
-    /// Changes one voxel; the affected sectors are rebuilt in the background.
+    /// Changes one voxel; the affected sectors are rebuilt in the background. The cost of
+    /// [`World::set_voxel`], and O(log sectors to rebuild).
     pub fn set_voxel(&mut self, p: VoxelCoordinate, value: Voxel) -> bool {
         let changed = self.world.write().unwrap().set_voxel(p, value);
         if changed {
-            for level in 0..=MAXIMUM_EDIT_LEVEL {
-                let shift = level + SECTOR_EDGE.trailing_zeros();
-                self.edited
-                    .insert((level as usize, [p.x, p.y, p.z].map(|axis| axis >> shift)));
-            }
+            self.rebuilds.add(p);
         }
         changed
     }
 
     /// Advances streaming without blocking.
-    /// O((finished, freed, and edited sectors) * log pending jobs), and
+    /// O((finished and freed sectors + sectors to rebuild) * log of these), and
     /// O(SLOTS^2 * (GROUPS + log pending jobs)) for each level that changes.
     pub fn update(&mut self, view: View, frames: FrameProgress) -> Update {
         let mut update = Update::default();
-        while self
-            .retired
-            .front()
-            .is_some_and(|(frame, _)| *frame <= frames.completed)
-        {
-            let (_, allocation) = self.retired.pop_front().unwrap();
-            self.storage.free(allocation);
-        }
+        (self.retired).advance(frames.submitted, frames.completed, &self.storage);
         while let Some(built) = self.workers.finished() {
-            self.accept(built, frames.submitted, &mut update);
+            self.accept(built, &mut update);
         }
-        for level in self.levels.iter_mut().filter(|level| level.is_stale) {
-            level.summarise();
+        if (self.memory.retry.take_if(|retry| *retry <= Instant::now())).is_some() {
+            self.levels.iter_mut().for_each(Level::retry);
+            self.rebuilds.retry();
         }
-        self.rebuild_edited();
-        if (self.memory_retry).is_some_and(|retry| retry <= Instant::now()) {
-            self.memory_retry = None;
-            for level in &mut self.levels {
-                level.too_wide = None;
-            }
-            self.edited.append(&mut self.postponed);
-        }
-        (self.is_starved, self.is_blocked) = (false, false);
-        self.wanted_span = view.span;
+        let levels = &self.levels;
+        let is_held =
+            |(column, y): &Sector| levels[column.level as usize].holds([column.x, *y, column.z]);
+        self.workers.submit(self.rebuilds.start(is_held));
+
+        self.memory.wanted = view.span;
         // Step by step, so that running out again costs little.
-        if self.may_grow() && self.levels.iter().all(|level| level.target.is_none()) {
-            self.span_limit += 2;
+        if self.memory.may_grow() && !self.levels.iter().any(Level::is_loading) {
+            self.memory.span += 2;
         }
-        let wanted = view.span.min(self.span_limit);
+        let limit = self.memory.span;
         let mut is_covered = false;
-        for index in 0..LEVELS {
+        for (index, level) in self.levels.iter_mut().enumerate() {
             let scale = SECTOR_EDGE as f64 * f64::from(1u32 << index);
             // The coarsest level has to end behind the horizon.
             let least = if index + 1 == LEVELS {
@@ -362,322 +224,34 @@ impl Streamer {
             } else {
                 0
             };
-            let span = wanted.max(least).clamp(*SPANS.start(), *SPANS.end());
+            let span = (view.span.min(limit).max(least)).clamp(*SPANS.start(), *SPANS.end());
             let camera = view.camera.map(|axis| axis / scale);
-            self.finish_boxes(index, camera, frames, &mut update);
+            let change = level.finish_boxes(camera, &mut self.retired);
+            update.changed |= change != BoxChange::None;
+            if change == BoxChange::Published && limit >= view.span {
+                self.memory.delay = MEMORY_RETRY;
+            }
             // A level is needed when the finer boxes end before the horizon as they are now.
             if !is_covered {
-                self.start_box(index, camera, span, frames);
+                (self.workers).submit(level.start_box(camera, span, limit, frames.completed));
             }
-            let span = (self.levels[index].visible).map_or(FIRST_SPAN, |visible| visible.span);
+            let span = level.visible().map_or(FIRST_SPAN, |visible| visible.span);
             is_covered |= (span as f64 / 2.0 - SLACK) * scale >= view.reach;
         }
         update
     }
 
-    /// Drops a level's boxes that the camera has left, and publishes its next one once
-    /// that is complete. O(1), and O(SLOTS^2 * GROUPS) when one of these happens.
-    fn finish_boxes(
-        &mut self,
-        index: usize,
-        camera: [f64; 3],
-        frames: FrameProgress,
-        update: &mut Update,
-    ) {
-        let level = &mut self.levels[index];
-        // Whether the camera is still well inside a box.
-        let is_useful = |bounds: &LevelBox| bounds.is_near(camera, bounds.span as f64 / 2.0 - 1.0);
-        let mut is_smaller = false;
-        // The box is useless once the camera has left it, and its slots are
-        // needed elsewhere.
-        if level.visible.is_some_and(|visible| !is_useful(&visible)) {
-            level.visible = None;
-            is_smaller = true;
-            // What it held is enough for its next box.
-            level.too_wide = None;
+    /// Takes in a finished job. O(sectors * log(patches + sectors to rebuild)), and
+    /// O(SLOTS^2) when a box did not fit in memory.
+    fn accept(&mut self, built: BuiltColumn, update: &mut Update) {
+        let level = &mut self.levels[built.job.column.level as usize];
+        if built.failed != 0 && !built.job.is_cancelled() {
+            (self.memory).run_out(level.give_up(&built.job, &mut self.retired));
         }
-        let is_over =
-            |target: &mut Target| !is_useful(&target.bounds) || Arc::weak_count(&target.jobs) == 0;
-        if let Some(target) = level.target.take_if(is_over) {
-            is_smaller = true;
-            if is_useful(&target.bounds) {
-                level.visible = Some(target.bounds);
-                if self.span_limit >= self.wanted_span {
-                    self.retry_delay = MEMORY_RETRY;
-                }
-            }
+        if built.job.target.is_none() {
+            self.rebuilds.finish(&built);
         }
-        if is_smaller {
-            level.evict(frames.submitted, &mut self.retired);
-            level.summarise();
-            update.changed = true;
-        }
-    }
-
-    /// Starts loading a level's next box, of about `span` sectors along each edge, if the
-    /// camera or the span calls for one and there is room.
-    /// O(1), and O(SLOTS^2 * log pending jobs) if so.
-    fn start_box(&mut self, index: usize, camera: [f64; 3], mut span: i64, frames: FrameProgress) {
-        let level = &mut self.levels[index];
-        if level.target.is_some() {
-            return;
-        }
-        if level.visible.is_none() {
-            span = span.min(FIRST_SPAN);
-        }
-        let mut allowed = [[i64::MIN, i64::MAX]; 3];
-        if let Some(visible) = level.visible {
-            // Small changes of the field of view are no reason to shrink.
-            let has_memory = visible.span <= self.span_limit;
-            if has_memory && span <= visible.span && span * 4 > visible.span * 3 {
-                span = visible.span;
-            }
-            if span == visible.span && visible.is_near(camera, SLACK) {
-                return;
-            }
-            // Old and new position must share the torus.
-            allowed = (visible.minimum)
-                .map(|minimum| [minimum + visible.span - SLOTS, minimum + SLOTS - span]);
-        }
-        let minimum = std::array::from_fn(|i| {
-            let centred = (camera[i] - span as f64 / 2.0).round() as i64;
-            centred.clamp(allowed[i][0], allowed[i][1])
-        });
-        let bounds = LevelBox { minimum, span };
-        let needs_memory = !level
-            .visible
-            .is_some_and(|visible| visible.encloses(&bounds));
-        if needs_memory && level.too_wide.is_some_and(|failed| failed <= span) {
-            self.is_starved = true;
-            return;
-        }
-        if frames.completed < level.freed_after {
-            self.is_blocked = true;
-            return;
-        }
-        let target = Target {
-            bounds,
-            jobs: Arc::new(()),
-        };
-        self.workers.submit(level.missing(index, &target, camera));
-        level.target = Some(target);
-    }
-
-    /// Stores the sectors of a finished job that are still wanted. O(sectors), and O(SLOTS^2)
-    /// when a box did not fit in memory.
-    fn accept(&mut self, built: BuiltColumn, submitted: u64, update: &mut Update) {
-        let job = built.job;
-        if built.failed != 0 && !job.is_cancelled() {
-            self.run_out_of_memory(&job, submitted);
-        }
-        let SectorColumn { level: index, x, z } = job.column;
-        let index = index as usize;
-        let level = &mut self.levels[index];
-        let visible = level.visible.map_or(0, |visible| visible.rows(x, z));
-        let target = (level.target.as_ref()).map_or(0, |target| target.bounds.rows(x, z));
-        let column = &mut level.columns[column_index(x, z)];
-        let wanted = if job.target.is_none() {
-            visible | target
-        } else if job.is_cancelled() {
-            0
-        } else {
-            // What is loaded by now has been built again after an edit, which this job may
-            // have missed.
-            target & !column.loaded
-        };
-        let accepted = wanted & job.rows & !built.failed;
-        let replaced = column.take_trees(accepted);
-        (self.retired).extend(replaced.map(|allocation| (submitted, allocation)));
-        for tree in built.trees {
-            let row = tree.row;
-            if accepted >> row & 1 == 0 {
-                self.storage.free(tree.allocation);
-                continue;
-            }
-            let slot = index * LEVEL_SLOTS + column_index(x, z) * SLOTS as usize + row as usize;
-            let entry = TableEntry {
-                tree: tree.allocation.address(),
-                slab: tree.slab,
-            };
-            update.patches.insert(slot as u32, entry);
-            column.trees.push(tree);
-        }
-        column.loaded |= accepted;
-        column.occupied = column.occupied & !accepted | built.occupied & accepted;
-
-        if accepted & visible != 0 {
-            level.is_stale = true;
-            update.changed = true;
-            let replaced = set_bits(accepted & visible).map(|row| (index, job.position(row)));
-            update.replaced.extend(replaced);
-        }
-
-        if job.target.is_none() {
-            for row in set_bits(job.rows) {
-                self.rebuilding.remove(&(index, job.position(row)));
-            }
-            (self.postponed).extend(set_bits(built.failed).map(|row| (index, job.position(row))));
-        }
-    }
-
-    /// Gives up a level's next box if that is what a job without room was for, and waits
-    /// before more memory is asked for. O(1), and O(SLOTS^2) if so.
-    fn run_out_of_memory(&mut self, job: &ColumnJob, submitted: u64) {
-        let level = &mut self.levels[job.column.level as usize];
-        if let Some(target) = level.target.take_if(|target| target.has(job)) {
-            level.evict(submitted, &mut self.retired);
-            let span = target.bounds.span;
-            level.too_wide = Some(span);
-            // The next box is as large as the one that fitted, or a quarter smaller.
-            let fitting = (level.visible.map(|visible| visible.span))
-                .filter(|visible| *visible < span)
-                .unwrap_or(span * 3 / 8 * 2);
-            self.span_limit = self.span_limit.min(fitting).max(*SPANS.start());
-        }
-        if self.memory_retry.is_none() {
-            eprintln!("Jord: graphics memory is full; distant terrain gets less detail");
-            self.memory_retry = Some(Instant::now() + self.retry_delay);
-            self.retry_delay = (self.retry_delay * 2).min(LONGEST_MEMORY_RETRY);
-        }
-    }
-
-    /// Starts building the sectors that edits have changed again.
-    /// O(changed sectors * log(sectors being rebuilt + pending jobs)).
-    fn rebuild_edited(&mut self) {
-        if self.edited.is_empty() {
-            return;
-        }
-        let mut jobs = Vec::new();
-        let (waiting, idle) = (std::mem::take(&mut self.edited).into_iter())
-            .partition(|sector| self.rebuilding.contains(sector));
-        self.edited = waiting;
-        for (index, position) in idle {
-            let level = &self.levels[index];
-            let target = level.target.as_ref().map(|target| target.bounds);
-            if [level.visible, target]
-                .iter()
-                .flatten()
-                .any(|bounds| bounds.contains(position))
-            {
-                self.rebuilding.insert((index, position));
-                jobs.push(ColumnJob {
-                    priority: (false, index as u32, -1),
-                    column: SectorColumn {
-                        level: index as u32,
-                        x: position[0],
-                        z: position[2],
-                    },
-                    bottom: position[1],
-                    rows: 1 << slot(position[1]),
-                    target: None,
-                });
-            }
-        }
-        self.workers.submit(jobs);
-    }
-}
-impl Level {
-    /// Jobs for the sectors of a box that are not loaded. O(SLOTS^2).
-    fn missing(&self, index: usize, target: &Target, camera: [f64; 3]) -> Vec<ColumnJob> {
-        let bounds = target.bounds;
-        let [x0, bottom, z0] = bounds.minimum;
-        let is_growth = (self.visible).is_some_and(|visible| visible.span < bounds.span);
-        let mut jobs = Vec::new();
-        for z in z0..z0 + bounds.span {
-            for x in x0..x0 + bounds.span {
-                let rows = bounds.rows(x, z) & !self.columns[column_index(x, z)].loaded;
-                if rows == 0 {
-                    continue;
-                }
-                let offset = [x as f64 + 0.5 - camera[0], z as f64 + 0.5 - camera[2]];
-                jobs.push(ColumnJob {
-                    priority: (
-                        is_growth,
-                        index as u32,
-                        (offset[0] * offset[0] + offset[1] * offset[1]) as i64,
-                    ),
-                    column: SectorColumn {
-                        level: index as u32,
-                        x,
-                        z,
-                    },
-                    bottom,
-                    rows,
-                    target: Some(Arc::downgrade(&target.jobs)),
-                });
-            }
-        }
-        jobs
-    }
-
-    /// Forgets the sectors outside the visible and target boxes. O(SLOTS^2).
-    fn evict(&mut self, submitted: u64, retired: &mut VecDeque<(u64, Allocation)>) {
-        let mut kept = vec![0u64; self.columns.len()];
-        let target = self.target.as_ref().map(|target| target.bounds);
-        for bounds in [self.visible, target].iter().flatten() {
-            let [x0, _, z0] = bounds.minimum;
-            for z in z0..z0 + bounds.span {
-                for x in x0..x0 + bounds.span {
-                    kept[column_index(x, z)] |= bounds.rows(x, z);
-                }
-            }
-        }
-        for (column, kept) in self.columns.iter_mut().zip(kept) {
-            let dropped = column.take_trees(!kept);
-            retired.extend(dropped.map(|allocation| (submitted, allocation)));
-            column.loaded &= kept;
-            column.occupied &= kept;
-        }
-        self.freed_after = submitted;
-    }
-
-    /// Recomputes what the visible box's sectors add up to. O(SLOTS^2 * GROUPS).
-    fn summarise(&mut self) {
-        self.is_stale = false;
-        let contents = &mut self.contents;
-        contents.version += 1;
-        contents.groups.fill(Group::default());
-        (contents.occupied, contents.buried) = ([0; 2], 0);
-        let Some(visible) = &self.visible else {
-            return;
-        };
-        let origin = visible.origin();
-        let [x0, y0, z0] = visible.minimum;
-        let turn = slot(y0) as u32;
-        let (mut lowest, mut highest, mut buried) = (u32::MAX, 0, visible.span as u32);
-        for z in z0..z0 + visible.span {
-            for x in x0..x0 + visible.span {
-                let column = &self.columns[column_index(x, z)];
-                let rows = visible.rows(x, z);
-                // From here on bit 0 is the lowest row of the box.
-                let occupied = (column.occupied & rows).rotate_right(turn);
-                let mixed = (column.mixed() & rows).rotate_right(turn);
-                buried = buried.min((occupied & !mixed).trailing_ones());
-                if occupied != 0 {
-                    let [bottom, top] = [occupied.trailing_zeros(), occupied.ilog2()];
-                    let extent = |row: u32| {
-                        (column.extent((row + turn) % SLOTS as u32))
-                            .map(|edge| row * SECTOR_EDGE as u32 + edge)
-                    };
-                    lowest = lowest.min(extent(bottom)[0]);
-                    highest = highest.max(extent(top)[1]);
-                }
-                let [x, z] = [x - origin[0], z - origin[2]];
-                let lift = y0 - origin[1];
-                let first = ((z / GROUP) as usize * GROUPS + (x / GROUP) as usize) * GROUPS;
-                let shift = GROUP * (x % GROUP) + GROUP * GROUP * (z % GROUP);
-                for (y, group) in contents.groups[first..first + GROUPS]
-                    .iter_mut()
-                    .enumerate()
-                {
-                    let nibble = |mask: u64| (mask << lift >> (GROUP as usize * y) & 15) << shift;
-                    group.occupied |= nibble(occupied);
-                    group.mixed |= nibble(mixed);
-                }
-            }
-        }
-        contents.occupied = [lowest.min(highest), highest];
-        contents.buried = buried * SECTOR_EDGE as u32;
+        level.store(built, &mut self.retired, update);
     }
 }
 
@@ -685,22 +259,18 @@ impl Level {
 mod tests {
     use super::*;
     use crate::{
-        glsl::{self, fields},
+        level::{
+            GROUP, GROUPS, Patches, SectorPosition, TABLE_ENTRIES, TableEntry, tests::table_index,
+        },
         sector::{SectorContent, tree_voxel},
         storage::tests::{exhaust, host_storage, read},
-        torus,
+        workers::Tree,
     };
-
-    use std::sync::Weak;
+    use std::{collections::VecDeque, sync::Weak};
 
     const SPAN: i64 = 28;
     /// After which something waits for what never comes, however busy the computer is.
     const PATIENCE: Duration = Duration::from_secs(120);
-
-    /// Index of a sector's table entry within its level.
-    fn slot_index([x, y, z]: SectorPosition) -> usize {
-        column_index(x, z) * SLOTS as usize + slot(y)
-    }
 
     /// A frame that the graphics card has yet to draw. It may get to it at any time until the
     /// frame counts as completed.
@@ -762,33 +332,22 @@ mod tests {
             }
             self.frames.completed += 1;
         }
-        /// The trees in all visible boxes, each of which has to be complete.
+        /// The trees in all visible boxes.
         fn visible_trees(&self) -> Vec<(usize, TableEntry, [u64; 4])> {
-            let mut trees = Vec::new();
-            for (index, level) in self.streamer.levels.iter().enumerate() {
-                let Some(visible) = level.visible else {
-                    continue;
-                };
-                for (i, column) in level.columns.iter().enumerate() {
-                    let [x, z] = [i as i64 % SLOTS, i as i64 / SLOTS];
-                    let [x, z] = [(0, x), (2, z)]
-                        .map(|(axis, slot)| torus::sector(visible.minimum[axis], slot as u32));
-                    let rows = visible.rows(x, z);
-                    assert_eq!(column.loaded & rows, rows);
-                    for tree in column.trees.iter().filter(|tree| rows >> tree.row & 1 == 1) {
-                        let place = (index * LEVEL_SLOTS + i * SLOTS as usize) + tree.row as usize;
-                        let entry = TableEntry {
-                            tree: tree.allocation.address(),
-                            slab: tree.slab,
-                        };
-                        trees.push((place, entry, read(entry.tree, 4).try_into().unwrap()));
-                    }
-                }
-            }
-            trees
+            let trees = |(level, state): (usize, &Level)| {
+                (state.visible_trees().into_iter()).map(move |(position, entry)| {
+                    let root = read(entry.tree, 4).try_into().unwrap();
+                    (table_index(level, position), entry, root)
+                })
+            };
+            self.streamer
+                .levels
+                .iter()
+                .enumerate()
+                .flat_map(trees)
+                .collect()
         }
-        /// Hands in a finished job for one sector of level 0, after an edit or for the target with
-        /// a revision.
+        /// Hands in a finished job for one sector of level 0, after an edit or for a box.
         fn finish(
             &mut self,
             [x, y, z]: SectorPosition,
@@ -796,13 +355,6 @@ mod tests {
             content: SectorContent,
         ) {
             let row = slot(y) as u32;
-            let job = ColumnJob {
-                priority: Default::default(),
-                column: SectorColumn { level: 0, x, z },
-                bottom: y,
-                rows: 1 << row,
-                target,
-            };
             let tree = match content {
                 SectorContent::Tree(words) => Some(Tree {
                     row,
@@ -813,16 +365,24 @@ mod tests {
                 _ => None,
             };
             let built = BuiltColumn {
+                job: ColumnJob {
+                    priority: Default::default(),
+                    column: SectorColumn { level: 0, x, z },
+                    bottom: y,
+                    rows: 1 << row,
+                    target,
+                },
                 occupied: u64::from(content != SectorContent::Air) << row,
                 trees: tree.into_iter().collect(),
                 failed: 0,
-                job,
             };
-            (self.streamer).accept(built, self.frames.submitted, &mut self.update);
-        }
-        /// What a job for the next box of level 0 holds.
-        fn next_job(&self) -> Weak<()> {
-            Arc::downgrade(&self.streamer.levels[0].target.as_ref().unwrap().jobs)
+            let FrameProgress {
+                submitted,
+                completed,
+            } = self.frames;
+            let streamer = &mut self.streamer;
+            (streamer.retired).advance(submitted, completed, &streamer.storage);
+            streamer.accept(built, &mut self.update);
         }
         /// Submits frames until something has happened.
         fn wait(&mut self, camera: [f64; 3], reach: f64, is_done: impl Fn(&Self) -> bool) {
@@ -857,7 +417,7 @@ mod tests {
             let is_occupied = group.occupied >> bit & 1 == 1;
             let solid = if group.mixed >> bit & 1 == 1 {
                 assert!(is_occupied);
-                let index = level * LEVEL_SLOTS + slot_index(sector);
+                let index = table_index(level, sector);
                 let mut patches = self.in_flight.iter().rev().map(|frame| &frame.patches);
                 let entry = (patches
                     .find_map(|patches| patches.get(&(index as u32)))
@@ -893,24 +453,6 @@ mod tests {
     }
 
     #[test]
-    fn the_table_and_groups_match_the_shaders() {
-        glsl::assert_constants(&[
-            ("level_count", LEVELS as f64),
-            ("slots", SLOTS as f64),
-            ("groups", GROUPS as f64),
-        ]);
-        let group = fields!(Group: occupied, mixed);
-        assert_eq!(glsl::layout("Contents"), (group, size_of::<Group>()));
-        let entry = fields!(TableEntry: tree, slab);
-        let (mut fields, size) = glsl::layout("Sector");
-        // Shaders read the slab's word in two halves, of which the lower one is the cone.
-        fields.remove(2);
-        fields[1].name = "slab".to_owned();
-        fields[1].element = "u64";
-        assert_eq!((fields, size), (entry, size_of::<TableEntry>()));
-    }
-
-    #[test]
     fn a_moving_camera_always_sees_complete_correct_boxes() {
         let mut fixture = Fixture::new(World::default(), 16);
         let mut camera = [1536.0, ground(1536, -2560) + 32.0, -2560.0];
@@ -922,7 +464,7 @@ mod tests {
             let before = fixture.streamer.visible(0);
             // Let the workers catch up now and then, however busy the machine is.
             if step % 20 == 0 {
-                let is_idle = |fixture: &Fixture| fixture.streamer.levels[0].target.is_none();
+                let is_idle = |fixture: &Fixture| !fixture.streamer.levels[0].is_loading();
                 fixture.wait(camera, 6000.0, is_idle);
             }
             // Up to 11 voxels per frame: over a hundred times sprinting speed.
@@ -962,9 +504,9 @@ mod tests {
         let mut fixture = Fixture::new(World::default(), 16);
         let mut camera = [0.0, ground(0, 0), 0.0];
         fixture.settle(camera, 0.0);
-        let row = fixture.streamer.levels[0].columns[column_index(0, 0)].trees[0].row;
-        let bottom = fixture.streamer.visible(0).unwrap().minimum[1];
-        let sector = [0, torus::sector(bottom, row), 0];
+        let trees = fixture.streamer.levels[0].visible_trees();
+        let is_below = |([x, _, z], _): &&(SectorPosition, _)| [*x, *z] == [0, 0];
+        let sector = trees.iter().find(is_below).unwrap().0;
         let mut version = 0;
         let mut edit = |fixture: &mut Fixture| {
             version += 1;
@@ -974,7 +516,7 @@ mod tests {
         // The next box lacks nothing but one job that does not end.
         camera[0] += 3.0 * SECTOR_EDGE as f64;
         fixture.frame(camera, 0.0);
-        let endless = fixture.next_job();
+        let endless = fixture.streamer.levels[0].next_job().unwrap();
         fixture.wait(camera, 0.0, |_| endless.weak_count() == 1);
         for _ in 0..3 {
             edit(&mut fixture);
@@ -1005,10 +547,10 @@ mod tests {
         // The older one of the two frames in flight may read what has just been dropped.
         camera[0] += 3.0 * SECTOR_EDGE as f64;
         fixture.frame(camera, 0.0);
-        assert!(fixture.streamer.levels[0].target.is_none());
+        assert!(fixture.streamer.levels[0].next().is_none());
         assert!(fixture.streamer.is_loading());
         fixture.frame(camera, 0.0);
-        assert!(fixture.streamer.levels[0].target.is_some());
+        assert!(fixture.streamer.levels[0].next().is_some());
     }
 
     #[test]
@@ -1039,23 +581,30 @@ mod tests {
 
     #[test]
     fn a_sector_has_one_rebuild_at_a_time() {
-        let mut fixture = Fixture::new(World::default(), 16);
-        let camera = [0.0, ground(0, 0), 0.0];
-        fixture.settle(camera, 0.0);
-        let y = ground(5, 5) as i64 + 20;
-        let voxel = VoxelCoordinate { x: 5, y, z: 5 };
-        fixture.streamer.set_voxel(voxel, Voxel::Solid);
-        fixture.streamer.rebuild_edited();
-        assert!(fixture.streamer.edited.is_empty());
-        fixture.streamer.set_voxel(voxel, Voxel::Air);
-        fixture.streamer.rebuild_edited();
-        let waiting = fixture.streamer.edited.first().copied().unwrap();
-        assert!(fixture.streamer.rebuilding.contains(&waiting));
+        let mut rebuilds = Rebuilds::default();
+        let edge = SECTOR_EDGE as i64;
+        let start = |rebuilds: &mut Rebuilds| rebuilds.start(|(column, _)| column.level == 0);
+        // Two sectors above each other, and a third beside them.
+        for (x, y) in [(5, -1), (6, 0), (7, 1), (edge, 0)] {
+            rebuilds.add(VoxelCoordinate { x, y, z: 5 });
+        }
+        let jobs = start(&mut rebuilds);
+        let sectors: Vec<_> = (jobs.iter())
+            .flat_map(|job| set_bits(job.rows).map(|row| job.position(row)))
+            .collect();
+        assert_eq!(sectors, [[0, -1, 0], [0, 0, 0], [1, 0, 0]]);
 
-        fixture.finish(waiting.1, None, SectorContent::Solid);
-        fixture.streamer.rebuild_edited();
-        assert!(!fixture.streamer.edited.contains(&waiting));
-        assert!(fixture.streamer.rebuilding.contains(&waiting));
+        rebuilds.add(VoxelCoordinate { x: 6, y: 0, z: 5 });
+        assert!(start(&mut rebuilds).is_empty());
+        for job in jobs {
+            rebuilds.finish(&BuiltColumn {
+                occupied: 0,
+                trees: Vec::new(),
+                failed: 0,
+                job,
+            });
+        }
+        assert_eq!(start(&mut rebuilds)[0].rows, 1);
     }
 
     #[test]
@@ -1065,12 +614,12 @@ mod tests {
         fixture.settle(camera, 0.0);
         camera[0] += 3.0 * SECTOR_EDGE as f64;
         fixture.frame(camera, 0.0);
-        let target = fixture.streamer.levels[0].target.as_ref().unwrap();
-        let sector = (target.bounds.minimum).map(|axis| axis + target.bounds.span - 1);
-        let job = fixture.next_job();
+        let next = fixture.streamer.levels[0].next().unwrap();
+        let sector = next.minimum.map(|axis| axis + next.span - 1);
+        let job = fixture.streamer.levels[0].next_job();
         // A job from before the edit finishes after the one that the edit has caused.
         fixture.finish(sector, None, SectorContent::Solid);
-        fixture.finish(sector, Some(job), SectorContent::Air);
+        fixture.finish(sector, job, SectorContent::Air);
         fixture.settle(camera, 0.0);
         let voxel = sector.map(|axis| axis * SECTOR_EDGE as i64);
         assert_eq!(fixture.voxel(0, voxel), Some(true));
@@ -1091,7 +640,7 @@ mod tests {
         let camera = [0.0, ground(0, 0), 0.0];
         fixture.settle(camera, 0.0);
         assert!(fixture.streamer.visible(0).is_none());
-        assert!(fixture.streamer.memory_retry.is_some());
+        assert!(fixture.streamer.memory.retry.is_some());
     }
 
     #[test]
@@ -1099,10 +648,7 @@ mod tests {
         let mut fixture = Fixture::new(World::default(), 16);
         let camera = [0.0, ground(0, 0), 0.0];
         let span = |fixture: &Fixture| fixture.streamer.visible(0).unwrap().span;
-        let trees = |fixture: &Fixture| -> usize {
-            let columns = &fixture.streamer.levels[0].columns;
-            columns.iter().map(|column| column.trees.len()).sum()
-        };
+        let trees = |fixture: &Fixture| fixture.streamer.levels[0].tree_count();
         fixture.settle(camera, 0.0);
         let before = trees(&fixture);
         fixture.span = 44;
@@ -1135,14 +681,14 @@ mod tests {
         };
         assert!(fixture.streamer.set_voxel(voxel, Voxel::Solid));
         fixture.settle(camera, 0.0);
-        assert!(!fixture.streamer.postponed.is_empty());
+        assert!(!fixture.streamer.rebuilds.postponed.is_empty());
         assert!(fixture.streamer.next_update().unwrap() > LOADING_CHECK);
         assert_eq!(fixture.voxel(0, [5, top + 20, 5]), Some(false));
 
         for allocation in hoard {
             fixture.streamer.storage.free(allocation);
         }
-        fixture.streamer.memory_retry = Some(Instant::now());
+        fixture.streamer.memory.retry = Some(Instant::now());
         fixture.settle(camera, 0.0);
         assert_eq!(fixture.voxel(0, [5, top + 20, 5]), Some(true));
         assert_eq!(fixture.streamer.next_update(), None);
@@ -1168,22 +714,22 @@ mod tests {
         let camera = [0.0, ground(0, 0), 0.0];
         fixture.settle(camera, 0.0);
         // Two blocks hold boxes of 28 sectors, but not of 60.
-        assert!(fixture.streamer.memory_retry.is_none());
+        assert!(fixture.streamer.memory.retry.is_none());
         fixture.span = 60;
         fixture.wait(camera, 0.0, |fixture| {
-            fixture.streamer.memory_retry.is_some()
+            fixture.streamer.memory.retry.is_some()
         });
-        assert_eq!(fixture.streamer.span_limit, SPAN);
+        assert_eq!(fixture.streamer.memory.span, SPAN);
         assert_eq!(fixture.streamer.visible(0).unwrap().span, SPAN);
         fixture.assert_matches_world(camera);
 
         // Later attempts find the largest box that fits.
         let start = Instant::now();
         while fixture.streamer.next_update() == Some(LOADING_CHECK)
-            || fixture.streamer.span_limit == SPAN
+            || fixture.streamer.memory.span == SPAN
         {
-            if fixture.streamer.span_limit == SPAN {
-                fixture.streamer.memory_retry = Some(Instant::now());
+            if fixture.streamer.memory.span == SPAN {
+                fixture.streamer.memory.retry = Some(Instant::now());
             }
             assert!(start.elapsed() < PATIENCE, "never settled");
             fixture.frame(camera, 0.0);
@@ -1191,7 +737,7 @@ mod tests {
         }
         let span = fixture.streamer.visible(0).unwrap().span;
         assert!(span > SPAN && span < 60, "{span}");
-        assert_eq!(fixture.streamer.span_limit, span);
+        assert_eq!(fixture.streamer.memory.span, span);
         fixture.assert_matches_world(camera);
     }
 
@@ -1200,7 +746,7 @@ mod tests {
         let mut fixture = Fixture::new(World::default(), 2);
         let mut camera = [0.0, ground(0, 0), 0.0];
         fixture.settle(camera, 0.0);
-        fixture.streamer.retry_delay = LONGEST_MEMORY_RETRY;
+        fixture.streamer.memory.delay = LONGEST_MEMORY_RETRY;
         // More than fits in two blocks.
         fixture.span = 60;
         fixture.settle(camera, 0.0);
@@ -1211,7 +757,7 @@ mod tests {
             assert!(visible.is_near(camera.map(|axis| axis / 256.0), SLACK));
             assert!(visible.span >= *SPANS.start());
         }
-        assert!(fixture.streamer.memory_retry.is_some());
+        assert!(fixture.streamer.memory.retry.is_some());
         fixture.assert_matches_world(camera);
     }
 
@@ -1223,7 +769,7 @@ mod tests {
         fixture.settle(camera, 0.0);
         let before = fixture.streamer.visible(0);
         let _hoard = exhaust(&fixture.streamer.storage);
-        fixture.streamer.retry_delay = LONGEST_MEMORY_RETRY;
+        fixture.streamer.memory.delay = LONGEST_MEMORY_RETRY;
         camera[0] += 3.0 * SECTOR_EDGE as f64;
         fixture.settle(camera, 0.0);
         assert_eq!(fixture.streamer.visible(0), before);

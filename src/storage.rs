@@ -3,7 +3,7 @@
 //! Workers write finished sectors straight into mapped blocks. A sector's address on
 //! the GPU goes into the table.
 
-use std::sync::Mutex;
+use std::{collections::VecDeque, sync::Mutex};
 
 const UNIT_WORDS: usize = 4;
 const BLOCK_UNITS: u32 = 1 << 21;
@@ -35,6 +35,39 @@ impl Allocation {
     /// On the GPU.
     pub fn address(&self) -> u64 {
         self.place.address
+    }
+}
+
+/// Dropped sectors that frames in flight may still read.
+#[derive(Default)]
+pub struct Retired {
+    submitted: u64,
+    /// With the number of frames that have to complete first.
+    sectors: VecDeque<(u64, Allocation)>,
+}
+impl Retired {
+    /// Takes in how far the frames are, and frees what none of them reads any more.
+    /// O(freed sectors).
+    pub fn advance(&mut self, submitted: u64, completed: u64, storage: &SectorStorage) {
+        self.submitted = submitted;
+        while (self.sectors.front()).is_some_and(|(frame, _)| *frame <= completed) {
+            let (_, allocation) = self.sectors.pop_front().unwrap();
+            storage.free(allocation);
+        }
+    }
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.sectors.is_empty()
+    }
+    /// Frames that may read what is dropped now.
+    pub fn submitted(&self) -> u64 {
+        self.submitted
+    }
+    /// O(dropped sectors).
+    pub fn extend(&mut self, dropped: impl Iterator<Item = Allocation>) {
+        let frame = self.submitted;
+        self.sectors
+            .extend(dropped.map(|allocation| (frame, allocation)));
     }
 }
 

@@ -8,6 +8,7 @@ mod frame;
 mod glsl;
 pub mod gpu;
 mod input;
+pub mod level;
 mod offers;
 mod openness;
 mod pass;

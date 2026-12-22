@@ -15,7 +15,9 @@
 | `src/world.rs`, `src/terrain.rs` | Voxels, edits, generated heights |
 | `src/sector.rs`, `src/surface.rs` | Trees built from the world, planes fitted to its surface |
 | `src/view.rs` | What a camera needs loaded |
-| `src/streaming.rs`, `src/torus.rs`, `src/storage.rs` | What is loaded, and where |
+| `src/streaming.rs` | Which cubes to load, in how much memory, and what to build again after edits |
+| `src/level.rs`, `src/torus.rs` | The sectors of one level, its cube, and what the shaders know of them |
+| `src/storage.rs` | Where sectors lie in memory |
 | `src/workers.rs` | Building sectors in the background |
 | `src/bits.rs`, `src/vectorised.rs` | Masks of 64 bits, loops compiled for each kind of processor |
 | `src/frame.rs` | What the shaders know about a frame |
@@ -39,16 +41,17 @@
 
 ```mermaid
 flowchart LR
-    terrain --> world --> sector --> workers --> streaming
+    terrain --> world --> sector --> workers --> level --> streaming
     surface --> sector
     storage --> workers
     streaming --> frame --> renderer
-    streaming --> openness --> renderer
+    level --> openness --> renderer
     wayland --> protocol --> input --> window --> presentation --> app
     renderer --> presentation
     protocol --> offers --> window
     fences --> window
     camera --> view --> streaming
+    level --> view
 ```
 
 Each arrow leads from a part to one that builds on it. `app` also uses most of them directly.

@@ -93,7 +93,7 @@ On the processor, only when something changes:
 | Building a sector | O(chunks the ground crosses · 64² + leaves stored) | [sector.rs](../src/sector.rs) |
 | Storing a sector | O(bytes of its tree) | [storage.rs](../src/storage.rs) |
 | Freeing a sector | O(1) | [storage.rs](../src/storage.rs) |
-| Moving a level's cube | O(64² sector columns · (16 groups + log waiting jobs)) | [streaming.rs](../src/streaming.rs) |
+| Moving a level's cube | O(64² sector columns · (16 groups + log waiting jobs)) | [level.rs](../src/level.rs) |
 | Adding or taking a job | O(log waiting jobs) | [workers.rs](../src/workers.rs) |
 | Choosing which openness to measure | O(blocks of the cubes that move or have changed), 16³ for each | [openness.rs](../src/openness.rs) |
 | Looking up a voxel in the world | O(log edited chunks) | [world.rs](../src/world.rs) |

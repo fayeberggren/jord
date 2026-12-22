@@ -2,8 +2,8 @@
 
 use crate::{
     camera::Camera,
+    level::SPANS,
     sector::SECTOR_EDGE,
-    streaming::SPANS,
     terrain::{MAXIMUM_HEIGHT, MINIMUM_HEIGHT},
     world::{PLANET_RADIUS, VOXEL_EDGE},
 };

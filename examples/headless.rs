@@ -12,9 +12,10 @@ use ash::vk;
 use jord::{
     camera::Camera,
     gpu::{Buffer, Gpu, GpuBlocks, Image, Instance, Reader, Result},
+    level::Update,
     renderer::{COLOUR_FORMAT, FRAMES_IN_FLIGHT, GpuTime, Mode, Output, Renderer},
     storage::SectorStorage,
-    streaming::{Streamer, Update},
+    streaming::Streamer,
     view::View,
     world::{VOXEL_EDGE, Voxel, VoxelCoordinate, World},
 };
