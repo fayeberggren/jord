@@ -1091,6 +1091,28 @@ mod tests {
     }
 
     #[test]
+    fn boxes_are_as_wide_as_the_pixels_call_for() {
+        let mut camera = Camera::new(10.0, 0.0);
+        let span = |camera: &Camera, lines| View::new(camera, lines).span;
+        let documented = [
+            (100, 20),
+            (1055, 20),
+            (1080, 22),
+            (1440, 28),
+            (2160, 42),
+            (3062, 60),
+            (9000, 60),
+        ];
+        for (lines, expected) in documented {
+            assert_eq!(span(&camera, lines), expected, "{lines} lines");
+        }
+        camera.fov = 90.0;
+        assert_eq!(span(&camera, 1440), 26);
+        let position = View::new(&camera, 1440).camera;
+        assert_eq!(position, camera.position.map(|axis| axis * 16.0));
+    }
+
+    #[test]
     fn a_moving_camera_always_sees_complete_correct_boxes() {
         let mut fixture = Fixture::new(World::default(), 16);
         let mut camera = [1536.0, ground(1536, -2560) + 32.0, -2560.0];
