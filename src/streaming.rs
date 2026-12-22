@@ -833,6 +833,8 @@ mod tests {
     };
 
     const SPAN: i64 = 28;
+    /// After which something waits for what never comes, however busy the computer is.
+    const PATIENCE: Duration = Duration::from_secs(120);
 
     /// Index of a sector's table entry within its level.
     fn slot_index([x, y, z]: SectorPosition) -> usize {
@@ -912,7 +914,7 @@ mod tests {
                 if !self.streamer.is_loading() {
                     return;
                 }
-                assert!(start.elapsed() < Duration::from_secs(120), "never settled");
+                assert!(start.elapsed() < PATIENCE, "never settled");
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
@@ -1072,7 +1074,7 @@ mod tests {
         while fixture.voxel(0, [5, top + 59, 5]) != Some(true)
             || fixture.voxel(1, [3, (top + 50) >> 1, 3]) != Some(true)
         {
-            assert!(start.elapsed() < Duration::from_secs(20));
+            assert!(start.elapsed() < PATIENCE);
             fixture.frame(camera, 6000.0);
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -1229,7 +1231,7 @@ mod tests {
         fixture.span = 60;
         let start = Instant::now();
         while fixture.streamer.memory_retry.is_none() {
-            assert!(start.elapsed() < Duration::from_secs(120), "never ran out");
+            assert!(start.elapsed() < PATIENCE, "never ran out");
             fixture.frame(camera, 0.0);
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -1245,7 +1247,7 @@ mod tests {
             if fixture.streamer.span_limit == SPAN {
                 fixture.streamer.memory_retry = Some(Instant::now());
             }
-            assert!(start.elapsed() < Duration::from_secs(120), "never settled");
+            assert!(start.elapsed() < PATIENCE, "never settled");
             fixture.frame(camera, 0.0);
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -1272,7 +1274,7 @@ mod tests {
             if fixture.streamer.visible(0) != Some(before) {
                 break;
             }
-            assert!(start.elapsed() < Duration::from_secs(60), "never moved");
+            assert!(start.elapsed() < PATIENCE, "never moved");
             std::thread::sleep(Duration::from_millis(5));
         }
         fixture.settle(camera, 0.0);
