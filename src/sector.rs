@@ -81,6 +81,22 @@ impl ColumnSource {
             edits,
         }
     }
+
+    /// Edited chunks inside one chunk of the column's level: the one at an offset from
+    /// the chunk row `base`. O(edited chunks near the column).
+    fn edits_inside(
+        &self,
+        [cx, cy, cz]: [usize; 3],
+        base: i64,
+    ) -> impl Iterator<Item = &(ChunkPosition, EditSnapshot)> {
+        let level = self.column.level;
+        let x = self.column.x * CHUNKS as i64 + cx as i64;
+        let y = base + cy as i64;
+        let z = self.column.z * CHUNKS as i64 + cz as i64;
+        self.edits
+            .iter()
+            .filter(move |(p, _)| p.x >> level == x && p.y >> level == y && p.z >> level == z)
+    }
 }
 
 /// Reusable working memory for building sectors.
@@ -225,13 +241,12 @@ impl ColumnBuilder<'_> {
 
     /// What a chunk holds, or `Mixed` if that takes a closer look.
     /// O(edited chunks near the column).
-    fn classify(&self, [cx, cy, cz]: [usize; 3], base: i64) -> Uniform {
-        let y = base + cy as i64;
-        if !self.source.edits.is_empty() && self.edits_inside([cx, cy, cz], base).next().is_some() {
+    fn classify(&self, offset: [usize; 3], base: i64) -> Uniform {
+        if self.source.edits_inside(offset, base).next().is_some() {
             return Uniform::Mixed;
         }
-        let [low, high] = self.memory.ranges[cz * CHUNKS + cx];
-        let bottom = y * CHUNK_EDGE as i64;
+        let [low, high] = self.memory.ranges[offset[2] * CHUNKS + offset[0]];
+        let bottom = (base + offset[1] as i64) * CHUNK_EDGE as i64;
         if i64::from(high) <= bottom {
             Uniform::Air
         } else if i64::from(low) >= bottom + CHUNK_EDGE as i64 {
@@ -241,22 +256,6 @@ impl ColumnBuilder<'_> {
         }
     }
 
-    /// Edited chunks inside one chunk of this level. O(edited chunks near the column).
-    fn edits_inside(
-        &self,
-        [cx, cy, cz]: [usize; 3],
-        base: i64,
-    ) -> impl Iterator<Item = &(ChunkPosition, EditSnapshot)> {
-        let level = self.source.column.level;
-        let x = self.source.column.x * CHUNKS as i64 + cx as i64;
-        let y = base + cy as i64;
-        let z = self.source.column.z * CHUNKS as i64 + cz as i64;
-        self.source
-            .edits
-            .iter()
-            .filter(move |(p, _)| p.x >> level == x && p.y >> level == y && p.z >> level == z)
-    }
-
     /// Writes one chunk's voxels into the dense buffer and returns whether it has
     /// edits. Every kind of content enters the world here.
     /// O(CHUNK_EDGE^2 * (1 + edited chunks inside) + edited chunks near the column).
@@ -264,18 +263,14 @@ impl ColumnBuilder<'_> {
         let level = self.source.column.level;
         let bottom = (base + offset[1] as i64) * CHUNK_EDGE as i64;
         let first = offset[2] * CHUNK_EDGE * SECTOR_EDGE + offset[0] * CHUNK_EDGE;
-        fill_below(
-            &self.memory.tops[first..],
-            bottom as i32,
-            &mut self.memory.dense,
-        );
-        if self.edits_inside(offset, base).next().is_none() {
+        let dense = &mut self.memory.dense;
+        fill_below(&self.memory.tops[first..], bottom as i32, dense);
+        let mut edits = self.source.edits_inside(offset, base).peekable();
+        if edits.peek().is_none() {
             return false;
         }
-        self.memory.generated.copy_from_slice(&*self.memory.dense);
-        // Take the buffer so the edit list can stay borrowed.
-        let mut dense = std::mem::replace(&mut self.memory.dense, Box::new([0; 4096]));
-        for (position, snapshot) in self.edits_inside(offset, base) {
+        self.memory.generated.copy_from_slice(&**dense);
+        for (position, snapshot) in edits {
             if level == 0 {
                 dense.copy_from_slice(snapshot.occupancy());
                 continue;
@@ -291,7 +286,6 @@ impl ColumnBuilder<'_> {
                 }
             }
         }
-        self.memory.dense = dense;
         true
     }
 }
