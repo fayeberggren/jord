@@ -409,6 +409,14 @@ impl Window {
             return Ok(());
         }
         match (event.object, event.opcode) {
+            (Object::Registry, REGISTRY_ON_GLOBAL) => {
+                let mut late = Globals {
+                    registry: event.id,
+                    offered: Vec::new(),
+                };
+                late.add(event)?;
+                self.input.find_seat(&mut self.connection, &late);
+            }
             (Object::Shell, SHELL_ON_PING) => {
                 let serial = [Uint(event.uint()?)];
                 (self.connection).request(event.id, SHELL_PONG, &serial);
@@ -530,20 +538,27 @@ impl Globals {
     fn of(connection: &mut Connection<Object>, waker: &Waker) -> Result<Self> {
         let registry = connection.make(DISPLAY, DISPLAY_GET_REGISTRY, Object::Registry, &[]);
         connection.make(DISPLAY, DISPLAY_SYNC, Object::Sync, &[]);
-        let mut offered = Vec::new();
+        let mut globals = Self {
+            registry,
+            offered: Vec::new(),
+        };
         loop {
             connection.wait(waker.as_fd(), None)?;
             connection.read()?;
-            while let Some(mut event) = connection.next_event()? {
+            while let Some(event) = connection.next_event()? {
                 match (event.object, event.opcode) {
-                    (Object::Registry, REGISTRY_ON_GLOBAL) => {
-                        offered.push((event.uint()?, event.text()?, event.uint()?));
-                    }
-                    (Object::Sync, _) => return Ok(Self { registry, offered }),
+                    (Object::Registry, REGISTRY_ON_GLOBAL) => globals.add(event)?,
+                    (Object::Sync, _) => return Ok(globals),
                     _ => {}
                 }
             }
         }
+    }
+
+    fn add(&mut self, mut event: Event<Object>) -> Result<()> {
+        let global = (event.uint()?, event.text()?, event.uint()?);
+        self.offered.push(global);
+        Ok(())
     }
 
     /// Makes an object for an interface, if the compositor has it in one of the versions
@@ -619,6 +634,12 @@ pub(crate) mod tests {
             let mut scene = Self { window, compositor };
             scene.requests();
             scene
+        }
+        /// Adds an interface.
+        pub fn offer(&mut self, interface: &str) {
+            let global = [Uint(99), Text(interface), Uint(9)];
+            let registry = self.id(Object::Registry);
+            self.send(registry, REGISTRY_ON_GLOBAL, &global).unwrap();
         }
         pub fn id(&self, object: Object) -> u32 {
             id_of(&self.window.connection, object)

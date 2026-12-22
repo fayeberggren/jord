@@ -93,18 +93,27 @@ impl Input {
         globals: &Globals,
         surface: u32,
     ) -> Self {
-        let mut bind = |interface, versions| globals.bind(connection, interface, versions);
-        Self {
+        let mut bind = |interface| globals.bind(connection, interface, [1, 1]);
+        let mut input = Self {
             surface,
-            seat: bind("wl_seat", [3, 5]),
-            relative_pointers: bind("zwp_relative_pointer_manager_v1", [1, 1]),
-            constraints: bind("zwp_pointer_constraints_v1", [1, 1]),
-            cursor_shapes: bind("wp_cursor_shape_manager_v1", [1, 1]),
+            seat: None,
+            relative_pointers: bind("zwp_relative_pointer_manager_v1"),
+            constraints: bind("zwp_pointer_constraints_v1"),
+            cursor_shapes: bind("wp_cursor_shape_manager_v1"),
             keyboard: None,
             pointer: None,
             is_captured: true,
             keys: Vec::new(),
             look: [0.0; 2],
+        };
+        input.find_seat(connection, globals);
+        input
+    }
+
+    /// Listens to the first seat that there is.
+    pub(crate) fn find_seat(&mut self, connection: &mut Connection<Object>, globals: &Globals) {
+        if self.seat.is_none() {
+            self.seat = globals.bind(connection, "wl_seat", [3, 5]);
         }
     }
 
@@ -363,6 +372,19 @@ mod tests {
         press_escape(&mut scene).unwrap();
         assert_ne!(scene.id(Object::Lock), lock);
         assert_eq!(hides_cursor(&mut scene), Some(false));
+    }
+
+    #[test]
+    fn a_seat_may_appear_later() {
+        let mut scene = Scene::new(&[]);
+        scene.offer("wl_seat");
+        let seat = scene.id(Object::Seat);
+        scene.offer("wl_seat");
+        assert_eq!(scene.id(Object::Seat), seat);
+        let keyboard = [Uint(SEAT_KEYBOARD)];
+        scene.send(seat, SEAT_ON_CAPABILITIES, &keyboard).unwrap();
+        press_escape(&mut scene).unwrap();
+        assert!(!scene.window.input.is_captured);
     }
 
     #[test]
