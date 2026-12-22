@@ -5,7 +5,7 @@ Jord is a voxel game written in Rust and Vulkan. Its world is a grid of voxels, 
 size when drawn, without seams, poles, or edges.
 
 You fly through hills that a function computes from a seed, and see as far as the horizon.
-There is no gravity, digging, or building yet: [Limits](docs/limits.md) lists what is missing.
+There is no gravity, digging, or building. [Limits](docs/limits.md) lists what the game lacks.
 
 | Input | Action |
 | --- | --- |
