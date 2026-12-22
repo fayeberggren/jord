@@ -129,6 +129,7 @@ impl World {
             edits: BTreeMap::new(),
         }
     }
+    #[cfg(test)]
     pub fn empty() -> Self {
         Self {
             terrain: None,
@@ -162,7 +163,8 @@ impl World {
         }
     }
     /// Number of voxels that differ from the generated terrain.
-    pub fn edit_count(&self) -> usize {
+    #[cfg(test)]
+    fn edit_count(&self) -> usize {
         self.edits
             .values()
             .flat_map(|chunk| chunk.0.changed.iter())

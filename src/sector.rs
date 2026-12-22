@@ -728,6 +728,7 @@ pub fn vertical_extent(words: &[u64]) -> [u32; 2] {
 
 /// Reads one voxel of a stored sector: the CPU counterpart of the shader's
 /// tree walk. O(tree depth).
+#[cfg(test)]
 pub fn tree_voxel(words: &[u64], voxel: [usize; 3]) -> bool {
     let mut node = 0;
     for scale in [6, 4, 2] {
@@ -743,6 +744,7 @@ pub fn tree_voxel(words: &[u64], voxel: [usize; 3]) -> bool {
     }
     words[node] >> child_index(voxel, 0) & 1 == 1
 }
+#[cfg(test)]
 fn child_index([x, y, z]: [usize; 3], scale: u32) -> usize {
     (y >> scale & 3) | (x >> scale & 3) << 2 | (z >> scale & 3) << 4
 }
