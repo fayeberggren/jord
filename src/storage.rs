@@ -4,12 +4,15 @@
 //! the GPU goes into the table.
 
 use crate::tree::NODE_WORDS;
-use std::{collections::VecDeque, sync::Mutex};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::Mutex,
+};
 
 const UNIT_WORDS: usize = NODE_WORDS;
 const BLOCK_UNITS: u32 = 1 << 21;
 /// The last unit of a block stays empty, because the shaders read a whole node even where
-/// only the word of a leaf is stored.
+/// only the word of a leaf is stored. It also keeps places of different blocks apart.
 const USED_UNITS: u32 = BLOCK_UNITS - 1;
 pub const BLOCK_BYTES: usize = (BLOCK_UNITS as usize) * UNIT_WORDS * 8;
 
@@ -24,21 +27,36 @@ pub struct Place {
 unsafe impl Send for Place {}
 
 /// Provides blocks of [`BLOCK_BYTES`] that stay valid for as long as the provider lives.
-pub trait BlockMemory: Send + Sync {
+pub trait BlockMemory: Send {
     /// `None` when no more memory should be used.
     fn allocate_block(&self) -> Option<Place>;
 }
 
-/// A stored sector. Returned to [`SectorStorage::free`] once no frame reads it.
+/// The place of a stored sector. Returned to [`SectorStorage::free`] once no frame reads it.
 #[derive(Debug)]
 pub struct Allocation {
     place: Place,
-    class: u8,
+    units: u32,
 }
 impl Allocation {
     /// On the GPU.
     pub fn address(&self) -> u64 {
         self.place.address
+    }
+    /// The address behind it.
+    fn end(&self) -> u64 {
+        self.address() + self.units as u64 * UNIT_WORDS as u64 * 8
+    }
+    /// Cuts off everything but the first `units`.
+    fn split_off(&mut self, units: u32) -> Self {
+        assert!(units <= self.units);
+        let place = Place {
+            // SAFETY: that many units belong to this place.
+            words: unsafe { self.place.words.add(units as usize * UNIT_WORDS) },
+            address: self.address() + units as u64 * UNIT_WORDS as u64 * 8,
+        };
+        let units = std::mem::replace(&mut self.units, units) - units;
+        Self { place, units }
     }
 }
 
@@ -51,7 +69,7 @@ pub struct Retired {
 }
 impl Retired {
     /// Takes in how far the frames are, and frees what none of them reads any more.
-    /// O(freed sectors).
+    /// O(freed sectors * log free places).
     pub fn advance(&mut self, submitted: u64, completed: u64, storage: &SectorStorage) {
         self.submitted = submitted;
         while (self.sectors.front()).is_some_and(|(frame, _)| *frame <= completed) {
@@ -75,49 +93,79 @@ impl Retired {
     }
 }
 
-/// The block that new places are cut from.
-struct NewestBlock {
-    place: Place,
-    next_unit: u32,
+/// Memory without a sector. Places next to each other are always joined into one.
+#[derive(Default)]
+struct FreePlaces {
+    by_address: BTreeMap<u64, Allocation>,
+    /// The units and the address of each.
+    by_size: BTreeSet<(u32, u64)>,
+}
+impl FreePlaces {
+    /// O(log places).
+    fn insert(&mut self, mut place: Allocation) {
+        let before = self.by_address.range(..place.address()).next_back();
+        if let Some((&address, before)) = before
+            && before.end() == place.address()
+        {
+            let units = place.units;
+            place = self.remove(address);
+            place.units += units;
+        }
+        if self.by_address.contains_key(&place.end()) {
+            place.units += self.remove(place.end()).units;
+        }
+        self.by_size.insert((place.units, place.address()));
+        self.by_address.insert(place.address(), place);
+    }
+    /// O(log places).
+    fn remove(&mut self, address: u64) -> Allocation {
+        let place = self.by_address.remove(&address).unwrap();
+        self.by_size.remove(&(place.units, address));
+        place
+    }
+    /// Takes a part of the smallest place that is large enough. O(log places).
+    fn take(&mut self, units: u32) -> Option<Allocation> {
+        let &(_, address) = self.by_size.range((units, 0)..).next()?;
+        let mut place = self.remove(address);
+        let rest = place.split_off(units);
+        if rest.units > 0 {
+            self.insert(rest);
+        }
+        Some(place)
+    }
 }
 
 pub struct SectorStorage {
-    /// Freed places by size class. Never locked for long, because the render thread
-    /// frees sectors.
-    free: Mutex<Vec<Vec<Place>>>,
+    /// Never locked for long, because the render thread frees sectors.
+    free: Mutex<FreePlaces>,
     /// Locked while the driver allocates a block.
-    newest: Mutex<Option<NewestBlock>>,
-    memory: Box<dyn BlockMemory>,
+    memory: Mutex<Box<dyn BlockMemory>>,
 }
 impl SectorStorage {
     pub fn new(memory: Box<dyn BlockMemory>) -> Self {
         Self {
             free: Mutex::default(),
-            newest: Mutex::default(),
-            memory,
+            memory: Mutex::new(memory),
         }
     }
 
     /// Copies a sector into GPU memory; `None` when memory is exhausted.
-    /// O(words + size classes).
+    /// O(words + log free places).
     pub fn store(&self, words: &[u64]) -> Option<Allocation> {
-        let class = size_class(words.len().div_ceil(UNIT_WORDS) as u32);
-        let (place, class) = self.reserve(class)?;
+        let allocation = self.reserve(words.len().div_ceil(UNIT_WORDS) as u32)?;
         // SAFETY: the reserved place is mapped, at least as long as `words`, and
         // belongs to this call alone until it is freed. The fence makes
         // write-combined stores visible before the address is handed on.
         unsafe {
-            std::ptr::copy_nonoverlapping(words.as_ptr(), place.words, words.len());
+            std::ptr::copy_nonoverlapping(words.as_ptr(), allocation.place.words, words.len());
             #[cfg(target_arch = "x86_64")]
             std::arch::x86_64::_mm_sfence();
         }
-        Some(Allocation {
-            place,
-            class: class as u8,
-        })
+        Some(allocation)
     }
 
-    /// The caller guarantees that the GPU no longer reads the sector. O(1).
+    /// The caller guarantees that the GPU no longer reads the sector.
+    /// O(log free places).
     pub fn free(&self, allocation: Allocation) {
         // Whoever still reads the sector in a test finds nonsense.
         #[cfg(test)]
@@ -125,63 +173,27 @@ impl SectorStorage {
         unsafe {
             allocation.place.words.write_bytes(0xff, UNIT_WORDS);
         }
-        self.free.lock().unwrap()[allocation.class as usize].push(allocation.place);
+        self.free.lock().unwrap().insert(allocation);
     }
 
-    /// A place for a sector of a class, and the class of that place: a larger one when
-    /// no more memory is to be had. O(size classes).
-    fn reserve(&self, class: usize) -> Option<(Place, usize)> {
-        let units = class_units(class);
+    /// O(log free places).
+    fn reserve(&self, units: u32) -> Option<Allocation> {
         assert!(units <= USED_UNITS, "a sector never fills a block");
-        {
-            let mut free = self.free.lock().unwrap();
-            if free.len() <= class {
-                free.resize_with(class + 1, Vec::new);
-            }
-            if let Some(place) = free[class].pop() {
-                return Some((place, class));
-            }
-        }
-        let mut newest = self.newest.lock().unwrap();
-        if (newest.as_ref()).is_none_or(|block| block.next_unit + units > USED_UNITS) {
-            let Some(place) = self.memory.allocate_block() else {
-                drop(newest);
+        let take = || self.free.lock().unwrap().take(units);
+        take().or_else(|| {
+            let memory = self.memory.lock().unwrap();
+            // Another worker may have got a block in the meantime.
+            take().or_else(|| {
+                let block = Allocation {
+                    place: memory.allocate_block()?,
+                    units: USED_UNITS,
+                };
                 let mut free = self.free.lock().unwrap();
-                return (free.iter_mut().enumerate().skip(class))
-                    .find_map(|(class, places)| Some((places.pop()?, class)));
-            };
-            *newest = Some(NewestBlock {
-                place,
-                next_unit: 0,
-            });
-        }
-        let block = newest.as_mut()?;
-        let word = block.next_unit as usize * UNIT_WORDS;
-        block.next_unit += units;
-        let place = Place {
-            // SAFETY: `next_unit` stays within the block.
-            words: unsafe { block.place.words.add(word) },
-            address: block.place.address + word as u64 * 8,
-        };
-        Some((place, class))
+                free.insert(block);
+                free.take(units)
+            })
+        })
     }
-}
-
-/// Smallest class holding `units`: eight classes per doubling, so at most an
-/// eighth of an allocation is unused.
-fn size_class(units: u32) -> usize {
-    if units <= 8 {
-        return units.max(1) as usize - 1;
-    }
-    let shift = (units - 1).ilog2() - 3;
-    (shift as usize) * 8 + ((units - 1) >> shift) as usize
-}
-fn class_units(class: usize) -> u32 {
-    if class < 8 {
-        return class as u32 + 1;
-    }
-    let shift = class / 8 - 1;
-    ((class % 8 + 8) as u32 + 1) << shift
 }
 
 #[cfg(test)]
@@ -212,31 +224,20 @@ pub(crate) mod tests {
             remaining: Mutex::new(blocks),
         }))
     }
-    /// Takes all free memory of a storage, in places of every size a sector may need.
+    /// Takes all free memory of a storage, in ever smaller places.
     pub fn exhaust(storage: &SectorStorage) -> Vec<Allocation> {
-        let words = vec![0; BLOCK_BYTES / 64];
-        let largest = size_class((words.len() / UNIT_WORDS) as u32);
-        let store = |class| storage.store(&words[..class_units(class) as usize * UNIT_WORDS]);
-        let one_each: Vec<_> = (0..=largest).filter_map(store).collect();
-        let rest = (0..=largest).rev();
-        let rest = rest.flat_map(|class| std::iter::from_fn(move || store(class)));
-        one_each.into_iter().chain(rest).collect()
+        let words = vec![0; UNIT_WORDS << 15];
+        let store = |shift| storage.store(&words[..UNIT_WORDS << shift]);
+        (0..=15)
+            .rev()
+            .flat_map(|shift| std::iter::from_fn(move || store(shift)))
+            .collect()
     }
     /// Reads `count` words of a stored sector the way the shader addresses it.
     pub fn read(entry: u64, count: usize) -> &'static [u64] {
         // SAFETY: the entry names a live allocation in a block of [`HostMemory`] with
         // at least `count` words behind it. Blocks are never unmapped.
         unsafe { std::slice::from_raw_parts(entry as *const u64, count) }
-    }
-
-    #[test]
-    fn size_classes_are_tight_and_ordered() {
-        for units in 1..100_000 {
-            let class = size_class(units);
-            assert!(class_units(class) >= units, "{units}");
-            assert!(class == 0 || class_units(class - 1) < units, "{units}");
-            assert!(class_units(class) <= units + units / 8 + 1, "{units}");
-        }
     }
 
     #[test]
@@ -257,6 +258,13 @@ pub(crate) mod tests {
         for (allocation, words) in &live {
             assert_eq!(read(allocation.address(), words.len()), words);
         }
+        // Freed in any order, the places become one again.
+        for (allocation, _) in live {
+            storage.free(allocation);
+        }
+        let everything = vec![1; USED_UNITS as usize * UNIT_WORDS];
+        assert!(storage.store(&everything).is_some());
+        assert!(storage.store(&[1]).is_none());
     }
 
     #[test]
@@ -274,18 +282,16 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn small_sectors_use_large_places_when_there_is_no_other_memory() {
+    fn a_large_sector_fits_where_small_ones_were() {
         let storage = host_storage(1);
-        let mut live = exhaust(&storage);
-        assert!(storage.store(&[7; 100]).is_none());
-        let is_large = |allocation: &Allocation| class_units(allocation.class as usize) > 10_000;
-        let large = live.iter().position(is_large).unwrap();
-        let entry = live[large].address();
-        storage.free(live.swap_remove(large));
-        let small = storage.store(&[7; 100]).unwrap();
-        assert_eq!(small.address(), entry);
-        // It is a large place again afterwards.
-        storage.free(small);
-        assert_eq!(storage.store(&[7; 40_000]).unwrap().address(), entry);
+        let small: Vec<_> = std::iter::from_fn(|| storage.store(&[7; 4000])).collect();
+        let (freed, kept): (Vec<_>, Vec<_>) =
+            (small.into_iter().enumerate()).partition(|(i, _)| *i < 20);
+        assert!(!kept.is_empty());
+        assert!(storage.store(&[7; 80_000]).is_none());
+        for (_, allocation) in freed {
+            storage.free(allocation);
+        }
+        assert!(storage.store(&[7; 80_000]).is_some());
     }
 }

@@ -155,8 +155,10 @@ are grouped by 4×4×4 sectors, so a ray crosses 64 empty sectors in one step.
 ## Memory
 
 Sectors live in blocks of 67 megabytes that the graphics card reads and the processor
-writes. [storage.rs](../src/storage.rs) hands out places in them. Freed places are reused by size,
-with at most an eighth of each wasted. A sector is freed only once no frame still reads it.
+writes. [storage.rs](../src/storage.rs) hands out places in them, each just as large as its
+sector. A sector is freed only once no frame still reads it. Free places next to each other become
+one, and a new sector goes into the smallest that is large enough. After 25 kilometres of flight,
+about an eighth of the blocks is empty. Blocks are never given back while the game runs.
 
 Jord takes a new block only while its own use stays below 90 % of what the driver grants it, which
 leaves room for other programs. If the processor can reach only a small part of the graphics
