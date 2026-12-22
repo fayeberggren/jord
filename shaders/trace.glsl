@@ -61,6 +61,10 @@ Reached end_of(vec3 direction, Level level, Reached from, Stretch stretch)
 // than are left, of which it keeps count. O(children of any size crossed).
 Hit trace(vec3 direction, float start, float limit, inout uint steps_left)
 {
+    limit = min(limit, frame.range);
+    if (start >= limit) {
+        return no_hit();
+    }
     bool starts_inside = results.is_camera_inside != 0u;
     Walk walk;
     Reached place = reached_after(direction, start);

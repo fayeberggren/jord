@@ -5,10 +5,11 @@
 
 use crate::{
     camera::Camera,
-    globe::{self, Chart},
+    globe::{self, Chart, Globe},
     level::{Contents, Groups, LEVELS, LevelBox},
     openness::{FillJob, JOBS, SCALES, ScaleUniform},
     streaming::Streamer,
+    terrain::{BASE_HEIGHT, MAXIMUM_HEIGHT},
     torus::slot,
     vector::{Complex, Vector, cross, divide, dot, length, multiply, square_length},
     view::Sight,
@@ -94,6 +95,8 @@ pub struct FrameUniform {
     image: [f32; 2],
     range: f32,
     top: f32,
+    ball_radius: f32,
+    ball_tangent: f32,
     first_level: u32,
     end_level: u32,
     corner_count: u32,
@@ -147,10 +150,17 @@ impl FrameUniform {
         let (mut first_level, mut end_level) = (0, 0);
         let (mut summit, mut bedrock) = (f32::NEG_INFINITY, f32::INFINITY);
         // Close to a corner, shaders work out themselves how much it bends rays.
-        let bend = if corner_count == 0 {
-            bend(&chart, distance)
+        let mut bend = planet_bend(globe, distance);
+        if corner_count == 0 {
+            bend = bend.hypot(grid_bend(&chart));
+        }
+        // Close to the ground, what has not loaded yet stays black: nothing there is smooth.
+        let is_ball_visible =
+            !streamer.is_covered() && streamer.camera()[1] > f64::from(MAXIMUM_HEIGHT);
+        let ball = if is_ball_visible {
+            globe.distance(f64::from(BASE_HEIGHT))
         } else {
-            distance.recip()
+            0.0
         };
         for (index, level) in levels.iter_mut().enumerate().rev() {
             if let Some(visible) = streamer.visible(index) {
@@ -183,6 +193,8 @@ impl FrameUniform {
             image: image.map(|axis| axis as f32),
             range: sight.range as f32,
             top: globe.distance(streamer.camera()[1] + f64::from(summit)) as f32,
+            ball_radius: ball as f32,
+            ball_tangent: ((distance - ball) * (distance + ball)).sqrt() as f32,
             first_level: first_level as u32,
             end_level: end_level as u32,
             corner_count: corner_count as u32,
@@ -198,16 +210,21 @@ impl FrameUniform {
     }
 }
 
-/// How much the ways of rays over the map bend, as the reciprocal of a radius in metres.
-fn bend(chart: &Chart, distance: f64) -> f64 {
-    // The ground falls away below a ray, and where voxels become narrower to one side, the ray
-    // turns away from there. That matters more the narrower they are.
-    let sideways = VOXEL_EDGE / (4.0 * chart.reach() * chart.width * chart.width);
-    distance.recip().hypot(sideways)
+/// How much the ways of rays over the map bend at most because the ground falls away below them,
+/// as the reciprocal of a radius in metres. The camera is some metres from the planet's centre.
+fn planet_bend(globe: Globe, distance: f64) -> f64 {
+    // Metres there are longer on the map, and so bend more, the closer they are to the centre.
+    let lowest = distance.min(globe.radius);
+    globe.radius / (lowest * lowest)
+}
+/// The same for how much the grid itself bends: where voxels become narrower to one side, rays
+/// turn away from there. That matters more the narrower they are.
+fn grid_bend(chart: &Chart) -> f64 {
+    VOXEL_EDGE / (4.0 * chart.reach() * chart.width * chart.width)
 }
 
 /// Describes a level's visible box around a camera position on the map, in full-size voxels.
-/// Rays there `bend` as that function returns. O(1).
+/// Rays there `bend` as [`planet_bend`] says. O(1).
 fn level_uniform(
     index: usize,
     visible: LevelBox,
@@ -277,7 +294,7 @@ mod tests {
         assert_eq!(glsl::layout("Level"), (level, size_of::<LevelUniform>()));
         let mut frame = fields!(
             FrameUniform: right, radius, up, distance, forward, pixel, sun, image, range,
-            top, first_level, end_level, corner_count, table, chart, corners, cap, cap_angle,
+            top, ball_radius, ball_tangent, first_level, end_level, corner_count, table, chart, corners, cap, cap_angle,
             from_corner, levels, scales
         );
         for (name, offset) in [("groups", GROUPS_OFFSET), ("jobs", JOBS_OFFSET)] {

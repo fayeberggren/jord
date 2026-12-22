@@ -8,14 +8,15 @@ use crate::{
     bits::{low_bits, set_bits},
     sector::SectorColumn,
     storage::{Allocation, Retired},
+    terrain::FLAT_LEVEL,
     torus::{SLOTS, slot},
     workers::{BuiltColumn, ColumnJob, Tree},
     world::SECTOR_EDGE,
 };
 use std::{collections::BTreeMap, sync::Arc};
 
-/// At the coarsest one, no more than a sector is as wide as a planet like the Earth.
-pub const LEVELS: usize = 24;
+/// Those that show hills. From further away, a planet looks like a smooth ball.
+pub const LEVELS: usize = FLAT_LEVEL as usize;
 const LEVEL_SLOTS: usize = (SLOTS * SLOTS * SLOTS) as usize;
 /// Entries in the sector tables of all levels.
 pub const TABLE_ENTRIES: usize = LEVELS * LEVEL_SLOTS;

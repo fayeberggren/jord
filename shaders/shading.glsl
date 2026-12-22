@@ -6,6 +6,7 @@
 #include "material.glsl"
 #include "openness.glsl"
 #include "rays.glsl"
+#include "sky.glsl"
 #include "world.glsl"
 
 // The axis that the largest faces of a plane's voxels look along.
@@ -339,7 +340,7 @@ vec3 surface_colour(Hit hit, vec3 direction, out float sharpness)
 {
     sharpness = 0.0;
     if (!hit.is_found) {
-        return vec3(0.0);
+        return sky_colour(direction);
     }
     float pixels = 1.0
         / (crowding(hit.ground) * hit.t * dot(direction, frame.forward) * frame.pixel);

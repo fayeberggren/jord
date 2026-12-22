@@ -70,14 +70,14 @@ distance:
   the terms out for each frame, since they depend on where the camera is.
 - Beyond a quarter of the way to the nearest corner of the grid, the place comes from another series
   of 8 terms, around the corner that is closest to it. Only a camera that can see that far needs
-  this: one within 860 kilometres of a corner, or one high above the ground.
+  this: one within about 850 kilometres of a corner, or one high above the ground.
 
 All of these start at the camera and count from it, so nothing loses digits far from the planet's
 centre.
 
 The search covers the curve with short straight lines that never stray from it by more
-than an eighth of a voxel of the level they cross. They are 631 metres long on level 0 and
-29 kilometres on level 11, so a cube takes only a few of them. Near a corner they are shorter,
+than an eighth of a voxel of the level they cross. They are up to 631 metres long on level 0 and
+29 kilometres on level 11, so a box takes only a few of them. Near a corner they are shorter,
 because the grid itself bends there.
 
 ## Inside the ground
@@ -143,6 +143,7 @@ finds out from the voxels, so such a filter would only bend edges that are right
 Light is added up in linear units, which is how light behaves. Each step stores its colours as
 sRGB, the display's own scale, with 8 bits for each of red, green, and blue. Smoothing turns them
 back into linear units before it averages them. There is no fog, and distance changes no colour.
-The sky is black.
+The sky is black. [sky.glsl](../shaders/sky.glsl) draws what else is in it: the planet as a smooth
+ball, where it is too far away for [voxels](loading.md#which-levels-are-loaded).
 
 The finished image then goes [to the window](window.md#sharing-images-with-the-compositor).

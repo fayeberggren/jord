@@ -69,9 +69,10 @@ cargo run --release --example headless -- image view.ppm above=30 pitch=-20
 | Setting | Meaning | Without it |
 | --- | --- | --- |
 | `width`, `height` | Size in pixels | 2560, 1440 |
-| `x`, `z` | Place in metres | 96, -160 |
+| `latitude`, `longitude` | Place on the planet in degrees, as on a globe | 20, 90 |
+| `north`, `east` | Metres from there | 0 |
 | `above` | Metres above the ground | 2 |
-| `yaw`, `pitch` | Degrees to the right of +z, and above the horizon | 0, -15 |
+| `yaw`, `pitch` | Degrees to the right of north, and above the horizon | 0, -15 |
 | `fov` | Vertical field of view in degrees | 85 |
 | `mode` | `normal`, `reference`, or `steps` | `normal` |
 | `frames` | Images to render, of which the shortest time is printed | 1 |

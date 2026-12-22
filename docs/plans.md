@@ -8,30 +8,36 @@ The goal is one continuous space with planets, moons, and galaxies at their real
 distances. You could fly from the ground of one planet to that of another without
 loading screens or stand-ins.
 
+The [planet](world.md#the-planet) that exists now is the first part of it. The rest builds on that:
+
 **Positions.** Each position in space is three 128-bit whole numbers in steps of 2⁻³²
 metres, a quarter of a nanometre. That covers far more than the observable universe and is
-equally precise everywhere. The graphics card still receives only positions near the camera.
+equally precise everywhere. The camera counts from the centre of the body that it is closest to, and
+changes to the next one on the way between them. The graphics card still receives only positions near
+the camera.
 
-**Planets, moons, and asteroids** are to be real, solid spheres of every size, from small
-rocks to planets as large as Earth:
+**Planets, moons, and asteroids** are solid balls of voxels like the first planet, down to rocks of a
+few metres. Hills are lower and narrower on small ones. Bodies keep so far apart that only the closest
+one is ever near enough to show its voxels. All others are drawn as
+[smooth balls](loading.md#which-levels-are-loaded), which is exactly what their voxels look like
+from there, and as points of light from still further away.
 
-- Walking straight on brings you back to where you started.
-- You always stand flat on the voxels and never at an angle to them.
-- Nothing jumps, flips, or changes its grid while you move.
-- No place has bent, squashed, or missing voxels.
-- The ball you see from space consists of the same voxels as the ground.
+**Stars and galaxies** follow from the seed, as terrain does. Bright ones are looked up in a large
+region and faint ones only near the camera, so their number stays bounded. Every star that you see is
+a place that you can fly to. The glow of a galaxy is computed from the same density as its stars.
 
-How is undecided. No grid of squares covers a sphere without irregular points, so either
-those points have to go unnoticed, or the voxels have to work differently.
+Undecided are:
 
-**Stars and galaxies** follow from the seed, as terrain does. Bright ones are stored for a
-large region and faint ones only near the camera, so their number stays bounded. The glow of
-a galaxy is computed from the same density as its stars.
+- how bright galaxies are. At their true brightness, the eye sees little more than their cores.
+- how you find a planet among thousands of points of light
 
 ## Physics
 
 - Gravity, walking, jumping, and collision with voxels.
-- Speeds that suit the distances between planets.
+- Speeds that grow with the distance to the ground, so that you can cross the space between planets and
+  between stars, and slow down by themselves before you arrive.
+- Free flight in space, where no direction is up, and a gentle turn upright on the way down to a
+  planet.
 
 ## Building
 
@@ -42,6 +48,7 @@ a galaxy is computed from the same density as its stars.
   of their own colours.
 - Caves and other shapes that a height for each column cannot describe.
 - Edits that show at any distance. They now end at level 6, about 14 kilometres away.
+- Edits on several planets.
 
 ## Rendering
 

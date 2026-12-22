@@ -12,12 +12,14 @@
 | `src/offers.rs` | Which images the compositor takes, and with which card it draws |
 | `src/system.rs` | Linux system calls |
 | `src/camera.rs` | Position, direction, field of view |
+| `src/globe.rs`, `src/placement.rs` | The planet's grid and the flat map of it, which ground each part of the map shows |
+| `src/vector.rs` | Vectors in space, and complex numbers for points in a plane |
 | `src/world.rs`, `src/terrain.rs` | Voxels, edits, generated heights |
 | `src/sector.rs` | Sectors built from the world |
 | `src/tree.rs`, `src/surface.rs` | The form in which they are stored, the planes in it |
 | `src/view.rs` | What a camera needs loaded |
-| `src/streaming.rs` | Which cubes to load, in how much memory, and what to build again after edits |
-| `src/level.rs`, `src/torus.rs` | The sectors of one level, its cube, and what the shaders know of them |
+| `src/streaming.rs` | Which boxes to load, in how much memory, and what to build again after edits |
+| `src/level.rs`, `src/torus.rs` | The sectors of one level, its box, and what the shaders know of them |
 | `src/storage.rs` | Where sectors lie in memory |
 | `src/workers.rs` | Building sectors in the background |
 | `src/bits.rs`, `src/vectorised.rs` | Masks of 64 bits, loops compiled for each kind of processor |
@@ -35,6 +37,7 @@
 | `shaders/borders.glsl` | What lies between the faces behind two neighbouring pixels |
 | `shaders/material.glsl`, `shaders/lighting.glsl`, `shaders/openness.glsl` | Colour of voxels, light on their faces |
 | `shaders/shading.glsl` | What a pixel sees of them |
+| `shaders/sky.glsl` | What a pixel sees beyond all voxels |
 | `examples/headless.rs` | Images and benchmarks without a window |
 | `build.rs`, `build.sh` | Compiling the shaders, [commands](building.md#commands) |
 
@@ -42,7 +45,7 @@
 
 ```mermaid
 flowchart LR
-    terrain --> world --> sector --> workers --> level --> streaming
+    globe --> terrain --> world --> sector --> workers --> level --> streaming
     surface --> tree --> sector
     tree --> storage
     storage --> workers
@@ -53,6 +56,9 @@ flowchart LR
     protocol --> offers --> window
     fences --> window
     camera --> view --> streaming
+    globe --> placement --> sector
+    globe --> view
+    globe --> frame
     level --> view
 ```
 
@@ -64,7 +70,7 @@ Neither the world nor the loading knows about Vulkan: `storage` asks for memory,
 
 | Thread | Work |
 | --- | --- |
-| The main one | Window, input, camera, moving the cubes, and telling the graphics card what to draw |
+| The main one | Window, input, camera, moving the boxes, and telling the graphics card what to draw |
 | `jord-world-0` and further | Building sectors, with lowered priority |
 
 The main thread hands out jobs through a queue and gets finished sectors through a channel. It
@@ -77,9 +83,10 @@ edits can go on meanwhile.
 
 | What is tested | How |
 | --- | --- |
-| Terrain | Against a second, plain version of the same function with more exact numbers, on every level and at far places |
+| The planet's grid | The way to the grid and back. Rows of voxels run on across the edges between faces. Voxels are as large as documented, everywhere on the planet. The map shows what a straight way over the ground leads to, also around corners. The shaders' series against the exact function |
+| Terrain | Against a second, plain version of the same function with more exact numbers, on every level, on all faces, and close to corners |
 | Sectors | Voxel by voxel against the world, with edits. The planes in the trees must never call air solid or solid air |
-| Loading | A camera flies through the world while every visible cube has to be complete and correct. Memory runs out on purpose. Every frame is drawn as late as possible, and still has to find all that it was made for |
+| Loading | A camera flies through the world while every visible box has to be complete and correct. Memory runs out on purpose. Every frame is drawn as late as possible, and still has to find all that it was made for |
 | Openness cubes | Every block that claims to be measured has to hold the right place |
 | Shaders | Their source is read, and each structure and number that Rust shares with them is compared |
 | Window and input | The test plays the compositor over a pair of sockets |

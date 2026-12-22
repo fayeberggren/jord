@@ -1,8 +1,7 @@
 # Jord
 
-Jord is a voxel game written in Rust and Vulkan. Its world is a grid of voxels, solid cubes
-1/16 metre wide, addressed with signed 64-bit coordinates and bent around a planet of Earth's
-size when drawn, without seams, poles, or edges.
+Jord is a voxel game written in Rust and Vulkan. Its world is a planet of Earth's size, a solid ball
+of cubes 1/16 metre wide. Go straight on for long enough, and you come back to where you started.
 
 You fly through hills that a function computes from a seed, and see as far as the horizon.
 There is no gravity, digging, or building. [Limits](docs/limits.md) lists what the game lacks.
@@ -20,7 +19,7 @@ To leave the game, close its window.
 ## How it works
 
 Jord draws no triangles: for each pixel, the graphics card follows a ray through trees of
-voxels. Nested cubes of voxels surround the camera, each twice as coarse as the one inside
+voxels. Nested boxes of voxels surround the camera, each twice as coarse as the one inside
 it, up to beyond the horizon. The [wiki](docs/README.md) describes all of it: the world,
 loading, rendering, light, movement, the window, performance, the source code, and what is
 planned.

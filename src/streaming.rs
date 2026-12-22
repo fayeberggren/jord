@@ -153,6 +153,8 @@ pub struct Streamer {
     storage: Arc<SectorStorage>,
     workers: Workers,
     levels: [Level; LEVELS],
+    /// Whether the visible boxes reach as far as the camera sees.
+    is_covered: bool,
     rebuilds: Rebuilds,
     retired: Retired,
     memory: MemoryLimit,
@@ -177,6 +179,7 @@ impl Streamer {
             camera: [0.0; 3],
             storage,
             levels: std::array::from_fn(Level::new),
+            is_covered: false,
             rebuilds: Rebuilds::default(),
             retired: Retired::default(),
             memory: MemoryLimit {
@@ -202,6 +205,10 @@ impl Streamer {
     }
     pub fn visible(&self, level: usize) -> Option<LevelBox> {
         self.levels[level].visible()
+    }
+    /// Whether the visible boxes hold all ground that the camera can see.
+    pub fn is_covered(&self) -> bool {
+        self.is_covered
     }
     pub fn contents(&self, level: usize) -> &Contents {
         self.levels[level].contents()
@@ -300,28 +307,25 @@ impl Streamer {
             self.memory.span += 2;
         }
         let limit = self.memory.span;
-        let mut is_covered = false;
-        let coarsest = self.globe.coarsest_level().min(LEVELS as u32 - 1);
-        for (index, level) in (0..=coarsest).zip(&mut self.levels) {
+        self.is_covered = false;
+        let mut is_enough = false;
+        for (index, level) in (0..=self.globe.coarsest_level()).zip(&mut self.levels) {
             let scale = SECTOR_EDGE as f64 * f64::from(1u32 << index);
-            // Up to behind the horizon. The coarsest level has to end there.
+            // No further than to behind the horizon.
             let furthest = 2 * (SPARE_REACH * view.reach / scale + SLACK).ceil() as i64;
-            let wanted = if index == coarsest {
-                furthest
-            } else {
-                furthest.min(view.span).min(limit)
-            };
-            let wanted = wanted.clamp(FIRST_SPAN, *SPANS.end());
+            let wanted = furthest.min(view.span).min(limit).max(FIRST_SPAN);
             let camera = in_sectors(index);
             update.changed |= level.finish_boxes(camera, &mut self.retired);
             // A level is needed when it reaches the ground, and the finer boxes end before the
             // horizon as they are now.
-            if index < view.finest || is_covered {
+            if index < view.finest || is_enough {
                 continue;
             }
             (self.workers).submit(level.start_box(camera, wanted, limit, frames.completed));
-            let shown = level.visible().map_or(FIRST_SPAN, |visible| visible.span);
-            is_covered = (shown as f64 / 2.0 - SLACK) * scale >= view.reach;
+            let visible = level.visible();
+            let span = visible.map_or(FIRST_SPAN, |visible| visible.span);
+            is_enough = (span as f64 / 2.0 - SLACK) * scale >= view.reach;
+            self.is_covered = is_enough && visible.is_some();
         }
         if self.memory.retry.is_none() && !self.is_loading() {
             self.memory.delay = MEMORY_RETRY;
@@ -984,11 +988,11 @@ mod tests {
 
     #[test]
     fn boxes_follow_the_camera_while_memory_is_full() {
-        let mut fixture = Fixture::new(World::default(), 2);
+        let mut fixture = Fixture::new(World::default(), 3);
         let mut camera = [0.0, ground(0, 0), 0.0];
         fixture.settle(camera, FAR);
         fixture.streamer.memory.delay = LONGEST_MEMORY_RETRY;
-        // More than fits in two blocks.
+        // More than fits in three blocks.
         fixture.span = 60;
         fixture.settle(camera, FAR);
         for _ in 0..12 {

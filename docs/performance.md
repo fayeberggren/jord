@@ -75,7 +75,7 @@ At the reference settings the game uses about 1,2 gigabytes of graphics memory a
 
 | What | Megabytes | Grows with |
 | --- | --- | --- |
-| Sectors | 940, in blocks of 67 | The area of ground in the cubes |
+| Sectors | 940, in blocks of 67 | The area of ground in the boxes |
 | Images and lists between the steps of a frame | 118 | Pixels, 32 bytes for each |
 | Up to four images shared with the compositor | 59 | Pixels, 4 bytes for each in each image |
 | Table of sectors | 50 | Levels, 64³ entries of 16 bytes for each |
@@ -109,7 +109,7 @@ On the processor, only when something changes:
 | Building a sector | O(chunks the ground crosses · 64² + leaves stored) | [sector.rs](../src/sector.rs), [tree.rs](../src/tree.rs) |
 | Storing a sector | O(bytes of its tree + log free places) | [storage.rs](../src/storage.rs) |
 | Freeing a sector | O(log free places) | [storage.rs](../src/storage.rs) |
-| Moving a level's cube | O(64² sector columns · (16 groups + log waiting jobs)) | [level.rs](../src/level.rs) |
+| Moving a level's box | O(64² sector columns · (16 groups + log waiting jobs)) | [level.rs](../src/level.rs) |
 | Adding or taking a job | O(log waiting jobs) | [workers.rs](../src/workers.rs) |
 | Choosing which openness to measure | O(blocks of the cubes that move or have changed), 16³ for each | [openness.rs](../src/openness.rs) |
 | Looking up a voxel in the world | O(log edited chunks) | [world.rs](../src/world.rs) |

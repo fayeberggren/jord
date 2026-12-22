@@ -65,7 +65,8 @@ const RIDGE_ONSET: [f32; 2] = [-0.25, 0.55];
 
 // In voxels.
 const WARP_AMPLITUDE: f32 = 4096.0;
-const BASE_HEIGHT: f32 = 1024.0;
+/// Of all ground from [`FLAT_LEVEL`] on.
+pub const BASE_HEIGHT: f32 = 1024.0;
 const BROAD_AMPLITUDE: f32 = 4608.0;
 const RIDGE_AMPLITUDE: f32 = 2560.0;
 const DETAIL_AMPLITUDE: f32 = 320.0;
@@ -473,6 +474,8 @@ impl Points {
 
 /// Binary logarithm of the voxels along the shortest wavelength that a level shows.
 const FEWEST_VOXELS_SHIFT: u32 = 2;
+/// From this level on, voxels are too large to show any hills.
+pub const FLAT_LEVEL: u32 = BROAD_WAVES[0].length - FEWEST_VOXELS_SHIFT + 1;
 
 /// A gradient noise over a square of points. Its rows have to be asked for in order.
 struct Noise<const N: usize> {

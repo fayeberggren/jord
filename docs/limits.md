@@ -10,7 +10,7 @@ This page lists how far the present game goes. [Plans](plans.md) describes what 
 | Changing the world | No key digs or builds, although [edits](world.md#edits) work inside the game |
 | Ground | One material, and no caves, water, or plants |
 | Light | A sun that stands still and that you cannot see, no shadows, and a black sky |
-| Space | One planet, with nothing around it |
+| Space | One planet, with nothing around it. At the speeds of the present game, you do not get far from it |
 | Saving | Nothing is written to disk. Each start shows the same world from the same place |
 | Other players | None |
 | Sound, menus, settings, text on the screen | None |
@@ -19,7 +19,7 @@ This page lists how far the present game goes. [Plans](plans.md) describes what 
 
 ## How far things reach
 
-The distances hold for a window of 1.440 lines, where [cubes](loading.md#levels) are 28 sectors
+The distances hold for a window of 1.440 lines, where [boxes](loading.md#levels) are 28 sectors
 wide.
 
 | What | Limit | Reason |
@@ -27,9 +27,9 @@ wide.
 | Down | A quarter of the planet's radius from its centre | Voxels get ever smaller further down |
 | Smooth movement | About 10¹³ m from the planet | [Precision of the camera's position](world.md#coordinates) |
 | Generated ground | From -297 m to 585 m | The [layers](world.md#terrain) of the terrain |
-| Full-size voxels | 224 m from the camera | The cube of level 0 |
+| Full-size voxels | 224 m from the camera | The box of level 0 |
 | Edits | 14 km from the camera | Only levels 0 to 6 hold them |
-| Sharpness of far levels | Up to 3.170 lines at 85° | Cubes of at most 60 sectors |
+| Sharpness of far levels | Up to 3.170 lines at 85° | Boxes of at most 60 sectors |
 
 ## Where voxels are not cubes
 

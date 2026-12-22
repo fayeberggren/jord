@@ -15,7 +15,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_EXT_control_flow_attributes : require
 
-const int level_count = 24;
+const int level_count = 14;
 const int scale_count = 14;
 const int path_terms = 7;
 const float path_reach = 0.25;
@@ -98,6 +98,9 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Fra
     vec2 image;
     float range;             // No ray meets terrain further away, in metres,
     float top;               // or further than this from the planet's centre.
+    // The planet as a smooth ball, where it is in sight beyond all loaded levels, in metres:
+    float ball_radius;       // zero if it is not,
+    float ball_tangent;      // and how far from the camera rays touch it.
     // Only these levels are loaded, up to but without the last one.
     uint first_level;
     uint end_level;

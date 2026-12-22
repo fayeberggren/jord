@@ -3,8 +3,9 @@
 ## Levels
 
 Far voxels are smaller than a pixel, so drawing every one of them would be slow and would
-shimmer. Jord therefore has up to 24 copies of the world, called levels. Voxels of level 0
-are full size. Those of level 1 are twice as wide, and so on.
+shimmer. Jord therefore has 14 copies of the world, called levels. Voxels of level 0 are full
+size. Those of level 1 are twice as wide, and so on up to level 13 with voxels of 512 metres. Even
+wider ones would show no hills any more.
 
 Each level is loaded as a box around the camera, on the [map](world.md#coordinates) that shows the
 planet's grid flat. The boxes are nested: a ray looks through the box of level 0 first, then
@@ -68,8 +69,10 @@ With 28 sectors, the levels are:
 | 9 | 32 m | 229 km | 57 km away |
 | 10 | 64 m | up to 459 km | 115 km away |
 | 11 | 128 m | up to 918 km | 229 km away |
+| 12 | 256 m | up to 1.835 km | 459 km away |
+| 13 | 512 m | 3.670 km | 918 km away |
 
-Each further level doubles these numbers. Coarse voxels are lit as the full-size voxels they stand
+Coarse voxels are lit as the full-size voxels they stand
 for, which hides where one level ends. [Light](light.md#voxels-smaller-than-a-pixel) explains how.
 
 ### Which levels are loaded
@@ -84,8 +87,12 @@ finest levels are left out as well, since their boxes would not reach down to th
 | 1 km | 235 km | 1 to 11 |
 | 10 km | 468 km | 6 to 12 |
 | 100 km | 1.229 km | 9 to 13 |
-| 1.000 km | 3.464 km | 12 to 15 |
-| 10.000 km | 7.567 km | 16 |
+| 1.000 km | 3.464 km | 12 and 13 |
+| 2.500 km | 5.009 km | None |
+
+Beyond level 13 the planet is drawn as a smooth ball, which is what its ground looks like from
+there: from 205 kilometres up it begins to show at the horizon, and from 2.300 kilometres up it is
+all there is. Below the highest peaks the ball never shows, not even while levels are missing.
 
 While boxes are small, more levels are needed. The last one then grows until it reaches the
 horizon.

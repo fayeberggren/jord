@@ -26,7 +26,7 @@ These pages describe what Jord is and how it works. Each covers one subject.
 | Seed | The number from which all terrain follows |
 | Edit | A change to a voxel, kept apart from the generated ground |
 | Level | A copy of the world in voxels of one size. Level 0 is full size, and each further level doubles it |
-| Cube of a level | The part of a level that is loaded around the camera |
+| Box of a level | The part of a level that is loaded around the camera |
 | Sector | 256³ voxels of one level, the unit that is generated and stored |
 | Chunk | 64³ voxels |
 | Brick | 16³ voxels |
