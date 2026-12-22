@@ -7,6 +7,7 @@ mod frame;
 mod glsl;
 pub mod gpu;
 mod input;
+mod offers;
 mod openness;
 mod pass;
 mod presentation;

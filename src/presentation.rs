@@ -4,8 +4,9 @@
 use crate::{
     fences::{Card, Fences},
     gpu::{Gpu, Result},
+    offers::Offers,
     renderer::{COLOUR_FORMAT, FRAMES_IN_FLIGHT, Output},
-    window::{Buffer, Offers, PATIENCE, SharedImage, Size, Window},
+    window::{Buffer, PATIENCE, SharedImage, Size, Window},
 };
 use ash::vk;
 use std::{

@@ -8,6 +8,7 @@
 | `src/app.rs` | Frame loop |
 | `src/window.rs`, `src/input.rs` | Window, showing images, keyboard and mouse |
 | `src/wayland.rs`, `src/protocol.rs` | Messages to the compositor, the objects they are about |
+| `src/offers.rs` | Which images the compositor takes, and with which card it draws |
 | `src/system.rs` | Linux system calls |
 | `src/camera.rs` | Position, direction, field of view |
 | `src/world.rs`, `src/terrain.rs` | Voxels, edits, generated heights |
@@ -42,6 +43,7 @@ flowchart LR
     streaming --> openness --> renderer
     wayland --> protocol --> input --> window --> presentation --> app
     renderer --> presentation
+    protocol --> offers --> window
     camera --> streaming
 ```
 

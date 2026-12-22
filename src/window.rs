@@ -4,6 +4,7 @@ use crate::{
     fences,
     gpu::Result,
     input::{Input, KEYBOARD_ON_KEYMAP},
+    offers::{FORMAT, FORMATS_ON_FORMAT_TABLE, Formats, Offers},
     protocol::{Globals, Object, REGISTRY_ON_GLOBAL, words},
     system::Waker,
     wayland::{
@@ -12,11 +13,7 @@ use crate::{
     },
 };
 use std::{
-    fs::File,
-    os::{
-        fd::{AsFd, BorrowedFd, OwnedFd},
-        unix::fs::FileExt,
-    },
+    os::fd::{AsFd, BorrowedFd},
     time::{Duration, Instant},
 };
 
@@ -27,9 +24,6 @@ pub const PATIENCE: Duration = Duration::from_millis(100);
 const READY_LIMIT: Duration = Duration::from_secs(10);
 /// Size where the compositor leaves the choice to us.
 const PREFERRED_SIZE: [i32; 2] = [1280, 720];
-/// Format of every [`SharedImage`]: `DRM_FORMAT_XBGR8888`, the kernel's name for the
-/// renderer's format without its transparency, so that the display can show it directly.
-const FORMAT: u32 = u32::from_le_bytes(*b"XB24");
 /// Scales come in this part of one.
 const SCALE_UNIT: u32 = 120;
 
@@ -59,11 +53,6 @@ const VIEWPORT_GET_VIEWPORT: u16 = 1;
 const VIEWPORT_SET_DESTINATION: u16 = 2;
 const DMA_BUF_CREATE_PARAMS: u16 = 1;
 const DMA_BUF_GET_SURFACE_FEEDBACK: u16 = 3;
-const FORMATS_ON_DONE: u16 = 0;
-const FORMATS_ON_FORMAT_TABLE: u16 = 1;
-const FORMATS_ON_MAIN_DEVICE: u16 = 2;
-const FORMATS_ON_TRANCHE_DONE: u16 = 3;
-const FORMATS_ON_TRANCHE_FORMATS: u16 = 5;
 const BUFFER_PLANES_DESTROY: u16 = 0;
 const BUFFER_PLANES_ADD: u16 = 1;
 const BUFFER_PLANES_CREATE_IMMED: u16 = 3;
@@ -111,19 +100,6 @@ pub struct Buffer {
     timeline: Option<u32>,
 }
 
-/// Layouts of images that the compositor takes, by their modifiers: groups that it likes
-/// ever less.
-pub type Offers = Vec<Vec<u64>>;
-
-/// Collects the parts in which [`Offers`] arrive.
-#[derive(Default)]
-struct Formats {
-    /// Formats and their modifiers, which the groups refer to.
-    table: Vec<(u32, u64)>,
-    group: Vec<u64>,
-    groups: Offers,
-}
-
 /// What the compositor asked for last.
 #[derive(Clone, Copy)]
 struct Configuration {
@@ -155,7 +131,6 @@ pub struct Window {
     dma_bufs: u32,
     formats: Formats,
     offers: Offers,
-    device: u64,
     /// Buffers without a timeline that the compositor uses, and whether to destroy them
     /// after that.
     held: Vec<(u32, bool)>,
@@ -243,7 +218,6 @@ impl Window {
             dma_bufs,
             formats: Formats::default(),
             offers: Offers::new(),
-            device: 0,
             held: Vec::new(),
             timelines,
             points: None,
@@ -277,10 +251,9 @@ impl Window {
     pub fn waker(&self) -> Waker {
         self.waker.clone()
     }
-    /// The device number of the graphics card that the compositor draws with, or zero if
-    /// it does not tell.
+    /// See [`Formats::device`].
     pub fn device(&self) -> u64 {
-        self.device
+        self.formats.device
     }
     pub fn offers(&self) -> &Offers {
         &self.offers
@@ -516,51 +489,13 @@ impl Window {
             }
             (Object::Shown(frame), PRESENTATION_ON_PRESENTED) => self.shown = Some(frame),
             (Object::Turn(frame), _) => self.turned = Some(frame),
-            (Object::Formats, _) => self.handle_formats(event, descriptor)?,
+            (Object::Formats, _) => {
+                if let Some(offers) = self.formats.handle(event, descriptor)? {
+                    self.offers = offers;
+                    self.is_woken = true;
+                }
+            }
             _ => self.input.handle(&mut self.connection, event)?,
-        }
-        Ok(())
-    }
-
-    /// O(entries of the table, or of the group).
-    fn handle_formats(
-        &mut self,
-        mut event: Event<Object>,
-        descriptor: Option<OwnedFd>,
-    ) -> Result<()> {
-        match event.opcode {
-            FORMATS_ON_FORMAT_TABLE => {
-                if let Some(descriptor) = descriptor {
-                    self.formats.table = format_table(descriptor.into(), event.uint()?)?;
-                }
-            }
-            FORMATS_ON_MAIN_DEVICE => {
-                let number = <[u8; 8]>::try_from(event.array()?)
-                    .map_err(|_| "The compositor's graphics card has no device number")?;
-                self.device = u64::from_ne_bytes(number);
-            }
-            FORMATS_ON_TRANCHE_FORMATS => {
-                for index in event.array()?.as_chunks::<2>().0 {
-                    let index = usize::from(u16::from_ne_bytes(*index));
-                    let (format, modifier) = *(self.formats.table.get(index))
-                        .ok_or("The compositor offers an image format that it does not name")?;
-                    if format == FORMAT {
-                        self.formats.group.push(modifier);
-                    }
-                }
-            }
-            FORMATS_ON_TRANCHE_DONE => {
-                let group = std::mem::take(&mut self.formats.group);
-                self.formats.groups.push(group);
-            }
-            FORMATS_ON_DONE => {
-                self.offers = std::mem::take(&mut self.formats.groups);
-                if self.offers.is_empty() {
-                    return Err("The compositor takes no images from the graphics card".into());
-                }
-                self.is_woken = true;
-            }
-            _ => {}
         }
         Ok(())
     }
@@ -587,34 +522,21 @@ fn describe(
     }
 }
 
-/// Reads pairs of a format and a modifier. O(size).
-fn format_table(file: File, size: u32) -> Result<Vec<(u32, u64)>> {
-    const ENTRY: usize = 16;
-    // The groups' 16-bit indices reach no further.
-    let mut bytes = vec![0; (size as usize).min(ENTRY << 16)];
-    file.read_exact_at(&mut bytes, 0)
-        .map_err(|error| format!("Cannot read the compositor's image formats: {error}"))?;
-    let entries = bytes.as_chunks::<ENTRY>().0.iter();
-    Ok(entries
-        .map(|entry| {
-            let number = u128::from_le_bytes(*entry);
-            (number as u32, (number >> 64) as u64)
-        })
-        .collect())
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::wayland::{
-        Argument,
-        tests::{connected, id_of, requests, temporary_file},
+    use crate::{
+        offers::FORMATS_ON_DONE,
+        wayland::{
+            Argument,
+            tests::{connected, id_of, requests, temporary_file},
+        },
     };
 
     /// A window and the compositor that it runs under.
     pub struct Scene {
         pub window: Window,
-        compositor: Connection<Object>,
+        pub compositor: Connection<Object>,
     }
     impl Scene {
         /// Opens a window under a compositor that has these interfaces besides the needed
@@ -693,26 +615,6 @@ pub(crate) mod tests {
                 timeline: self.window.has_timelines().then(|| file.as_fd()),
             };
             self.window.add_buffer(&image).unwrap()
-        }
-
-        /// Sends the format table with pairs of a format and a modifier.
-        fn send_table(&mut self, entries: &[(u32, u64)]) {
-            let content: Vec<u8> = (entries.iter())
-                .flat_map(|(format, modifier)| {
-                    (u128::from(*format) | u128::from(*modifier) << 64).to_le_bytes()
-                })
-                .collect();
-            self.compositor.attach(temporary_file(&content));
-            let formats = self.id(Object::Formats);
-            let size = Uint(content.len() as u32);
-            self.send(formats, FORMATS_ON_FORMAT_TABLE, &[size])
-                .unwrap();
-        }
-        /// Sends a group with one entry of the table.
-        fn send_group(&mut self, index: u32) -> Result<()> {
-            let formats = self.id(Object::Formats);
-            self.send(formats, FORMATS_ON_TRANCHE_FORMATS, &[Uint(2), Uint(index)])?;
-            self.send(formats, FORMATS_ON_TRANCHE_DONE, &[])
         }
     }
 
@@ -868,28 +770,5 @@ pub(crate) mod tests {
         assert_eq!(pixels(120), [1282, 721]);
         assert_eq!(pixels(150), [1603, 901]);
         assert_eq!(pixels(144), [1538, 865]);
-    }
-
-    #[test]
-    fn offers_refer_to_the_last_table() {
-        let mut scene = Scene::new(&[]);
-        let formats = scene.id(Object::Formats);
-        scene.send_table(&[(FORMAT, 7), (1, 8), (FORMAT, 9)]);
-        for index in [2, 1, 0] {
-            scene.send_group(index).unwrap();
-        }
-        assert!(scene.window.offers().is_empty());
-        scene.send(formats, FORMATS_ON_DONE, &[]).unwrap();
-        assert_eq!(*scene.window.offers(), [vec![9], vec![], vec![7]]);
-        // Later offers may come without a table.
-        scene.send_group(0).unwrap();
-        scene.send(formats, FORMATS_ON_DONE, &[]).unwrap();
-        assert_eq!(*scene.window.offers(), [[7]]);
-
-        let error = scene.send_group(3).unwrap_err().to_string();
-        assert!(error.contains("does not name"), "{error}");
-        let short = File::from(temporary_file(&[0; 24]));
-        let error = format_table(short, 32).unwrap_err().to_string();
-        assert!(error.contains("Cannot read"), "{error}");
     }
 }
