@@ -37,8 +37,8 @@ void main()
     vec4 colour = imageLoad(colours, pixel);
     uvec4 hit = imageLoad(hits, pixel);
     Face face = face_at(pixel, hit);
+    float strength = edge_strength(edge, colour);
     Border borders[4];
-    vec3 walls[4];
     vec3 beyond[4];
     bool is_clear = true;
     for (int side = 0; side < 4 && is_clear; ++side) {
@@ -46,13 +46,11 @@ void main()
         vec4 next_colour = imageLoad(colours, next);
         uvec4 next_hit = imageLoad(hits, next);
         Face next_face = face_at(next, next_hit);
-        bool differs = is_different(colour, next_colour);
+        bool are_faces = is_face(next_hit);
         int kind = no_border;
-        if (!is_face(next_hit)) {
-            kind = differs ? unclear_border : no_border;
-        } else if (differs
-            || colour.a > 0.0 && next_colour.a > 0.0 && is_wall_visible(face, next_face)) {
-            kind = border_between(face, next_face, next - pixel, borders[side]);
+        if (is_edge_between(colour, face, next_colour, next_face, are_faces, strength)) {
+            kind = are_faces ? border_between(face, next_face, next - pixel, borders[side])
+                : unclear_border;
         }
         is_clear = kind != unclear_border;
         if (kind == no_border) {
@@ -61,10 +59,6 @@ void main()
         } else if (is_clear) {
             borders[side].line /= length(borders[side].line.xy);
         }
-        if (is_clear && borders[side].has_wall) {
-            walls[side] = wall_colour(borders[side], view_ray(vec2(pixel) + 0.5),
-                hit_distance(hit));
-        }
         beyond[side] = decoded(next_colour.rgb);
     }
     if (!is_clear) {
@@ -72,6 +66,13 @@ void main()
         return;
     }
 
+    vec3 walls[4];
+    for (int side = 0; side < 4; ++side) {
+        if (borders[side].has_wall) {
+            walls[side] = wall_colour(borders[side], view_ray(vec2(pixel) + 0.5),
+                hit_distance(hit));
+        }
+    }
     vec3 centre = decoded(colour.rgb);
     vec3 light = vec3(0.0);
     for (int i = 0; i < place_count; ++i) {
@@ -89,8 +90,6 @@ void main()
             && inside_line(borders[across].wall_end, places[i]) > 0.0;
         light += across < 0 ? centre : is_wall ? walls[across] : beyond[across];
     }
-    light /= float(place_count);
-    // What a surface shows of its smallest voxels is smooth already.
-    light = mix(centre, light, edge_has_gap(edge) ? 1.0 : colour.a);
+    light = mix(centre, light / float(place_count), strength);
     imageStore(smoothed, pixel, vec4(encoded(light), 1.0));
 }

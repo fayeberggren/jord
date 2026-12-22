@@ -1,6 +1,7 @@
 #version 460
 
 // Lists the pixels with an edge between them and a neighbour, which one ray does not describe.
+// O(neighbours) for each pixel.
 
 #include "borders.glsl"
 #include "edges.glsl"
@@ -42,11 +43,10 @@ void main()
             }
             vec4 next_colour = imageLoad(colours, next[i]);
             bool are_faces = is_face(hit) && is_face(next_hits[i]);
-            bool differs = is_different(colour, next_colour);
-            if (differs || are_faces && colour.a > 0.0 && next_colour.a > 0.0
-                && is_wall_visible(face_at(pixel, hit), face_at(next[i], next_hits[i]))) {
+            if (is_edge_between(colour, face_at(pixel, hit), next_colour,
+                face_at(next[i], next_hits[i]), are_faces, is_apart ? 1.0 : colour.a)) {
                 is_edge = true;
-                has_gap = has_gap || differs && is_apart;
+                has_gap = has_gap || is_apart;
                 is_clear = is_clear && are_faces;
             }
         }

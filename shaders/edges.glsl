@@ -21,9 +21,11 @@ ivec2 edge_pixel(uint edge)
 {
     return ivec2(edge & 0xffffu, edge >> 16 & 0x7fffu);
 }
-bool edge_has_gap(uint edge)
+// How much of what more rays find a listed pixel takes on: what a surface shows of its smallest
+// voxels is smooth already.
+float edge_strength(uint edge, vec4 colour)
 {
-    return edge >> 31 != 0u;
+    return edge >> 31 != 0u ? 1.0 : colour.a;
 }
 
 uint list_start(uint list)

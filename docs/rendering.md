@@ -85,8 +85,9 @@ steps along such an edge are what makes an image look jagged. Three steps smooth
 
 [find_edges.comp](../shaders/find_edges.comp) lists the pixels on an edge. An edge is a
 visible step in colour next to a single voxel face or to ground seen from its side, or
-together with a step in distance. It can also be a wall between two steps that is thinner than a
-pixel, so that no ray has met it. Smooth ground therefore costs nothing extra.
+together with a step in distance. Steps that smoothing would change too little to see do not
+count. An edge can also be a wall between two steps that is thinner than a pixel, so that no
+ray has met it. Smooth ground therefore costs nothing extra.
 
 [smooth_edges.comp](../shaders/smooth_edges.comp) works out most edges near you without looking
 at the world again. Voxels are cubes in a grid, so the faces behind two neighbouring pixels

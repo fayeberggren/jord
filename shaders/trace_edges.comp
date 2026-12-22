@@ -57,8 +57,7 @@ void main()
             light += lights[invocation + i];
         }
         light /= float(sample_count + 1u);
-        // What a surface shows of its smallest voxels is smooth already.
-        light = mix(centre, light, edge_has_gap(edge) ? 1.0 : colour.a);
+        light = mix(centre, light, edge_strength(edge, colour));
         imageStore(smoothed, pixel, vec4(encoded(light), 1.0));
     }
 }

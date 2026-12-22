@@ -6,6 +6,7 @@
 #ifndef BORDERS_GLSL
 #define BORDERS_GLSL
 #include "hit.glsl"
+#include "image.glsl"
 #include "rays.glsl"
 #include "world.glsl"
 
@@ -69,6 +70,14 @@ bool is_wall_visible(Face face, Face next)
     // The wall looks towards where the ray to the back face passes the front one.
     return plane_depth(front, back_ray) < endless
         && any(lessThan(vec3(cells_beside(front, back_ray)) * back_ray, vec3(0.0)));
+}
+// Whether an edge can be seen between a pixel and the next, of which `are_faces` tells whether
+// both show faces of full-size voxels. For `strength` see `is_different`. O(1).
+bool is_edge_between(vec4 colour, Face face, vec4 next_colour, Face next, bool are_faces,
+    float strength)
+{
+    return is_different(colour, next_colour, strength)
+        || are_faces && colour.a > 0.0 && next_colour.a > 0.0 && is_wall_visible(face, next);
 }
 
 struct Border {

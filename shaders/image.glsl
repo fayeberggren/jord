@@ -27,11 +27,12 @@ ivec2 next_pixel(ivec2 pixel, int side)
 }
 
 const float least_contrast = 0.06;       // Of encoded colours.
-// Whether the step from one colour to another can be seen.
-bool is_different(vec4 colour, vec4 other)
+// Whether smoothing the step from one colour to another can be seen, if it changes the pixel by
+// the share `strength` of it.
+bool is_different(vec4 colour, vec4 other, float strength)
 {
     vec3 difference = abs(colour.rgb - other.rgb);
-    return max(difference.r, max(difference.g, difference.b)) > least_contrast;
+    return strength * max(difference.r, max(difference.g, difference.b)) > least_contrast;
 }
 
 // Linear light to sRGB-encoded values, and back.
