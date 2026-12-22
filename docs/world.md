@@ -48,8 +48,9 @@ which is smooth random relief of one typical width:
 | Ridges, only on higher ground | 512 m | up to 160 m |
 | Detail | 128 m | up to 20 m up or down |
 
-Two more layers push the others sideways by up to 256 metres, which bends the hills into
-less regular shapes.
+Ridges begin where the broad hills are a quarter of their depth below their middle height, and
+have their full height where the hills reach 55 % of theirs. Two more layers, 2048 m wide, push the
+others sideways by up to 256 metres, which bends the hills into less regular shapes.
 
 Each layer is computed only at fixed points, 128 along its width for full-size voxels, and
 smooth curves lead from point to point. The ground strays from the exact layers by less than a
@@ -59,18 +60,32 @@ larger voxels use half as many points, which keeps the error as small next to th
 The ground lies between -244 and 532 metres. All numbers are at the top of
 [terrain.rs](../src/terrain.rs).
 
-A voxel is solid when its centre is not above this surface. There are no caves, water,
-plants, or materials.
+A voxel is solid when its centre is not above this surface. A coarse level asks for the height
+in the middle of each of its columns, so it follows the same surface within half of its own
+voxels. There are no caves, water, or plants, and all ground is of one
+[material](light.md#material).
+
+The heights of a grid of columns cost O(columns). The code for them exists three times in the
+game, for processors with vectors of 128, 256, and 512 bits, and Jord picks the widest that yours
+has. All three give the same bits.
 
 ## Edits
 
-`World` keeps the seed and every 64³ chunk with a voxel that differs from the generated
-one. An edit that restores the generated voxel is forgotten again.
+`World` in [world.rs](../src/world.rs) keeps the seed and every 64³ chunk with a voxel that
+differs from the generated one. An edited chunk holds each of its voxels twice, in one bit each:
+as it is now, and whether it differs from the generated one. With its coarse copies that takes
+about 76 kilobytes of main memory. When no voxel of a chunk differs any more, the chunk is
+forgotten.
 
 Changing a voxel rebuilds the sectors that hold it on levels 0 to 6. Each level follows from the
 next finer one: a voxel is solid if at least four of the eight finer voxels in it are. A small
 edit therefore disappears where levels get coarse, and no edit appears beyond level 6, which
-ends about 14 kilometres away.
+ends about 14 kilometres away. [After an edit](loading.md#what-happens-after-an-edit) says how the
+sectors follow.
 
-The game has no input for digging or building yet. The storage, loading, and light for it
-are in place and tested.
+An edit costs O(log edited chunks + 64²). Edits work at any height that the grid reaches, also far
+above the ground.
+
+The game has no input for digging or building. The storage, loading, and light for it are in
+place, and the benchmark uses them to [dig a cave](building.md#run-the-benchmark). Edits are not
+saved.
