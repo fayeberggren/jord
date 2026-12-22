@@ -46,7 +46,7 @@ impl Drop for Instance {
 }
 
 /// Storage images that the compute passes use at once.
-pub const STORAGE_IMAGES: u32 = 18;
+pub const STORAGE_IMAGES: u32 = 17;
 
 /// A logical device with one queue that computes, draws, and presents.
 pub struct Gpu {

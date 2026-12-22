@@ -40,9 +40,10 @@ void main()
         return;
     }
     vec4 colour = imageLoad(colours, pixel);
-    float distance = imageLoad(depths, pixel).r;
+    uvec4 hit = imageLoad(hits, pixel);
+    float distance = hit_distance(hit);
     vec3 ray = view_ray(vec2(pixel) + 0.5);
-    uvec3 plane = face_plane(imageLoad(hits, pixel));
+    uvec3 plane = face_plane(hit);
     bool is_edge = false;
     bool has_gap = false;
     for (int axis = 0; axis < 2; ++axis) {
@@ -52,7 +53,7 @@ void main()
             ivec2 step = ivec2(0);
             step[axis] = 2 * i - 1;
             places[i] = clamp(pixel + step, ivec2(0), ivec2(frame.image) - 1);
-            distances[i] = imageLoad(depths, places[i]).r;
+            distances[i] = hit_distance(imageLoad(hits, places[i]));
         }
         // On a flat surface, the inverse of the distance changes evenly.
         float bend = 1.0 / distances[0] + 1.0 / distances[1] - 2.0 / distance;

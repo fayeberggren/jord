@@ -4,11 +4,14 @@
 // each, from 0 to 1.
 layout(set = 0, binding = 0, rgba8) uniform image2D colours;
 // What the ray through each pixel's centre hit, as `packed_hit` stores it.
-layout(set = 0, binding = 5, rgba32ui) uniform uimage2D hits;
-// Distance along that ray in metres.
-layout(set = 0, binding = 1, r32f) uniform image2D depths;
+layout(set = 0, binding = 1, rgba32ui) uniform uimage2D hits;
 
 const float sky_depth = 1e30;
+// Distance along a stored ray in metres.
+float hit_distance(uvec4 stored)
+{
+    return stored.y == 0u ? sky_depth : uintBitsToFloat(stored.z);
+}
 
 // Between which distances a ray through each corner of the image's tiles might meet
 // anything, beginning one tile before the first pixel.

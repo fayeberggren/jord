@@ -78,21 +78,19 @@ struct Compute {
 }
 /// The images' bindings.
 const COLOUR_BINDING: u32 = 0;
-const DEPTH_BINDING: u32 = 1;
+const HITS_BINDING: u32 = 1;
 const SAMPLED_CUBES_BINDING: u32 = 2;
 const WRITTEN_CUBES_BINDING: u32 = 3;
 const BEAMS_BINDING: u32 = 4;
-const HITS_BINDING: u32 = 5;
-const _: () = assert!(openness::SCALES as u32 + 4 == STORAGE_IMAGES);
+const _: () = assert!(openness::SCALES as u32 + 3 == STORAGE_IMAGES);
 
 /// Images and buffers that depend on the output's size.
 struct Targets {
     extent: vk::Extent2D,
     /// Holds sRGB-encoded values.
     colour: Image,
-    depth: Image,
-    beams: Image,
     hits: Image,
+    beams: Image,
     /// What passes leave for later ones, ending in the pixels that need more rays.
     results: Buffer,
 }
@@ -139,7 +137,7 @@ const COPY_READ: Use = (
     vk::AccessFlags2::TRANSFER_READ,
 );
 
-/// Matches `shaders/image.glsl`.
+/// Matches `shaders/image.glsl`, as the other formats match where theirs are declared.
 const COLOUR_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
 /// Pixels per side of a group of the passes that cover the image, and pixels per group
 /// of the one that covers a list. Match the shaders.
@@ -160,7 +158,6 @@ impl Renderer {
                 (Kind::Storage, 1),
                 (Kind::Sampled(sampler.handle), openness::SCALES as u32),
                 (Kind::Storage, openness::SCALES as u32),
-                (Kind::Storage, 1),
                 (Kind::Storage, 1),
             ],
             size_of::<Push>(),
@@ -286,9 +283,8 @@ impl Renderer {
         let targets = Targets {
             extent,
             colour: image(COLOUR_FORMAT, storage | vk::ImageUsageFlags::TRANSFER_SRC)?,
-            depth: image(vk::Format::R32_SFLOAT, storage)?,
-            beams: Image::new(&self.gpu, beams.into(), vk::Format::R32G32_SFLOAT, storage)?,
             hits: image(vk::Format::R32G32B32A32_UINT, storage)?,
+            beams: Image::new(&self.gpu, beams.into(), vk::Format::R32G32_SFLOAT, storage)?,
             results: Buffer::new(
                 &self.gpu,
                 RESULTS_HEADER + u64::from(pixels) * size_of::<u32>() as u64,
@@ -297,9 +293,8 @@ impl Renderer {
         };
         let bindings = [
             (COLOUR_BINDING, &targets.colour),
-            (DEPTH_BINDING, &targets.depth),
-            (BEAMS_BINDING, &targets.beams),
             (HITS_BINDING, &targets.hits),
+            (BEAMS_BINDING, &targets.beams),
         ];
         for (binding, image) in bindings {
             // SAFETY: the wait above means that no frame uses the set, and the images
@@ -485,9 +480,8 @@ impl Renderer {
                 |image, before| image_barrier(image, [undefined, general], before, COMPUTE_WRITE);
             images(&[
                 discarded(colour, COPY_READ),
-                discarded(targets.depth.handle, COMPUTE_READ),
-                discarded(targets.beams.handle, COMPUTE_READ),
                 discarded(targets.hits.handle, COMPUTE_READ),
+                discarded(targets.beams.handle, COMPUTE_READ),
             ]);
             let tiles = [extent.width, extent.height].map(|size| size.div_ceil(TILE));
             bind(&self.compute.trace_beams, 0, 0);
