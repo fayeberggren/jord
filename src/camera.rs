@@ -93,6 +93,45 @@ mod tests {
     }
 
     #[test]
+    fn movement_follows_the_view_and_is_as_fast_in_every_direction() {
+        let way = |yaw: f32, movement: Movement| {
+            let mut camera = Camera::new(10.0, -0.5);
+            camera.yaw = yaw.to_radians();
+            let start = camera.position;
+            for _ in 0..50 {
+                camera.update(movement, 0.02);
+            }
+            let moved: [f64; 3] = std::array::from_fn(|i| camera.position[i] - start[i]);
+            moved
+        };
+        let forward = Movement {
+            forward: 1.0,
+            ..Default::default()
+        };
+        let diagonal = Movement {
+            rightward: -1.0,
+            upward: 1.0,
+            forward: 1.0,
+            sprinting: true,
+        };
+        let part = SPRINTING_SPEED / f64::sqrt(3.0);
+        // Yaw turns from +z to +x, and looking down does not lead down.
+        for (yaw, movement, expected) in [
+            (0.0, Movement::default(), [0.0; 3]),
+            (0.0, forward, [0.0, 0.0, SPEED]),
+            (90.0, forward, [SPEED, 0.0, 0.0]),
+            (0.0, diagonal, [-part, part, part]),
+            (90.0, diagonal, [part; 3]),
+            (180.0, diagonal, [part, part, -part]),
+        ] {
+            for (moved, expected) in way(yaw, movement).iter().zip(expected) {
+                let error = (moved - expected).abs();
+                assert!(error < 1e-5, "{yaw} {movement:?}: {moved}, not {expected}");
+            }
+        }
+    }
+
+    #[test]
     fn look_wraps_yaw_and_clamps_pitch() {
         let mut camera = Camera::new(10.0, 0.0);
         camera.look(100_000.0, 100_000.0);
