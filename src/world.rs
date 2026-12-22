@@ -171,8 +171,7 @@ impl World {
             .map(|column| column.count_ones() as usize)
             .sum()
     }
-    /// Returns whether the voxel changed. O(1) amortised after the first edit
-    /// in a chunk, which generates it.
+    /// Returns whether the voxel changed. O(log edited chunks + CHUNK_EDGE^2).
     pub fn set_voxel(&mut self, p: VoxelCoordinate, value: Voxel) -> bool {
         if self.voxel_at(p) == value {
             return false;

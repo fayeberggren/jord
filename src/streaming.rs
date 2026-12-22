@@ -498,7 +498,7 @@ impl Streamer {
     }
 
     /// Publishes, abandons, or starts a level's next box. `span` is `None` when the
-    /// level is not needed.
+    /// level is not needed. O(1), and O(SLOTS^2) when one of these happens.
     fn advance(
         &mut self,
         index: usize,
@@ -592,6 +592,7 @@ impl Streamer {
         self.submit(jobs);
     }
 
+    /// Leaves jobs to the workers. O(jobs * log pending jobs).
     fn submit(&mut self, jobs: Vec<Job>) {
         if jobs.is_empty() {
             return;
@@ -705,6 +706,8 @@ impl Streamer {
         }
     }
 
+    /// Starts building the sectors that edits have changed again.
+    /// O(changed sectors * log pending jobs).
     fn rebuild_edited(&mut self) {
         if self.edited.is_empty() {
             return;

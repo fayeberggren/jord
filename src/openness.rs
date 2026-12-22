@@ -175,6 +175,7 @@ impl Scale {
     }
 
     /// Moves the cube to a camera position in blocks, over what is visible now.
+    /// O(1), and O(blocks) when the cube or the visible box moves.
     fn follow(&mut self, camera: [f64; 3], visible: Option<LevelBox>) {
         let half = BLOCKS as f64 / 2.0;
         let is_near = (0..3).all(|i| (camera[i] - self.origin[i] as f64 - half).abs() <= SLACK);
@@ -195,7 +196,7 @@ impl Scale {
         }
     }
 
-    /// Marks the blocks that a changed sector takes part in.
+    /// Marks the blocks that a changed sector takes part in. O(those blocks).
     fn outdate(&mut self, sector: SectorPosition) {
         let edge = SECTOR_EDGE as i64;
         let block = BLOCK * self.cells;
@@ -214,7 +215,7 @@ impl Scale {
     }
 
     /// Adds jobs for missing or outdated blocks while there is room, and returns whether
-    /// some are left.
+    /// some are left. O(blocks) if any block needs a job.
     fn pick(
         &mut self,
         index: usize,
@@ -260,6 +261,7 @@ impl Scale {
     }
 
     /// Texels in every direction from a camera position, in blocks, without a gap.
+    /// O(blocks) while some are missing.
     fn reach(&self, camera: [f64; 3]) -> f32 {
         if self.missing.iter().all(|word| *word == 0) {
             return REACH;

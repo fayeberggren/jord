@@ -29,7 +29,8 @@ float leaf_share(Words sector, uint leaf, uint leaves)
     return float(count_bits(sector.at[leaf])) / 64.0;
 }
 
-// Share of the 2^size cells wide cube around a cell that is solid, for sizes 2 to 4.
+// Share of the 2^size cells wide cube around a cell that is solid, for sizes 2 to 4. O(1): it
+// adds up at most 64 leaves.
 float cube_share(int level, uint origin_slot, ivec3 cell, int size)
 {
     Contents contents = read_group(level, cell);

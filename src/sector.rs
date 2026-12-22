@@ -157,7 +157,8 @@ impl SectorBuilder {
     }
 
     /// Builds the sector at height `y` of the column given to [`Self::begin`].
-    /// O(voxels / 64) for each chunk the surface or an edit crosses.
+    /// O(CHUNK_EDGE^2) for each chunk that the surface crosses and each edited one, and
+    /// O(edited chunks near the column) for each chunk.
     pub fn build(&mut self, y: i64) -> SectorContent<'_> {
         self.words.clear();
         self.words.resize(NODE_WORDS, 0);
@@ -229,6 +230,8 @@ impl SectorBuilder {
         }
     }
 
+    /// What a chunk holds, or `Mixed` if that takes a closer look.
+    /// O(edited chunks near the column).
     fn classify(&self, [cx, cy, cz]: [usize; 3], base: i64) -> Uniform {
         let y = base + cy as i64;
         if !self.source.edits.is_empty() && self.edits_inside([cx, cy, cz], base).next().is_some() {
@@ -248,7 +251,7 @@ impl SectorBuilder {
         }
     }
 
-    /// Edited chunks inside one chunk of this level.
+    /// Edited chunks inside one chunk of this level. O(edited chunks near the column).
     fn edits_inside(
         &self,
         [cx, cy, cz]: [usize; 3],
@@ -266,6 +269,7 @@ impl SectorBuilder {
 
     /// Writes one chunk's voxels into the dense buffer and returns whether it has
     /// edits. Every kind of content enters the world here.
+    /// O(CHUNK_EDGE^2 * (1 + edited chunks inside) + edited chunks near the column).
     fn fill(&mut self, offset: [usize; 3], base: i64) -> bool {
         let level = self.source.column.level;
         if self.source.terrain.is_some() {
@@ -350,8 +354,8 @@ fn octahedral([x, y, z]: [f32; 3], scale: f32) -> [i32; 2] {
 }
 
 /// The space between two parallel planes around the generated surface over a square of
-/// columns. For points `p` measured from the middle of `row` in the square's centre, all
-/// is solid where `normal . p < lowest_air`, and all is air where it is above
+/// columns. For points `p` measured from the lower border of `row` in the square's centre,
+/// all is solid where `normal . p < lowest_air`, and all is air where it is above
 /// `highest_solid`.
 #[derive(Clone, Copy, Debug)]
 struct Slab {
