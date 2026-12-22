@@ -99,6 +99,8 @@ pub const SLAB_EDGES: [usize; 3] = [LEAF_EDGE * 4, CHUNK_EDGE, SECTOR_EDGE];
 const SLAB_NORMAL_SCALE: f32 = 2047.0;
 /// The largest spread, 255 steps, stands for anything.
 pub const SPREAD_SCALE: f32 = 254.0;
+/// Columns looked at together: the edge of the smallest square with a slab.
+const LANES: usize = SLAB_EDGES[0];
 /// Covers rounding, in voxels.
 const SLAB_MARGIN: f32 = 0.05;
 
@@ -120,33 +122,40 @@ pub fn fit_tiles(heights: &[f32], tops: &[i32], level: u32, tiles: &mut [Tile]) 
     // Heights are sampled at full-size voxel centres, which lie half such a voxel
     // beyond the centre of a coarser column.
     let excess = if level == 0 { 0.0 } else { 0.5 * scale };
-    for (z, tiles) in tiles.as_chunks_mut::<SECTOR_LEAVES>().0.iter_mut().enumerate() {
-        let start = z * LEAF_EDGE * SECTOR_EDGE;
-        let row = |i: usize| &heights[start + i * SECTOR_EDGE..][..SECTOR_EDGE];
-        let rows = [row(0), row(1), row(2), row(3)];
+    let (heights, tops) = (heights.as_chunks::<SECTOR_EDGE>().0, tops.as_chunks::<SECTOR_EDGE>().0);
+    let rows = heights.as_chunks::<LEAF_EDGE>().0.iter().zip(tops.as_chunks::<LEAF_EDGE>().0);
+    for ((heights, tops), tiles) in rows.zip(tiles.as_chunks_mut::<SECTOR_LEAVES>().0) {
+        // First along z, then along x, as the numbers of a row lie together.
+        let mut inner = [0.0; SECTOR_EDGE];
+        let mut across = [0.0; SECTOR_EDGE];
+        let (mut lowest, mut highest) = ([0; SECTOR_EDGE], [0; SECTOR_EDGE]);
+        for x in 0..SECTOR_EDGE {
+            inner[x] = heights[1][x] + heights[2][x];
+            across[x] = heights[3][x] - heights[0][x];
+            lowest[x] = tops[0][x].min(tops[1][x]).min(tops[2][x].min(tops[3][x]));
+            highest[x] = tops[0][x].max(tops[1][x]).max(tops[2][x].max(tops[3][x]));
+        }
+        let (inner, across) = (inner.as_chunks::<LEAF_EDGE>().0, across.as_chunks::<LEAF_EDGE>().0);
+        let lowest = lowest.as_chunks::<LEAF_EDGE>().0;
+        let highest = highest.as_chunks::<LEAF_EDGE>().0;
         for (x, tile) in tiles.iter_mut().enumerate() {
-            let x = x * LEAF_EDGE;
-            let middle = [rows[1][x + 1], rows[1][x + 2], rows[2][x + 1], rows[2][x + 2]];
-            let along_x = rows[1][x + 3] - rows[1][x] + rows[2][x + 3] - rows[2][x];
-            let along_z = rows[3][x + 1] - rows[0][x + 1] + rows[3][x + 2] - rows[0][x + 2];
+            let ([west, a, b, east], across) = (inner[x], across[x]);
             // Each slope is the mean of two differences over three columns.
-            let (slope_x, slope_z) = (along_x * scale / 6.0, along_z * scale / 6.0);
+            let slope_x = (east - west) * scale / 6.0;
+            let slope_z = (across[1] + across[2]) * scale / 6.0;
             let share = 1.0 / (slope_x.abs() + 1.0 + slope_z.abs());
-            let mut range = [i32::MAX, i32::MIN];
-            for i in 0..LEAF_EDGE {
-                for top in &tops[start + i * SECTOR_EDGE + x..][..LEAF_EDGE] {
-                    range = [range[0].min(*top), range[1].max(*top)];
-                }
-            }
             // Neighbouring columns can be lower by the slope, rounded up.
             let steepest = slope_x.abs().max(slope_z.abs());
             // SAFETY: terrain slopes are finite and small.
             let hidden: i32 = unsafe { steepest.to_int_unchecked() };
+            let (low, high) = (lowest[x], highest[x]);
             *tile = Tile {
                 normal: [-slope_x * share, share, -slope_z * share],
-                height: (middle[0] + middle[1] + middle[2] + middle[3]) * 0.25 * scale
-                    - excess * (slope_x + slope_z),
-                rows: [range[0] - 1 - hidden, range[1]],
+                height: (a + b) * 0.25 * scale - excess * (slope_x + slope_z),
+                rows: [
+                    low[0].min(low[1]).min(low[2].min(low[3])) - 1 - hidden,
+                    high[0].max(high[1]).max(high[2].max(high[3])),
+                ],
             };
         }
     }
@@ -190,16 +199,21 @@ pub fn fit_slabs(tiles: &[Tile], tops: &[i32], edge: usize, slabs: &mut [Slab]) 
         }
 
         let row = tops[first_z * SECTOR_EDGE + first_x];
-        let (mut low, mut high) = (f32::INFINITY, f32::NEG_INFINITY);
+        let (mut lows, mut highs) = ([f32::INFINITY; LANES], [f32::NEG_INFINITY; LANES]);
+        let beside: [f32; LANES] = std::array::from_fn(|x| normal[0] * (x as f32 + 0.5 - half));
         for z in 0..edge {
             let tops = &tops[(first_z + z) * SECTOR_EDGE + first_x..][..edge];
-            let beside = normal[2] * (z as f32 + 0.5 - half) + normal[0] * (0.5 - half);
-            for (x, top) in tops.iter().enumerate() {
-                let height = normal[1] * (top - row) as f32 + beside + normal[0] * x as f32;
-                low = if height < low { height } else { low };
-                high = if height > high { height } else { high };
+            for (block, tops) in tops.as_chunks::<LANES>().0.iter().enumerate() {
+                let start = normal[2] * (z as f32 + 0.5 - half) + normal[0] * (block * LANES) as f32;
+                for x in 0..LANES {
+                    let height = normal[1] * (tops[x] - row) as f32 + start + beside[x];
+                    lows[x] = if height < lows[x] { height } else { lows[x] };
+                    highs[x] = if height > highs[x] { height } else { highs[x] };
+                }
             }
         }
+        let low = lows.into_iter().fold(f32::INFINITY, f32::min);
+        let high = highs.into_iter().fold(f32::NEG_INFINITY, f32::max);
         // A voxel reaches half the sum of the normal's components beyond its centre,
         // which is half a voxel above or below its column's top.
         let excess = 0.5 * (1.0 - normal[1]) + SLAB_MARGIN;
