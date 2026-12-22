@@ -81,27 +81,24 @@ ivec3 cells_beside(Scene scene, Face face, vec3 ray)
     return cells;
 }
 
-// Whether a wall can be seen that joins two faces which look the same way, one behind the other.
-// It can be too thin for a ray to have met it. O(1).
+// Whether a wall can join what two pixels show, going by their colours and stored hits: faces of
+// full-size voxels that look the same way, one behind the other. O(1).
+bool can_have_wall(vec4 colour, uvec4 stored, vec4 next_colour, uvec4 next)
+{
+    int axis = hit_axis(stored);
+    return colour.a > 0.0 && next_colour.a > 0.0 && is_face(stored) && is_face(next)
+        && axis == hit_axis(next) && is_hit_upper(stored) == is_hit_upper(next)
+        && hit_cell(stored)[axis] != hit_cell(next)[axis];
+}
+// Whether that wall can be seen. It can be too thin for a ray to have met it. O(1).
 bool is_wall_visible(Scene scene, Face face, Face next)
 {
-    if (face.axis != next.axis || face.side == next.side) {
-        return false;
-    }
     bool is_front = plane_depth(face, next.ray) < plane_depth(next, next.ray);
     Face front = is_front ? face : next;
     vec3 back_ray = is_front ? next.ray : face.ray;
     // The wall looks towards where the ray to the back face passes the front one.
     return plane_depth(front, back_ray) < endless
         && any(lessThan(vec3(cells_beside(scene, front, back_ray)) * back_ray, vec3(0.0)));
-}
-// Whether an edge can be seen between a pixel and the next, of which `are_faces` tells whether
-// both show faces of full-size voxels. For `strength` see `is_different`. O(1).
-bool is_edge_between(Scene scene, vec4 colour, Face face, vec4 next_colour, Face next,
-    bool are_faces, float strength)
-{
-    return is_different(colour, next_colour, strength)
-        || are_faces && colour.a > 0.0 && next_colour.a > 0.0 && is_wall_visible(scene, face, next);
 }
 
 struct Border {

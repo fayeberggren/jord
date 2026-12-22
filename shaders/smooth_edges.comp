@@ -47,10 +47,12 @@ void main()
         vec4 next_colour = imageLoad(colours, next);
         uvec4 next_hit = imageLoad(hits, next);
         Face next_face = face_at(scene, next, next_hit);
-        bool are_faces = is_face(next_hit);
         int kind = no_border;
-        if (is_edge_between(scene, colour, face, next_colour, next_face, are_faces, strength)) {
-            kind = are_faces ? border_between(scene, face, next_face, next - pixel, borders[side])
+        if (is_different(colour, next_colour, strength)
+            || can_have_wall(colour, hit, next_colour, next_hit)
+                && is_wall_visible(scene, face, next_face)) {
+            kind = is_face(next_hit)
+                ? border_between(scene, face, next_face, next - pixel, borders[side])
                 : unclear_border;
         }
         is_clear = kind != unclear_border;

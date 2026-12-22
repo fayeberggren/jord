@@ -23,9 +23,7 @@ void main()
     uvec4 hit = imageLoad(hits, pixel);
     float distance = hit_distance(hit);
     Scene scene;
-    if (is_face(hit)) {
-        scene = scene_around(pixel, hit);
-    }
+    bool has_scene = false;
     bool is_edge = false;
     bool has_gap = false;
     bool is_clear = true;
@@ -46,12 +44,19 @@ void main()
                 continue;
             }
             vec4 next_colour = imageLoad(colours, next[i]);
-            bool are_faces = is_face(hit) && is_face(next_hits[i]);
-            if (is_edge_between(scene, colour, face_at(scene, pixel, hit), next_colour,
-                face_at(scene, next[i], next_hits[i]), are_faces, is_apart ? 1.0 : colour.a)) {
+            bool is_between = is_different(colour, next_colour, is_apart ? 1.0 : colour.a);
+            if (!is_between && can_have_wall(colour, hit, next_colour, next_hits[i])) {
+                if (!has_scene) {
+                    scene = scene_around(pixel, hit);
+                    has_scene = true;
+                }
+                is_between = is_wall_visible(scene, face_at(scene, pixel, hit),
+                    face_at(scene, next[i], next_hits[i]));
+            }
+            if (is_between) {
                 is_edge = true;
                 has_gap = has_gap || is_apart;
-                is_clear = is_clear && are_faces;
+                is_clear = is_clear && is_face(hit) && is_face(next_hits[i]);
             }
         }
     }
