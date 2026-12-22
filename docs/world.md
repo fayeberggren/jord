@@ -6,9 +6,11 @@ The world is a grid of cubes, each 1/16 metre wide and either solid or air. A vo
 position is three signed 64-bit whole numbers: x, y, and z, with y upwards. The grid
 reaches 5,8·10¹⁷ metres in every direction, about 61 light-years.
 
-Everything in the game agrees on these positions. The camera's position is stored in
-metres as 64-bit floating-point numbers. The graphics card receives positions relative to
-the camera, which keeps them exact enough at any distance from the origin.
+The camera's position is stored in metres as 64-bit floating-point numbers. These are exact to
+a millimetre up to 8,8·10¹² metres from the origin, about 59 times as far as the Sun is from
+Earth. Further out you move in ever larger jumps, which from 5,6·10¹⁴ metres on are wider than
+a voxel. The graphics card receives only positions relative to the camera, so the image loses
+nothing more.
 
 ## The planet's curve
 
