@@ -1,6 +1,6 @@
 //! The authoritative world: procedural terrain plus sparse voxel edits.
 
-use crate::terrain::{ColumnGrid, Terrain, constants::DEFAULT_WORLD_SEED, solid_top, solid_tops};
+use crate::terrain::{ColumnGrid, DEFAULT_SEED, Terrain, solid_top, solid_tops};
 use std::{
     collections::BTreeMap,
     sync::{Arc, OnceLock},
@@ -119,7 +119,7 @@ pub struct World {
 }
 impl Default for World {
     fn default() -> Self {
-        Self::procedural(DEFAULT_WORLD_SEED)
+        Self::procedural(DEFAULT_SEED)
     }
 }
 impl World {

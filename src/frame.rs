@@ -8,7 +8,7 @@ use crate::{
     openness::{JOBS, Job, SCALES, ScaleUniform},
     sector::SECTOR_EDGE,
     streaming::{Groups, LEVELS, SLOTS, SPANS, Streamer, View},
-    terrain::constants::{MAXIMUM_HEIGHT_VOXELS, MINIMUM_HEIGHT_VOXELS},
+    terrain::{MAXIMUM_HEIGHT, MINIMUM_HEIGHT},
 };
 
 /// Edge of a full-size voxel in metres.
@@ -177,9 +177,9 @@ pub fn view(camera: &Camera, image_height: u32) -> View {
 /// How far terrain can be visible from a height above sea level, in metres: the
 /// line of sight that grazes the lowest ground and still meets the highest.
 fn reach(height: f64) -> f64 {
-    let floor = PLANET_RADIUS + f64::from(MINIMUM_HEIGHT_VOXELS) * VOXEL_EDGE;
+    let floor = PLANET_RADIUS + f64::from(MINIMUM_HEIGHT) * VOXEL_EDGE;
     let to_horizon = |height: f64| (floor / (PLANET_RADIUS + height).max(floor)).acos();
-    PLANET_RADIUS * (to_horizon(height) + to_horizon(f64::from(MAXIMUM_HEIGHT_VOXELS) * VOXEL_EDGE))
+    PLANET_RADIUS * (to_horizon(height) + to_horizon(f64::from(MAXIMUM_HEIGHT) * VOXEL_EDGE))
 }
 
 #[cfg(test)]

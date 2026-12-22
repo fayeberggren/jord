@@ -3,11 +3,38 @@
 //! [`Terrain::heights`] is the only implementation: single queries evaluate a
 //! one-column grid, so gameplay queries and generated voxels always agree.
 
-pub mod constants {
-    include!(concat!(env!("OUT_DIR"), "/terrain_constants.rs"));
-}
 use crate::vectorised::vectorised;
-use constants::*;
+
+/// The seed of the world that a new game shows.
+pub const DEFAULT_SEED: u32 = 0x4a6f_7264;
+
+// Each noise mixes its own number into the seed.
+const WARP_SEEDS: [u32; 2] = [0x68bc_21eb, 0x02e5_be93];
+const BROAD_SEEDS: [u32; 2] = [0x967a_889b, 0x368c_c8b7];
+const RIDGE_SEED: u32 = 0x4f1b_bcdc;
+const DETAIL_SEED: u32 = 0xb529_7a4d;
+
+// Binary logarithms of the noises' wavelengths in voxels.
+const WARP_WAVELENGTH_SHIFT: u32 = 15;
+const BROAD_WAVELENGTH_SHIFTS: [u32; 2] = [15, 14];
+const RIDGE_WAVELENGTH_SHIFT: u32 = 13;
+const DETAIL_WAVELENGTH_SHIFT: u32 = 11;
+
+/// The shares of the two noises in the broad hills.
+const BROAD_SHARES: [f32; 2] = [0.70, 0.30];
+/// Ridges begin where the broad hills, from -1 to 1, reach the first of these, and have
+/// their full height from the second.
+const RIDGE_ONSET: [f32; 2] = [-0.25, 0.55];
+
+// In voxels.
+const WARP_AMPLITUDE: f32 = 4096.0;
+const BASE_HEIGHT: f32 = 1024.0;
+const BROAD_AMPLITUDE: f32 = 4608.0;
+const RIDGE_AMPLITUDE: f32 = 2560.0;
+const DETAIL_AMPLITUDE: f32 = 320.0;
+/// Between these heights lies all ground.
+pub const MINIMUM_HEIGHT: f32 = BASE_HEIGHT - BROAD_AMPLITUDE - DETAIL_AMPLITUDE;
+pub const MAXIMUM_HEIGHT: f32 = BASE_HEIGHT + BROAD_AMPLITUDE + RIDGE_AMPLITUDE + DETAIL_AMPLITUDE;
 
 /// Longest row one evaluation pass handles.
 const ROW: usize = 256;
@@ -84,26 +111,27 @@ fn height_row(seed: u32, grid: ColumnGrid, row: usize, out: &mut [f32]) {
             gradient_noise(columns, dx, dz, shift, seed ^ salt)
         };
         let still = [0.0; LANES];
-        let mut warp_x = sample(&still, &still, WAVELENGTH_2048M_SHIFT, WARP_SEED_X);
-        let mut warp_z = sample(&still, &still, WAVELENGTH_2048M_SHIFT, WARP_SEED_Z);
+        let mut warp_x = sample(&still, &still, WARP_WAVELENGTH_SHIFT, WARP_SEEDS[0]);
+        let mut warp_z = sample(&still, &still, WARP_WAVELENGTH_SHIFT, WARP_SEEDS[1]);
         for i in 0..LANES {
-            warp_x[i] *= WARP_AMPLITUDE_VOXELS;
-            warp_z[i] *= WARP_AMPLITUDE_VOXELS;
+            warp_x[i] *= WARP_AMPLITUDE;
+            warp_z[i] *= WARP_AMPLITUDE;
         }
-        let broad_low = sample(&warp_x, &warp_z, WAVELENGTH_2048M_SHIFT, BROAD_SEED_0);
-        let broad_high = sample(&warp_x, &warp_z, WAVELENGTH_1024M_SHIFT, BROAD_SEED_1);
-        let ridge = sample(&warp_x, &warp_z, WAVELENGTH_512M_SHIFT, RIDGE_SEED);
-        let detail = sample(&warp_x, &warp_z, WAVELENGTH_128M_SHIFT, DETAIL_SEED);
+        let broad_low = sample(&warp_x, &warp_z, BROAD_WAVELENGTH_SHIFTS[0], BROAD_SEEDS[0]);
+        let broad_high = sample(&warp_x, &warp_z, BROAD_WAVELENGTH_SHIFTS[1], BROAD_SEEDS[1]);
+        let ridge = sample(&warp_x, &warp_z, RIDGE_WAVELENGTH_SHIFT, RIDGE_SEED);
+        let detail = sample(&warp_x, &warp_z, DETAIL_WAVELENGTH_SHIFT, DETAIL_SEED);
         let mut heights = [0.0; LANES];
         for i in 0..LANES {
-            let broad = 0.70 * broad_low[i] + 0.30 * broad_high[i];
+            let broad = BROAD_SHARES[0] * broad_low[i] + BROAD_SHARES[1] * broad_high[i];
             let ridge = 1.0 - ridge[i].abs();
-            let mask = ((broad + 0.25) / 0.80).clamp(0.0, 1.0);
+            let mask = (broad - RIDGE_ONSET[0]) / (RIDGE_ONSET[1] - RIDGE_ONSET[0]);
+            let mask = mask.clamp(0.0, 1.0);
             let mask = mask * mask * (3.0 - 2.0 * mask);
-            heights[i] = BASE_HEIGHT_VOXELS
-                + broad * BROAD_AMPLITUDE_VOXELS
-                + ridge * ridge * mask * RIDGE_AMPLITUDE_VOXELS
-                + detail[i] * DETAIL_AMPLITUDE_VOXELS;
+            heights[i] = BASE_HEIGHT
+                + broad * BROAD_AMPLITUDE
+                + ridge * ridge * mask * RIDGE_AMPLITUDE
+                + detail[i] * DETAIL_AMPLITUDE;
         }
         out.copy_from_slice(&heights[..out.len()]);
     }
@@ -257,9 +285,7 @@ pub fn solid_top(height: f32, level: u32) -> i32 {
 mod tests {
     use super::*;
 
-    const TERRAIN: Terrain = Terrain {
-        seed: DEFAULT_WORLD_SEED,
-    };
+    const TERRAIN: Terrain = Terrain { seed: DEFAULT_SEED };
 
     /// The generator's definition written out for one column in 64-bit integers.
     fn reference(x: i64, z: i64, seed: u32) -> f64 {
@@ -297,19 +323,19 @@ mod tests {
             }
             (value * std::f64::consts::SQRT_2).clamp(-1.0, 1.0)
         }
-        let warp = f64::from(WARP_AMPLITUDE_VOXELS);
-        let wx = warp * noise(x, z, 0.0, 0.0, WAVELENGTH_2048M_SHIFT, seed ^ WARP_SEED_X);
-        let wz = warp * noise(x, z, 0.0, 0.0, WAVELENGTH_2048M_SHIFT, seed ^ WARP_SEED_Z);
+        let warp = f64::from(WARP_AMPLITUDE);
+        let wx = warp * noise(x, z, 0.0, 0.0, WARP_WAVELENGTH_SHIFT, seed ^ WARP_SEEDS[0]);
+        let wz = warp * noise(x, z, 0.0, 0.0, WARP_WAVELENGTH_SHIFT, seed ^ WARP_SEEDS[1]);
         let at = |shift, salt| noise(x, z, wx, wz, shift, seed ^ salt);
-        let broad = 0.70 * at(WAVELENGTH_2048M_SHIFT, BROAD_SEED_0)
-            + 0.30 * at(WAVELENGTH_1024M_SHIFT, BROAD_SEED_1);
-        let ridge = 1.0 - at(WAVELENGTH_512M_SHIFT, RIDGE_SEED).abs();
+        let broad = 0.70 * at(BROAD_WAVELENGTH_SHIFTS[0], BROAD_SEEDS[0])
+            + 0.30 * at(BROAD_WAVELENGTH_SHIFTS[1], BROAD_SEEDS[1]);
+        let ridge = 1.0 - at(RIDGE_WAVELENGTH_SHIFT, RIDGE_SEED).abs();
         let mask = ((broad + 0.25) / 0.80).clamp(0.0, 1.0);
         let mask = mask * mask * (3.0 - 2.0 * mask);
-        f64::from(BASE_HEIGHT_VOXELS)
-            + broad * f64::from(BROAD_AMPLITUDE_VOXELS)
-            + ridge * ridge * mask * f64::from(RIDGE_AMPLITUDE_VOXELS)
-            + at(WAVELENGTH_128M_SHIFT, DETAIL_SEED) * f64::from(DETAIL_AMPLITUDE_VOXELS)
+        f64::from(BASE_HEIGHT)
+            + broad * f64::from(BROAD_AMPLITUDE)
+            + ridge * ridge * mask * f64::from(RIDGE_AMPLITUDE)
+            + at(DETAIL_WAVELENGTH_SHIFT, DETAIL_SEED) * f64::from(DETAIL_AMPLITUDE)
     }
 
     #[test]
@@ -338,7 +364,7 @@ mod tests {
                         "({x}, {z}): {height} instead of {expected}"
                     );
                     assert_eq!(height.to_bits(), TERRAIN.height(x, z).to_bits());
-                    assert!((MINIMUM_HEIGHT_VOXELS..=MAXIMUM_HEIGHT_VOXELS).contains(height));
+                    assert!((MINIMUM_HEIGHT..=MAXIMUM_HEIGHT).contains(height));
                 }
             }
         }
