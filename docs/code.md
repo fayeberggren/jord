@@ -1,0 +1,77 @@
+# Source code
+
+## Files
+
+| File | Responsibility |
+| --- | --- |
+| `src/main.rs`, `src/lib.rs` | Start, list of modules |
+| `src/app.rs` | Frame loop |
+| `src/window.rs`, `src/input.rs` | Window, showing images, keyboard and mouse |
+| `src/wayland.rs`, `src/system.rs` | Messages to the compositor, Linux system calls |
+| `src/camera.rs` | Position, direction, field of view |
+| `src/world.rs`, `src/terrain.rs` | Voxels, edits, generated heights |
+| `src/sector.rs`, `src/surface.rs` | Trees built from the world, planes fitted to its surface |
+| `src/streaming.rs`, `src/torus.rs`, `src/storage.rs` | What is loaded, and where |
+| `src/workers.rs` | Building sectors in the background |
+| `src/bits.rs`, `src/vectorised.rs` | Masks of 64 bits, loops compiled for each kind of processor |
+| `src/frame.rs` | What the shaders know about a frame |
+| `src/openness.rs` | Which parts of the openness cubes to measure |
+| `src/renderer.rs`, `src/pass.rs` | The steps of a frame, their pipelines and bindings |
+| `src/presentation.rs`, `src/fences.rs` | Images that the window can show, taking turns with the compositor |
+| `src/gpu.rs` | Device, memory |
+| `src/glsl.rs` | Comparing the shaders with Rust in tests |
+| `shaders/*.comp` | The [steps of a frame](rendering.md#the-steps-of-a-frame), and `inspect.comp` for the [other modes](building.md#render-without-a-window) |
+| `shaders/world.glsl` | Looking up voxels |
+| `shaders/rays.glsl`, `shaders/search.glsl`, `shaders/trace.glsl` | The way of a ray, searching a line for voxels, following a ray |
+| `shaders/hit.glsl`, `shaders/beams.glsl`, `shaders/edges.glsl`, `shaders/image.glsl` | What the steps of a frame leave for each other |
+| `shaders/borders.glsl` | What lies between the faces behind two neighbouring pixels |
+| `shaders/material.glsl`, `shaders/lighting.glsl`, `shaders/openness.glsl` | Colour of voxels, light on their faces |
+| `shaders/shading.glsl` | What a pixel sees of them |
+| `examples/headless.rs` | Images and benchmarks without a window |
+| `build.rs`, `build.sh` | Compiling the shaders, [commands](building.md#commands) |
+
+## How the parts depend on each other
+
+```mermaid
+flowchart LR
+    terrain --> world --> sector --> workers --> streaming
+    surface --> sector
+    storage --> workers
+    streaming --> frame --> renderer
+    streaming --> openness --> renderer
+    input --> window --> presentation --> app
+    renderer --> presentation
+    camera --> streaming
+```
+
+Each arrow leads from a part to one that builds on it. `app` also uses most of them directly.
+Neither the world nor the loading knows about Vulkan: `storage` asks for memory, which comes from
+[gpu.rs](../src/gpu.rs) in the game and from plain main memory in the tests.
+
+## Threads
+
+| Thread | Work |
+| --- | --- |
+| The main one | Window, input, camera, moving the cubes, and telling the graphics card what to draw |
+| `jord-world-0` and further | Building sectors, with lowered priority |
+
+The main thread hands out jobs through a queue and gets finished sectors through a channel. It
+never waits for a sector. Before a thread builds one, it takes a snapshot of the edits there, so
+edits can go on meanwhile.
+
+## Tests
+
+`./build.sh test` runs them. They need no graphics card and no compositor, and open no window.
+
+| What is tested | How |
+| --- | --- |
+| Terrain | Against a second, plain version of the same function with more exact numbers, on every level and at far places |
+| Sectors | Voxel by voxel against the world, with edits. The planes in the trees must never call air solid or solid air |
+| Loading | A camera flies through the world while every visible cube has to be complete and correct. Memory runs out on purpose |
+| Openness cubes | Every block that claims to be measured has to hold the right place |
+| Shaders | Their source is read, and each structure and number that Rust shares with them is compared |
+| Window and input | The test plays the compositor over a pair of sockets |
+| Fences | With the kernel's own. This test is skipped where no graphics card offers them |
+
+No test runs the shaders. `mode=reference` of the
+[headless example](building.md#render-without-a-window) shows what their image has to look like.
