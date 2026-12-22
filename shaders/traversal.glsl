@@ -286,7 +286,15 @@ bool search(const bool is_beam, vec2 width, int index, Level level, Line line, f
     // Only these rows can end the search. The first solid one below all air is among them,
     // as the ray may come from that air.
     int lowest = is_inside ? level.buried - 1 : level.lowest;
-    vec2 rows = (vec2(lowest - line.cell.y, level.highest - line.cell.y) - line.fraction.y)
+    int highest = level.highest;
+    if (is_beam) {
+        // It has to stop in children that reach beyond these rows.
+        float greatest_width = max(1.0, width.x + width.y * end);
+        int stop_size = 1 << (findMSB(int(greatest_width)) & ~1);
+        lowest &= -stop_size;
+        highest = (highest + stop_size - 1) & -stop_size;
+    }
+    vec2 rows = (vec2(lowest - line.cell.y, highest - line.cell.y) - line.fraction.y)
         * line.slowness.y;
     float begin = max(first, min(rows.x, rows.y));
     float finish = min(end, max(rows.x, rows.y));
@@ -297,10 +305,10 @@ bool search(const bool is_beam, vec2 width, int index, Level level, Line line, f
         walk.cell += ivec3(chord.start + chord.speed * begin);
     }
     if (begin > first) {
-        walk.cell.y = chord.is_mirrored.y ? cell_limit - level.highest : lowest;
+        walk.cell.y = chord.is_mirrored.y ? cell_limit - highest : lowest;
     }
     // Everything above the highest row is air.
-    is_inside = is_inside && line.cell.y < level.highest;
+    is_inside = is_inside && line.cell.y < highest;
     if (begin < finish && advance(is_beam, width, index, level.origin_slot, chord, begin,
         finish, starts_inside, is_inside, walk, hit.steps)) {
         record_hit(index, chord, begin, line_start, walk, hit);
@@ -317,6 +325,7 @@ bool search(const bool is_beam, vec2 width, int index, Level level, Line line, f
 //
 // A beam only finds how far the rays around it can go without seeing anything. It ends in
 // the first child not empty that is up to `node_width` wide, relative to its distance.
+// O(children of any size crossed).
 Hit trace_ray(const bool is_beam, float node_width, vec3 direction, float start, float limit,
     bool starts_inside, bool is_inside)
 {
@@ -340,8 +349,11 @@ Hit trace_ray(const bool is_beam, float node_width, vec3 direction, float start,
             vec3 from = ray_path(direction, t);
             vec3 velocity = (ray_path(direction, t + level.chord) - from) * (scale / level.chord);
             // Seen from here on, no solid or no air can follow. Rays only ever bend upwards.
-            if (is_inside ? max(from.y, last_height) < level.bedrock
-                : from.y > level.summit && velocity.y >= 0.0) {
+            // A beam also stops beside them, up to its width away.
+            float around = is_beam ? node_width * t : 0.0;
+            float least_rise = is_beam ? node_width * scale : 0.0;
+            if (is_inside ? max(from.y, last_height) + around < level.bedrock
+                : from.y - around > level.summit && velocity.y >= least_rise) {
                 return hit;
             }
             Line line = make_line(level, from, velocity);
@@ -395,7 +407,7 @@ bool is_camera_inside()
 }
 
 // Finds the first voxel that is visible along a view ray between two distances from the
-// camera, in metres. None lies closer than `start`.
+// camera, in metres. None lies closer than `start`. O(children of any size crossed).
 Hit trace(vec3 direction, float start, float limit)
 {
     bool starts_inside = is_camera_inside();
@@ -404,7 +416,8 @@ Hit trace(vec3 direction, float start, float limit)
 }
 
 // Where the rays around a beam last meet a surface, if that is further away than
-// `nearest`: follows the beam back from where it leaves the largest box.
+// `nearest`: follows the beam back from where it leaves the largest box. O(children of any
+// size crossed).
 float last_contact(float node_width, vec3 direction, float nearest)
 {
     int index = level_count - 1;
