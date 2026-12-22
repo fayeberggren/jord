@@ -605,29 +605,36 @@ impl Streamer {
             (update.replaced).extend(set_bits(accepted & visible).map(position));
         }
 
-        let has_failed = built.failed != 0;
         if let Some(target) = &mut level.target
             && target.revision == job.revision
         {
             target.outstanding -= 1;
-            if has_failed {
-                target.failed = true;
-                let cancelled = self.queue.cancel(target.revision);
-                target.outstanding -= cancelled;
-                self.jobs -= cancelled;
-                // The next box is as large as the one that fitted, or a quarter smaller.
-                let span = target.bounds.span;
-                let fitting = (level.visible.map(|visible| visible.span))
-                    .filter(|visible| *visible < span)
-                    .unwrap_or(span * 3 / 8 * 2);
-                self.span_limit = self.span_limit.min(fitting).max(*SPANS.start());
-            }
-        }
-        if !has_failed {
-            return;
         }
         if job.is_edit {
             (self.postponed).extend(set_bits(built.failed).map(position));
+        }
+        if built.failed != 0 {
+            self.run_out_of_memory(index, job.revision);
+        }
+    }
+
+    /// Gives up a level's next box if that is what a job without room was for, and waits
+    /// before more memory is asked for. O(pending jobs).
+    fn run_out_of_memory(&mut self, index: usize, revision: u64) {
+        let level = &mut self.levels[index];
+        if let Some(target) = &mut level.target
+            && target.revision == revision
+        {
+            target.failed = true;
+            let cancelled = self.queue.cancel(revision);
+            target.outstanding -= cancelled;
+            self.jobs -= cancelled;
+            // The next box is as large as the one that fitted, or a quarter smaller.
+            let span = target.bounds.span;
+            let fitting = (level.visible.map(|visible| visible.span))
+                .filter(|visible| *visible < span)
+                .unwrap_or(span * 3 / 8 * 2);
+            self.span_limit = self.span_limit.min(fitting).max(*SPANS.start());
         }
         if self.memory_retry.is_none() {
             eprintln!("Jord: graphics memory is full; distant terrain gets less detail");
