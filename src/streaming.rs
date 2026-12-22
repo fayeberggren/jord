@@ -251,6 +251,9 @@ pub struct Streamer {
     jobs: usize,
     /// Sectors that have to be rebuilt after edits.
     edited: BTreeSet<(usize, SectorPosition)>,
+    /// Those with a job. Further edits wait for it, so that a sector which changes all
+    /// the time never takes more than one worker.
+    rebuilding: BTreeSet<(usize, SectorPosition)>,
     /// Those that did not fit in memory. They look as before until there is room.
     postponed: BTreeSet<(usize, SectorPosition)>,
     /// Number of edits included in sectors that were rebuilt after edits, kept while
@@ -306,6 +309,7 @@ impl Streamer {
             revision: 0,
             jobs: 0,
             edited: BTreeSet::new(),
+            rebuilding: BTreeSet::new(),
             postponed: BTreeSet::new(),
             rebuilt: HashMap::new(),
             retired: VecDeque::new(),
@@ -606,6 +610,9 @@ impl Streamer {
             target.outstanding -= 1;
         }
         if job.is_edit {
+            for row in set_bits(job.rows) {
+                self.rebuilding.remove(&position(row));
+            }
             (self.postponed).extend(set_bits(built.failed).map(position));
         }
         if built.failed != 0 {
@@ -646,7 +653,10 @@ impl Streamer {
         }
         self.revision += 1;
         let mut jobs = Vec::new();
-        for (index, position) in std::mem::take(&mut self.edited) {
+        let (waiting, idle) = (std::mem::take(&mut self.edited).into_iter())
+            .partition(|sector| self.rebuilding.contains(sector));
+        self.edited = waiting;
+        for (index, position) in idle {
             let level = &self.levels[index];
             let target = level.target.as_ref().map(|target| target.bounds);
             if [level.visible, target]
@@ -654,6 +664,7 @@ impl Streamer {
                 .flatten()
                 .any(|bounds| bounds.contains(position))
             {
+                self.rebuilding.insert((index, position));
                 jobs.push(Job {
                     priority: (false, index as u32, -1),
                     revision: self.revision,
@@ -843,6 +854,27 @@ mod tests {
             self.frames.completed = self.frames.submitted.saturating_sub(2);
             update
         }
+        /// Hands in a finished job for one sector of level 0 that is air or solid: one after
+        /// an edit, or one for the target with revision 1.
+        fn finish(&mut self, [x, y, z]: SectorPosition, is_edit: bool, edits: u64, solid: bool) {
+            let rows = 1 << slot(y);
+            let job = Job {
+                priority: Default::default(),
+                revision: if is_edit { 0 } else { 1 },
+                column: SectorColumn { level: 0, x, z },
+                bottom: y,
+                rows,
+                is_edit,
+            };
+            let built = BuiltColumn {
+                job,
+                edits,
+                occupied: if solid { rows } else { 0 },
+                trees: Vec::new(),
+                failed: 0,
+            };
+            (self.streamer).accept(built, self.frames, &mut Update::default());
+        }
         fn settle(&mut self, camera: [f64; 3], reach: f64) {
             let start = Instant::now();
             loop {
@@ -1008,6 +1040,56 @@ mod tests {
         }
         assert!(fixture.streamer.retired.is_empty());
         fixture.assert_matches_world(camera);
+    }
+
+    #[test]
+    fn a_sector_has_one_rebuild_at_a_time() {
+        let mut fixture = Fixture::new(World::default(), 16);
+        let camera = [0.0, ground(0, 0), 0.0];
+        fixture.settle(camera, 0.0);
+        // Without workers, jobs stay where they are.
+        fixture.streamer.queue.close();
+        let y = ground(5, 5) as i64 + 20;
+        let voxel = VoxelCoordinate { x: 5, y, z: 5 };
+        fixture.streamer.set_voxel(voxel, Voxel::Solid);
+        fixture.frame(camera, 0.0);
+        assert_eq!(fixture.streamer.jobs, 1);
+        fixture.streamer.set_voxel(voxel, Voxel::Air);
+        fixture.frame(camera, 0.0);
+        assert_eq!(fixture.streamer.jobs, 1);
+
+        let sector = fixture.streamer.rebuilding.first().unwrap().1;
+        fixture.finish(sector, true, 1, true);
+        assert_eq!(fixture.streamer.jobs, 0);
+        fixture.frame(camera, 0.0);
+        assert_eq!(fixture.streamer.jobs, 1);
+    }
+
+    #[test]
+    fn a_sector_never_goes_back_to_before_an_edit() {
+        let mut fixture = Fixture::new(World::default(), 16);
+        let camera = [0.0, ground(0, 0), 0.0];
+        fixture.settle(camera, 0.0);
+        let bounds = fixture.streamer.visible(0).unwrap();
+        let [x, y, z] = bounds.minimum;
+        let is_solid = |fixture: &Fixture| {
+            let column = &fixture.streamer.levels[0].columns[column_index(x, z)];
+            column.occupied >> slot(y) & 1 == 1
+        };
+        assert!(is_solid(&fixture));
+        fixture.streamer.jobs = 3;
+        fixture.streamer.levels[0].target = Some(Target {
+            bounds,
+            revision: 1,
+            outstanding: 2,
+            failed: false,
+        });
+        fixture.finish(bounds.minimum, true, 2, false);
+        assert!(!is_solid(&fixture));
+        fixture.finish(bounds.minimum, false, 1, true);
+        assert!(!is_solid(&fixture));
+        fixture.finish(bounds.minimum, false, 2, true);
+        assert!(is_solid(&fixture));
     }
 
     #[test]
