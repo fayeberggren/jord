@@ -6,7 +6,7 @@ use crate::{
     gpu::{Gpu, Result},
     offers::Offers,
     renderer::{COLOUR_FORMAT, FRAMES_IN_FLIGHT, Output},
-    window::{Buffer, PATIENCE, SharedImage, Size, Window},
+    window::{PATIENCE, SharedImage, Size, Window, WindowBuffer},
 };
 use ash::vk;
 use std::{
@@ -35,7 +35,7 @@ struct WindowImage {
     handle: vk::Image,
     memory: vk::DeviceMemory,
     fences: Fences,
-    buffer: Buffer,
+    buffer: WindowBuffer,
     /// The frame it was last used for.
     frame: Option<u64>,
 }

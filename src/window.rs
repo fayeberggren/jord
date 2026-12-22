@@ -95,7 +95,7 @@ pub struct SharedImage<'a> {
 
 /// A [`SharedImage`] that the compositor knows, by the names it has there.
 #[derive(Clone, Copy)]
-pub struct Buffer {
+pub struct WindowBuffer {
     id: u32,
     timeline: Option<u32>,
 }
@@ -319,7 +319,7 @@ impl Window {
     }
 
     /// Makes an image known to the compositor. O(planes).
-    pub fn add_buffer(&mut self, image: &SharedImage) -> Result<Buffer> {
+    pub fn add_buffer(&mut self, image: &SharedImage) -> Result<WindowBuffer> {
         let object = Object::BufferPlanes;
         let planes = (self.connection).make(self.dma_bufs, DMA_BUF_CREATE_PARAMS, object, &[]);
         for (index, [offset, pitch]) in image.planes.iter().enumerate() {
@@ -345,7 +345,7 @@ impl Window {
             }
             _ => None,
         };
-        Ok(Buffer { id, timeline })
+        Ok(WindowBuffer { id, timeline })
     }
 
     /// Names the timeline whose file is attached.
@@ -362,7 +362,7 @@ impl Window {
 
     /// Forgets a buffer, one without a timeline not before the compositor has stopped using
     /// it. The window may go on showing it, so its image must not change any more. O(buffers).
-    pub fn remove_buffer(&mut self, buffer: Buffer) {
+    pub fn remove_buffer(&mut self, buffer: WindowBuffer) {
         if let Some(timeline) = buffer.timeline {
             self.connection.destroy(timeline, TIMELINE_DESTROY);
         }
@@ -374,14 +374,14 @@ impl Window {
 
     /// Whether the compositor may still read a buffer without a timeline. Even after that,
     /// the image has fences that have to be waited for. O(buffers).
-    pub fn holds(&self, buffer: Buffer) -> bool {
+    pub fn holds(&self, buffer: WindowBuffer) -> bool {
         self.held.iter().any(|(held, _)| *held == buffer.id)
     }
 
     /// Shows a buffer from the next free refresh of the display on. It holds frame number
     /// `frame`, drawn for `size`. Without a queue in the compositor, this waits until it asks
     /// for the frame.
-    pub fn show(&mut self, buffer: Buffer, size: Size, frame: u64) -> Result<()> {
+    pub fn show(&mut self, buffer: WindowBuffer, size: Size, frame: u64) -> Result<()> {
         if self.fifo.is_none() {
             // The frame would replace the last one.
             self.wait_while(Some(PATIENCE), |window| window.turned < window.given)?;
@@ -612,7 +612,7 @@ pub(crate) mod tests {
                 .collect();
             (answered, [count(SURFACE_ATTACH), count(SURFACE_COMMIT)])
         }
-        fn add_buffer(&mut self) -> Buffer {
+        fn add_buffer(&mut self) -> WindowBuffer {
             let file = temporary_file(&[]);
             let image = SharedImage {
                 dma_buf: file.as_fd(),

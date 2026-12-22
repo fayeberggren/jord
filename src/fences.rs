@@ -3,7 +3,7 @@
 
 use crate::{
     system::{self, Waker},
-    window::{Buffer, Window},
+    window::{Window, WindowBuffer},
 };
 use std::{
     ffi::c_ulong,
@@ -49,7 +49,7 @@ impl Fences {
 
     /// Whether the compositor has given back the image, last shown as frame number `frame`.
     /// The card may still read it, until [`Self::end_of_use`]. O(buffers in use).
-    pub fn is_free(&self, window: &Window, buffer: Buffer, frame: Option<u64>) -> bool {
+    pub fn is_free(&self, window: &Window, buffer: WindowBuffer, frame: Option<u64>) -> bool {
         match self {
             Self::Timeline(timeline) => frame.is_none_or(|frame| timeline.is_given_back(frame)),
             Self::Memory(_) => !window.holds(buffer),
