@@ -45,6 +45,9 @@ impl Drop for Instance {
     }
 }
 
+/// Storage images that the compute passes use at once.
+pub const STORAGE_IMAGES: u32 = 18;
+
 /// A logical device with one queue that computes, draws, and presents.
 pub struct Gpu {
     pub instance: Arc<Instance>,
@@ -78,6 +81,8 @@ impl Gpu {
             }
             let (physical, queue_family, properties) = candidates
                 .into_iter()
+                // Of equal devices this takes the last one, but the driver puts the best first.
+                .rev()
                 .max_by_key(|(_, _, properties)| match properties.device_type {
                     vk::PhysicalDeviceType::DISCRETE_GPU => 3,
                     vk::PhysicalDeviceType::INTEGRATED_GPU => 2,
@@ -86,7 +91,8 @@ impl Gpu {
                 })
                 .ok_or(
                     "No graphics card supports Vulkan 1.3 with 64-bit shader integers, scalar \
-                     block layout, arrays of 8-bit storage images, and compute groups of 512",
+                     block layout, 18 storage images of 8-bit and other formats, and compute \
+                     groups of 512",
                 )?;
 
             let extensions = instance
@@ -229,6 +235,7 @@ unsafe fn suitable_queue_family(
         let properties = instance.get_physical_device_properties(physical);
         if properties.api_version < vk::API_VERSION_1_3
             || properties.limits.max_compute_work_group_invocations < 512
+            || properties.limits.max_per_stage_descriptor_storage_images < STORAGE_IMAGES
         {
             return Ok(None);
         }
@@ -256,7 +263,9 @@ unsafe fn suitable_queue_family(
             let index = index as u32;
             let presents = match surface {
                 Some((loader, surface)) => {
-                    loader.get_physical_device_surface_support(physical, index, surface)?
+                    // A device that cannot answer does not keep the others from being used.
+                    (loader.get_physical_device_surface_support(physical, index, surface))
+                        .unwrap_or(false)
                 }
                 None => true,
             };

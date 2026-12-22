@@ -5,7 +5,7 @@
 use crate::{
     camera::Camera,
     frame::{FRAME_BYTES, FrameUniform, GROUPS_OFFSET, JOBS_OFFSET},
-    gpu::{Access, Buffer, COLOUR, Gpu, Image, Result, Use, image_barrier},
+    gpu::{Access, Buffer, COLOUR, Gpu, Image, Result, STORAGE_IMAGES, Use, image_barrier},
     openness::{self, CUBE_EDGE, Job, Openness},
     pass::{Bindings, Kind, Pipeline, Sampler, shader},
     streaming::{FrameProgress, LEVELS, SectorTable, Streamer, Update},
@@ -84,6 +84,7 @@ const SAMPLED_CUBES_BINDING: u32 = 2;
 const WRITTEN_CUBES_BINDING: u32 = 3;
 const BEAMS_BINDING: u32 = 4;
 const HITS_BINDING: u32 = 5;
+const _: () = assert!(openness::SCALES as u32 + 4 == STORAGE_IMAGES);
 
 /// A pass that covers the whole image.
 struct Fullscreen {
