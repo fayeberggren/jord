@@ -7,15 +7,11 @@ use crate::{
     camera::Camera,
     openness::{JOBS, Job, SCALES, ScaleUniform},
     sector::SECTOR_EDGE,
-    streaming::{Groups, LEVELS, SPANS, Streamer, View},
-    terrain::{MAXIMUM_HEIGHT, MINIMUM_HEIGHT},
+    streaming::{Groups, LEVELS, Streamer},
     torus::slot,
+    world::{PLANET_RADIUS, VOXEL_EDGE},
 };
 
-/// Edge of a full-size voxel in metres.
-pub const VOXEL_EDGE: f64 = 1.0 / 16.0;
-/// Earth's mean radius in metres.
-pub const PLANET_RADIUS: f64 = 6_371_000.0;
 /// Cells at the border of a level's box that rays never enter, so that lookups
 /// around a voxel stay inside the box.
 const BORDER: i32 = 4;
@@ -157,34 +153,6 @@ fn level_uniform(streamer: &Streamer, index: usize, camera: [f64; 3]) -> Option<
     })
 }
 
-/// Largest edge of a voxel on the screen, in pixels at the image's centre, where a level
-/// takes over from the next finer one. Such voxels are shaded as the full-size voxels
-/// they stand for, so this only has to hide their outlines.
-const LARGEST_COARSE_VOXEL: f64 = 0.45;
-
-/// What to load for a camera and an image height in pixels.
-pub fn view(camera: &Camera, image_height: u32) -> View {
-    let half_height = f64::from(camera.fov.to_radians() * 0.5).tan();
-    // Pixels covered by something as large as it is far away.
-    let focal = f64::from(image_height) * 0.5 / half_height;
-    // Level n + 1 begins half a box, or span / 2 * SECTOR_EDGE voxels of level n, away
-    // from the camera, and its voxels are twice as large as those.
-    let span = 4.0 * focal / (LARGEST_COARSE_VOXEL * SECTOR_EDGE as f64);
-    View {
-        camera: camera.position.map(|axis| axis / VOXEL_EDGE),
-        reach: reach(camera.position[1]) / VOXEL_EDGE,
-        span: ((span / 2.0).ceil() as i64 * 2).clamp(*SPANS.start(), *SPANS.end()),
-    }
-}
-
-/// How far terrain can be visible from a height above sea level, in metres: the
-/// line of sight that grazes the lowest ground and still meets the highest.
-fn reach(height: f64) -> f64 {
-    let floor = PLANET_RADIUS + f64::from(MINIMUM_HEIGHT) * VOXEL_EDGE;
-    let to_horizon = |height: f64| (floor / (PLANET_RADIUS + height).max(floor)).acos();
-    PLANET_RADIUS * (to_horizon(height) + to_horizon(f64::from(MAXIMUM_HEIGHT) * VOXEL_EDGE))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,17 +160,6 @@ mod tests {
         glsl::{self, fields},
         torus::SLOTS,
     };
-
-    #[test]
-    fn reach_grows_with_height_and_stays_finite_underground() {
-        let sea_level = reach(0.0);
-        assert!((150_000.0..160_000.0).contains(&sea_level), "{sea_level}");
-        assert!(reach(500.0) > sea_level);
-        assert!(reach(-10_000.0) > 90_000.0);
-        // Every level together reaches the horizon from any mountain.
-        let covered = *SPANS.start() as f64 / 2.0 * SECTOR_EDGE as f64 * VOXEL_EDGE * 2048.0;
-        assert!(covered > reach(2_000.0));
-    }
 
     #[test]
     fn the_uniform_matches_the_shaders() {

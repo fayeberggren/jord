@@ -2,13 +2,12 @@
 
 use crate::{
     camera::{Camera, Movement},
-    frame::{VOXEL_EDGE, view},
     gpu::{GpuBlocks, Instance, Result},
     presentation::{Presenter, Surface},
     renderer::{FRAMES_IN_FLIGHT, Mode, Renderer},
     storage::SectorStorage,
-    streaming::{Streamer, Update},
-    world::World,
+    streaming::{Streamer, Update, View},
+    world::{VOXEL_EDGE, World},
 };
 use ash::vk::{self, Handle};
 use glfw::{Action, Key, WindowEvent};
@@ -435,7 +434,7 @@ fn render(surface: Surface, mailbox: &Arc<Mailbox>) -> Result<()> {
         if is_new {
             drawn = None;
         }
-        update.merge(streamer.update(view(&camera, extent.height), renderer.progress()?));
+        update.merge(streamer.update(View::new(&camera, extent.height), renderer.progress()?));
         let is_changed = update.changed || !update.patches.is_empty() || renderer.is_unfinished();
         if !is_changed && drawn == Some((camera, extent)) {
             settled = Some(held);

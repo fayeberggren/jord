@@ -7,9 +7,9 @@
 //! space count, so caves, buildings, and edits need nothing of their own.
 
 use crate::{
-    frame::VOXEL_EDGE,
     sector::SECTOR_EDGE,
     streaming::{LevelBox, SectorPosition},
+    world::VOXEL_EDGE,
 };
 
 pub const SCALES: usize = 14;

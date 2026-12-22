@@ -11,12 +11,11 @@
 use ash::vk;
 use jord::{
     camera::Camera,
-    frame::{VOXEL_EDGE, view},
     gpu::{Access, Buffer, Gpu, GpuBlocks, Image, Instance, Result},
     renderer::{FRAMES_IN_FLIGHT, GpuTime, Mode, Output, Renderer},
     storage::SectorStorage,
-    streaming::{Streamer, Update},
-    world::World,
+    streaming::{Streamer, Update, View},
+    world::{VOXEL_EDGE, World},
 };
 use std::{
     collections::HashMap,
@@ -89,7 +88,7 @@ impl Headless {
         })
     }
     fn stream(&mut self, camera: &Camera) -> Result<()> {
-        let view = view(camera, self.extent.height);
+        let view = View::new(camera, self.extent.height);
         let update = self.streamer.update(view, self.renderer.progress()?);
         self.update.merge(update);
         Ok(())

@@ -9,6 +9,10 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
+/// Edge of a full-size voxel in metres.
+pub const VOXEL_EDGE: f64 = 1.0 / 16.0;
+/// Earth's mean radius in metres.
+pub const PLANET_RADIUS: f64 = 6_371_000.0;
 /// Edge of a logical chunk in voxels.
 pub const CHUNK_EDGE: usize = 64;
 const CHUNK_COLUMNS: usize = CHUNK_EDGE * CHUNK_EDGE;
