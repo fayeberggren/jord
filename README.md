@@ -42,6 +42,7 @@ loading, rendering, light, movement, performance, and what is planned.
 | `shaders/world.glsl` | Looking up voxels |
 | `shaders/rays.glsl`, `shaders/search.glsl`, `shaders/trace.glsl` | The way of a ray, searching a line for voxels, following a ray |
 | `shaders/hit.glsl`, `shaders/beams.glsl`, `shaders/edges.glsl`, `shaders/image.glsl` | What the steps of a frame leave for each other |
+| `shaders/borders.glsl` | What lies between the faces behind two neighbouring pixels |
 | `shaders/material.glsl`, `shaders/lighting.glsl`, `shaders/openness.glsl` | Colour of voxels, light on their faces |
 | `shaders/shading.glsl` | What a pixel sees of them |
 

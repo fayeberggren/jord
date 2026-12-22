@@ -59,24 +59,32 @@ uvec4 packed_hit(Hit hit)
     return uvec4(cell.x | cell.y << 14 | uint(hit.level) << 28,
         cell.z | uint(hit.axis) << 14 | 1u << 16, floatBitsToUint(hit.t), hit.plane);
 }
-Hit unpacked_hit(uvec4 stored, vec3 direction)
+bool is_hit(uvec4 stored)
 {
-    if (stored.y == 0u) {
-        return no_hit();
-    }
-    ivec3 cell = ivec3(stored.x & 0x3fffu, stored.x >> 14 & 0x3fffu, stored.y & 0x3fffu);
-    return make_hit(int(stored.x >> 28), cell, int(stored.y >> 14 & 3u),
-        uintBitsToFloat(stored.z), stored.w, direction);
+    return stored.y != 0u;
+}
+int hit_level(uvec4 stored)
+{
+    return int(stored.x >> 28);
+}
+ivec3 hit_cell(uvec4 stored)
+{
+    return ivec3(stored.x & 0x3fffu, stored.x >> 14 & 0x3fffu, stored.y & 0x3fffu);
+}
+int hit_axis(uvec4 stored)
+{
+    return int(stored.y >> 14 & 3u);
 }
 float hit_distance(uvec4 stored)
 {
-    return stored.y == 0u ? endless : uintBitsToFloat(stored.z);
+    return is_hit(stored) ? uintBitsToFloat(stored.z) : endless;
 }
-// The plane that the hit face lies in: its level, its axis, and its cell along that.
-uvec3 face_plane(uvec4 stored)
+Hit unpacked_hit(uvec4 stored, vec3 direction)
 {
-    uint axis = stored.y >> 14 & 3u;
-    uint cell = axis == 0u ? stored.x : axis == 1u ? stored.x >> 14 : stored.y;
-    return uvec3(stored.x >> 28, axis, cell & 0x3fffu);
+    if (!is_hit(stored)) {
+        return no_hit();
+    }
+    return make_hit(hit_level(stored), hit_cell(stored), hit_axis(stored), hit_distance(stored),
+        stored.w, direction);
 }
 #endif

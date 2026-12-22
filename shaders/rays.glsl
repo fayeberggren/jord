@@ -9,11 +9,16 @@
 // Distance to what a ray never meets, in metres.
 const float endless = 1e30;
 
-// Direction of the ray through a place in the image, in pixels.
-vec3 view_ray(vec2 pixel)
+// The ray through a place in the image, in pixels. It reaches one metre deep into the scene, so
+// it changes evenly from place to place.
+vec3 ray_through(vec2 pixel)
 {
     vec2 position = pixel / frame.image * 2.0 - 1.0;
-    return normalize(frame.forward + position.x * frame.right - position.y * frame.up);
+    return frame.forward + position.x * frame.right - position.y * frame.up;
+}
+vec3 view_ray(vec2 pixel)
+{
+    return normalize(ray_through(pixel));
 }
 
 // Position on a view ray relative to the camera, in logical metres.

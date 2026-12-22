@@ -2,25 +2,15 @@
 
 // Lists the pixels with an edge between them and a neighbour, which one ray does not describe.
 
+#include "borders.glsl"
 #include "edges.glsl"
 #include "hit.glsl"
 #include "image.glsl"
-#include "rays.glsl"
 
 layout(local_size_x = tile, local_size_y = tile) in;
 
 const float least_contrast = 0.06;       // Of encoded colours.
 const float least_gap = 0.02;            // Relative to the distance.
-
-// Two faces that look along the same axis at different heights are joined by a wall at the
-// edge of the higher one. Whether it can be seen, from what the rays to both faces cross.
-bool is_wall_visible(vec3 higher_ray, float higher_distance, vec3 lower_ray, uint axis)
-{
-    vec3 on_higher = higher_ray * higher_distance;
-    // Where the other ray passes beside the higher face. The wall looks that way.
-    vec3 beside_higher = lower_ray * (on_higher[axis] / lower_ray[axis]);
-    return dot(lower_ray, beside_higher - on_higher) < 0.0;
-}
 
 void main()
 {
@@ -31,8 +21,6 @@ void main()
     vec4 colour = imageLoad(colours, pixel);
     uvec4 hit = imageLoad(hits, pixel);
     float distance = hit_distance(hit);
-    uvec3 plane = face_plane(hit);
-    vec3 ray = view_ray(vec2(pixel) + 0.5);
     bool is_edge = false;
     bool has_gap = false;
     for (int axis = 0; axis < 2; ++axis) {
@@ -56,16 +44,10 @@ void main()
                 is_edge = is_edge || colour.a > 0.0 || is_apart;
                 has_gap = has_gap || is_apart;
             }
-            // A wall between two similar faces can be too thin to have been hit.
-            uvec3 other_plane = face_plane(other_hits[i]);
-            if (colour.a > 0.0 && other_colour.a > 0.0 && plane.xy == other_plane.xy
-                && plane.z != other_plane.z) {
-                vec3 other_ray = view_ray(vec2(places[i]) + 0.5);
-                bool is_higher = plane.z > other_plane.z == ray[plane.y] < 0.0;
-                is_edge = is_edge || (is_higher
-                    ? is_wall_visible(ray, distance, other_ray, plane.y)
-                    : is_wall_visible(other_ray, distances[i], ray, plane.y));
-            }
+            // A wall between two similar faces can be too thin for any ray to have met it.
+            is_edge = is_edge || colour.a > 0.0 && other_colour.a > 0.0
+                && is_face(hit) && is_face(other_hits[i])
+                && is_wall_visible(face_at(pixel, hit), face_at(places[i], other_hits[i]));
         }
     }
     if (is_edge) {
