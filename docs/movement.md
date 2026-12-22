@@ -10,6 +10,18 @@
 | `R` | Sprint |
 | `Escape` | Release or capture the mouse |
 
+Keys count by their place on the keyboard and are named after the US layout. On other layouts,
+other letters may stand there. `W` still moves forward in the same place, `A` in the one below
+and to its left. Both `Shift` keys sink. When the window loses the keyboard, all keys count as
+released.
+
+The mouse is captured from the start: its cursor is hidden and stays in place, and moving the
+mouse turns the view. The compositor may release the mouse as well, such as when you switch to
+another window. The cursor then shows. Some compositors capture the mouse again only when you
+click in the window.
+
+Each count of the mouse turns the view by 0,061°, without acceleration. That is as much as in
+Minecraft at a sensitivity of 57 %.
 ## Physics
 
 You fly. There is no gravity, and nothing stops you at a surface: you can pass through the
@@ -21,9 +33,12 @@ nothing until it reaches air, so the way through a surface is clear.
 | Normal | 2,5 m/s | 85° |
 | Sprint | 6 m/s | 90° |
 
-Moving in several directions at once is not faster. `W` moves you along the ground's plane,
-whichever way you look up or down. Speed changes at once, and the field of view follows
-within half a second. You can look up to 89° up or down.
+Moving in several directions at once is not faster. `W` moves you level, whichever way you look
+up or down. Speed changes at once, and the field of view follows within half a second. You can
+look up to 89° up or down.
+
+You start at x 96 and z -160, 40 metres high or 2 metres above the ground if that is higher. You
+look along +z and 15° down.
 
 ## Smooth motion
 
@@ -31,9 +46,18 @@ The display shows frames at even intervals, but the moments at which the game st
 them are uneven. Moving the camera by the time between two such moments would make steady
 flight stutter.
 
-`FrameClock` in [app.rs](../src/app.rs) fits a straight line to the start times of the last 40
-frames and moves the camera along that line. One late frame barely disturbs it. Two in a row
-mean that the pace has changed, and the clock starts a new line.
+`FrameClock` in [app.rs](../src/app.rs) fits a straight line to the start times of about the last
+40 frames and moves the camera along that line:
+
+- A frame that starts a little early or late barely disturbs the line.
+- A frame that is off by more than three quarters of the usual interval is a hitch. The camera
+  moves by the time that has really passed, and the line stays.
+- A second such frame in a row means that the pace has changed, and the clock starts a new line.
+
+No frame moves the camera by more than a tenth of a second, so after a long stop you do not jump.
+Each frame costs the clock O(1).
 
 Frames follow the display's refresh rate. When you stand still and nothing new has loaded, the
-game draws nothing at all and uses almost no power.
+game draws nothing at all and uses almost no power. The mouse is read twice for each frame: when
+the camera moves, and once more just before the graphics card gets its work.
+[Window](window.md#when-a-frame-starts) describes when a frame starts.
