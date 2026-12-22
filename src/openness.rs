@@ -1,0 +1,398 @@
+//! How enclosed every place near the camera is, for the light that comes from all around.
+//!
+//! A pyramid of cubes around the camera, one per [`SCALES`], holds the share of space
+//! that is solid, each with texels twice as large as the one before. The renderer keeps
+//! them as wrapping 3D textures and fills them from the loaded voxels in blocks of
+//! [`BLOCK`]^3 texels; this module decides which blocks that takes. Only solid and empty
+//! space count, so caves, buildings, and edits need nothing of their own.
+
+use crate::{
+    frame::VOXEL_EDGE,
+    sector::SECTOR_EDGE,
+    streaming::{LevelBox, SectorPosition},
+};
+
+pub const SCALES: usize = 14;
+/// Texels along each edge of a cube.
+pub const CUBE_EDGE: u32 = 128;
+const BLOCK: i64 = 8;
+/// Blocks along each edge of a cube.
+const BLOCKS: i64 = CUBE_EDGE as i64 / BLOCK;
+/// Blocks filled per frame, which bounds the work: a cube's side has 256.
+pub const JOBS: usize = 256;
+/// Blocks the camera may drift from a cube's centre before the cube follows.
+const SLACK: f64 = 1.0;
+/// Texels around the camera that a complete cube always covers, less one for filtering.
+const REACH: f32 = ((BLOCKS / 2 - SLACK as i64) * BLOCK - 1) as f32;
+/// Voxels of a full-size level along the edge of the smallest texel.
+const SMALLEST_TEXEL: i64 = 4;
+
+/// A block to fill: its first cell in the level's box, and its first texel.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Job {
+    cell: [i32; 3],
+    texel: u32,
+}
+
+/// Where a cube is, as the shaders see it.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ScaleUniform {
+    /// The camera's position in texels of the wrapping texture.
+    camera: [f32; 3],
+    /// Texels in every direction from the camera that are filled.
+    reach: f32,
+}
+
+/// One bit for each block of a cube, by its place in the wrapping texture.
+type Mask = [u64; (BLOCKS * BLOCKS * BLOCKS) as usize / 64];
+
+struct Scale {
+    /// The level whose voxels are counted, and how many of them span a texel. Four times
+    /// finer than a texel's own size where possible, which keeps their steps invisible.
+    level: usize,
+    cells: i64,
+    /// Lowest block of the cube.
+    origin: [i64; 3],
+    visible: Option<LevelBox>,
+    /// Blocks that hold nothing, or the contents of another place.
+    missing: Mask,
+    /// Blocks whose voxels have changed.
+    outdated: Mask,
+}
+
+pub struct Openness {
+    scales: [Scale; SCALES],
+    /// Offsets of a cube's blocks, nearest to its centre first.
+    order: Vec<[i64; 3]>,
+    is_unfinished: bool,
+}
+impl Default for Openness {
+    fn default() -> Self {
+        let mut order: Vec<_> = (0..BLOCKS * BLOCKS * BLOCKS)
+            .map(|i| [i % BLOCKS, i / BLOCKS % BLOCKS, i / BLOCKS / BLOCKS])
+            .collect();
+        order.sort_by_key(|offset| {
+            let from_centre = offset.map(|axis| 2 * axis + 1 - BLOCKS);
+            from_centre.iter().map(|axis| axis * axis).sum::<i64>()
+        });
+        Self {
+            scales: std::array::from_fn(Scale::new),
+            order,
+            is_unfinished: false,
+        }
+    }
+}
+impl Openness {
+    /// Follows the camera, in metres, and returns the blocks to fill before the next
+    /// frame, grouped by scale. `visible` gives the visible box of a level, and
+    /// `replaced` lists the sectors inside those that have changed.
+    /// O(jobs + blocks of every cube that moves or is incomplete).
+    pub fn advance(
+        &mut self,
+        camera: [f64; 3],
+        visible: impl Fn(usize) -> Option<LevelBox>,
+        replaced: &[(usize, SectorPosition)],
+    ) -> Vec<(usize, Job)> {
+        for scale in &mut self.scales {
+            scale.follow(scale.in_blocks(camera), visible(scale.level));
+            for (level, sector) in replaced {
+                if *level == scale.level {
+                    scale.outdate(*sector);
+                }
+            }
+        }
+        // Empty blocks first: outdated ones still look nearly right.
+        let mut jobs = Vec::new();
+        self.is_unfinished = false;
+        for is_outdated in [false, true] {
+            for (index, scale) in self.scales.iter_mut().enumerate() {
+                self.is_unfinished |= scale.pick(index, is_outdated, &self.order, &mut jobs);
+            }
+        }
+        jobs.sort_by_key(|(scale, _)| *scale);
+        jobs
+    }
+
+    /// Whether the last call of [`Self::advance`] left blocks for the next one.
+    pub fn is_unfinished(&self) -> bool {
+        self.is_unfinished
+    }
+
+    /// Describes the cubes for a camera position in metres, once the jobs are done.
+    /// O(blocks of every incomplete cube).
+    pub fn uniform(&self, camera: [f64; 3]) -> [ScaleUniform; SCALES] {
+        std::array::from_fn(|index| {
+            let scale = &self.scales[index];
+            let blocks = scale.in_blocks(camera);
+            let edge = f64::from(CUBE_EDGE);
+            ScaleUniform {
+                camera: blocks.map(|axis| (axis * BLOCK as f64).rem_euclid(edge) as f32),
+                reach: scale.reach(blocks),
+            }
+        })
+    }
+}
+impl Scale {
+    fn new(index: usize) -> Self {
+        // The three finest scales all count full-size voxels.
+        let level = index.saturating_sub(2);
+        Self {
+            level,
+            cells: SMALLEST_TEXEL << (index - level),
+            origin: [0; 3],
+            visible: None,
+            missing: [!0; _],
+            outdated: [0; _],
+        }
+    }
+
+    /// Converts a position from metres to blocks.
+    fn in_blocks(&self, position: [f64; 3]) -> [f64; 3] {
+        let edge = VOXEL_EDGE * ((self.cells * BLOCK) << self.level) as f64;
+        position.map(|axis| axis / edge)
+    }
+
+    /// Whether a block lies inside the visible box, with a texel to spare around it.
+    fn can_fill(&self, block: [i64; 3]) -> bool {
+        self.visible.is_some_and(|visible| {
+            let [first, end] = [0, visible.span]
+                .map(|sectors| (visible.minimum).map(|axis| (axis + sectors) * SECTOR_EDGE as i64));
+            (0..3).all(|i| {
+                let start = block[i] * BLOCK * self.cells;
+                start - self.cells >= first[i] && start + (BLOCK + 1) * self.cells <= end[i]
+            })
+        })
+    }
+
+    fn blocks(&self) -> impl Iterator<Item = [i64; 3]> + use<> {
+        let [x0, y0, z0] = self.origin;
+        (0..BLOCKS * BLOCKS * BLOCKS).map(move |i| {
+            let [x, y, z] = [i % BLOCKS, i / BLOCKS % BLOCKS, i / BLOCKS / BLOCKS];
+            [x0 + x, y0 + y, z0 + z]
+        })
+    }
+
+    /// Moves the cube to a camera position in blocks, over what is visible now.
+    fn follow(&mut self, camera: [f64; 3], visible: Option<LevelBox>) {
+        let half = BLOCKS as f64 / 2.0;
+        let is_near = (0..3).all(|i| (camera[i] - self.origin[i] as f64 - half).abs() <= SLACK);
+        let bounds = |visible: &LevelBox| (visible.minimum, visible.span);
+        if is_near && self.visible.as_ref().map(bounds) == visible.as_ref().map(bounds) {
+            return;
+        }
+        let before = self.origin;
+        if !is_near {
+            self.origin = camera.map(|axis| (axis - half).round() as i64);
+        }
+        self.visible = visible;
+        for block in self.blocks() {
+            let was_inside = (0..3).all(|i| (0..BLOCKS).contains(&(block[i] - before[i])));
+            if !was_inside || !self.can_fill(block) {
+                set(&mut self.missing, block, true);
+            }
+        }
+    }
+
+    /// Marks the blocks that a changed sector takes part in.
+    fn outdate(&mut self, sector: SectorPosition) {
+        let edge = SECTOR_EDGE as i64;
+        let block = BLOCK * self.cells;
+        let range = |i: usize| {
+            let first = (sector[i] * edge - self.cells).div_euclid(block);
+            let last = ((sector[i] + 1) * edge + self.cells - 1).div_euclid(block);
+            first.max(self.origin[i])..=last.min(self.origin[i] + BLOCKS - 1)
+        };
+        for z in range(2) {
+            for y in range(1) {
+                for x in range(0) {
+                    set(&mut self.outdated, [x, y, z], true);
+                }
+            }
+        }
+    }
+
+    /// Adds jobs for missing or outdated blocks while there is room, and returns whether
+    /// some are left.
+    fn pick(
+        &mut self,
+        index: usize,
+        is_outdated: bool,
+        order: &[[i64; 3]],
+        jobs: &mut Vec<(usize, Job)>,
+    ) -> bool {
+        let mask = if is_outdated {
+            &self.outdated
+        } else {
+            &self.missing
+        };
+        let Some(visible) = self.visible.filter(|_| mask.iter().any(|word| *word != 0)) else {
+            return false;
+        };
+        let corner = visible.origin().map(|axis| axis * SECTOR_EDGE as i64);
+        for offset in order {
+            let block: [i64; 3] = std::array::from_fn(|i| self.origin[i] + offset[i]);
+            let mask = if is_outdated {
+                &self.outdated
+            } else {
+                &self.missing
+            };
+            if !is_set(mask, block) || !self.can_fill(block) {
+                continue;
+            }
+            if jobs.len() == JOBS {
+                return true;
+            }
+            let first = |i: usize| (block[i] * BLOCK * self.cells - corner[i]) as i32;
+            let texel = block.map(|axis| (axis.rem_euclid(BLOCKS) * BLOCK) as u32);
+            jobs.push((
+                index,
+                Job {
+                    cell: std::array::from_fn(first),
+                    texel: texel[0] | texel[1] << 8 | texel[2] << 16,
+                },
+            ));
+            set(&mut self.missing, block, false);
+            set(&mut self.outdated, block, false);
+        }
+        false
+    }
+
+    /// Texels in every direction from a camera position, in blocks, without a gap.
+    fn reach(&self, camera: [f64; 3]) -> f32 {
+        if self.missing.iter().all(|word| *word == 0) {
+            return REACH;
+        }
+        self.blocks()
+            .filter(|block| is_set(&self.missing, *block))
+            .map(|block| {
+                let gap = |i: usize| {
+                    let start = block[i] as f64 - camera[i];
+                    start.max(-1.0 - start).max(0.0)
+                };
+                (gap(0).max(gap(1)).max(gap(2)) * BLOCK as f64) as f32 - 1.0
+            })
+            .fold(REACH, f32::min)
+            .max(0.0)
+    }
+}
+
+/// The word and bit of a block.
+fn place(block: [i64; 3]) -> (usize, u32) {
+    let [x, y, z] = block.map(|axis| axis.rem_euclid(BLOCKS) as usize);
+    let index = (z * BLOCKS as usize + y) * BLOCKS as usize + x;
+    (index / 64, index as u32 % 64)
+}
+fn is_set(mask: &Mask, block: [i64; 3]) -> bool {
+    let (word, bit) = place(block);
+    mask[word] >> bit & 1 == 1
+}
+fn set(mask: &mut Mask, block: [i64; 3], value: bool) {
+    let (word, bit) = place(block);
+    mask[word] = mask[word] & !(1 << bit) | u64::from(value) << bit;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    /// A visible box of 20 sectors around a position in metres.
+    fn around(camera: [f64; 3], level: usize) -> LevelBox {
+        let sector = VOXEL_EDGE * ((SECTOR_EDGE as i64) << level) as f64;
+        LevelBox {
+            minimum: camera.map(|axis| (axis / sector).round() as i64 - 10),
+            span: 20,
+            occupied: [0; 2],
+            buried: 0,
+        }
+    }
+
+    /// Carries out jobs: remembers which cells of the world every block holds.
+    #[derive(Default)]
+    struct Texture(HashMap<(usize, u32), [i64; 3]>);
+    impl Texture {
+        fn fill(&mut self, jobs: &[(usize, Job)], visible: impl Fn(usize) -> Option<LevelBox>) {
+            assert!(jobs.len() <= JOBS);
+            for (index, job) in jobs {
+                let origin = visible(index.saturating_sub(2)).unwrap().origin();
+                let cell = |i| origin[i] * SECTOR_EDGE as i64 + i64::from(job.cell[i]);
+                self.0
+                    .insert((*index, job.texel), std::array::from_fn(cell));
+            }
+        }
+
+        /// Checks every block that the reach claims to be filled.
+        fn assert_covers(&self, openness: &Openness, camera: [f64; 3]) {
+            for (index, scale) in openness.scales.iter().enumerate() {
+                let camera = scale.in_blocks(camera);
+                let reach = f64::from(scale.reach(camera)) / BLOCK as f64;
+                for block in scale.blocks() {
+                    let is_needed = (0..3).all(|i| {
+                        let start = block[i] as f64 - camera[i];
+                        start < reach && start + 1.0 > -reach
+                    });
+                    if !is_needed || reach == 0.0 {
+                        continue;
+                    }
+                    let texel = block.map(|axis| (axis.rem_euclid(BLOCKS) * BLOCK) as u32);
+                    let texel = texel[0] | texel[1] << 8 | texel[2] << 16;
+                    let cell = block.map(|axis| axis * BLOCK * scale.cells);
+                    assert_eq!(
+                        self.0.get(&(index, texel)),
+                        Some(&cell),
+                        "{index} {block:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cubes_fill_up_and_follow_the_camera() {
+        let mut openness = Openness::default();
+        let mut texture = Texture::default();
+        let mut camera = [-1234.5, 77.0, 98765.4];
+        for frame in 0..400 {
+            let visible = |level| Some(around(camera, level));
+            let jobs = openness.advance(camera, visible, &[]);
+            texture.fill(&jobs, visible);
+            texture.assert_covers(&openness, camera);
+            if frame == 250 {
+                assert!(!openness.is_unfinished());
+            }
+            if frame > 250 {
+                // Six times sprinting speed at 60 frames per second.
+                camera = [camera[0] + 0.4, camera[1] - 0.1, camera[2] - 0.5];
+                let is_complete = |scale: &ScaleUniform| scale.reach > REACH - 9.0;
+                assert!(openness.uniform(camera).iter().all(is_complete));
+            }
+        }
+    }
+
+    #[test]
+    fn hidden_levels_and_changed_sectors_are_filled_again() {
+        let camera = [5.0, 6.0, 7.0];
+        let mut openness = Openness::default();
+        let settle = |openness: &mut Openness, replaced: &[(usize, SectorPosition)], hidden| {
+            let visible = |level| (Some(level) != hidden).then(|| around(camera, level));
+            let mut count = openness.advance(camera, visible, replaced).len();
+            while openness.is_unfinished() {
+                count += openness.advance(camera, visible, &[]).len();
+            }
+            count
+        };
+        let blocks = (BLOCKS * BLOCKS * BLOCKS) as usize;
+        assert_eq!(settle(&mut openness, &[], Some(4)), (SCALES - 1) * blocks);
+        assert_eq!(openness.uniform(camera)[6].reach, 0.0);
+        assert_eq!(settle(&mut openness, &[], None), blocks);
+        assert_eq!(openness.uniform(camera)[6].reach, REACH);
+        assert_eq!(settle(&mut openness, &[], None), 0);
+
+        // A sector spans two blocks of level 3's scale, and touches one on either side.
+        assert_eq!(settle(&mut openness, &[(3, [0, 0, 0])], None), 64);
+        assert_eq!(openness.uniform(camera)[5].reach, REACH);
+        assert_eq!(settle(&mut openness, &[(3, [900, 0, 0])], None), 0);
+    }
+}

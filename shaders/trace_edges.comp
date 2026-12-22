@@ -1,0 +1,58 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Replaces listed pixels by the mean of several rays spread over each. Every invocation
+// traces one ray, so that long ones do not add up.
+
+layout(local_size_x = 64) in;
+
+#include "world.glsl"
+#include "traversal.glsl"
+#include "material.glsl"
+#include "openness.glsl"
+#include "lighting.glsl"
+#include "shading.glsl"
+#include "image.glsl"
+#include "pixel.glsl"
+
+// Together with the pixel's centre, no two share a row or column.
+const uint sample_count = 4u;
+const vec2 offsets[sample_count] = vec2[](
+    vec2(-0.125, -0.375), vec2(0.375, -0.125), vec2(0.125, 0.375), vec2(-0.375, 0.125));
+const uint pixels_per_group = 64u / sample_count;
+shared vec3 lights[64];
+
+void main()
+{
+    uint invocation = gl_LocalInvocationIndex;
+    uint index = gl_WorkGroupID.x * pixels_per_group + invocation / sample_count;
+    bool is_listed = index < edges.count;
+    uint packed_pixel = is_listed ? edges.pixels[index] : 0u;
+    ivec2 pixel = ivec2(packed_pixel & 0xffffu, packed_pixel >> 16);
+    if (is_listed) {
+        // Nothing lies closer than what the rays around this pixel have met.
+        float nearest = sky_depth;
+        for (int i = 0; i < 9; ++i) {
+            ivec2 beside = pixel + ivec2(i % 3, i / 3) - 1;
+            beside = clamp(beside, ivec2(0), ivec2(frame.image) - 1);
+            nearest = min(nearest, abs(imageLoad(depths, beside).r));
+        }
+        float start = max(nearest * 0.98 - 0.5, 0.0);
+        vec2 place = vec2(pixel) + 0.5 + offsets[invocation % sample_count];
+        vec3 direction = view_ray(place);
+        Hit hit = trace(direction, start, tile_range(pixel).y);
+        lights[invocation] = sample_of(hit, direction).colour;
+    }
+    barrier();
+    if (is_listed && invocation % sample_count == 0u) {
+        vec3 light = decoded(imageLoad(colours, pixel).rgb);
+        for (uint i = 0u; i < sample_count; ++i) {
+            light += lights[invocation + i];
+        }
+        imageStore(colours, pixel, vec4(encoded(light / float(sample_count + 1u)), 1.0));
+    }
+}

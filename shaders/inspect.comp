@@ -1,0 +1,55 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Draws the image in ways that help to judge the normal one.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#include "world.glsl"
+#include "traversal.glsl"
+#include "material.glsl"
+#include "openness.glsl"
+#include "lighting.glsl"
+#include "shading.glsl"
+#include "image.glsl"
+
+// 1 follows many rays per pixel, 2 shows the work done for one.
+layout(constant_id = 0) const uint mode = 1u;
+const int reference_samples = 8;
+
+vec3 point_sample(vec2 pixel)
+{
+    Hit hit = trace(view_ray(pixel), 0.0, frame.range);
+    if (!hit.found) {
+        return vec3(0.0);
+    }
+    return point_colour(hit, openness_at(light_position(hit, hit_plane(hit))));
+}
+
+void main()
+{
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(pixel, ivec2(frame.image)))) {
+        return;
+    }
+    vec3 colour = vec3(0.0);
+    if (mode == 1u) {
+        vec3 light = vec3(0.0);
+        for (int i = 0; i < reference_samples * reference_samples; ++i) {
+            vec2 offset = vec2(i % reference_samples, i / reference_samples) + 0.5;
+            light += point_sample(vec2(pixel) + offset / float(reference_samples));
+        }
+        colour = encoded(light / float(reference_samples * reference_samples));
+    } else {
+        vec2 range = tile_range(pixel);
+        if (range.x < range.y) {
+            Hit hit = trace(view_ray(vec2(pixel) + 0.5), range.x, range.y);
+            colour = vec3(hit.steps, hit.level + 1, 0.0) / 255.0;
+        }
+    }
+    imageStore(colours, pixel, vec4(colour, 1.0));
+}

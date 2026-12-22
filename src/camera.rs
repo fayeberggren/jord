@@ -1,4 +1,5 @@
-use crate::terrain::lerp;
+//! Where the player looks from, and how input moves that.
+
 use std::f32::consts::PI;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Movement {
@@ -34,7 +35,7 @@ impl Camera {
             self.position[2] += (m.forward as f64 * c - m.rightward as f64 * s) * scale;
         }
         let target_fov = if m.sprinting { 90.0 } else { 85.0 };
-        let next_fov = lerp(self.fov, target_fov, 1.0 - (-8.0 * elapsed).exp());
+        let next_fov = self.fov + (target_fov - self.fov) * (1.0 - (-8.0 * elapsed).exp());
         self.fov = if (target_fov - next_fov).abs() <= 1e-4 {
             target_fov
         } else {
@@ -47,23 +48,6 @@ impl Camera {
         let yaw = self.yaw + right * SENSITIVITY;
         self.yaw = yaw - (yaw / (2.0 * PI)).round_ties_even() * (2.0 * PI);
         self.pitch = (self.pitch + up * SENSITIVITY).clamp(-89.0 * PI / 180.0, 89.0 * PI / 180.0);
-    }
-    pub fn follow_diagnostic_path(&mut self, frame: u64, count: u64, vertical_origin: f64) {
-        let motion = 2.max(count / 3);
-        let p = frame.min(motion - 1) as f64 / (motion - 1) as f64;
-        self.position = [
-            -32.0 + p * 32.0,
-            vertical_origin + 30.0 + (p * 2.0 * std::f64::consts::PI).sin() * 2.0,
-            -16.0 + p * 21.0 + (p * std::f64::consts::PI).sin() * 2.0,
-        ];
-        let (x, y, z) = (
-            -self.position[0],
-            vertical_origin + 8.0 - self.position[1],
-            5.0 - self.position[2],
-        );
-        self.yaw = x.atan2(z) as f32;
-        self.pitch = y.atan2(x.hypot(z)) as f32;
-        self.fov = 85.0;
     }
 }
 

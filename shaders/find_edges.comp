@@ -1,0 +1,48 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+
+// Lists the pixels that one ray does not describe: those that differ clearly from a
+// neighbour because an edge runs between the two.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#include "world.glsl"
+#include "image.glsl"
+
+const float least_contrast = 0.06;       // Of encoded colours.
+const float least_gap = 0.02;            // Relative to the distance.
+const uint group_size = 16u;             // Pixels per group of `trace_edges.comp`.
+const uint greatest_group_count = 65535u;
+
+const ivec2 beside[4] = ivec2[](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
+
+void main()
+{
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(pixel, ivec2(frame.image)))) {
+        return;
+    }
+    vec3 colour = imageLoad(colours, pixel).rgb;
+    float depth = imageLoad(depths, pixel).r;
+    bool is_edge = false;
+    for (int i = 0; i < 4; ++i) {
+        ivec2 place = clamp(pixel + beside[i], ivec2(0), ivec2(frame.image) - 1);
+        vec3 difference = abs(colour - imageLoad(colours, place).rgb);
+        float other = imageLoad(depths, place).r;
+        bool is_apart = abs(abs(depth) - abs(other)) > least_gap * min(abs(depth), abs(other));
+        is_edge = is_edge || max(difference.r, max(difference.g, difference.b)) > least_contrast
+            && (depth < 0.0 || other < 0.0 || is_apart);
+    }
+    if (is_edge) {
+        uint index = atomicAdd(edges.count, 1u);
+        if (index < greatest_group_count * group_size) {
+            edges.pixels[index] = uint(pixel.x) | uint(pixel.y) << 16;
+            if (index % group_size == 0u) {
+                atomicAdd(edges.dispatch.x, 1u);
+            }
+        }
+    }
+}

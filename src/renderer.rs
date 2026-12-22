@@ -1,1032 +1,868 @@
-use crate::{
-    camera::{Camera, Movement},
-    gpu::{Acquire, Diagnostics, Gpu, Result, SurfaceContext},
-    gpu_data::RenderParameters,
-    lod_policy::MAXIMUM_ERROR_PIXELS,
-    streaming::{
-        FrameCost, GenerationBudget, PageStreamer, PayloadWork, PreparedScene, StreamingView,
-        StreamingWorker, audit_voxels,
-    },
-    world::{Voxel, VoxelCoordinate, World},
-};
-use glfw::{Action, Key, WindowEvent};
-use std::{
-    num::NonZeroUsize,
-    sync::{
-        Arc, Condvar, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
-    thread::{self, JoinHandle},
-    time::{Duration, Instant},
-};
+//! Draws the loaded world: compute passes trace a ray for every pixel, colour what it
+//! hit, and trace more rays where one is not enough, then SMAA's three passes smooth what
+//! is left on the way to the output image.
 
-struct Options {
-    mode: u32,
-    height: Option<f64>,
-    pitch: f32,
-    diagnostics: Diagnostics,
-    frames: Option<u64>,
-    stress: bool,
+use crate::{
+    camera::Camera,
+    frame::{FRAME_BYTES, FrameUniform, GROUPS_OFFSET, JOBS_OFFSET},
+    gpu::{Access, Buffer, COLOUR, Gpu, Image, Result, Use, image_barrier},
+    openness::{self, CUBE_EDGE, Job, Openness},
+    pass::{Bindings, Kind, Pipeline, Sampler, shader},
+    streaming::{FrameProgress, LEVELS, SectorTable, Streamer, Update},
+};
+use ash::vk;
+use std::sync::Arc;
+
+/// Frames the CPU may prepare before the GPU has finished the first of them.
+pub const FRAMES_IN_FLIGHT: u64 = 2;
+const TIMESTAMPS: u32 = 6;
+
+/// What a frame shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Mode {
+    #[default]
+    Normal,
+    /// 64 rays per pixel without SMAA: slow, and what the normal mode aims at.
+    Reference,
+    /// Red shows the work done for each ray, green the level it ended in.
+    Steps,
 }
-impl Options {
-    fn read() -> Result<Self> {
-        let mode = match std::env::var("JORD_RENDER_DEBUG").as_deref() {
-            Err(std::env::VarError::NotPresent) => 0,
-            Ok("exact") => 1,
-            Ok("normal") => 2,
-            Ok("depth") => 3,
-            Ok("compare") => 4,
-            _ => return Err("JORD_RENDER_DEBUG must be exact, normal, depth, or compare".into()),
+
+/// The image a frame ends up in, and the layout to leave it in.
+#[derive(Clone, Copy)]
+pub struct Output {
+    pub image: vk::Image,
+    pub view: vk::ImageView,
+    pub layout: vk::ImageLayout,
+}
+
+/// GPU time of one frame in milliseconds.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GpuTime {
+    /// Measuring how much around the camera is solid.
+    pub openness: f64,
+    /// Finding what every pixel's ray hits.
+    pub trace: f64,
+    pub shading: f64,
+    /// Finding edges, smoothing them, and tracing more rays there.
+    pub edges: f64,
+    pub antialiasing: f64,
+}
+impl GpuTime {
+    pub fn total(&self) -> f64 {
+        self.openness + self.trace + self.shading + self.edges + self.antialiasing
+    }
+}
+
+/// What every compute shader is told directly. Matches `shaders/world.glsl`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Push {
+    frame: u64,
+    edges: u64,
+    scale: u32,
+    first_job: u32,
+}
+
+/// The compute passes, which share one set of images.
+struct Compute {
+    bindings: Bindings,
+    fill_openness: Pipeline,
+    trace_beams: Pipeline,
+    trace: Pipeline,
+    shade: Pipeline,
+    find_edges: Pipeline,
+    trace_edges: Pipeline,
+    /// Replaces tracing and all that follows in the other modes.
+    inspect: Pipeline,
+}
+/// The images' bindings.
+const COLOUR_BINDING: u32 = 0;
+const DEPTH_BINDING: u32 = 1;
+const SAMPLED_CUBES_BINDING: u32 = 2;
+const WRITTEN_CUBES_BINDING: u32 = 3;
+const BEAMS_BINDING: u32 = 4;
+const HITS_BINDING: u32 = 5;
+
+/// A pass that covers the whole image.
+struct Fullscreen {
+    bindings: Bindings,
+    pipeline: Pipeline,
+}
+
+/// Images and buffers that depend on the output's size.
+struct Targets {
+    extent: vk::Extent2D,
+    /// View 0 holds sRGB-encoded values, view 1 decodes them.
+    colour: Image,
+    depth: Image,
+    beams: Image,
+    hits: Image,
+    /// The size of an indirect dispatch, then the pixels that need more rays.
+    edge_pixels: Buffer,
+    edges: Image,
+    weights: Image,
+}
+
+pub struct Renderer {
+    mode: Mode,
+    compute: Compute,
+    edges: Fullscreen,
+    weights: Fullscreen,
+    blend: Fullscreen,
+    _samplers: [Sampler; 2],
+    area: Image,
+    search: Image,
+    /// Shares of solid space around the camera, one image per scale.
+    _cubes: Vec<Image>,
+    openness: Openness,
+    targets: Option<Targets>,
+    frames: Vec<Buffer>,
+    table: Arc<Buffer>,
+    pool: vk::CommandPool,
+    commands: Vec<vk::CommandBuffer>,
+    queries: vk::QueryPool,
+    /// Counts finished frames.
+    timeline: vk::Semaphore,
+    submitted: u64,
+    /// Versions of the levels' groups in each of `frames`.
+    written: [[u64; LEVELS]; FRAMES_IN_FLIGHT as usize],
+    gpu: Arc<Gpu>,
+}
+
+const COMPUTE_READ: Use = (
+    vk::PipelineStageFlags2::COMPUTE_SHADER,
+    vk::AccessFlags2::SHADER_READ,
+);
+const COMPUTE_WRITE: Use = (
+    vk::PipelineStageFlags2::COMPUTE_SHADER,
+    vk::AccessFlags2::SHADER_STORAGE_WRITE,
+);
+const COPY_WRITE: Use = (
+    vk::PipelineStageFlags2::TRANSFER,
+    vk::AccessFlags2::TRANSFER_WRITE,
+);
+const DISPATCH_READ: Use = (
+    vk::PipelineStageFlags2::DRAW_INDIRECT,
+    vk::AccessFlags2::INDIRECT_COMMAND_READ,
+);
+const FRAGMENT_READ: Use = (
+    vk::PipelineStageFlags2::FRAGMENT_SHADER,
+    vk::AccessFlags2::SHADER_SAMPLED_READ,
+);
+const ATTACHMENT_WRITE: Use = (
+    vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+    vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+);
+const EDGES_FORMAT: vk::Format = vk::Format::R8G8_UNORM;
+const WEIGHTS_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
+
+/// Pixels per side of a group of the passes that cover the image, and pixels per group
+/// of the one that covers a list. Match the shaders.
+const TILE: u32 = 8;
+const LIST_GROUP: u32 = 16;
+/// Bytes before the list of pixels: the size of the dispatch and the number of pixels.
+const LIST_HEADER: u64 = 16;
+/// Groups in one dispatch that every device allows.
+const MAXIMUM_GROUPS: u32 = 65_535;
+
+impl Renderer {
+    /// `output_format` must store sRGB: the last pass writes linear light.
+    pub fn new(gpu: Arc<Gpu>, output_format: vk::Format, mode: Mode) -> Result<Self> {
+        let clamping = Sampler::new(&gpu, vk::SamplerAddressMode::CLAMP_TO_EDGE)?;
+        let wrapping = Sampler::new(&gpu, vk::SamplerAddressMode::REPEAT)?;
+        let bindings = Bindings::new(
+            &gpu,
+            vk::ShaderStageFlags::COMPUTE,
+            &[
+                (Kind::Storage, 1),
+                (Kind::Storage, 1),
+                (Kind::Sampled(wrapping.handle), openness::SCALES as u32),
+                (Kind::Storage, openness::SCALES as u32),
+                (Kind::Storage, 1),
+                (Kind::Storage, 1),
+            ],
+            size_of::<Push>(),
+        )?;
+        let compute = |code: &[u32]| Pipeline::compute(&bindings, code, mode as u32);
+        let compute = Compute {
+            fill_openness: compute(shader!("openness.comp"))?,
+            trace_beams: compute(shader!("trace_beams.comp"))?,
+            trace: compute(shader!("trace.comp"))?,
+            shade: compute(shader!("shade.comp"))?,
+            find_edges: compute(shader!("find_edges.comp"))?,
+            trace_edges: compute(shader!("trace_edges.comp"))?,
+            inspect: compute(shader!("inspect.comp"))?,
+            bindings,
         };
-        let height = match std::env::var("JORD_RENDER_DEBUG_CAMERA_HEIGHT") {
-            Ok(v) => Some(v.parse::<f64>()?),
-            Err(std::env::VarError::NotPresent) => None,
-            Err(e) => return Err(e.into()),
+        let smaa = |code: &[u32], textures, format| -> Result<_> {
+            let kinds = vec![(Kind::Sampled(clamping.handle), 1); textures];
+            let stage = vk::ShaderStageFlags::FRAGMENT;
+            let bindings = Bindings::new(&gpu, stage, &kinds, size_of::<[f32; 4]>())?;
+            let vertex = shader!("smaa_fullscreen.vert");
+            Ok(Fullscreen {
+                pipeline: Pipeline::fullscreen(&bindings, vertex, code, format)?,
+                bindings,
+            })
         };
-        if height.is_some_and(|h| !h.is_finite()) {
-            return Err("JORD_RENDER_DEBUG_CAMERA_HEIGHT must be finite".into());
-        }
-        let pitch = match std::env::var("JORD_RENDER_DEBUG_CAMERA_PITCH") {
-            Ok(v) => v.parse::<f64>()?,
-            Err(std::env::VarError::NotPresent) => -15.0,
-            Err(e) => return Err(e.into()),
-        };
-        if !pitch.is_finite() || !(-89.0..=89.0).contains(&pitch) {
-            return Err("JORD_RENDER_DEBUG_CAMERA_PITCH must be between -89 and 89".into());
-        }
-        let diagnostics = match std::env::var("JORD_TRAVERSAL_DIAGNOSTICS").as_deref() {
-            Err(std::env::VarError::NotPresent) | Ok("0") => Diagnostics::Disabled,
-            Ok("1") => Diagnostics::Traversal,
-            Ok("timing") => Diagnostics::Timing,
-            _ => return Err("JORD_TRAVERSAL_DIAGNOSTICS must be 0, 1, or timing".into()),
-        };
-        let frames = match std::env::var("JORD_DIAGNOSTIC_CAMERA_FRAMES") {
-            Ok(v) => {
-                let n = v.parse::<u64>()?;
-                if n < 2 {
-                    return Err("JORD_DIAGNOSTIC_CAMERA_FRAMES must be at least 2".into());
-                }
-                Some(n)
+        let edges = smaa(shader!("smaa_edges.frag"), 1, EDGES_FORMAT)?;
+        let weights = smaa(shader!("smaa_weights.frag"), 3, WEIGHTS_FORMAT)?;
+        let blend = smaa(shader!("smaa_blend.frag"), 2, output_format)?;
+
+        // SAFETY: all handles are live, and create infos outlive their calls. On an
+        // error the process ends, which releases what was created before it.
+        unsafe {
+            let device = &gpu.device;
+            let pool = device.create_command_pool(
+                &vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(gpu.queue_family)
+                    .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),
+                None,
+            )?;
+            let commands = device.allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(FRAMES_IN_FLIGHT as u32),
+            )?;
+            let queries = device.create_query_pool(
+                &vk::QueryPoolCreateInfo::default()
+                    .query_type(vk::QueryType::TIMESTAMP)
+                    .query_count(TIMESTAMPS * FRAMES_IN_FLIGHT as u32),
+                None,
+            )?;
+            let mut timeline =
+                vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
+            let timeline = device.create_semaphore(
+                &vk::SemaphoreCreateInfo::default().push_next(&mut timeline),
+                None,
+            )?;
+            let texture = |bytes: &[u8], width, height, format| {
+                let extent = vk::Extent2D { width, height };
+                lookup_texture(&gpu, commands[0], bytes, extent, format)
+            };
+            let area = texture(
+                include_bytes!("../assets/smaa_area.bin"),
+                160,
+                560,
+                vk::Format::R8G8_UNORM,
+            )?;
+            let search = texture(
+                include_bytes!("../assets/smaa_search.bin"),
+                64,
+                16,
+                vk::Format::R8_UNORM,
+            )?;
+            let cubes = openness_cubes(&gpu, commands[0])?;
+            let views: Vec<_> = cubes.iter().map(|cube| cube.views[0]).collect();
+            for binding in [SAMPLED_CUBES_BINDING, WRITTEN_CUBES_BINDING] {
+                (compute.bindings).write(binding, &views, vk::ImageLayout::GENERAL);
             }
-            Err(std::env::VarError::NotPresent) => None,
-            Err(e) => return Err(e.into()),
+            let frames = (0..FRAMES_IN_FLIGHT)
+                .map(|_| Buffer::new(&gpu, FRAME_BYTES as u64, Access::Upload))
+                .collect::<Result<_>>()?;
+            let table = Arc::new(Buffer::new(
+                &gpu,
+                (SectorTable::ENTRIES * size_of::<u64>()) as u64,
+                Access::Upload,
+            )?);
+            Ok(Self {
+                mode,
+                compute,
+                edges,
+                weights,
+                blend,
+                _samplers: [clamping, wrapping],
+                area,
+                search,
+                _cubes: cubes,
+                openness: Openness::default(),
+                targets: None,
+                frames,
+                table,
+                pool,
+                commands,
+                queries,
+                timeline,
+                submitted: 0,
+                written: Default::default(),
+                gpu,
+            })
+        }
+    }
+
+    /// The table the shaders read, for the one streamer that fills it.
+    pub fn sector_table(&self) -> SectorTable {
+        // SAFETY: the buffer is zeroed, large enough, and kept alive by the owner.
+        unsafe { SectorTable::new(self.table.mapped.cast(), self.table.clone()) }
+    }
+
+    pub fn progress(&self) -> Result<FrameProgress> {
+        // SAFETY: the semaphore is live.
+        let completed = unsafe { self.gpu.device.get_semaphore_counter_value(self.timeline)? };
+        Ok(FrameProgress {
+            submitted: self.submitted,
+            completed,
+        })
+    }
+
+    /// Whether another frame would look different even if nothing changes.
+    pub fn is_unfinished(&self) -> bool {
+        self.openness.is_unfinished()
+    }
+
+    /// Waits until at most `count` submitted frames are unfinished.
+    pub fn wait_until_unfinished(&self, count: u64) -> Result<()> {
+        let (semaphores, values) = ([self.timeline], [self.submitted.saturating_sub(count)]);
+        let wait = vk::SemaphoreWaitInfo::default()
+            .semaphores(&semaphores)
+            .values(&values);
+        // SAFETY: the semaphore is live and every awaited value was submitted.
+        unsafe { self.gpu.device.wait_semaphores(&wait, u64::MAX)? };
+        Ok(())
+    }
+
+    /// Makes images for a new output size. Waits for all frames.
+    pub fn resize(&mut self, extent: vk::Extent2D) -> Result<()> {
+        if (self.targets.as_ref()).is_some_and(|targets| targets.extent == extent) {
+            return Ok(());
+        }
+        self.wait_until_unfinished(0)?;
+        self.targets = None;
+        let sampled = vk::ImageUsageFlags::SAMPLED;
+        let storage = vk::ImageUsageFlags::STORAGE;
+        let attachment = vk::ImageUsageFlags::COLOR_ATTACHMENT | sampled;
+        let image = |formats: &[_]| Image::new(&self.gpu, extent.into(), formats);
+        // The corners of all tiles and one more on every side.
+        let beams = vk::Extent2D {
+            width: extent.width.div_ceil(TILE) + 3,
+            height: extent.height.div_ceil(TILE) + 3,
         };
-        let stress = match std::env::var("JORD_RENDER_DEBUG_SCENE").as_deref() {
-            Err(std::env::VarError::NotPresent) => false,
-            Ok("stress") => true,
-            _ => return Err("JORD_RENDER_DEBUG_SCENE must be stress".into()),
+        let pixels = (extent.width * extent.height).min(MAXIMUM_GROUPS * LIST_GROUP);
+        let targets = Targets {
+            extent,
+            colour: image(&[
+                (vk::Format::R8G8B8A8_UNORM, storage | sampled),
+                (vk::Format::R8G8B8A8_SRGB, sampled),
+            ])?,
+            depth: image(&[(vk::Format::R32_SFLOAT, storage)])?,
+            beams: Image::new(
+                &self.gpu,
+                beams.into(),
+                &[(vk::Format::R32G32_SFLOAT, storage)],
+            )?,
+            hits: image(&[(vk::Format::R32G32B32A32_UINT, storage)])?,
+            edge_pixels: Buffer::new(
+                &self.gpu,
+                LIST_HEADER + u64::from(pixels) * size_of::<u32>() as u64,
+                Access::Local,
+            )?,
+            edges: image(&[(EDGES_FORMAT, attachment)])?,
+            weights: image(&[(WEIGHTS_FORMAT, attachment)])?,
         };
-        Ok(Self {
-            mode,
-            height,
-            pitch: pitch.to_radians() as f32,
-            diagnostics: if frames.is_some() && diagnostics == Diagnostics::Disabled {
-                Diagnostics::Traversal
+        let colour = &targets.colour.views;
+        let (edges, weights) = (targets.edges.views[0], targets.weights.views[0]);
+        let general = vk::ImageLayout::GENERAL;
+        let readable = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+        // SAFETY: the wait above means that no frame uses the sets, and the images live
+        // until the next resize.
+        unsafe {
+            let compute = &self.compute.bindings;
+            compute.write(COLOUR_BINDING, &[colour[0]], general);
+            compute.write(DEPTH_BINDING, &[targets.depth.views[0]], general);
+            compute.write(BEAMS_BINDING, &[targets.beams.views[0]], general);
+            compute.write(HITS_BINDING, &[targets.hits.views[0]], general);
+            self.edges.bindings.write(0, &[colour[0]], readable);
+            let lookups = [edges, self.area.views[0], self.search.views[0]];
+            for (binding, view) in (0..).zip(lookups) {
+                self.weights.bindings.write(binding, &[view], readable);
+            }
+            self.blend.bindings.write(0, &[colour[1]], readable);
+            self.blend.bindings.write(1, &[weights], readable);
+        }
+        self.targets = Some(targets);
+        Ok(())
+    }
+
+    /// Submits one frame of the current output size. `update` must hold everything the
+    /// streamer returned since the last submitted frame. The output is written after
+    /// `acquired` and is ready when `finished` is signalled.
+    pub fn render(
+        &mut self,
+        camera: &Camera,
+        streamer: &Streamer,
+        update: &Update,
+        output: Output,
+        acquired: Option<vk::Semaphore>,
+        finished: Option<vk::Semaphore>,
+    ) -> Result<()> {
+        self.wait_until_unfinished(FRAMES_IN_FLIGHT - 1)?;
+        let extent = (self.targets.as_ref())
+            .ok_or("The renderer has no size yet")?
+            .extent;
+        let position = camera.position;
+        let visible = |level| streamer.visible(level);
+        let jobs = self.openness.advance(position, visible, &update.replaced);
+        let uniform = FrameUniform::new(
+            camera,
+            [extent.width, extent.height],
+            streamer,
+            self.table.address,
+            self.openness.uniform(position),
+        );
+        let slot = (self.submitted % FRAMES_IN_FLIGHT) as usize;
+        let buffer = &self.frames[slot];
+        // SAFETY: the wait above means that no frame reads this slot's buffer.
+        unsafe {
+            buffer.write(0, std::slice::from_ref(&uniform));
+            for (level, written) in self.written[slot].iter_mut().enumerate() {
+                let (groups, version) = streamer.groups(level);
+                if *written != version {
+                    buffer.write(GROUPS_OFFSET + level * size_of_val(groups), groups);
+                    *written = version;
+                }
+            }
+            let list: Vec<_> = jobs.iter().map(|(_, job)| *job).collect();
+            buffer.write(JOBS_OFFSET, &list);
+        }
+        let commands = self.commands[slot];
+        // SAFETY: the slot's command buffer and queries are idle, all handles are
+        // live, and the queue is locked while it is used.
+        unsafe {
+            let device = &self.gpu.device;
+            device.begin_command_buffer(
+                commands,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )?;
+            self.record(commands, slot as u32, buffer.address, update, &jobs, output);
+            device.end_command_buffer(commands)?;
+
+            let all = vk::PipelineStageFlags2::ALL_COMMANDS;
+            let wait: Vec<_> = acquired
+                .into_iter()
+                .map(|semaphore| {
+                    vk::SemaphoreSubmitInfo::default()
+                        .semaphore(semaphore)
+                        .stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                })
+                .collect();
+            let mut signal = vec![
+                vk::SemaphoreSubmitInfo::default()
+                    .semaphore(self.timeline)
+                    .value(self.submitted + 1)
+                    .stage_mask(all),
+            ];
+            signal.extend(finished.map(|semaphore| {
+                vk::SemaphoreSubmitInfo::default()
+                    .semaphore(semaphore)
+                    .stage_mask(all)
+            }));
+            let command_infos = [vk::CommandBufferSubmitInfo::default().command_buffer(commands)];
+            let submit = vk::SubmitInfo2::default()
+                .wait_semaphore_infos(&wait)
+                .command_buffer_infos(&command_infos)
+                .signal_semaphore_infos(&signal);
+            device.queue_submit2(
+                *self.gpu.queue.lock().unwrap(),
+                &[submit],
+                vk::Fence::null(),
+            )?;
+        }
+        self.submitted += 1;
+        Ok(())
+    }
+
+    /// # Safety
+    /// `commands` is recording, `slot` belongs to the frame being recorded, and the
+    /// renderer has a size.
+    unsafe fn record(
+        &self,
+        commands: vk::CommandBuffer,
+        slot: u32,
+        frame: u64,
+        update: &Update,
+        jobs: &[(usize, Job)],
+        output: Output,
+    ) {
+        let targets = self.targets.as_ref().expect("the renderer has a size");
+        let extent = targets.extent;
+        let device = &self.gpu.device;
+        let undefined = vk::ImageLayout::UNDEFINED;
+        let general = vk::ImageLayout::GENERAL;
+        let readable = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+        let attachment = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
+        let first_query = slot * TIMESTAMPS;
+        let is_smoothed = self.mode == Mode::Normal;
+        let list = &targets.edge_pixels;
+        // SAFETY: guaranteed by the caller; all handles are live.
+        unsafe {
+            let images = |images: &[vk::ImageMemoryBarrier2]| {
+                let info = vk::DependencyInfo::default().image_memory_barriers(images);
+                device.cmd_pipeline_barrier2(commands, &info);
+            };
+            let memory = |before: &[Use], after: &[Use]| {
+                let all = |uses: &[Use]| {
+                    (uses.iter()).fold(Use::default(), |all, one| (all.0 | one.0, all.1 | one.1))
+                };
+                let (before, after) = (all(before), all(after));
+                let barrier = [vk::MemoryBarrier2::default()
+                    .src_stage_mask(before.0)
+                    .src_access_mask(before.1)
+                    .dst_stage_mask(after.0)
+                    .dst_access_mask(after.1)];
+                let info = vk::DependencyInfo::default().memory_barriers(&barrier);
+                device.cmd_pipeline_barrier2(commands, &info);
+            };
+            let timestamp = |stage, index| {
+                device.cmd_write_timestamp2(commands, stage, self.queries, first_query + index);
+            };
+            device.cmd_reset_query_pool(commands, self.queries, first_query, TIMESTAMPS);
+            timestamp(vk::PipelineStageFlags2::TOP_OF_PIPE, 0);
+
+            memory(&[COMPUTE_WRITE, DISPATCH_READ], &[COPY_WRITE]);
+            for (index, entry) in &update.patches {
+                device.cmd_update_buffer(
+                    commands,
+                    self.table.handle,
+                    u64::from(*index) * 8,
+                    &entry.to_ne_bytes(),
+                );
+            }
+            let empty = [0u32, 1, 1, 0].map(u32::to_ne_bytes);
+            device.cmd_update_buffer(commands, list.handle, 0, empty.as_flattened());
+            memory(&[COPY_WRITE], &[COMPUTE_READ, COMPUTE_WRITE]);
+
+            let compute = vk::PipelineBindPoint::COMPUTE;
+            let Bindings { layout, set, .. } = self.compute.bindings;
+            device.cmd_bind_descriptor_sets(commands, compute, layout, 0, &[set], &[]);
+            let bind = |pipeline: &Pipeline, scale: usize, first_job: usize| {
+                let push = Push {
+                    frame,
+                    edges: list.address,
+                    scale: scale as u32,
+                    first_job: first_job as u32,
+                };
+                // SAFETY: `Push` is plain data without padding.
+                let bytes = std::slice::from_raw_parts((&raw const push).cast(), size_of::<Push>());
+                device.cmd_bind_pipeline(commands, compute, pipeline.handle);
+                let stage = self.compute.bindings.stage;
+                device.cmd_push_constants(commands, layout, stage, 0, bytes);
+            };
+            let mut first_job = 0;
+            for jobs in jobs.chunk_by(|a, b| a.0 == b.0) {
+                bind(&self.compute.fill_openness, jobs[0].0, first_job);
+                device.cmd_dispatch(commands, jobs.len() as u32, 1, 1);
+                first_job += jobs.len();
+            }
+            memory(&[COMPUTE_WRITE], &[COMPUTE_READ]);
+            timestamp(vk::PipelineStageFlags2::COMPUTE_SHADER, 1);
+
+            let colour = targets.colour.handle;
+            let discarded =
+                |image, before| image_barrier(image, [undefined, general], before, COMPUTE_WRITE);
+            images(&[
+                discarded(colour, FRAGMENT_READ),
+                discarded(targets.depth.handle, COMPUTE_READ),
+                discarded(targets.beams.handle, COMPUTE_READ),
+                discarded(targets.hits.handle, COMPUTE_READ),
+            ]);
+            let tiles = [extent.width, extent.height].map(|size| size.div_ceil(TILE));
+            bind(&self.compute.trace_beams, 0, 0);
+            let [across, down] = tiles.map(|tiles| (tiles + 3).div_ceil(TILE));
+            device.cmd_dispatch(commands, across, down, 1);
+            memory(&[COMPUTE_WRITE], &[COMPUTE_READ]);
+            let traced = vk::PipelineStageFlags2::COMPUTE_SHADER;
+            if is_smoothed {
+                bind(&self.compute.trace, 0, 0);
+                device.cmd_dispatch(commands, tiles[0], tiles[1], 1);
+                timestamp(traced, 2);
+                memory(&[COMPUTE_WRITE], &[COMPUTE_READ]);
+                bind(&self.compute.shade, 0, 0);
+                device.cmd_dispatch(commands, tiles[0], tiles[1], 1);
+                timestamp(traced, 3);
+                memory(&[COMPUTE_WRITE], &[COMPUTE_READ]);
+                bind(&self.compute.find_edges, 0, 0);
+                device.cmd_dispatch(commands, tiles[0], tiles[1], 1);
+                memory(
+                    &[COMPUTE_WRITE],
+                    &[COMPUTE_READ, COMPUTE_WRITE, DISPATCH_READ],
+                );
+                bind(&self.compute.trace_edges, 0, 0);
+                device.cmd_dispatch_indirect(commands, list.handle, 0);
             } else {
-                diagnostics
-            },
-            frames,
-            stress,
+                bind(&self.compute.inspect, 0, 0);
+                device.cmd_dispatch(commands, tiles[0], tiles[1], 1);
+                timestamp(traced, 2);
+                timestamp(traced, 3);
+            }
+            timestamp(traced, 4);
+
+            let write = |image, before| {
+                image_barrier(image, [undefined, attachment], before, ATTACHMENT_WRITE)
+            };
+            let read = |image| {
+                image_barrier(
+                    image,
+                    [attachment, readable],
+                    ATTACHMENT_WRITE,
+                    FRAGMENT_READ,
+                )
+            };
+            images(&[
+                image_barrier(colour, [general, readable], COMPUTE_WRITE, FRAGMENT_READ),
+                write(targets.edges.handle, FRAGMENT_READ),
+            ]);
+            let clear = vk::AttachmentLoadOp::CLEAR;
+            let edges_view = targets.edges.views[0];
+            self.draw(
+                commands,
+                extent,
+                &self.edges,
+                edges_view,
+                clear,
+                is_smoothed,
+            );
+            images(&[
+                read(targets.edges.handle),
+                write(targets.weights.handle, FRAGMENT_READ),
+            ]);
+            let weights_view = targets.weights.views[0];
+            self.draw(
+                commands,
+                extent,
+                &self.weights,
+                weights_view,
+                clear,
+                is_smoothed,
+            );
+            images(&[
+                read(targets.weights.handle),
+                // Chains to the semaphore wait, which covers the same stage.
+                write(output.image, ATTACHMENT_WRITE),
+            ]);
+            let discard = vk::AttachmentLoadOp::DONT_CARE;
+            self.draw(commands, extent, &self.blend, output.view, discard, true);
+            images(&[image_barrier(
+                output.image,
+                [attachment, output.layout],
+                ATTACHMENT_WRITE,
+                (
+                    vk::PipelineStageFlags2::ALL_COMMANDS,
+                    vk::AccessFlags2::MEMORY_READ,
+                ),
+            )]);
+            timestamp(vk::PipelineStageFlags2::ALL_COMMANDS, 5);
+        }
+    }
+
+    /// Covers `view` with one SMAA pass, or only clears it.
+    ///
+    /// # Safety
+    /// `commands` is recording and `view` is in the attachment layout.
+    unsafe fn draw(
+        &self,
+        commands: vk::CommandBuffer,
+        extent: vk::Extent2D,
+        pass: &Fullscreen,
+        view: vk::ImageView,
+        load: vk::AttachmentLoadOp,
+        is_drawn: bool,
+    ) {
+        let attachments = [vk::RenderingAttachmentInfo::default()
+            .image_view(view)
+            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .load_op(load)
+            .store_op(vk::AttachmentStoreOp::STORE)];
+        let area = vk::Rect2D {
+            offset: vk::Offset2D::default(),
+            extent,
+        };
+        let rendering = vk::RenderingInfo::default()
+            .render_area(area)
+            .layer_count(1)
+            .color_attachments(&attachments);
+        let (width, height) = (extent.width as f32, extent.height as f32);
+        let viewport = vk::Viewport {
+            width,
+            height,
+            max_depth: 1.0,
+            ..Default::default()
+        };
+        let metrics = [1.0 / width, 1.0 / height, width, height].map(f32::to_ne_bytes);
+        // SAFETY: guaranteed by the caller; all handles are live.
+        unsafe {
+            let device = &self.gpu.device;
+            device.cmd_begin_rendering(commands, &rendering);
+            if is_drawn {
+                let graphics = vk::PipelineBindPoint::GRAPHICS;
+                let Bindings { layout, set, .. } = pass.bindings;
+                device.cmd_bind_pipeline(commands, graphics, pass.pipeline.handle);
+                device.cmd_bind_descriptor_sets(commands, graphics, layout, 0, &[set], &[]);
+                device.cmd_set_viewport(commands, 0, &[viewport]);
+                device.cmd_set_scissor(commands, 0, &[area]);
+                device.cmd_push_constants(
+                    commands,
+                    layout,
+                    pass.bindings.stage,
+                    0,
+                    metrics.as_flattened(),
+                );
+                device.cmd_draw(commands, 3, 1, 0, 0);
+            }
+            device.cmd_end_rendering(commands);
+        }
+    }
+
+    /// GPU time of the frame submitted `age` frames before the last one, for ages
+    /// below [`FRAMES_IN_FLIGHT`]. Waits for that frame.
+    pub fn gpu_time(&self, age: u64) -> Result<GpuTime> {
+        self.wait_until_unfinished(age)?;
+        let Some(frame) = self.submitted.checked_sub(1 + age) else {
+            return Ok(GpuTime::default());
+        };
+        let slot = (frame % FRAMES_IN_FLIGHT) as u32;
+        let mut ticks = [0u64; TIMESTAMPS as usize];
+        // SAFETY: the frame has finished, so its queries are available.
+        unsafe {
+            self.gpu.device.get_query_pool_results(
+                self.queries,
+                slot * TIMESTAMPS,
+                &mut ticks,
+                vk::QueryResultFlags::TYPE_64,
+            )?;
+        }
+        let milliseconds = |from: usize| {
+            ticks[from + 1].saturating_sub(ticks[from]) as f64
+                * f64::from(self.gpu.timestamp_period)
+                * 1e-6
+        };
+        Ok(GpuTime {
+            openness: milliseconds(0),
+            trace: milliseconds(1),
+            shading: milliseconds(2),
+            edges: milliseconds(3),
+            antialiasing: milliseconds(4),
         })
     }
 }
-fn diagnostic_vertical_origin_voxels(world: &World) -> i64 {
-    use crate::{
-        terrain::{split_coordinate, terrain_height_voxels},
-        world::TerrainGeneration,
-        world_coordinates::VOXEL_EDGE_LENGTH,
-    };
-    if world.terrain_generation() == TerrainGeneration::Empty {
-        return 0;
-    }
-    let height =
-        |x, z| terrain_height_voxels(split_coordinate(x), split_coordinate(z), world.world_seed());
-    let mut maximum = f32::NEG_INFINITY;
-    // Cover every fixture column, including gaps between its separate shapes.
-    for z in 32..112 {
-        for x in -32..36 {
-            maximum = maximum.max(height(x, z));
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        // SAFETY: the device is idle afterwards, so nothing uses these handles, nor what
+        // the fields release after this.
+        unsafe {
+            let device = &self.gpu.device;
+            let _ = device.device_wait_idle();
+            device.destroy_command_pool(self.pool, None);
+            device.destroy_query_pool(self.queries, None);
+            device.destroy_semaphore(self.timeline, None);
         }
     }
-    // One-voxel horizontal samples over the unchanged route. Its minimum
-    // camera clearance remains 28 metres above this stable terrain origin.
-    let mut camera = Camera::new(0.0, 0.0);
-    for frame in 0..513 {
-        camera.follow_diagnostic_path(frame, 1539, 0.0);
-        let x = (camera.position[0] / VOXEL_EDGE_LENGTH).floor() as i64;
-        let z = (camera.position[2] / VOXEL_EDGE_LENGTH).floor() as i64;
-        maximum = maximum.max(height(x, z));
-    }
-    maximum.ceil() as i64
 }
 
-fn populate_stress(world: &mut World, vertical_origin: i64) {
-    let mut set = |x, y, z| {
-        world.set_voxel(
-            VoxelCoordinate {
-                x,
-                y: y + vertical_origin,
-                z,
-            },
-            Voxel::Solid,
-        );
-    };
-    for z in 32..48 {
-        for x in -8..8 {
-            if (x + z) & 1 == 0 {
-                set(x, 112, z);
-            }
-        }
-    }
-    for y in 113..177 {
-        set(0, y, 96);
-    }
-    for x in -32..=32 {
-        set(x, 144, 64);
-    }
-    for step in 0..32 {
-        for y in 0..=step / 4 {
-            set(step - 16, 112 + y, step + 80);
-        }
-    }
-    for z in 80..96 {
-        for x in 20..36 {
-            set(x, 128, z);
-        }
-    }
-}
-#[derive(Default)]
-struct Input {
-    keys: [bool; 8],
-    look: Vec<[f32; 2]>,
-    width: u32,
-    height: u32,
-    generation: u64,
-}
-impl Input {
-    fn key(&mut self, key: Key, pressed: bool) {
-        let index = match key {
-            Key::A => 0,
-            Key::D => 1,
-            Key::Space => 2,
-            Key::LeftShift => 3,
-            Key::RightShift => 4,
-            Key::W => 5,
-            Key::S => 6,
-            Key::R => 7,
-            _ => return,
-        };
-        self.keys[index] = pressed;
-    }
-    fn movement(&self) -> Movement {
-        Movement {
-            rightward: i32::from(self.keys[1]) as f32 - i32::from(self.keys[0]) as f32,
-            upward: i32::from(self.keys[2]) as f32 - i32::from(self.keys[3] || self.keys[4]) as f32,
-            forward: i32::from(self.keys[5]) as f32 - i32::from(self.keys[6]) as f32,
-            sprinting: self.keys[7],
-        }
-    }
-}
-pub fn run() -> Result<()> {
-    let options = Options::read()?;
-    // SAFETY: GLFW initialization and all window/input functions run exclusively
-    // on the main thread. The hint is set before initialization.
-    unsafe {
-        glfw::ffi::glfwInitHint(
-            glfw::ffi::GLFW_WAYLAND_LIBDECOR,
-            glfw::ffi::GLFW_WAYLAND_DISABLE_LIBDECOR,
-        );
-    }
-    let mut glfw = glfw::init(|_, message| eprintln!("GLFW: {message}"))?;
-    glfw.window_hint(glfw::WindowHint::ClientApi(glfw::ClientApiHint::NoApi));
-    glfw.window_hint(glfw::WindowHint::Decorated(false));
-    glfw.window_hint(glfw::WindowHint::Resizable(true));
-    let (mut window, events) = glfw
-        .create_window(1280, 720, "Jord", glfw::WindowMode::Windowed)
-        .ok_or("Cannot create Jord window")?;
-    window.set_key_polling(true);
-    window.set_cursor_pos_polling(true);
-    window.set_framebuffer_size_polling(true);
-    window.set_focus_polling(true);
-    let (width, height) = window.get_framebuffer_size();
-    let input = Arc::new((
-        Mutex::new(Input {
-            width: width.max(0) as u32,
-            height: height.max(0) as u32,
-            generation: 1,
-            ..Default::default()
-        }),
-        Condvar::new(),
-    ));
-    let stop = Arc::new(AtomicBool::new(false));
-    let surface = SurfaceContext::new(&glfw, &window)?;
-    let mut captured = true;
-    let mut previous: Option<(f64, f64)> = None;
-    window.set_cursor_mode(glfw::CursorMode::Disabled);
-    if glfw.supports_raw_motion() {
-        window.set_raw_mouse_motion(true);
-    }
-    // Ensure the render thread (and its VkSurfaceKHR) always joins before
-    // `window` and `glfw` drop, even if the main loop unwinds.
-    struct RenderThreadGuard {
-        handle: Option<JoinHandle<Result<()>>>,
-        stop: Arc<AtomicBool>,
-        input: Arc<(Mutex<Input>, Condvar)>,
-    }
-    impl Drop for RenderThreadGuard {
-        fn drop(&mut self) {
-            self.stop.store(true, Ordering::Relaxed);
-            self.input.1.notify_all();
-            if let Some(handle) = self.handle.take() {
-                let _ = handle.join();
-            }
-        }
-    }
-    let thread_input = input.clone();
-    let thread_stop = stop.clone();
-    let mut rendering = RenderThreadGuard {
-        handle: Some(thread::spawn(move || {
-            render(surface, options, &thread_input, &thread_stop)
-        })),
-        stop: stop.clone(),
-        input: input.clone(),
-    };
-    while !rendering
-        .handle
-        .as_ref()
-        .is_none_or(JoinHandle::is_finished)
-    {
-        if window.should_close() {
-            stop.store(true, Ordering::Relaxed);
-            input.1.notify_all();
-        }
-        glfw.wait_events_timeout(0.05);
-        for (_, event) in glfw::flush_messages(&events) {
-            match event {
-                WindowEvent::FramebufferSize(w, h) => {
-                    let mut state = input.0.lock().unwrap();
-                    state.width = w.max(0) as u32;
-                    state.height = h.max(0) as u32;
-                    state.generation += 1;
-                    input.1.notify_one();
-                }
-                WindowEvent::Key(key, _, action, _) => {
-                    if key == Key::Escape && action == Action::Press {
-                        captured = !captured;
-                        input.0.lock().unwrap().look.clear();
-                        previous = None;
-                        window.set_cursor_mode(if captured {
-                            glfw::CursorMode::Disabled
-                        } else {
-                            glfw::CursorMode::Normal
-                        });
-                        if glfw.supports_raw_motion() {
-                            window.set_raw_mouse_motion(captured);
-                        }
-                    }
-                    if action != Action::Repeat {
-                        input.0.lock().unwrap().key(key, action == Action::Press);
-                        input.1.notify_one();
-                    }
-                }
-                WindowEvent::CursorPos(x, y) if captured => {
-                    if let Some((prev_x, prev_y)) = previous {
-                        input
-                            .0
-                            .lock()
-                            .unwrap()
-                            .look
-                            .push([(x - prev_x) as f32, (prev_y - y) as f32]);
-                        input.1.notify_one();
-                    }
-                    previous = Some((x, y));
-                }
-                WindowEvent::Focus(false) => {
-                    let mut state = input.0.lock().unwrap();
-                    state.keys = [false; 8];
-                    state.look.clear();
-                    previous = None;
-                }
-                _ => {}
-            }
-        }
-    }
-    rendering
-        .handle
-        .take()
-        .unwrap()
-        .join()
-        .map_err(|_| "Rendering thread panicked")?
-}
-fn report(
+/// Records commands, submits them, and waits until the GPU has run them.
+///
+/// # Safety
+/// `commands` belongs to `gpu` and is idle, and what `record` records is valid.
+unsafe fn run_now(
     gpu: &Gpu,
-    scene: &PreparedScene,
-    frame: u64,
-    generated: usize,
-    cpu: [f64; 2],
-    mode: Diagnostics,
+    commands: vk::CommandBuffer,
+    record: impl FnOnce(&ash::Device),
 ) -> Result<()> {
-    let (c, times) = gpu.diagnostics()?;
-    if mode == Diagnostics::Timing {
-        eprintln!(
-            "Jord timing: frame {}, generated pages {}, resident pages {}, GPU frame {} ms, GPU generation {} ms, GPU request completion latency {} ms, CPU streaming {} ms, CPU table {} ms, native {}x{}",
-            frame,
-            generated,
-            scene.table.len(),
-            times[0],
-            times[2],
-            (times[1] - times[2]).max(0.0),
-            cpu[0],
-            cpu[1],
-            gpu.extent.width,
-            gpu.extent.height
-        );
-        return Ok(());
-    }
-    let audit = scene
-        .audit
-        .as_ref()
-        .expect("Traversal diagnostics requested");
-    eprintln!("Jord page search: {} reference mismatches", c[11]);
-    let a = audit.surface_8;
-    let b = audit.surface_16;
-    eprintln!(
-        "Jord traversal: frame {}, sampled rays {}, page intersections {}, DDA steps {}, descents {}, refinement requests {}, feedback overflow 0, generated pages {}, resident pages {}, finest reached LOD {}, exact incomplete pixels {}, projected error violations {}, sampled maximum projected error {} px, surface residual violations {}, maximum surface residual {} m, GPU frame {} ms, GPU generation {} ms, CPU streaming {} ms, CPU table {} ms, surface radius 8 {}/{}, surface radius 16 {}/{}, pixel sample stride 8",
-        frame,
-        c[4],
-        c[0],
-        c[1],
-        c[2],
-        c[3],
-        generated,
-        scene.table.len(),
-        c[5],
-        c[6],
-        c[7],
-        f32::from_bits(c[8]),
-        c[9],
-        f32::from_bits(c[10]),
-        times[0],
-        times[2],
-        cpu[0],
-        cpu[1],
-        a.0,
-        a.1,
-        b.0,
-        b.1
-    );
-    if let Some(mismatches) = audit_voxels(&audit.world, audit.page, &c) {
-        eprintln!(
-            "Jord page audit: {mismatches} voxel mismatches across 5832 interior and border cells"
-        );
-    }
-    Ok(())
-}
-pub(crate) fn initial_camera(world: &World, height: Option<f64>, pitch: f32) -> Camera {
-    use crate::{
-        terrain::{split_coordinate, terrain_height_voxels},
-        world_coordinates::VOXEL_EDGE_LENGTH,
-    };
-    let mut camera = Camera::new(height.unwrap_or(40.0), pitch);
-    if height.is_none() {
-        let x = (camera.position[0] / VOXEL_EDGE_LENGTH).floor() as i64;
-        let z = (camera.position[2] / VOXEL_EDGE_LENGTH).floor() as i64;
-        let ground =
-            terrain_height_voxels(split_coordinate(x), split_coordinate(z), world.world_seed())
-                as f64
-                * VOXEL_EDGE_LENGTH;
-        camera.position[1] = camera.position[1].max(ground + 2.0);
-    }
-    camera
-}
-
-fn settled_after_render(
-    settled: Option<StreamingView>,
-    rendered: StreamingView,
-) -> Option<StreamingView> {
-    settled.map(|previous| {
-        if previous.same_generation(rendered) {
-            rendered
-        } else {
-            previous
-        }
-    })
-}
-
-fn render(
-    surface: SurfaceContext,
-    options: Options,
-    input: &(Mutex<Input>, Condvar),
-    stop: &AtomicBool,
-) -> Result<()> {
-    let mut gpu = Gpu::new(surface, options.mode, options.diagnostics)?;
-    let mut world = World::default();
-    let diagnostic_origin = if options.frames.is_some() || options.stress {
-        diagnostic_vertical_origin_voxels(&world)
-    } else {
-        0
-    };
-    if options.stress {
-        populate_stress(&mut world, diagnostic_origin);
-    }
-    let mut camera = initial_camera(&world, options.height, options.pitch);
-    let mut worker = StreamingWorker::new(
-        PageStreamer::new(world, gpu.residency_config(), gpu.job_budget),
-        options.diagnostics == Diagnostics::Traversal,
-    )?;
-    let mut scene: Option<PreparedScene> = None;
-    let mut frame = 0u64;
-    let mut budget = GenerationBudget::new(gpu.job_budget);
-    let mut frame_cpu_ms = 0.0;
-    let mut publication_cpu_ms = 0.0;
-    let mut refresh_period = None;
-    let mut measured_frame = 0;
-    let mut submitted = None;
-    let mut configured = 0;
-    let mut settled = None;
-    let mut capacity_limited_view = None;
-    let mut growth_denied_at: Option<Instant> = None;
-    let mut consecutive_resizes = 0u32;
-    let mut previous_time = Instant::now();
-    let mut generated = 0;
-    let mut payload_work = PayloadWork::None;
-    let mut terrain_publication = false;
-    let mut worker_publication = false;
-    let mut cpu = [0.0; 2];
-    let mut reported = 0;
-    const GROWTH_RETRY_COOLDOWN: Duration = Duration::from_secs(10);
-    while !stop.load(Ordering::Relaxed) {
-        if growth_denied_at.is_some_and(|at| at.elapsed() >= GROWTH_RETRY_COOLDOWN) {
-            growth_denied_at = None;
-            capacity_limited_view = None;
-        }
-        let (width, height, generation) = {
-            let mut state = input.0.lock().unwrap();
-            let elapsed = previous_time.elapsed().as_secs_f32().min(0.1);
-            previous_time = Instant::now();
-            if let Some(frames) = options.frames {
-                camera.follow_diagnostic_path(
-                    frame,
-                    frames,
-                    diagnostic_origin as f64 * crate::world_coordinates::VOXEL_EDGE_LENGTH,
-                );
-                state.look.clear();
-            } else {
-                for look in state.look.drain(..) {
-                    camera.look(look[0], look[1]);
-                }
-                camera.update(state.movement(), elapsed);
-            }
-            (state.width, state.height, state.generation)
-        };
-        if width == 0 || height == 0 {
-            let state = input.0.lock().unwrap();
-            let _ = input.1.wait_timeout_while(
-                state,
-                Duration::from_millis(50),
-                |s| !stop.load(Ordering::Relaxed) && (s.width == 0 || s.height == 0),
-            );
-            continue;
-        }
-        if !gpu.wait(stop)? {
-            break;
-        }
-        if frame != measured_frame {
-            let times = gpu.timings()?;
-            let cost = measured_frame_cost(
-                times,
-                frame_cpu_ms,
-                publication_cpu_ms,
-                payload_work,
-                terrain_publication,
-            );
-            budget.observe(cost);
-            if options.diagnostics == Diagnostics::Timing {
-                report_frame_work(
-                    scene.as_ref(),
-                    frame,
-                    times,
-                    cost,
-                    worker_publication,
-                    budget.job_limit(),
-                );
-            }
-            measured_frame = frame;
-        }
-        if options.diagnostics != Diagnostics::Disabled
-            && let Some(scene) = scene.as_ref()
-            && frame.is_multiple_of(60)
-            && reported != frame
-        {
-            report(&gpu, scene, frame, generated, cpu, options.diagnostics)?;
-            report_budget(&budget);
-            reported = frame;
-        }
-        let view = StreamingView {
-            camera,
-            framebuffer_generation: generation,
-        };
-        if (settled == Some(view) || capacity_limited_view == Some(view))
-            && !worker.is_pending()
-            && !gpu.is_growing()
-            && options.frames.is_none()
-            && generation == configured
-        {
-            let wait_limit = growth_denied_at.map_or(Duration::from_millis(100), |at| {
-                GROWTH_RETRY_COOLDOWN
-                    .saturating_sub(at.elapsed())
-                    .min(Duration::from_millis(100))
-            });
-            let state = input.0.lock().unwrap();
-            let _ = input.1.wait_timeout_while(state, wait_limit, |s| {
-                !stop.load(Ordering::Relaxed)
-                    && s.look.is_empty()
-                    && !s.keys.iter().any(|&pressed| pressed)
-                    && s.generation == generation
-            });
-            continue;
-        }
-        if configured != generation {
-            if !gpu.resize(width, height)? {
-                thread::sleep(Duration::from_millis(50));
-                continue;
-            }
-            configured = generation;
-            budget.set_refresh_period(None);
-            refresh_period = None;
-        }
-        let (index, suboptimal) = match gpu.acquire()? {
-            Acquire::Timeout => continue,
-            Acquire::Resize => {
-                configured = 0;
-                consecutive_resizes = consecutive_resizes.saturating_add(1);
-                if consecutive_resizes > 2 {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                continue;
-            }
-            Acquire::Image { index, suboptimal } => {
-                consecutive_resizes = 0;
-                (index, suboptimal)
-            }
-        };
-        let current_refresh = gpu.refresh_period()?;
-        if current_refresh != refresh_period {
-            refresh_period = current_refresh;
-            budget.set_refresh_period(current_refresh);
-            if let Some(period) = current_refresh {
-                eprintln!(
-                    "Jord: display refresh {:.3} Hz, generation budget 20% below refresh and measured headroom above",
-                    1.0 / period.as_secs_f64()
-                );
-            }
-        }
-        let frame_start = Instant::now();
-        let activated = match gpu.poll_growth() {
-            Ok(activated) => activated,
-            Err(error) => {
-                eprintln!(
-                    "Jord: {error}; retaining loaded terrain, generation remains capacity-limited"
-                );
-                growth_denied_at = Some(Instant::now());
-                false
-            }
-        };
-        if activated {
-            eprintln!(
-                "Jord: terrain storage grew to {} logical pages and {} payload slabs",
-                gpu.capacity, gpu.payload_slab_capacity
-            );
-            settled = None;
-            capacity_limited_view = None;
-            growth_denied_at = None;
-        }
-        let maximum_jobs = budget.job_limit();
-        let mut published = false;
-        let mut table_changed = activated;
-        let mut anchor_matches_gpu = false;
-        if worker.is_pending() {
-            if let Some(next) = worker.poll()? {
-                cpu = next.cpu_ms;
-                settled = next.settled.then_some(next.view);
-                anchor_matches_gpu = scene
-                    .as_ref()
-                    .is_some_and(|previous| next.incremental_upload_ranges(previous).is_some());
-                table_changed |= scene
-                    .as_ref()
-                    .is_none_or(|previous| !next.table_matches_previous(previous));
-                scene = Some(next);
-                published = true;
-            }
-        } else if !activated
-            && !gpu.is_growing()
-            && growth_denied_at.is_none()
-            && budget.can_publish()
-            && scene.as_ref().is_some_and(|scene| {
-                scene.residency_config == gpu.residency_config() && needs_capacity_growth(scene)
-            })
-        {
-            match gpu.begin_growth() {
-                Ok(()) => {
-                    settled = None;
-                    capacity_limited_view = None;
-                }
-                Err(error) => {
-                    eprintln!(
-                        "Jord: {error}; retaining loaded terrain, generation remains capacity-limited"
-                    );
-                    growth_denied_at = Some(Instant::now());
-                }
-            }
-        } else if !activated
-            && !gpu.is_growing()
-            && maximum_jobs > 0
-            && !settled.is_some_and(|s| s.same_generation(view))
-            && !capacity_limited_view.is_some_and(|s: StreamingView| s.same_generation(view))
-        {
-            // Feedback indexes the last completed publication. Do not send it
-            // after replacing that table until the replacement has rendered.
-            let feedback = gpu.feedback(scene.as_ref().map_or(0, |s| s.table.len()));
-            worker.request(
-                view,
-                feedback,
-                maximum_jobs,
-                submitted.is_some_and(|s: StreamingView| s.same_generation(view)),
-                gpu.residency_config(),
-            )?;
-            settled = None;
-            capacity_limited_view = None;
-        }
-        if growth_denied_at.is_some()
-            && !worker.is_pending()
-            && scene.as_ref().is_some_and(|scene| scene.capacity_limited)
-        {
-            capacity_limited_view = scene.as_ref().map(|scene| scene.view);
-        }
-        let mut reanchored = false;
-        if let Some(scene) = scene.as_mut() {
-            reanchored = scene.reanchor_if_needed(&camera);
-            table_changed |= reanchored;
-        }
-        generated = scene
-            .as_ref()
-            .filter(|_| published)
-            .map_or(0, |s| s.builds.jobs.len());
-        let table = scene.as_ref().map_or(&[][..], |s| s.table.as_slice());
-        let jobs = scene
-            .as_ref()
-            .filter(|_| published)
-            .map_or(&[][..], |s| &s.builds.jobs);
-        let edits = scene
-            .as_ref()
-            .filter(|_| published)
-            .map_or(&[][..], |s| &s.builds.edits);
-        let payload_moves = scene
-            .as_ref()
-            .filter(|_| published)
-            .map_or(&[][..], |s| &s.builds.payload_moves);
-        let dirty_ranges =
-            if table_changed && published && !activated && !reanchored && anchor_matches_gpu {
-                scene.as_ref().and_then(|s| s.dirty_ranges.as_deref())
-            } else {
-                None
-            };
-        let upload_start = Instant::now();
-        gpu.upload_ranges(
-            if table_changed { table } else { &[] },
-            if table_changed { dirty_ranges } else { None },
-            jobs,
-            edits,
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        let device = &gpu.device;
+        device.begin_command_buffer(
+            commands,
+            &vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
         )?;
-        let steady_publication = published && !activated && !reanchored;
-        publication_cpu_ms = if steady_publication {
-            upload_start.elapsed().as_secs_f64() * 1000.0
-        } else {
-            0.0
-        };
-        frame_cpu_ms = (frame_start.elapsed().as_secs_f64() * 1000.0 - publication_cpu_ms).max(0.0);
-        let range = scene.as_ref().map_or([0.0; 2], |s| s.surface_range);
-        frame += 1;
-        let camera_position = scene.as_ref().map_or(
-            [0.0, camera.position[1] as f32, 0.0, 0.0],
-            |s| s.camera_render_position(&camera),
-        );
-        let parameters = RenderParameters {
-            camera_position,
-            camera_yaw_radians: camera.yaw,
-            camera_pitch_radians: camera.pitch,
-            aspect_ratio: gpu.extent.width as f32 / gpu.extent.height as f32,
-            vertical_fov_degrees: camera.fov,
-            framebuffer_height: gpu.extent.height as f32,
-            maximum_projected_error_pixels: MAXIMUM_ERROR_PIXELS as f32,
-            page_count: table.len() as u32,
-            root_count: scene.as_ref().map_or(0, |s| s.root_count) as u32,
-            frame_index: frame as u32,
-            page_capacity: gpu.capacity as u32,
-            planet_radius: crate::world_coordinates::EARTH_MEAN_RADIUS as f32,
-            minimum_surface_elevation: range[0],
-            maximum_surface_elevation: range[1],
-        };
-        let submission = gpu.submit(index, generated, payload_moves, parameters)?;
-        submitted = Some(view);
-        settled = settled_after_render(settled, view);
-        capacity_limited_view = settled_after_render(capacity_limited_view, view);
-        terrain_publication = steady_publication;
-        worker_publication = published;
-        payload_work = NonZeroUsize::new(generated)
-            .map_or(PayloadWork::None, |jobs| PayloadWork::Generation { jobs });
-        if submission.suboptimal || suboptimal {
-            configured = 0;
-        }
-        let [render_commands, publication_commands] = command_cpu_cost(
-            submission.command_cpu_ms,
-            submission.terrain_command_cpu_ms,
-            terrain_publication,
-        );
-        frame_cpu_ms += render_commands;
-        publication_cpu_ms += publication_commands;
-        if options.frames.is_some_and(|n| frame >= n) {
-            break;
-        }
-    }
-    gpu.wait_idle()?;
-    if options.diagnostics != Diagnostics::Disabled
-        && let Some(scene) = scene.as_ref()
-        && reported != frame
-    {
-        report(&gpu, scene, frame, generated, cpu, options.diagnostics)?;
-        report_budget(&budget);
+        record(device);
+        device.end_command_buffer(commands)?;
+        let infos = [vk::CommandBufferSubmitInfo::default().command_buffer(commands)];
+        let submit = vk::SubmitInfo2::default().command_buffer_infos(&infos);
+        let queue = gpu.queue.lock().unwrap();
+        device.queue_submit2(*queue, &[submit], vk::Fence::null())?;
+        device.queue_wait_idle(*queue)?;
     }
     Ok(())
 }
 
-fn needs_capacity_growth(scene: &PreparedScene) -> bool {
-    let config = scene.residency_config;
-    // Start before rejection leaves holes, but only while demand is unresolved.
-    scene.unresolved_requests > 0
-        && (scene.capacity_limited
-            || scene.table.len()
-                >= config.resident_page_capacity - config.resident_page_capacity / 5
-            || scene.used_payload_units
-                >= config.payload_slab_capacity * crate::gpu_data::layout::PACKED_PAGES_PER_SLAB
-                    - config.payload_slab_capacity)
-}
-
-fn report_budget(budget: &GenerationBudget) {
-    let [p95, p99] = budget.work_percentiles_ms();
-    eprintln!(
-        "Jord budget: next batch limit {} pages, CPU+GPU work p95 {:.3} ms, p99 {:.3} ms (excludes presentation waits and background worker)",
-        budget.job_limit(),
-        p95,
-        p99
-    );
-}
-
-fn command_cpu_cost(
-    command_cpu_ms: f64,
-    terrain_command_cpu_ms: f64,
-    terrain_publication: bool,
-) -> [f64; 2] {
-    assert!(terrain_command_cpu_ms >= 0.0 && terrain_command_cpu_ms <= command_cpu_ms);
-    if terrain_publication {
-        [
-            command_cpu_ms - terrain_command_cpu_ms,
-            terrain_command_cpu_ms,
-        ]
-    } else {
-        [command_cpu_ms, 0.0]
+/// The images of [`Openness`], in the layout they always stay in.
+///
+/// # Safety
+/// `commands` belongs to `gpu` and is idle.
+unsafe fn openness_cubes(gpu: &Arc<Gpu>, commands: vk::CommandBuffer) -> Result<Vec<Image>> {
+    let extent = vk::Extent3D {
+        width: CUBE_EDGE,
+        height: CUBE_EDGE,
+        depth: CUBE_EDGE,
+    };
+    let usage = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED;
+    let cubes = (0..openness::SCALES)
+        .map(|_| Image::new(gpu, extent, &[(vk::Format::R8_UNORM, usage)]))
+        .collect::<Result<Vec<_>>>()?;
+    let layouts = [vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL];
+    let barriers: Vec<_> = (cubes.iter())
+        .map(|cube| image_barrier(cube.handle, layouts, Use::default(), COMPUTE_WRITE))
+        .collect();
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        run_now(gpu, commands, |device| {
+            let info = vk::DependencyInfo::default().image_memory_barriers(&barriers);
+            device.cmd_pipeline_barrier2(commands, &info);
+        })?;
     }
+    Ok(cubes)
 }
 
-fn measured_frame_cost(
-    times: [f64; 3],
-    frame_cpu_ms: f64,
-    publication_cpu_ms: f64,
-    work: PayloadWork,
-    terrain_publication: bool,
-) -> FrameCost {
-    // Requests and drawing overlap. Charging all request completion latency to
-    // publication leaves a conservative rendering baseline, while preserving
-    // the measured CPU + total GPU cost. The tail is not the whole draw duration.
-    FrameCost {
-        render_ms: frame_cpu_ms + (times[0] - times[1]).max(0.0),
-        publication_ms: publication_cpu_ms + (times[1] - times[2]).max(0.0),
-        generation_ms: times[2],
-        work,
-        terrain_publication,
-    }
-}
-
-fn report_frame_work(
-    scene: Option<&PreparedScene>,
-    frame: u64,
-    times: [f64; 3],
-    cost: FrameCost,
-    worker_publication: bool,
-    next_limit: usize,
-) {
-    use crate::gpu_data::layout;
-    let mut payloads = [0; 3];
-    let mut lods: Option<[u32; 2]> = None;
-    let mut moved_words = 0u64;
-    if worker_publication && let Some(scene) = scene {
-        for job in &scene.builds.jobs {
-            let kind = if job.page[0] & layout::PAGE_FLAG_HEIGHT_SAMPLES as u32 != 0 {
-                0
-            } else if job.page[0] & layout::PAGE_FLAG_PACKED_COLUMNS as u32 != 0 {
-                1
-            } else {
-                2
+/// Uploads one of SMAA's lookup textures and waits for the copy.
+///
+/// # Safety
+/// `commands` belongs to `gpu` and is idle.
+unsafe fn lookup_texture(
+    gpu: &Arc<Gpu>,
+    commands: vk::CommandBuffer,
+    bytes: &[u8],
+    extent: vk::Extent2D,
+    format: vk::Format,
+) -> Result<Image> {
+    let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
+    let image = Image::new(gpu, extent.into(), &[(format, usage)])?;
+    let staging = Buffer::new(gpu, bytes.len() as u64, Access::Upload)?;
+    let written = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+    let readable = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+    let region = vk::BufferImageCopy::default()
+        .image_subresource(vk::ImageSubresourceLayers {
+            aspect_mask: COLOUR.aspect_mask,
+            layer_count: 1,
+            ..Default::default()
+        })
+        .image_extent(extent.into());
+    // SAFETY: guaranteed by the caller; the staging buffer outlives the wait.
+    unsafe {
+        staging.write(0, bytes);
+        run_now(gpu, commands, |device| {
+            let barrier = |layouts, before, after| {
+                let images = [image_barrier(image.handle, layouts, before, after)];
+                let info = vk::DependencyInfo::default().image_memory_barriers(&images);
+                device.cmd_pipeline_barrier2(commands, &info);
             };
-            payloads[kind] += 1;
-            let range = lods.get_or_insert([job.page[2]; 2]);
-            range[0] = range[0].min(job.page[2]);
-            range[1] = range[1].max(job.page[2]);
-        }
-        moved_words = scene
-            .builds
-            .payload_moves
-            .iter()
-            .flatten()
-            .map(|movement| u64::from(movement.word_count))
-            .sum();
-    }
-    let terrain_publication = cost.terrain_publication;
-    let frame_cpu_ms = cost.render_ms - (times[0] - times[1]).max(0.0);
-    let publication_cpu_ms = cost.publication_ms - (times[1] - times[2]).max(0.0);
-    eprintln!(
-        "Jord frame work: frame {frame}, publication {terrain_publication}, payloads height/packed/full {payloads:?}, LOD range {lods:?}, relocated words {moved_words}, CPU render {frame_cpu_ms:.6} ms, CPU publication {publication_cpu_ms:.6} ms, GPU total {:.6} ms, GPU generation+relocation {:.6} ms, GPU request completion latency {:.6} ms, next limit {next_limit}",
-        times[0],
-        times[2],
-        (times[1] - times[2]).max(0.0),
-    );
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn common_commands_remain_render_work_during_terrain_publication() {
-        for (publication, expected) in [(true, [8.0, 2.0]), (false, [10.0, 0.0])] {
-            let costs = command_cpu_cost(10.0, 2.0, publication);
-            assert_eq!(costs, expected);
-            assert_eq!(costs.into_iter().sum::<f64>(), 10.0);
-        }
-    }
-
-    #[test]
-    fn common_command_cost_cannot_block_an_affordable_terrain_batch() {
-        let [render_commands, publication_commands] = command_cpu_cost(0.48, 0.01, true);
-        let cost = measured_frame_cost(
-            [1.68764, 0.319, 0.3118],
-            0.007074 + render_commands,
-            publication_commands,
-            PayloadWork::Generation {
-                jobs: NonZeroUsize::new(6).unwrap(),
-            },
-            true,
-        );
-        let mut budget = GenerationBudget::new(2048);
-        budget.observe(cost);
-        let jobs = budget.job_limit();
-        assert!(jobs > 0);
-        let PayloadWork::Generation {
-            jobs: measured_jobs,
-        } = cost.work
-        else {
-            panic!("Expected generation sample")
-        };
-        let publication =
-            cost.publication_ms + jobs as f64 * cost.generation_ms / measured_jobs.get() as f64;
-        assert!(publication / (cost.render_ms + publication) <= 0.2);
-        assert!(
-            (cost.render_ms + cost.publication_ms + cost.generation_ms - 2.174714).abs() < 1e-12
-        );
-    }
-
-    #[test]
-    #[should_panic]
-    fn terrain_command_time_cannot_exceed_total_command_time() {
-        command_cpu_cost(10.0, 11.0, true);
-    }
-
-    #[test]
-    fn frame_cost_conserves_total_work_and_charges_overlap_conservatively() {
-        for request_end in [1.0, 3.0, 10.0, 12.0] {
-            for publication in [false, true] {
-                let cost = measured_frame_cost(
-                    [12.0, request_end, 1.0],
-                    2.0,
-                    0.5,
-                    PayloadWork::Generation {
-                        jobs: NonZeroUsize::new(7).unwrap(),
-                    },
-                    publication,
-                );
-                assert_eq!(
-                    cost.render_ms + cost.publication_ms + cost.generation_ms,
-                    14.5
-                );
-                assert_eq!(cost.render_ms, 14.0 - request_end);
-                assert_eq!(cost.publication_ms, request_end - 0.5);
-                assert_eq!(cost.generation_ms, 1.0);
-                assert!(matches!(cost.work, PayloadWork::Generation { jobs } if jobs.get() == 7));
-                assert_eq!(cost.terrain_publication, publication);
-            }
-        }
-    }
-
-    #[test]
-    fn settled_generation_tracks_rotation_only_after_rendering() {
-        let previous = StreamingView {
-            camera: Camera::new(40.0, 0.0),
-            framebuffer_generation: 1,
-        };
-        let mut rotated = previous;
-        rotated.camera.look(100.0, 50.0);
-        assert!(Some(previous) != Some(rotated));
-        assert!(previous.same_generation(rotated));
-        assert!(settled_after_render(Some(previous), rotated) == Some(rotated));
-        assert!(settled_after_render(Some(rotated), rotated) == Some(rotated));
-        assert!(settled_after_render(None, rotated).is_none());
-    }
-
-    #[test]
-    fn outdated_settled_publication_cannot_settle_current_rendered_generation() {
-        let published = StreamingView {
-            camera: Camera::new(40.0, 0.0),
-            framebuffer_generation: 1,
-        };
-        let mut changed_views = Vec::new();
-        for axis in 0..3 {
-            let mut moved = published;
-            moved.camera.position[axis] += 1.0;
-            changed_views.push(moved);
-        }
-        let mut changed_fov = published;
-        changed_fov.camera.fov += 1.0;
-        changed_views.push(changed_fov);
-        let mut resized = published;
-        resized.framebuffer_generation += 1;
-        changed_views.push(resized);
-        for rendered in changed_views {
-            let settled = settled_after_render(Some(published), rendered);
-            assert!(settled == Some(published));
-            assert!(settled != Some(rendered));
-            assert!(!settled.unwrap().same_generation(rendered));
-        }
-    }
-
-    #[test]
-    fn diagnostic_camera_path_clears_generated_terrain_and_holds_its_final_view() {
-        let world = World::default();
-        let origin = diagnostic_vertical_origin_voxels(&world) as f64
-            * crate::world_coordinates::VOXEL_EDGE_LENGTH;
-        let mut camera = Camera::new(40.0, 0.0);
-        for frame in 0..180 {
-            camera.follow_diagnostic_path(frame, 180, origin);
-            let p = camera.position.map(|v| (v * 16.0).floor() as i64);
-            assert_eq!(
-                world.generated_voxel_at(VoxelCoordinate {
-                    x: p[0],
-                    y: p[1],
-                    z: p[2],
-                }),
-                Voxel::Air,
-                "Diagnostic camera is buried at frame {frame}"
+            barrier(
+                [vk::ImageLayout::UNDEFINED, written],
+                Use::default(),
+                COPY_WRITE,
             );
-        }
-        let held = camera;
-        camera.follow_diagnostic_path(59, 180, origin);
-        assert_eq!(camera, held);
-        assert_eq!([camera.position[0], camera.position[2]], [0.0, 5.0]);
+            device.cmd_copy_buffer_to_image(
+                commands,
+                staging.handle,
+                image.handle,
+                written,
+                &[region],
+            );
+            barrier([written, readable], COPY_WRITE, FRAGMENT_READ);
+        })?;
     }
-
-    #[test]
-    fn diagnostic_stress_fixture_is_above_generated_terrain() {
-        let mut world = World::default();
-        let origin = diagnostic_vertical_origin_voxels(&world);
-        populate_stress(&mut world, origin);
-        assert_eq!(world.edits().len(), 653);
-        for coordinate in world.edits().keys() {
-            assert_eq!(world.generated_voxel_at(*coordinate), Voxel::Air);
-        }
-    }
-
-    #[test]
-    fn default_spawn_clears_scaled_terrain_but_explicit_height_is_preserved() {
-        let world = World::default();
-        let camera = initial_camera(&world, None, 0.0);
-        let p = camera.position.map(|v| (v * 16.0).floor() as i64);
-        assert_eq!(
-            world.voxel_at(VoxelCoordinate {
-                x: p[0],
-                y: p[1],
-                z: p[2]
-            }),
-            Voxel::Air
-        );
-        assert_eq!(initial_camera(&world, Some(40.0), 0.0).position[1], 40.0);
-    }
+    Ok(image)
 }

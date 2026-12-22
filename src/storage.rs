@@ -1,0 +1,222 @@
+//! Storage for built sectors in memory the GPU reads.
+//!
+//! Workers write finished sectors straight into mapped blocks. The table entry of a
+//! sector is its address on the GPU.
+
+use std::sync::Mutex;
+
+const UNIT_WORDS: usize = 4;
+const BLOCK_UNITS: u32 = 1 << 21;
+pub const BLOCK_BYTES: usize = (BLOCK_UNITS as usize) * UNIT_WORDS * 8;
+
+/// Mapped memory, as the CPU and the GPU address it.
+#[derive(Clone, Copy, Debug)]
+pub struct Place {
+    pub words: *mut u64,
+    pub address: u64,
+}
+// SAFETY: mapped memory has no thread affinity, and `SectorStorage` hands every place
+// to exactly one writer.
+unsafe impl Send for Place {}
+
+/// Provides blocks of [`BLOCK_BYTES`] that stay valid for as long as the provider lives.
+pub trait BlockMemory: Send + Sync {
+    /// `None` when no more memory should be used.
+    fn allocate_block(&self) -> Option<Place>;
+}
+
+/// A stored sector. Returned to [`SectorStorage::free`] once no frame reads it.
+#[derive(Debug)]
+pub struct Allocation {
+    place: Place,
+    class: u8,
+}
+impl Allocation {
+    pub fn entry(&self) -> u64 {
+        self.place.address
+    }
+}
+
+/// The block that new places are cut from.
+struct NewestBlock {
+    place: Place,
+    next_unit: u32,
+}
+
+pub struct SectorStorage {
+    /// Freed places by size class. Never locked for long, because the render thread
+    /// frees sectors.
+    free: Mutex<Vec<Vec<Place>>>,
+    /// Locked while the driver allocates a block.
+    newest: Mutex<Option<NewestBlock>>,
+    memory: Box<dyn BlockMemory>,
+}
+impl SectorStorage {
+    pub fn new(memory: Box<dyn BlockMemory>) -> Self {
+        Self {
+            free: Mutex::default(),
+            newest: Mutex::default(),
+            memory,
+        }
+    }
+
+    /// Copies a sector into GPU memory; `None` when memory is exhausted.
+    /// O(words).
+    pub fn store(&self, words: &[u64]) -> Option<Allocation> {
+        let class = size_class(words.len().div_ceil(UNIT_WORDS) as u32);
+        let place = self.reserve(class)?;
+        // SAFETY: the reserved place is mapped, at least as long as `words`, and
+        // belongs to this call alone until it is freed. The fence makes
+        // write-combined stores visible before the entry is handed on.
+        unsafe {
+            std::ptr::copy_nonoverlapping(words.as_ptr(), place.words, words.len());
+            #[cfg(target_arch = "x86_64")]
+            std::arch::x86_64::_mm_sfence();
+        }
+        Some(Allocation {
+            place,
+            class: class as u8,
+        })
+    }
+
+    /// The caller guarantees that the GPU no longer reads the sector. O(1).
+    pub fn free(&self, allocation: Allocation) {
+        self.free.lock().unwrap()[allocation.class as usize].push(allocation.place);
+    }
+
+    fn reserve(&self, class: usize) -> Option<Place> {
+        let units = class_units(class);
+        assert!(units < BLOCK_UNITS, "a sector never fills a block");
+        {
+            let mut free = self.free.lock().unwrap();
+            if free.len() <= class {
+                free.resize_with(class + 1, Vec::new);
+            }
+            if let Some(place) = free[class].pop() {
+                return Some(place);
+            }
+        }
+        let mut newest = self.newest.lock().unwrap();
+        if (newest.as_ref()).is_none_or(|block| block.next_unit + units > BLOCK_UNITS) {
+            *newest = Some(NewestBlock {
+                place: self.memory.allocate_block()?,
+                next_unit: 0,
+            });
+        }
+        let block = newest.as_mut()?;
+        let word = block.next_unit as usize * UNIT_WORDS;
+        block.next_unit += units;
+        Some(Place {
+            // SAFETY: `next_unit` stays within the block.
+            words: unsafe { block.place.words.add(word) },
+            address: block.place.address + word as u64 * 8,
+        })
+    }
+}
+
+/// Smallest class holding `units`: eight classes per doubling, so at most an
+/// eighth of an allocation is unused.
+fn size_class(units: u32) -> usize {
+    if units <= 8 {
+        return units.max(1) as usize - 1;
+    }
+    let shift = (units - 1).ilog2() - 3;
+    (shift as usize) * 8 + ((units - 1) >> shift) as usize
+}
+fn class_units(class: usize) -> u32 {
+    if class < 8 {
+        return class as u32 + 1;
+    }
+    let shift = class / 8 - 1;
+    ((class % 8 + 8) as u32 + 1) << shift
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    /// Host memory standing in for the GPU's, addressed by its own pointer.
+    pub struct HostMemory {
+        remaining: Mutex<usize>,
+    }
+    impl BlockMemory for HostMemory {
+        fn allocate_block(&self) -> Option<Place> {
+            let mut remaining = self.remaining.lock().unwrap();
+            *remaining = remaining.checked_sub(1)?;
+            let layout = std::alloc::Layout::from_size_align(BLOCK_BYTES + (1 << 20), 64).unwrap();
+            // Room behind the block lets `read` overshoot the last sector.
+            // SAFETY: the layout is not empty. Tests leak the block on purpose:
+            // its pages stay untouched except where sectors were written.
+            let words = unsafe { std::alloc::alloc_zeroed(layout) }.cast::<u64>();
+            assert!(!words.is_null());
+            Some(Place {
+                words,
+                address: words as u64,
+            })
+        }
+    }
+    pub fn host_storage(blocks: usize) -> SectorStorage {
+        SectorStorage::new(Box::new(HostMemory {
+            remaining: Mutex::new(blocks),
+        }))
+    }
+    /// Takes all free memory of a storage, in places of every size a sector may need.
+    pub fn exhaust(storage: &SectorStorage) -> Vec<Allocation> {
+        let words = vec![0; BLOCK_BYTES / 64];
+        let largest = size_class((words.len() / UNIT_WORDS) as u32);
+        let store = |class| storage.store(&words[..class_units(class) as usize * UNIT_WORDS]);
+        let one_each: Vec<_> = (0..=largest).filter_map(store).collect();
+        let rest = (0..=largest).rev();
+        let rest = rest.flat_map(|class| std::iter::from_fn(move || store(class)));
+        one_each.into_iter().chain(rest).collect()
+    }
+    /// Reads `count` words of a stored sector the way the shader addresses it.
+    pub fn read(entry: u64, count: usize) -> Vec<u64> {
+        // SAFETY: the entry names a live allocation in a block of [`HostMemory`] with
+        // at least `count` words behind it.
+        unsafe { std::slice::from_raw_parts(entry as *const u64, count) }.to_vec()
+    }
+
+    #[test]
+    fn size_classes_are_tight_and_ordered() {
+        for units in 1..100_000 {
+            let class = size_class(units);
+            assert!(class_units(class) >= units, "{units}");
+            assert!(class == 0 || class_units(class - 1) < units, "{units}");
+            assert!(class_units(class) <= units + units / 8 + 1, "{units}");
+        }
+    }
+
+    #[test]
+    fn sectors_keep_their_contents_while_others_come_and_go() {
+        let storage = host_storage(1);
+        let sector = |seed: u64, len: usize| (0..len as u64).map(|i| i ^ seed << 32).collect();
+        let mut live: Vec<(Allocation, Vec<u64>)> = Vec::new();
+        for i in 0..2000u64 {
+            let words: Vec<u64> = sector(i, 1 + (i * 7919 % 4001) as usize);
+            let allocation = storage.store(&words).unwrap();
+            assert_ne!(allocation.entry(), 0);
+            live.push((allocation, words));
+            if i % 3 == 0 {
+                let (allocation, _) = live.swap_remove((i as usize * 31) % live.len());
+                storage.free(allocation);
+            }
+        }
+        for (allocation, words) in &live {
+            assert_eq!(&read(allocation.entry(), words.len()), words);
+        }
+    }
+
+    #[test]
+    fn exhausted_memory_is_reported_and_recovers_after_a_free() {
+        let storage = host_storage(1);
+        let words = vec![7; 200_000];
+        let mut live = Vec::new();
+        while let Some(allocation) = storage.store(&words) {
+            live.push(allocation);
+        }
+        assert!(live.len() > 30);
+        storage.free(live.pop().unwrap());
+        assert!(storage.store(&words).is_some());
+        assert!(storage.store(&words).is_none());
+    }
+}

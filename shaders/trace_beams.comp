@@ -1,0 +1,33 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+
+// Measures between which distances rays might meet anything, at the corners of the tiles
+// that the image is divided into.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#include "world.glsl"
+#include "traversal.glsl"
+#include "image.glsl"
+
+void main()
+{
+    ivec2 beam = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(beam, imageSize(beams)))) {
+        return;
+    }
+    vec3 direction = view_ray(vec2(beam - 1) * float(tile));
+    bool is_inside = is_camera_inside();
+    Hit hit = trace_ray(true, node_width, direction, 0.0, frame.range, is_inside, is_inside);
+    vec2 range = vec2(sky_depth, 0.0);
+    if (hit.found) {
+        // Rays from the air end where they meet the ground, so nothing behind it matters.
+        bool is_final = !is_inside && ray_path(direction, frame.range).y < 0.0;
+        range = vec2(hit.t, is_final ? frame.range : last_contact(node_width, direction, hit.t));
+    }
+    imageStore(beams, beam, vec4(range, 0.0, 0.0));
+}
