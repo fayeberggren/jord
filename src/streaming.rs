@@ -266,6 +266,9 @@ struct Level {
     /// The memory of dropped sectors is free once this many frames completed.
     freed_after: u64,
     target: Option<Target>,
+    /// Span of the last box that did not fit in memory. Others at least as wide wait until
+    /// more memory is asked for.
+    too_wide: Option<i64>,
 }
 
 pub struct Streamer {
@@ -331,6 +334,7 @@ impl Streamer {
                     exclusive_after: 0,
                     freed_after: 0,
                     target: None,
+                    too_wide: None,
                 })
                 .collect(),
             queue: Arc::new(Queue::default()),
@@ -432,6 +436,9 @@ impl Streamer {
         self.rebuild_edited();
         if (self.memory_retry).is_some_and(|retry| retry <= Instant::now()) {
             self.memory_retry = None;
+            for level in &mut self.levels {
+                level.too_wide = None;
+            }
             self.edited.append(&mut self.postponed);
         }
         (self.is_starved, self.is_blocked) = (false, false);
@@ -483,7 +490,7 @@ impl Streamer {
             level.visible = None;
             is_smaller = true;
             // What it held is enough for its next box.
-            self.memory_retry = self.memory_retry.map(|_| Instant::now());
+            level.too_wide = None;
         }
         if let Some(target) = level.target.take() {
             if !is_useful(&target.bounds) {
@@ -543,7 +550,7 @@ impl Streamer {
         let needs_memory = !level
             .visible
             .is_some_and(|visible| visible.encloses(&bounds));
-        if needs_memory && self.memory_retry.is_some() {
+        if needs_memory && level.too_wide.is_some_and(|failed| failed <= span) {
             self.is_starved = true;
             return;
         }
@@ -661,8 +668,9 @@ impl Streamer {
             let cancelled = self.queue.cancel(revision);
             target.outstanding -= cancelled;
             self.jobs -= cancelled;
-            // The next box is as large as the one that fitted, or a quarter smaller.
             let span = target.bounds.span;
+            level.too_wide = Some(span);
+            // The next box is as large as the one that fitted, or a quarter smaller.
             let fitting = (level.visible.map(|visible| visible.span))
                 .filter(|visible| *visible < span)
                 .unwrap_or(span * 3 / 8 * 2);
@@ -1273,6 +1281,47 @@ mod tests {
         let span = fixture.streamer.visible(0).unwrap().span;
         assert!(span > SPAN && span < 60, "{span}");
         assert_eq!(fixture.streamer.span_limit, span);
+        fixture.assert_matches_world(camera);
+    }
+
+    #[test]
+    fn boxes_follow_the_camera_while_memory_is_full() {
+        let mut fixture = Fixture::new(World::default(), 2);
+        let mut camera = [0.0, ground(0, 0), 0.0];
+        fixture.settle(camera, 0.0);
+        fixture.streamer.retry_delay = LONGEST_MEMORY_RETRY;
+        // More than fits in two blocks.
+        fixture.span = 60;
+        fixture.settle(camera, 0.0);
+        for _ in 0..12 {
+            camera[0] += 1.5 * SECTOR_EDGE as f64;
+            fixture.settle(camera, 0.0);
+            let visible = fixture.streamer.visible(0).unwrap();
+            assert!(visible.is_near(camera.map(|axis| axis / 256.0), SLACK));
+            assert!(visible.span >= *SPANS.start());
+        }
+        assert!(fixture.streamer.memory_retry.is_some());
+        fixture.assert_matches_world(camera);
+    }
+
+    #[test]
+    fn the_smallest_box_waits_for_memory_when_it_cannot_move() {
+        let mut fixture = Fixture::new(World::default(), 1);
+        let mut camera = [0.0, ground(0, 0), 0.0];
+        fixture.span = *SPANS.start();
+        fixture.settle(camera, 0.0);
+        let before = fixture.streamer.visible(0);
+        let _hoard = exhaust(&fixture.streamer.storage);
+        fixture.streamer.retry_delay = LONGEST_MEMORY_RETRY;
+        camera[0] += 3.0 * SECTOR_EDGE as f64;
+        fixture.settle(camera, 0.0);
+        assert_eq!(fixture.streamer.visible(0), before);
+        assert!(fixture.streamer.next_update().unwrap() > LOADING_CHECK);
+
+        // Once the camera has left the box, the next one gets its memory.
+        camera[0] += 30.0 * SECTOR_EDGE as f64;
+        fixture.settle(camera, 0.0);
+        assert_ne!(fixture.streamer.visible(0).unwrap(), before.unwrap());
         fixture.assert_matches_world(camera);
     }
 

@@ -166,3 +166,7 @@ nothing goes missing. The game tries again after 5 seconds. The cubes then grow 
 at a time until they have their full size or memory runs out again, and they keep the largest
 size that fitted. Each time memory runs out, the wait before the next attempt doubles, up to
 about 5 minutes. It is 5 seconds again once a cube of full size has loaded.
+
+Cubes follow you as usual meanwhile. One that does not fit at its next place becomes smaller
+there. Only when even 20 sectors do not fit does it stay behind until the next attempt, or until
+you leave it and it starts over with 12 sectors.
