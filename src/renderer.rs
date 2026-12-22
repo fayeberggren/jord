@@ -137,8 +137,6 @@ const COPY_READ: Use = (
     vk::AccessFlags2::TRANSFER_READ,
 );
 
-/// Matches `shaders/image.glsl`, as the other formats match where theirs are declared.
-const COLOUR_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
 /// Pixels per side of a group of the passes that cover the image, and pixels per group
 /// of the one that covers a list. Match the shaders.
 const TILE: u32 = 8;
@@ -280,9 +278,13 @@ impl Renderer {
             height: extent.height.div_ceil(TILE) + 3,
         };
         let pixels = (extent.width * extent.height).min(MAXIMUM_GROUPS * EDGES_PER_GROUP);
+        // In the formats that the shaders declare.
         let targets = Targets {
             extent,
-            colour: image(COLOUR_FORMAT, storage | vk::ImageUsageFlags::TRANSFER_SRC)?,
+            colour: image(
+                vk::Format::R8G8B8A8_UNORM,
+                storage | vk::ImageUsageFlags::TRANSFER_SRC,
+            )?,
             hits: image(vk::Format::R32G32B32A32_UINT, storage)?,
             beams: Image::new(&self.gpu, beams.into(), vk::Format::R32G32_SFLOAT, storage)?,
             results: Buffer::new(
