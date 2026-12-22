@@ -30,8 +30,8 @@ void main()
 {
     uint invocation = gl_LocalInvocationIndex;
     uint index = gl_WorkGroupID.x * pixels_per_group + invocation / sample_count;
-    bool is_listed = index < edges.count;
-    uint packed_pixel = is_listed ? edges.pixels[index] : 0u;
+    bool is_listed = index < results.edge_count;
+    uint packed_pixel = is_listed ? results.edge_pixels[index] : 0u;
     ivec2 pixel = ivec2(packed_pixel & 0xffffu, packed_pixel >> 16);
     if (is_listed) {
         // Nothing lies closer than what the rays around this pixel have met.

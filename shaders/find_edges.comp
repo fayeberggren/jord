@@ -65,11 +65,11 @@ void main()
         }
     }
     if (is_edge) {
-        uint index = atomicAdd(edges.count, 1u);
+        uint index = atomicAdd(results.edge_count, 1u);
         if (index < greatest_group_count * group_size) {
-            edges.pixels[index] = uint(pixel.x) | uint(pixel.y) << 16;
+            results.edge_pixels[index] = uint(pixel.x) | uint(pixel.y) << 16;
             if (index % group_size == 0u) {
-                atomicAdd(edges.dispatch.x, 1u);
+                atomicAdd(results.edge_groups.x, 1u);
             }
         }
     }

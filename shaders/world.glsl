@@ -69,16 +69,17 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Fra
     Contents groups[level_count * groups * groups * groups];
     OpennessJob jobs[];
 };
-// Pixels that need more than one ray.
-layout(buffer_reference, scalar, buffer_reference_align = 8) buffer EdgeList {
-    uvec3 dispatch;          // Of `trace_edges.comp`.
-    uint count;
-    uint pixels[];           // x and y in 16 bits each.
+// What passes leave for later ones of the same frame.
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer Results {
+    uvec3 edge_groups;       // The dispatch of `trace_edges.comp`.
+    uint edge_count;
+    uint is_camera_inside;   // Solid ground.
+    uint edge_pixels[];      // x and y in 16 bits each.
 };
 
 layout(push_constant, scalar) uniform Push {
     Frame frame;
-    EdgeList edges;
+    Results results;
     uint scale_index;
     uint first_job;
 };

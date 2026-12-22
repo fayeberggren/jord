@@ -401,16 +401,12 @@ bool is_solid_at(vec3 position)
     }
     return false;
 }
-bool is_camera_inside()
-{
-    return is_solid_at(vec3(0.0));
-}
 
 // Finds the first voxel that is visible along a view ray between two distances from the
 // camera, in metres. None lies closer than `start`. O(children of any size crossed).
 Hit trace(vec3 direction, float start, float limit)
 {
-    bool starts_inside = is_camera_inside();
+    bool starts_inside = results.is_camera_inside != 0u;
     bool is_inside = starts_inside && (start == 0.0 || is_solid_at(ray_path(direction, start)));
     return trace_ray(false, 0.0, direction, start, limit, starts_inside, is_inside);
 }

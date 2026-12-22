@@ -60,7 +60,7 @@ impl GpuTime {
 #[derive(Clone, Copy)]
 struct Push {
     frame: u64,
-    edges: u64,
+    results: u64,
     scale: u32,
     first_job: u32,
 }
@@ -100,8 +100,8 @@ struct Targets {
     depth: Image,
     beams: Image,
     hits: Image,
-    /// The size of an indirect dispatch, then the pixels that need more rays.
-    edge_pixels: Buffer,
+    /// What passes leave for later ones, ending in the pixels that need more rays.
+    results: Buffer,
     edges: Image,
     weights: Image,
 }
@@ -162,9 +162,9 @@ const WEIGHTS_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
 /// Pixels per side of a group of the passes that cover the image, and pixels per group
 /// of the one that covers a list. Match the shaders.
 const TILE: u32 = 8;
-const LIST_GROUP: u32 = 16;
-/// Bytes before the list of pixels: the size of the dispatch and the number of pixels.
-const LIST_HEADER: u64 = 16;
+const EDGES_PER_GROUP: u32 = 16;
+/// Bytes of the results before the list of pixels.
+const RESULTS_HEADER: u64 = 20;
 /// Groups in one dispatch that every device allows.
 const MAXIMUM_GROUPS: u32 = 65_535;
 
@@ -340,7 +340,7 @@ impl Renderer {
             width: extent.width.div_ceil(TILE) + 3,
             height: extent.height.div_ceil(TILE) + 3,
         };
-        let pixels = (extent.width * extent.height).min(MAXIMUM_GROUPS * LIST_GROUP);
+        let pixels = (extent.width * extent.height).min(MAXIMUM_GROUPS * EDGES_PER_GROUP);
         let targets = Targets {
             extent,
             colour: image(&[
@@ -354,9 +354,9 @@ impl Renderer {
                 &[(vk::Format::R32G32_SFLOAT, storage)],
             )?,
             hits: image(&[(vk::Format::R32G32B32A32_UINT, storage)])?,
-            edge_pixels: Buffer::new(
+            results: Buffer::new(
                 &self.gpu,
-                LIST_HEADER + u64::from(pixels) * size_of::<u32>() as u64,
+                RESULTS_HEADER + u64::from(pixels) * size_of::<u32>() as u64,
                 Access::Local,
             )?,
             edges: image(&[(EDGES_FORMAT, attachment)])?,
@@ -492,7 +492,7 @@ impl Renderer {
         let attachment = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
         let first_query = slot * TIMESTAMPS;
         let is_smoothed = self.mode == Mode::Normal;
-        let list = &targets.edge_pixels;
+        let results = &targets.results;
         // SAFETY: guaranteed by the caller; all handles are live.
         unsafe {
             let images = |images: &[vk::ImageMemoryBarrier2]| {
@@ -527,8 +527,8 @@ impl Renderer {
                     &entry.to_ne_bytes(),
                 );
             }
-            let empty = [0u32, 1, 1, 0].map(u32::to_ne_bytes);
-            device.cmd_update_buffer(commands, list.handle, 0, empty.as_flattened());
+            let empty = [0u32, 1, 1, 0, 0].map(u32::to_ne_bytes);
+            device.cmd_update_buffer(commands, results.handle, 0, empty.as_flattened());
             memory(&[COPY_WRITE], &[COMPUTE_READ, COMPUTE_WRITE]);
 
             let compute = vk::PipelineBindPoint::COMPUTE;
@@ -537,7 +537,7 @@ impl Renderer {
             let bind = |pipeline: &Pipeline, scale: usize, first_job: usize| {
                 let push = Push {
                     frame,
-                    edges: list.address,
+                    results: results.address,
                     scale: scale as u32,
                     first_job: first_job as u32,
                 };
@@ -587,7 +587,7 @@ impl Renderer {
                     &[COMPUTE_READ, COMPUTE_WRITE, DISPATCH_READ],
                 );
                 bind(&self.compute.trace_edges, 0, 0);
-                device.cmd_dispatch_indirect(commands, list.handle, 0);
+                device.cmd_dispatch_indirect(commands, results.handle, 0);
             } else {
                 bind(&self.compute.inspect, 0, 0);
                 device.cmd_dispatch(commands, tiles[0], tiles[1], 1);

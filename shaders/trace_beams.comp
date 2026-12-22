@@ -21,7 +21,10 @@ void main()
         return;
     }
     vec3 direction = view_ray(vec2(beam - 1) * float(tile));
-    bool is_inside = is_camera_inside();
+    bool is_inside = is_solid_at(vec3(0.0));
+    if (beam == ivec2(0)) {
+        results.is_camera_inside = is_inside ? 1u : 0u;
+    }
     Hit hit = trace_ray(true, node_width, direction, 0.0, frame.range, is_inside, is_inside);
     vec2 range = vec2(sky_depth, 0.0);
     if (hit.found) {
