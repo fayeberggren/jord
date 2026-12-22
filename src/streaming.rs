@@ -87,25 +87,26 @@ impl Rebuilds {
             self.waiting.insert((SectorColumn { level, x, z }, y));
         }
     }
-    /// Jobs for the waiting sectors. Those that no level holds are forgotten. O(sectors * log sectors).
+    /// Jobs for the waiting sectors, one for all in a column. Those that no level holds are
+    /// forgotten. O(sectors * log sectors).
     fn start(&mut self, is_held: impl Fn(&Sector) -> bool) -> Vec<ColumnJob> {
         let (blocked, mut ready): (BTreeSet<_>, BTreeSet<_>) = (std::mem::take(&mut self.waiting)
             .into_iter())
         .partition(|sector| self.building.contains(sector));
         self.waiting = blocked;
         ready.retain(is_held);
-        let jobs = (ready.iter())
-            .map(|(column, y)| ColumnJob {
+        let sectors: Vec<_> = ready.iter().copied().collect();
+        self.building.append(&mut ready);
+        (sectors.chunk_by(|a, b| a.0 == b.0))
+            .map(|sectors| ColumnJob {
                 // Before the boxes of the level.
-                priority: (false, column.level, -1),
-                column: *column,
-                bottom: *y,
-                rows: 1 << slot(*y),
+                priority: (false, sectors[0].0.level, -1),
+                column: sectors[0].0,
+                bottom: sectors[0].1,
+                rows: (sectors.iter()).fold(0, |rows, (_, y)| rows | 1 << slot(*y)),
                 target: None,
             })
-            .collect();
-        self.building.append(&mut ready);
-        jobs
+            .collect()
     }
     /// Takes in what became of a job from here. O(sectors * log sectors).
     fn finish(&mut self, built: &BuiltColumn) {
@@ -592,7 +593,8 @@ mod tests {
         let sectors: Vec<_> = (jobs.iter())
             .flat_map(|job| set_bits(job.rows).map(|row| job.position(row)))
             .collect();
-        assert_eq!(sectors, [[0, -1, 0], [0, 0, 0], [1, 0, 0]]);
+        assert_eq!(sectors, [[0, 0, 0], [0, -1, 0], [1, 0, 0]]);
+        assert_eq!(jobs.len(), 2);
 
         rebuilds.add(VoxelCoordinate { x: 6, y: 0, z: 5 });
         assert!(start(&mut rebuilds).is_empty());

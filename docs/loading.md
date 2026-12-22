@@ -108,7 +108,8 @@ lowered priority. [Terrain](world.md#terrain) says how the heights are computed.
 The sectors that hold the changed voxel are built again, one for each level from 0 to 6. The old
 ones stay visible until the new ones are ready. A sector has only one such job at a time, and
 further edits to it wait for that job. A voxel that changes all the time therefore never keeps
-more than one thread busy for each level.
+more than one thread busy for each level. Changed sectors above each other share a job, and with it
+the heights of their column.
 
 ## How a sector is stored
 
