@@ -117,6 +117,7 @@ impl FrameUniform {
 
 fn level_uniform(streamer: &Streamer, index: usize, camera: [f64; 3]) -> Option<LevelUniform> {
     let visible = streamer.visible(index)?;
+    let contents = streamer.contents(index);
     let edge = SECTOR_EDGE as i64;
     let scale = f64::from(1u32 << index);
     let voxel = VOXEL_EDGE * scale;
@@ -127,9 +128,9 @@ fn level_uniform(streamer: &Streamer, index: usize, camera: [f64; 3]) -> Option<
     let camera_cell: [i32; 3] =
         std::array::from_fn(|axis| (camera[axis].floor() as i64 - origin[axis] * edge) as i32);
     let far = (visible.span * edge) as i32;
-    let highest = corner[1] + visible.occupied[1] as i32;
+    let highest = corner[1] + contents.occupied[1] as i32;
     let slot = origin.map(|axis| axis.rem_euclid(SLOTS) as u32);
-    let buried = corner[1] + visible.buried as i32;
+    let buried = corner[1] + contents.buried as i32;
     // In cells.
     let above_camera = |row: i32| f64::from(row - camera_cell[1]) - (camera[1] - camera[1].floor());
     Some(LevelUniform {
@@ -143,10 +144,10 @@ fn level_uniform(streamer: &Streamer, index: usize, camera: [f64; 3]) -> Option<
         summit: ((above_camera(highest) + 0.25) * voxel) as f32,
         maximum: corner.map(|axis| axis + far - BORDER),
         origin_slot: slot[1] | slot[0] << 8 | slot[2] << 16,
-        lowest: corner[1] + (visible.occupied[0] as i32).max(BORDER),
+        lowest: corner[1] + (contents.occupied[0] as i32).max(BORDER),
         highest: highest.min(corner[1] + far - BORDER),
         buried,
-        bedrock: if visible.buried > 0 {
+        bedrock: if contents.buried > 0 {
             ((above_camera(buried) - 0.25) * voxel) as f32
         } else {
             f32::NEG_INFINITY

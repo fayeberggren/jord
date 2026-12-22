@@ -57,26 +57,14 @@ const LOADING_CHECK: Duration = Duration::from_millis(10);
 /// In sectors of a level, from the centre of the world.
 pub type SectorPosition = [i64; 3];
 
-/// A visible box in sector coordinates of its level.
+/// A box in sector coordinates of its level.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LevelBox {
     pub minimum: SectorPosition,
     /// Sectors along each edge.
     pub span: i64,
-    /// Voxel rows above the bottom of `minimum` that hold everything solid.
-    pub occupied: [u32; 2],
-    /// Voxel rows above the bottom of `minimum` that hold no air at all.
-    pub buried: u32,
 }
 impl LevelBox {
-    fn new(minimum: SectorPosition, span: i64) -> Self {
-        Self {
-            minimum,
-            span,
-            occupied: [0; 2],
-            buried: 0,
-        }
-    }
     /// Lowest sector of the group that contains the box's lowest sector.
     pub fn origin(&self) -> SectorPosition {
         self.minimum.map(|axis| axis & !(GROUP - 1))
@@ -114,6 +102,17 @@ pub struct Group {
 }
 /// The groups of a visible box, counted from [`LevelBox::origin`] and ordered y, x, z.
 pub type Groups = [Group; GROUPS * GROUPS * GROUPS];
+
+/// What the sectors of a level's visible box add up to.
+pub struct Contents {
+    pub groups: Box<Groups>,
+    /// Voxel rows above the bottom of the box that hold everything solid.
+    pub occupied: [u32; 2],
+    /// Voxel rows above the bottom of the box that hold no air at all.
+    pub buried: u32,
+    /// Changes whenever the rest does.
+    pub version: u64,
+}
 
 /// New values, by index, of table entries that frames in flight may be reading.
 pub type Patches = BTreeMap<u32, TableEntry>;
@@ -238,10 +237,9 @@ struct Target {
 struct Level {
     columns: Vec<Column>,
     visible: Option<LevelBox>,
-    groups: Box<Groups>,
-    /// Changes whenever `groups` does.
-    version: u64,
-    /// A visible sector changed since `groups` was computed.
+    /// Of `visible`.
+    contents: Contents,
+    /// A visible sector changed since `contents` was computed.
     is_stale: bool,
     /// Slots outside `visible` may be written once this many frames completed.
     exclusive_after: u64,
@@ -367,8 +365,12 @@ impl Streamer {
                 .map(|_| Level {
                     columns: (0..SLOTS * SLOTS).map(|_| Column::default()).collect(),
                     visible: None,
-                    groups: Box::new([Group::default(); _]),
-                    version: 0,
+                    contents: Contents {
+                        groups: Box::new([Group::default(); _]),
+                        occupied: [0; 2],
+                        buried: 0,
+                        version: 0,
+                    },
                     is_stale: false,
                     exclusive_after: 0,
                     freed_after: 0,
@@ -409,9 +411,8 @@ impl Streamer {
     pub fn visible(&self, level: usize) -> Option<LevelBox> {
         self.levels[level].visible
     }
-    /// What the sectors of a visible box contain, and a number that changes with it.
-    pub fn groups(&self, level: usize) -> (&Groups, u64) {
-        (&self.levels[level].groups, self.levels[level].version)
+    pub fn contents(&self, level: usize) -> &Contents {
+        &self.levels[level].contents
     }
     /// Whether memory has kept boxes small and may be tried again.
     fn may_grow(&self) -> bool {
@@ -520,7 +521,6 @@ impl Streamer {
         // needed elsewhere.
         if level.visible.is_some_and(|visible| !is_useful(&visible)) {
             level.visible = None;
-            level.version += 1;
             is_smaller = true;
             // What it held is enough for its next box.
             self.memory_retry = self.memory_retry.map(|_| Instant::now());
@@ -573,7 +573,7 @@ impl Streamer {
             let centred = (camera[i] - span as f64 / 2.0).round() as i64;
             centred.clamp(allowed[i][0], allowed[i][1])
         });
-        let bounds = LevelBox::new(minimum, span);
+        let bounds = LevelBox { minimum, span };
         let needs_memory = !level
             .visible
             .is_some_and(|visible| visible.encloses(&bounds));
@@ -808,9 +808,11 @@ impl Level {
     /// Recomputes what the visible box's sectors add up to. O(SLOTS^2 GROUPS).
     fn summarise(&mut self) {
         self.is_stale = false;
-        self.version += 1;
-        self.groups.fill(Group::default());
-        let Some(visible) = &mut self.visible else {
+        let contents = &mut self.contents;
+        contents.version += 1;
+        contents.groups.fill(Group::default());
+        (contents.occupied, contents.buried) = ([0; 2], 0);
+        let Some(visible) = &self.visible else {
             return;
         };
         let origin = visible.origin();
@@ -838,15 +840,18 @@ impl Level {
                 let lift = y0 - origin[1];
                 let first = ((z / GROUP) as usize * GROUPS + (x / GROUP) as usize) * GROUPS;
                 let shift = GROUP * (x % GROUP) + GROUP * GROUP * (z % GROUP);
-                for (y, group) in self.groups[first..first + GROUPS].iter_mut().enumerate() {
+                for (y, group) in contents.groups[first..first + GROUPS]
+                    .iter_mut()
+                    .enumerate()
+                {
                     let nibble = |mask: u64| (mask << lift >> (GROUP as usize * y) & 15) << shift;
                     group.occupied |= nibble(occupied);
                     group.mixed |= nibble(mixed);
                 }
             }
         }
-        visible.occupied = [lowest.min(highest), highest];
-        visible.buried = buried * SECTOR_EDGE as u32;
+        contents.occupied = [lowest.min(highest), highest];
+        contents.buried = buried * SECTOR_EDGE as u32;
     }
 }
 impl Drop for Streamer {
@@ -1024,7 +1029,8 @@ mod tests {
             let row = (voxel[1] - visible.minimum[1] * 256) as u32;
             let local: [i64; 3] = std::array::from_fn(|i| sector[i] - visible.origin()[i]);
             let [x, y, z] = local.map(|axis| (axis / GROUP) as usize);
-            let group = self.streamer.groups(level).0[(z * GROUPS + x) * GROUPS + y];
+            let contents = self.streamer.contents(level);
+            let group = contents.groups[(z * GROUPS + x) * GROUPS + y];
             let bit = local[1] % 4 + local[0] % 4 * 4 + local[2] % 4 * 16;
             let is_occupied = group.occupied >> bit & 1 == 1;
             let solid = if group.mixed >> bit & 1 == 1 {
@@ -1037,8 +1043,8 @@ mod tests {
             } else {
                 is_occupied
             };
-            assert!(!solid || (visible.occupied[0]..visible.occupied[1]).contains(&row));
-            assert!(solid || row >= visible.buried);
+            assert!(!solid || (contents.occupied[0]..contents.occupied[1]).contains(&row));
+            assert!(solid || row >= contents.buried);
             Some(solid)
         }
         fn assert_matches_world(&self, camera: [f64; 3]) {

@@ -179,8 +179,7 @@ impl Scale {
     fn follow(&mut self, camera: [f64; 3], visible: Option<LevelBox>) {
         let half = BLOCKS as f64 / 2.0;
         let is_near = (0..3).all(|i| (camera[i] - self.origin[i] as f64 - half).abs() <= SLACK);
-        let bounds = |visible: &LevelBox| (visible.minimum, visible.span);
-        if is_near && self.visible.as_ref().map(bounds) == visible.as_ref().map(bounds) {
+        if is_near && self.visible == visible {
             return;
         }
         let before = self.origin;
@@ -306,8 +305,6 @@ mod tests {
         LevelBox {
             minimum: camera.map(|axis| (axis / sector).round() as i64 - 10),
             span: 20,
-            occupied: [0; 2],
-            buried: 0,
         }
     }
 

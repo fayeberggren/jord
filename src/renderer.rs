@@ -339,10 +339,11 @@ impl Renderer {
         unsafe {
             buffer.write(0, std::slice::from_ref(&uniform));
             for (level, written) in self.written[slot].iter_mut().enumerate() {
-                let (groups, version) = streamer.groups(level);
-                if *written != version {
+                let contents = streamer.contents(level);
+                if *written != contents.version {
+                    let groups = &*contents.groups;
                     buffer.write(GROUPS_OFFSET + level * size_of_val(groups), groups);
-                    *written = version;
+                    *written = contents.version;
                 }
             }
             let list: Vec<_> = jobs.iter().map(|(_, job)| *job).collect();
