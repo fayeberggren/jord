@@ -59,7 +59,7 @@ pub struct Terrain {
 
 impl Terrain {
     /// Surface height, in voxels, of the column at voxel coordinates `x`, `z`: exactly that
-    /// of the full-size voxels there.
+    /// of the full-size voxels there. O(1).
     pub fn height(self, x: i64, z: i64) -> f32 {
         let mut height = [0.0];
         self.heights(
