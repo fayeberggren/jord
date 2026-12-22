@@ -203,7 +203,6 @@ struct Column {
     /// A bit for each row of the torus.
     loaded: u64,
     occupied: u64,
-    mixed: u64,
     trees: Vec<Tree>,
 }
 struct Tree {
@@ -215,12 +214,18 @@ struct Tree {
     occupied: [u32; 2],
 }
 impl Column {
-    /// Takes a row's tree out. O(trees), of which a surface needs one or two.
-    fn take_tree(&mut self, row: u32) -> Option<Allocation> {
-        let index = self.trees.iter().position(|tree| tree.row == row)?;
-        Some(self.trees.swap_remove(index).allocation)
+    /// The rows that have a tree. O(trees), of which a surface needs one or two.
+    fn mixed(&self) -> u64 {
+        self.trees.iter().fold(0, |rows, tree| rows | 1 << tree.row)
     }
-    /// Voxel rows of one occupied sector that hold everything solid.
+    /// Takes the trees in a mask of rows out. O(trees).
+    fn take_trees(&mut self, rows: u64) -> impl Iterator<Item = Allocation> {
+        (self
+            .trees
+            .extract_if(.., move |tree| rows >> tree.row & 1 == 1))
+        .map(|tree| tree.allocation)
+    }
+    /// Voxel rows of one occupied sector that hold everything solid. O(trees).
     fn extent(&self, row: u32) -> [u32; 2] {
         (self.trees.iter().find(|tree| tree.row == row))
             .map_or([0, SECTOR_EDGE as u32], |tree| tree.occupied)
@@ -641,22 +646,17 @@ impl Streamer {
         }
 
         let column = &mut level.columns[column_index(x, z)];
-        for row in set_bits(accepted & column.mixed) {
-            let allocation = column.take_tree(row).expect("mixed rows have trees");
-            // Only rows of the visible box can have been read.
-            self.retired.push_back((submitted, allocation));
-        }
+        let replaced = column.take_trees(accepted);
+        (self.retired).extend(replaced.map(|allocation| (submitted, allocation)));
         // Frames in flight may read any slot of an older visible box.
         let is_shared = frames.completed < level.exclusive_after;
         let occupied = built.occupied.rotate_left(turn) & accepted;
-        let mut mixed = 0;
         for tree in built.trees {
             let row = (tree.row + turn) % SLOTS as u32;
             if accepted >> row & 1 == 0 {
                 self.storage.free(tree.allocation);
                 continue;
             }
-            mixed |= 1 << row;
             let slot = index * LEVEL_SLOTS + column_index(x, z) * SLOTS as usize + row as usize;
             let entry = TableEntry {
                 tree: tree.allocation.address(),
@@ -673,7 +673,7 @@ impl Streamer {
         }
         column.loaded |= accepted;
         column.occupied = column.occupied & !accepted | occupied;
-        column.mixed = column.mixed & !accepted | mixed;
+
         if accepted & visible != 0 {
             level.is_stale = true;
             update.changed = true;
@@ -795,13 +795,10 @@ impl Level {
             }
         }
         for (column, kept) in self.columns.iter_mut().zip(kept) {
-            for row in set_bits(column.mixed & !kept) {
-                let allocation = column.take_tree(row).expect("mixed rows have trees");
-                retired.push_back((submitted, allocation));
-            }
+            let dropped = column.take_trees(!kept);
+            retired.extend(dropped.map(|allocation| (submitted, allocation)));
             column.loaded &= kept;
             column.occupied &= kept;
-            column.mixed &= kept;
         }
     }
 
@@ -825,7 +822,7 @@ impl Level {
                 let rows = visible.rows(x, z);
                 // From here on bit 0 is the lowest row of the box.
                 let occupied = (column.occupied & rows).rotate_right(turn);
-                let mixed = (column.mixed & rows).rotate_right(turn);
+                let mixed = (column.mixed() & rows).rotate_right(turn);
                 buried = buried.min((occupied & !mixed).trailing_ones());
                 if occupied != 0 {
                     let [bottom, top] = [occupied.trailing_zeros(), occupied.ilog2()];
