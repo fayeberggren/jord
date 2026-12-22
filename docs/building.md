@@ -85,6 +85,19 @@ The two other modes help to judge the normal one:
   that its ray took, or 255 if there were more. Its green value is one more than the level that
   the ray ended in, and 0 for the sky. The image is therefore mostly red.
 
+## Check what shaders read
+
+Shaders read the world through addresses in memory. A wrong one ends the game with
+`ERROR_DEVICE_LOST`, and can hold up other programs too. With the package
+`vulkan-validation-layers`, Vulkan names the wrong address and the shader instead:
+
+```sh
+VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation VK_LAYER_GPUAV_ENABLE=true \
+    cargo run --release --example headless -- image view.ppm width=640 height=360
+```
+
+It prints a `Validation Error` for each wrong address, and nothing of the kind if all are right.
+
 ## Run the benchmark
 
 ```sh
