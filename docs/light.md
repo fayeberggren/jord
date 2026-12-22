@@ -75,7 +75,7 @@ side fills. [shading.glsl](../shaders/shading.glsl) does it in three ways:
 
 | Voxel width on screen | Function | Method |
 | --- | --- | --- |
-| over 3,5 pixels | `point_colour` | The face itself |
+| over 3,5 pixels | `face_light` | The face itself |
 | 1 to 3 pixels | `stepped_light` | Eight points on the steps along the plane |
 | under 1 pixel | `plane_light` | A formula for the average of all steps |
 
