@@ -28,7 +28,8 @@ struct Level {
     ivec3 camera_cell;
     float voxel;             // Edge in full-size voxels.
     vec3 camera_fraction;    // Camera position inside its cell.
-    float chord;             // Longest stretch of a curved ray treated as straight, in metres.
+    // How far a ray is as good as straight, as a share of its distance from the planet's centre.
+    float chord;
     ivec3 minimum;           // Cells that are safe to read, with room for neighbours.
     float summit;            // Highest solid of this and all coarser levels.
     ivec3 maximum;

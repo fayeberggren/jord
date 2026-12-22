@@ -11,28 +11,21 @@
 
 // No ray needs more lines than this to cross a level.
 const int line_limit = 128;
-
-// Where a view ray has got to.
-struct Reached {
-    float t;                 // Metres from the camera.
-    vec3 position;           // On the map.
-};
-Reached reached_after(vec3 direction, float t)
-{
-    return Reached(t, ray_path(direction, t));
-}
+// How far a line may lead from a ray that the grid bends.
+const float ray_pixels = 1.0 / 7.0;
 
 // The part of a view ray through a level, from some place on, that is as good as straight.
 struct Stretch {
     Line line;
     float end;               // Metres along it. Not positive outside the level's box.
     bool is_last;            // It ends where the ray leaves the box.
-    Reached next;              // Where it would end without the box.
+    Reached next;            // Where it would end without the box.
 };
-Stretch stretch_at(Level level, vec3 direction, Reached from)
+// `pixels` is how far it may lead from the ray where only the grid bends that.
+Stretch stretch_at(Level level, vec3 direction, Reached from, float pixels)
 {
     Stretch stretch;
-    float length = chord_at(level, direction, from.t, true);
+    float length = chord_from(level, direction, from, true, pixels);
     stretch.next = reached_after(direction, from.t + length);
     vec3 way = stretch.next.position - from.position;
     stretch.line = make_line(level, from.position, way / (length * level.voxel));
@@ -41,18 +34,16 @@ Stretch stretch_at(Level level, vec3 direction, Reached from)
     stretch.is_last = leave <= length;
     return stretch;
 }
-// How far the ray has got some metres along a stretch.
-float along_stretch(vec3 direction, Level level, Reached from, Stretch stretch, float way)
+// Where the ray has got to some metres along a stretch.
+Reached along_stretch(vec3 direction, Level level, Reached from, Stretch stretch, float way)
 {
     vec3 position = from.position + stretch.line.velocity * level.voxel * way;
     return corrected(direction, from.t + way, position);
 }
 Reached end_of(vec3 direction, Level level, Reached from, Stretch stretch)
 {
-    if (!stretch.is_last) {
-        return stretch.next;
-    }
-    return reached_after(direction, along_stretch(direction, level, from, stretch, stretch.end));
+    return stretch.is_last ? along_stretch(direction, level, from, stretch, stretch.end)
+        : stretch.next;
 }
 
 // Finds the first voxel that is visible along a view ray between two distances from the
@@ -61,6 +52,7 @@ Reached end_of(vec3 direction, Level level, Reached from, Stretch stretch)
 // than are left, of which it keeps count. O(children of any size crossed).
 Hit trace(vec3 direction, float start, float limit, inout uint steps_left)
 {
+    start = max(start, way_through_space(direction, 0.0));
     limit = min(limit, frame.range);
     if (start >= limit) {
         return no_hit();
@@ -82,7 +74,7 @@ Hit trace(vec3 direction, float start, float limit, inout uint steps_left)
             if (place.t >= limit || walk.steps_left == 0u) {
                 return no_hit();
             }
-            Stretch stretch = stretch_at(level, direction, place);
+            Stretch stretch = stretch_at(level, direction, place, ray_pixels);
             // Rays only ever bend upwards. Beyond its lowest point, a ray would only come out
             // of the ground where the planet curves away from it, up to hundreds of kilometres
             // away.
@@ -101,9 +93,9 @@ Hit trace(vec3 direction, float start, float limit, inout uint steps_left)
                 stretch.end, starts_inside, walk, find);
             steps_left = walk.steps_left;
             if (is_found) {
-                float t = along_stretch(direction, level, place, stretch, find.entry);
-                return make_hit(index, find.cell, find.axis, stretch.line.velocity[find.axis] < 0.0, t,
-                    find.plane, direction);
+                float t = along_stretch(direction, level, place, stretch, find.entry).t;
+                bool is_upper = stretch.line.velocity[find.axis] < 0.0;
+                return make_hit(index, find.cell, find.axis, is_upper, t, find.plane, direction);
             }
             place = end_of(direction, level, place, stretch);
             if (stretch.is_last) {

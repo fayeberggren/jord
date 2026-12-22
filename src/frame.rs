@@ -5,7 +5,7 @@
 
 use crate::{
     camera::Camera,
-    globe::{self, Chart, Globe},
+    globe::{self, Chart},
     level::{Contents, Groups, LEVELS, LevelBox},
     openness::{FillJob, JOBS, SCALES, ScaleUniform},
     streaming::Streamer,
@@ -150,10 +150,12 @@ impl FrameUniform {
         let (mut first_level, mut end_level) = (0, 0);
         let (mut summit, mut bedrock) = (f32::NEG_INFINITY, f32::INFINITY);
         // Close to a corner, shaders work out themselves how much it bends rays.
-        let mut bend = planet_bend(globe, distance);
-        if corner_count == 0 {
-            bend = bend.hypot(grid_bend(&chart));
-        }
+        let bend = if corner_count == 0 {
+            grid_bend(&chart)
+        } else {
+            0.0
+        };
+        let bend = bend.hypot(1.0 / globe.radius);
         // Close to the ground, what has not loaded yet stays black: nothing there is smooth.
         let is_ball_visible =
             !streamer.is_covered() && streamer.camera()[1] > f64::from(MAXIMUM_HEIGHT);
@@ -169,7 +171,7 @@ impl FrameUniform {
                     visible,
                     streamer.contents(index),
                     streamer.camera(),
-                    bend,
+                    bend * globe.radius * globe.radius,
                 );
                 first_level = index;
                 end_level = end_level.max(index + 1);
@@ -210,21 +212,16 @@ impl FrameUniform {
     }
 }
 
-/// How much the ways of rays over the map bend at most because the ground falls away below them,
-/// as the reciprocal of a radius in metres. The camera is some metres from the planet's centre.
-fn planet_bend(globe: Globe, distance: f64) -> f64 {
-    // Metres there are longer on the map, and so bend more, the closer they are to the centre.
-    let lowest = distance.min(globe.radius);
-    globe.radius / (lowest * lowest)
-}
-/// The same for how much the grid itself bends: where voxels become narrower to one side, rays
-/// turn away from there. That matters more the narrower they are.
+/// How much the grid itself bends rays at the ground, as the reciprocal of a radius in metres:
+/// where voxels become narrower to one side, rays turn away from there. That matters more the
+/// narrower they are.
 fn grid_bend(chart: &Chart) -> f64 {
     VOXEL_EDGE / (4.0 * chart.reach() * chart.width * chart.width)
 }
 
 /// Describes a level's visible box around a camera position on the map, in full-size voxels.
-/// Rays there `bend` as [`planet_bend`] says. O(1).
+/// Some metres r from the planet's centre, rays bend at most like circles with a radius of
+/// r^2 / `bend`. O(1).
 fn level_uniform(
     index: usize,
     visible: LevelBox,
@@ -255,14 +252,16 @@ fn level_uniform(
     let highest = corner[1] + contents.occupied[1] as i32;
     let origin_slot = origin.map(|axis| slot(axis) as u32);
     let buried = corner[1] + contents.buried as i32;
+    // An arc of radius r rises above a chord of length c by c^2 / 8r: here an eighth voxel. The
+    // chord can lead towards the centre, where voxels are smaller.
+    let straight = (VOXEL_EDGE * scale / bend).sqrt();
     // In cells.
     let above_camera = |row: i32| f64::from(row - camera_cell[1]) - (camera[1] - camera[1].floor());
     LevelUniform {
         camera_cell,
         voxel: scale as f32,
         camera_fraction: camera.map(|axis| (axis - axis.floor()) as f32),
-        // An arc of radius r rises above a chord of length c by c^2 / 8r: here an eighth voxel.
-        chord: (VOXEL_EDGE * scale / bend).sqrt() as f32,
+        chord: (straight / (1.0 + straight)) as f32,
         minimum,
         // A quarter voxel covers what chords and rounding may add.
         summit: ((above_camera(highest) + 0.25) * scale) as f32,
@@ -331,7 +330,7 @@ mod tests {
             camera_cell: [12 * 256 - 4, 768 + 1310, 256 + 7],
             voxel: 2.0,
             camera_fraction: [0.75, 0.5, 0.0],
-            chord: 1000.0,
+            chord: 0.01 / 1.01,
             minimum: [512 + 4, 768 + 4, 256 + 4],
             summit: (-10.5 + 0.25) * 2.0,
             // Rays get as far upwards as half the width.
@@ -343,8 +342,8 @@ mod tests {
             bedrock: (64.0 - 1300.0 - 10.5 - 0.25) * 2.0,
             loaded: 1,
         };
-        // Voxels of an eighth of a metre on a planet with a radius of 8000 kilometres.
-        let bend = 1.0 / 8.0e6;
+        // Voxels of an eighth of a metre on a small planet.
+        let bend = 1250.0;
         assert_eq!(level_uniform(1, visible, &contents, camera, bend), expected);
 
         // Rays stay off the box's border, and nothing below them is known to be solid.

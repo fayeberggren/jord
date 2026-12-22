@@ -280,7 +280,8 @@ fn raised(point: Complex, [x, up, z]: [Vector; 3]) -> Vector {
     ])
 }
 
-/// How close to a corner of the cube places can be told from it, as a share of the radius.
+/// How close to a corner of the cube places can be told from it, as a share of the radius. On
+/// Earth that is a tenth of a millimetre.
 const CLOSEST: f64 = 1e-11;
 
 /// The eight corners of the cube, in directions of length one.
@@ -608,10 +609,14 @@ fn added(a: Complex, b: Complex) -> Complex {
     [a[0] + b[0], a[1] + b[1]]
 }
 impl Chart {
-    /// A direction as a point.
+    /// A direction as a point, which is never quite the place nor quite opposite of it.
     fn point(&self, direction: Vector) -> Complex {
         let [x, up, z] = self.axes.map(|axis| dot(axis, direction));
-        [x / (1.0 + up), z / (1.0 + up)]
+        let point = scaled([x, z], (1.0 + up).max(CLOSEST).recip());
+        if square_length(point) < CLOSEST * CLOSEST {
+            return [CLOSEST, 0.0];
+        }
+        point
     }
     /// The corners of the cube, closest first, for a place on the tile of the chart, in voxels
     /// from its middle. O(TERMS).

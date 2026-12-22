@@ -43,12 +43,16 @@ struct Sight {
     // ray.
     vec2 point;
 };
+// Of the square of the distance from there, how much is left at least. That is deeper than any
+// voxels are, and leaves all numbers finite.
+const float least_square = 1e-8;
 Sight sight_at(vec3 direction, float t)
 {
-    float climb = t * (2.0 * frame.distance * direction.y + t);
-    float distance = sqrt(max(frame.distance * frame.distance + climb, 0.0));
-    vec2 point = t / (distance + frame.distance + t * direction.y) * direction.xz;
-    return Sight(climb, distance, point);
+    float square = frame.distance * frame.distance;
+    float climb = max(t * (2.0 * frame.distance * direction.y + t), (least_square - 1.0) * square);
+    float distance = sqrt(square + climb);
+    float below = max(distance + frame.distance + t * direction.y, 1e-6 * frame.distance);
+    return Sight(climb, distance, t / below * direction.xz);
 }
 
 // The terms of the series around a corner, as CORNER in src/globe.rs, and of its slope.
@@ -74,6 +78,11 @@ int closest_corner(vec2 point)
         least = min(least, distance);
     }
     return closest;
+}
+// The corner that `place_at` and `slope_at` need for a point.
+int corner_for(vec2 point)
+{
+    return is_plain(point) ? 0 : closest_corner(point);
 }
 // Whether another corner lies between the camera and what is close to this one.
 bool is_behind(Corner corner, vec2 point)
@@ -141,15 +150,15 @@ vec2 capped_from_camera(vec2 way)
     return pow(filling, 1.0 / 6.0) * (way + more * (way + frame.from_corner));
 }
 
-// The place on the map in a direction from the planet's centre.
-// O(corners + corner_terms + path_terms).
-vec2 place_at(vec2 point)
+// The place on the map in a direction from the planet's centre, which lies closest to the corner
+// with some index. O(corner_terms + path_terms).
+vec2 place_at(vec2 point, int closest)
 {
     if (is_plain(point)) {
         vec2 way = plain_way(point);
         return frame.corner_count == 0u ? way : capped_from_camera(way);
     }
-    Corner corner = frame.corners[closest_corner(point)];
+    Corner corner = frame.corners[closest];
     vec2 place = corner.place + capped(way_from_corner(corner, point));
     return is_behind(corner, point) ? corner.pivot + product(corner.turn, place - corner.pivot)
         : place;
@@ -160,8 +169,8 @@ struct Slope {
     vec2 turn;               // First, ways are multiplied with this.
     vec2 stretch;            // Then they grow along this, by the square of its length.
 };
-// O(corners + corner_terms + path_terms).
-Slope slope_at(vec2 point)
+// As for `place_at`. O(corner_terms + path_terms).
+Slope slope_at(vec2 point, int closest)
 {
     Slope slope;
     slope.stretch = vec2(0.0);
@@ -179,7 +188,7 @@ Slope slope_at(vec2 point)
         }
         way = frame.from_corner + plain_way(point);
     } else {
-        Corner corner = frame.corners[closest_corner(point)];
+        Corner corner = frame.corners[closest];
         vec2 share = product(point, corner.closeness);
         vec2 below = vec2(1.0, 0.0) + corner.size2 * share;
         vec2 seen = quotient(vec2(1.0, 0.0) - share, below);
@@ -201,21 +210,40 @@ Slope slope_at(vec2 point)
     return Slope(product(slope.turn, turn), product(slope.stretch, turn));
 }
 
-// The place on the map that a view ray has got to after some metres. O(path_terms + corners).
-//
-// The map shows the ground without a bend. Heights are logarithms, so voxels keep their shape at
-// any depth.
-vec3 ray_path(vec3 direction, float t)
+// Where a view ray has got to.
+struct Reached {
+    float t;                 // Metres from the camera.
+    Sight sight;
+    int corner;              // The closest one of the cube, if the frame has any.
+    // On the map, which shows the ground without a bend. Heights are logarithms, so voxels keep
+    // their shape at any depth.
+    vec3 position;
+};
+// O(1).
+float height_at(Sight sight)
 {
-    Sight sight = sight_at(direction, t);
-    vec2 place = place_at(sight.point);
     // log(1 + growth) / 2 has too few digits where little grows.
     float square = frame.distance * frame.distance;
     float part = sight.climb / (2.0 * square + sight.climb);
     float part2 = part * part;
     float height = part2 < 0.03 ? part * (1.0 + part2 * (1.0 / 3.0 + part2 * 0.2))
         : 0.5 * log(1.0 + sight.climb / square);
-    return vec3(place.x, frame.radius * height, place.y);
+    return frame.radius * height;
+}
+// O(corners + corner_terms + path_terms).
+Reached reached_after(vec3 direction, float t)
+{
+    Sight sight = sight_at(direction, t);
+    int corner = frame.corner_count == 0u ? 0 : closest_corner(sight.point);
+    vec2 place = place_at(sight.point, corner);
+    return Reached(t, sight, corner, vec3(place.x, height_at(sight), place.y));
+}
+// The position alone. O(corners + corner_terms + path_terms).
+vec3 ray_path(vec3 direction, float t)
+{
+    Sight sight = sight_at(direction, t);
+    vec2 place = place_at(sight.point, corner_for(sight.point));
+    return vec3(place.x, height_at(sight), place.y);
 }
 
 // The map around a place, close enough to it that the planet is flat there.
@@ -224,14 +252,23 @@ struct Ground {
     Slope slope;             // From metres along the ground, in the camera's directions, to voxels.
     float rise;              // Voxels per metre upwards.
 };
-// Around where a view ray has got to after some metres. O(path_terms + corners).
-Ground ground_at(vec3 direction, float t)
+// Around where a view ray has got to after some metres. O(corner_terms + path_terms).
+Ground ground_at(vec3 direction, float t, Sight sight, int corner)
 {
-    Sight sight = sight_at(direction, t);
-    Slope slope = slope_at(sight.point);
+    Slope slope = slope_at(sight.point, corner);
     slope.turn *= 0.5 * (1.0 + dot(sight.point, sight.point)) / sight.distance;
     vec3 up = (t * direction + vec3(0.0, frame.distance, 0.0)) / sight.distance;
     return Ground(up, slope, frame.radius / sight.distance);
+}
+Ground ground_at(vec3 direction, Reached reached)
+{
+    return ground_at(direction, reached.t, reached.sight, reached.corner);
+}
+// O(corners + corner_terms + path_terms).
+Ground ground_at(vec3 direction, float t)
+{
+    Sight sight = sight_at(direction, t);
+    return ground_at(direction, t, sight, corner_for(sight.point));
 }
 // Splits a way through space into its parts upwards there, as y, and along the ground, which is
 // turned against that below the camera, about an axis across the ray.
@@ -273,44 +310,66 @@ float crowding_near_corner(float angle)
 {
     return frame.cap / frame.cap_angle * min(0.9 * sqrt(sqrt(frame.cap_angle / angle)), 1.2);
 }
-// How far a ray can be followed as a straight line from a distance on, onwards or back, in
-// metres: so far that it leaves the line by no more than an eighth of a voxel of a level, or a
-// seventh of a pixel. O(corners).
-float chord_at(Level level, vec3 direction, float t, bool is_onwards)
+// How far a ray can be followed as a straight line from somewhere on, onwards or back, in
+// metres: so far that it leaves the line by no more than an eighth of a voxel of a level, or by
+// some `pixels` where only the grid bends it. O(1).
+float chord_from(Level level, vec3 direction, Reached from, bool is_onwards, float pixels)
 {
+    Sight sight = from.sight;
+    float straight = level.chord * sight.distance;
     vec2 heading = is_onwards ? direction.xz : -direction.xz;
     if (frame.corner_count == 0u || dot(heading, heading) == 0.0) {
-        return level.chord;
+        return straight;
     }
     // The way to the closest corner, along the ray and across it.
-    Sight sight = sight_at(direction, t);
-    Corner corner = frame.corners[closest_corner(sight.point)];
-    vec2 way = quotient(corner.point - sight.point, normalize(heading))
+    vec2 way = quotient(frame.corners[from.corner].point - sight.point, normalize(heading))
         * (2.0 * sight.distance / (1.0 + dot(sight.point, sight.point)));
     float distance2 = dot(way, way);
     // Voxels become narrower towards the corner, which bends the ray away from it: here, and
-    // where it passes the corner. The planet's own bend is in `level.chord`.
+    // where it passes the corner. The steeper a ray is, the less it bends for its length. All of
+    // this is relative to the planet's own bend, which `level.chord` takes into account.
     float across = max(abs(way.y), 1e-20);
     vec2 crowds = vec2(crowding_near_corner(sqrt(distance2) / sight.distance),
         crowding_near_corner(across / sight.distance));
+    // 0.45 is the most that a test of rays around a corner has shown.
     vec2 bends = 0.45 * crowds * vec2(across / distance2, 1.0 / across) * sight.distance
-        / frame.radius;
+        / frame.radius * dot(heading, heading);
     // Metres across a voxel.
     float edge = level.voxel * sight.distance / frame.radius;
-    bends /= max(frame.pixel * t / edge * (8.0 / 7.0), 1.0);
-    vec2 chords = level.chord * inversesqrt(sqrt(1.0 + bends * bends));
+    bends /= max(8.0 * pixels * frame.pixel * from.t / edge, 1.0);
+    vec2 chords = straight * inversesqrt(sqrt(1.0 + bends * bends));
     float chord = way.x > 0.0 ? min(chords.x, max(0.5 * way.x, chords.y)) : chords.x;
-    // No ray bends much along a single voxel.
-    return max(chord, edge);
+    // A quarter of a voxel is straight enough even right at a corner.
+    return max(chord, 0.25 * edge);
 }
-// Corrects how far a ray has got: a straight line leads to the same places as the ray, but not
-// quite as fast. `place` is where the line has got to on the map. O(path_terms + corners).
-float corrected(vec3 direction, float t, vec3 place)
+// Corrects how far a ray has got after about `t` metres: a straight line leads to the same
+// places as the ray, but not quite as fast. `position` is where the line has got to on the map.
+// O(corners + corner_terms + path_terms).
+Reached corrected(vec3 direction, float t, vec3 position)
 {
-    if (frame.corner_count == 0u) {
-        return t;
+    Reached reached = reached_after(direction, t);
+    if (frame.corner_count != 0u) {
+        vec3 velocity = on_map(ground_at(direction, reached), direction);
+        float more = dot(position - reached.position, velocity) / dot(velocity, velocity);
+        reached.t += more;
+        reached.position += more * velocity;
     }
-    vec3 velocity = on_map(ground_at(direction, t), direction);
-    return t + dot(place - ray_path(direction, t), velocity) / dot(velocity, velocity);
+    return reached;
+}
+
+// How far a ray gets through space before it may meet anything, in metres, or `endless` if it
+// passes the planet. The same for all rays that are at most `width` away from it, relative to
+// their length. O(1).
+float way_through_space(vec3 direction, float width)
+{
+    // How far away and how far from the centre the closest place is.
+    float closest = -direction.y * frame.distance;
+    float height = length(direction.xz) * frame.distance;
+    float top = frame.top + width * max(closest, 0.0);
+    if (frame.distance <= top) {
+        return 0.0;
+    }
+    return closest <= 0.0 || height >= top ? endless
+        : max(closest - sqrt((top - height) * (top + height)), 0.0);
 }
 #endif
