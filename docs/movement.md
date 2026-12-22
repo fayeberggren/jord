@@ -22,6 +22,7 @@ click in the window.
 
 Each count of the mouse turns the view by 0,061°, without acceleration. That is as much as in
 Minecraft at a sensitivity of 57 %.
+
 ## Physics
 
 You fly. There is no gravity, and nothing stops you at a surface: you can pass through the

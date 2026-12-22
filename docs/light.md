@@ -30,7 +30,7 @@ caves and hollows are darker while a sunlit wall next to them keeps its full bri
 | +z | 0 | 0,18 |
 | -z | 0,58 | 0,18 |
 
-A face that looks up from open, flat ground therefore gets 0,65, where 1 is the brightest white.
+A face that looks up from open, flat ground therefore gets up to 0,65, where 1 is the brightest white.
 Nothing casts a shadow. The numbers are in [lighting.glsl](../shaders/lighting.glsl).
 
 ## Openness
@@ -60,8 +60,8 @@ coarser levels, so each measurement adds up at most 64 leaves.
 
 This fits a voxel world better than the usual methods:
 
-- **It reads the voxels themselves.** A cave you dig is dark, and a wall you build darkens
-  its foot. Nothing depends on the ground being a landscape.
+- **It reads the voxels themselves.** A dug cave is dark, and a built wall darkens its
+  foot. Nothing depends on the ground being a landscape.
 - **It ignores what is on the screen.** Darkness does not change when you turn around, as it
   does with screen-space ambient occlusion.
 - **It costs little.** Only what the camera's movement or an edit has changed is measured
@@ -72,7 +72,7 @@ This fits a voxel world better than the usual methods:
 
 A lookup costs O(openness cubes), which are 14. Measuring costs O(blocks that changed · 8³ · 64
 leaves). [openness.rs](../src/openness.rs) decides which blocks to measure: blocks that hold
-nothing yet before those with an edit, and the nearest first.
+nothing yet before those with an edit, the finest cube first, and in each cube the nearest first.
 
 ## Contact
 
@@ -87,9 +87,8 @@ regular steps would turn into stripes. The pixel therefore gets the average ligh
 faces it covers.
 
 The voxels themselves are always stored one by one. In addition, each leaf stores the plane
-that its voxels round off. That is enough to work out how full-size
-voxels would form steps along it, which sides of them you see, and how much of the pixel each
-side fills. [shading.glsl](../shaders/shading.glsl) does it in three ways:
+that its voxels round off. That is enough to work out how full-size voxels would form steps
+along it, which sides of them you see, and how much of the pixel each side fills. [shading.glsl](../shaders/shading.glsl) does it in three ways:
 
 | Voxel width on screen | Function | Method |
 | --- | --- | --- |
@@ -101,16 +100,16 @@ The grain is averaged over the pixel as well. Four voxels stand for all that the
 their difference from the mean shrinks as more voxels share the pixel. Beyond 256 voxels only the
 mean remains.
 
+Between these widths, two methods are mixed. On ground seen at a very flat angle, the formula
+also takes the place of the short rays. The width is always that of a full-size voxel, and no
+method but the first knows which level a ray ended in. Voxels of 128 metres are therefore lit as
+the full-size voxels they stand for.
+
 | Method | Cost for one pixel |
 | --- | --- |
 | `face_light` | O(1), with at most 4 leaves to read |
 | `stepped_light` | O(8 rays · voxels between the highest and the lowest step), at most 32 |
 | `plane_light` | O(steps under the pixel), at most 6 |
-
-Between these widths, two methods are mixed. On ground seen at a very flat angle, the formula
-also takes the place of the short rays. The width is always that of a full-size voxel, and no
-method but the first knows which level a ray ended in. Voxels of 128 metres are therefore lit as
-the full-size voxels they stand for.
 
 The edge of a hill is thinner than any pixel far away, but the coarse voxels there are not. A
 ray that meets such a voxel on the slope behind the edge gets the light of a slope that rises
