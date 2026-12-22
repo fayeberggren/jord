@@ -1,11 +1,12 @@
 //! The procedural terrain height function.
 //!
-//! [`Terrain::heights`] is the only implementation: single queries evaluate a
-//! one-column grid, so gameplay queries and generated voxels always agree.
-//!
 //! The surface is a sum of noises. Each is evaluated only at points in fixed places, and
 //! smooth curves lead from point to point. A noise of wide hills needs few points, so most
 //! of the work for a column is to follow the curves.
+//!
+//! The points depend only on the distance between a grid's columns, so every grid of the
+//! same stride, down to a single column, gives the same heights. Grids with wider strides
+//! use fewer points, and their heights differ by up to a twentieth of that stride.
 
 use crate::vectorised::vectorised;
 
@@ -57,7 +58,8 @@ pub struct Terrain {
 }
 
 impl Terrain {
-    /// Surface height, in voxels, of the column at voxel coordinates `x`, `z`.
+    /// Surface height, in voxels, of the column at voxel coordinates `x`, `z`: exactly that
+    /// of the full-size voxels there.
     pub fn height(self, x: i64, z: i64) -> f32 {
         let mut height = [0.0];
         self.heights(
@@ -95,6 +97,7 @@ fn heights(seed: u32, grid: ColumnGrid, out: &mut [f32]) {
 }
 }
 /// Writes a grid's heights with rows of `N` columns, of which it may use fewer.
+/// O(grid.size * N).
 #[inline(always)]
 fn evaluate<const N: usize>(seed: u32, grid: ColumnGrid, out: &mut [f32]) {
     let points_shift = FINEST_POINTS_SHIFT - grid.stride_shift / 3;
@@ -107,7 +110,7 @@ fn evaluate<const N: usize>(seed: u32, grid: ColumnGrid, out: &mut [f32]) {
     ];
     let points = noises.each_ref().map(|noise| noise.points);
     let mut warps = points.map(|points| Warps::new(seed, points_shift, points));
-    // Noises with the same points share their warps.
+    // Noises with the same points share their warps, as they ask for the same rows together.
     let owner = points.map(|own| points.iter().position(|other| *other == own).unwrap());
 
     let mut values = [[0.0; N]; 4];
@@ -157,14 +160,18 @@ struct Noise<const N: usize> {
     /// Where the noise is evaluated: the grid itself if its columns are no closer to each
     /// other than the points would be.
     points: ColumnGrid,
-    /// For each column, the first of the four points in a row that shape the curve through
-    /// it, and their weights.
-    first: [u32; N],
-    weights: [[f32; N]; 4],
+    /// None if the points are the grid itself.
+    curves: Option<Curves<N>>,
     /// The last four rows of points, with curves already followed to every column.
     rows: [[f32; N]; 4],
     /// Rows of points evaluated so far.
     count: usize,
+}
+/// For each column of a grid, the first of the four points in a row that shape the curve
+/// through it, and their weights.
+struct Curves<const N: usize> {
+    first: [u32; N],
+    weights: [[f32; N]; 4],
 }
 impl<const N: usize> Noise<N> {
     /// O(N).
@@ -175,8 +182,7 @@ impl<const N: usize> Noise<N> {
             wavelength_shift,
             grid,
             points: grid,
-            first: [0; N],
-            weights: [[0.0; N]; 4],
+            curves: None,
             rows: [[0.0; N]; 4],
             count: 0,
         };
@@ -196,7 +202,7 @@ impl<const N: usize> Noise<N> {
                 [w0[i], w1[i], w2[i], w3[i]] = curve_weights(share);
             }
             noise.points.size = first[grid.size - 1] as usize + 4;
-            (noise.first, noise.weights) = (first, weights);
+            noise.curves = Some(Curves { first, weights });
         }
         noise
     }
@@ -218,10 +224,9 @@ impl<const N: usize> Noise<N> {
     /// Whether a row of the grid needs more rows of points.
     #[inline(always)]
     fn is_short_of(&self, row: usize) -> bool {
-        let last = if self.points == self.grid {
-            row
-        } else {
-            self.place(1, row).0 as usize + 3
+        let last = match self.curves {
+            Some(_) => self.place(1, row).0 as usize + 3,
+            None => row,
         };
         self.count <= last
     }
@@ -248,13 +253,13 @@ impl<const N: usize> Noise<N> {
         }
         let row = &mut self.rows[self.count % 4];
         self.count += 1;
-        if self.points == self.grid {
+        let Some(Curves { first, weights }) = &self.curves else {
             *row = known;
             return;
-        }
-        let [w0, w1, w2, w3] = &self.weights;
+        };
+        let [w0, w1, w2, w3] = weights;
         for i in 0..N {
-            let at = |step: usize| known[(self.first[i] as usize + step) % N];
+            let at = |step: usize| known[(first[i] as usize + step) % N];
             row[i] = (w0[i] * at(0) + w1[i] * at(1)) + (w2[i] * at(2) + w3[i] * at(3));
         }
     }
@@ -262,7 +267,7 @@ impl<const N: usize> Noise<N> {
     /// Values at a row of the grid that is not short of points. O(N).
     #[inline(always)]
     fn row(&self, row: usize, out: &mut [f32; N]) {
-        if self.points == self.grid {
+        if self.curves.is_none() {
             *out = self.rows[row % 4];
             return;
         }
@@ -295,6 +300,7 @@ struct Warps<const N: usize> {
     moved: [[f32; N]; 2],
 }
 impl<const N: usize> Warps<N> {
+    /// O(N).
     #[inline(always)]
     fn new(seed: u32, points_shift: u32, grid: ColumnGrid) -> Self {
         Self {
@@ -309,6 +315,7 @@ impl<const N: usize> Warps<N> {
     #[inline(always)]
     fn row(&mut self, row: usize) -> &[[f32; N]; 2] {
         if self.row != Some(row) {
+            assert!(self.row < Some(row), "the noises of older rows are gone");
             self.row = Some(row);
             for (noise, moved) in self.noises.iter_mut().zip(&mut self.moved) {
                 while noise.is_short_of(row) {
