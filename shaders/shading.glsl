@@ -17,8 +17,7 @@ int tread_axis(vec3 normal)
 }
 
 // Where on the map the light on a hit is measured: every face of a full-size voxel has a single
-// such point. It lies on the voxels' plane if they have one,
-// which leaves out their steps.
+// such point. It lies on the voxels' plane if they have one, which leaves out their steps.
 vec3 light_position(Hit hit, Plane plane)
 {
     vec3 inside = hit.position;
@@ -65,10 +64,9 @@ Footprint make_footprint(vec3 normal, ivec3 origin, vec3 centre, vec3 view, vec3
 // Light on the face a ray hit, times the grain of its voxel. O(1).
 float face_light(Hit hit, float shade, float openness)
 {
-    bvec3 is_positive = lessThan(hit.velocity, vec3(0.0));
     vec3 to_sun = towards_faces(hit.ground, frame.sun);
-    return shade * face_lights(is_positive, to_sun, openness)[hit.axis]
-        * contact_light(hit.level, hit.cell, hit.axis, is_positive[hit.axis] ? 1 : -1);
+    return shade * face_lights(bvec3(hit.is_upper), to_sun, openness)[hit.axis]
+        * contact_light(hit.level, hit.cell, hit.axis, hit.is_upper ? 1 : -1);
 }
 
 // Mean grain over a pixel on the face a ray hit. Beyond the face's sides, the grain of the

@@ -102,7 +102,8 @@ Hit trace(vec3 direction, float start, float limit, inout uint steps_left)
             steps_left = walk.steps_left;
             if (is_found) {
                 float t = along_stretch(direction, level, place, stretch, find.entry);
-                return make_hit(index, find.cell, find.axis, t, find.plane, direction);
+                return make_hit(index, find.cell, find.axis, stretch.line.velocity[find.axis] < 0.0, t,
+                    find.plane, direction);
             }
             place = end_of(direction, level, place, stretch);
             if (stretch.is_last) {

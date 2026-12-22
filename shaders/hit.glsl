@@ -9,6 +9,7 @@ struct Hit {
     int level;
     ivec3 cell;
     int axis;                // Of the face.
+    bool is_upper;           // The face looks along the axis, not against it.
     float t;                 // Metres along the ray.
     uint plane;              // Word offset of the leaf's plane in the sector, or zero.
     // These follow from the others and the ray.
@@ -20,9 +21,10 @@ struct Hit {
 Hit no_hit()
 {
     Ground nowhere = Ground(vec3(0.0), Slope(vec2(0.0), vec2(0.0)), 0.0);
-    return Hit(false, 0, ivec3(0), 0, endless, 0u, vec3(0.0), nowhere, vec3(0.0));
+    return Hit(false, 0, ivec3(0), 0, false, endless, 0u, vec3(0.0), nowhere, vec3(0.0));
 }
-Hit make_hit(int index, ivec3 cell, int axis, float t, uint plane, vec3 direction)
+Hit make_hit(int index, ivec3 cell, int axis, bool is_upper, float t, uint plane,
+    vec3 direction)
 {
     Level level = frame.levels[index];
     Hit hit;
@@ -30,13 +32,14 @@ Hit make_hit(int index, ivec3 cell, int axis, float t, uint plane, vec3 directio
     hit.level = index;
     hit.cell = cell;
     hit.axis = axis;
+    hit.is_upper = is_upper;
     hit.t = t;
     hit.plane = plane;
     hit.ground = ground_at(direction, t);
     hit.velocity = on_map(hit.ground, direction);
     hit.position = clamp(ray_path(direction, t) / level.voxel + level.camera_fraction
         + vec3(level.camera_cell - cell), 0.0, 1.0);
-    hit.position[axis] = hit.velocity[axis] < 0.0 ? 1.0 : 0.0;
+    hit.position[axis] = is_upper ? 1.0 : 0.0;
     return hit;
 }
 
@@ -60,8 +63,8 @@ uvec4 packed_hit(Hit hit)
     }
     uvec3 cell = uvec3(hit.cell);
     return uvec4(cell.x | cell.y << 14,
-        cell.z | uint(hit.axis) << 14 | uint(hit.level) << 16 | 1u << 31, floatBitsToUint(hit.t),
-        hit.plane);
+        cell.z | uint(hit.axis) << 14 | uint(hit.level) << 16 | uint(hit.is_upper) << 21 | 1u << 31,
+        floatBitsToUint(hit.t), hit.plane);
 }
 bool is_hit(uvec4 stored)
 {
@@ -79,6 +82,10 @@ int hit_axis(uvec4 stored)
 {
     return int(stored.y >> 14 & 3u);
 }
+bool is_hit_upper(uvec4 stored)
+{
+    return (stored.y >> 21 & 1u) != 0u;
+}
 float hit_distance(uvec4 stored)
 {
     return is_hit(stored) ? uintBitsToFloat(stored.z) : endless;
@@ -88,7 +95,7 @@ Hit unpacked_hit(uvec4 stored, vec3 direction)
     if (!is_hit(stored)) {
         return no_hit();
     }
-    return make_hit(hit_level(stored), hit_cell(stored), hit_axis(stored), hit_distance(stored),
-        stored.w, direction);
+    return make_hit(hit_level(stored), hit_cell(stored), hit_axis(stored), is_hit_upper(stored),
+        hit_distance(stored), stored.w, direction);
 }
 #endif

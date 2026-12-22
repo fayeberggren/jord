@@ -110,6 +110,7 @@ struct Border {
     bool has_wall;
     vec3 wall_end;           // The wall is on the positive side.
     int wall_axis;
+    bool is_wall_upper;      // As in `Hit`.
     ivec3 wall_cell;
     uint wall_plane;
 };
@@ -200,6 +201,7 @@ int border_between(Scene scene, Face face, Face next, ivec2 step, out Border bor
     }
     border.has_wall = true;
     border.wall_axis = across;
+    border.is_wall_upper = beside[across] > 0;
     border.wall_cell = front.cell;
     border.wall_plane = front.plane;
     vec3 foot = edge_line(scene, face.ray, back.axis, back.side, across, side);

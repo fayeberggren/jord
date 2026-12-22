@@ -21,8 +21,8 @@ const vec2 places[place_count] = vec2[](
 
 vec3 wall_colour(Border border, vec3 direction, float distance)
 {
-    Hit wall = make_hit(0, border.wall_cell, border.wall_axis, distance, border.wall_plane,
-        direction);
+    Hit wall = make_hit(0, border.wall_cell, border.wall_axis, border.is_wall_upper, distance,
+        border.wall_plane, direction);
     float openness = openness_at(light_position(wall, hit_plane(wall)));
     return base_colour() * face_light(wall, grain(world_voxel(0, wall.cell)), openness);
 }
