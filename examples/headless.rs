@@ -15,7 +15,7 @@ use jord::{
     renderer::{FRAMES_IN_FLIGHT, GpuTime, Mode, Output, Renderer},
     storage::SectorStorage,
     streaming::{Streamer, Update, View},
-    world::{VOXEL_EDGE, World},
+    world::{VOXEL_EDGE, Voxel, VoxelCoordinate, World},
 };
 use std::{
     collections::HashMap,
@@ -192,6 +192,32 @@ fn ground(x: f64, z: f64) -> f64 {
     f64::from(terrain.height(voxel(x), voxel(z))) * VOXEL_EDGE
 }
 
+/// Digs a cave as wide as it is high along the way to `x + length`, in metres.
+fn dig(streamer: &mut Streamer, [x, z]: [f64; 2], above: f64, length: f64) {
+    let voxel = |axis: f64| (axis / VOXEL_EDGE).floor() as i64;
+    for step in 0..=length.ceil() as i32 {
+        let x = x + f64::from(step);
+        let middle = [x, ground(x, z) + above, z];
+        // Wide and narrow places in turn.
+        let radius = 3.0 + 1.5 * f64::from(step).sin();
+        let [columns, rows, layers] =
+            middle.map(|axis| voxel(axis - radius)..=voxel(axis + radius));
+        for x in columns {
+            for z in layers.clone() {
+                for y in rows.clone() {
+                    let place = [x, y, z].map(|axis| (axis as f64 + 0.5) * VOXEL_EDGE);
+                    let distance: f64 = (place.iter().zip(middle))
+                        .map(|(place, middle)| (place - middle).powi(2))
+                        .sum();
+                    if distance < radius * radius {
+                        streamer.set_voxel(VoxelCoordinate { x, y, z }, Voxel::Air);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn camera(settings: &Settings) -> Camera {
     let (x, z) = (settings.number("x", 96.0), settings.number("z", -160.0));
     let height = ground(x, z) + settings.number("above", 2.0);
@@ -210,21 +236,26 @@ fn benchmark(settings: &Settings) -> Result<()> {
     let mut headless = Headless::new(settings)?;
     let frames = settings.number("frames", 600.0) as u32;
     // Name, height above the ground, pitch, degrees turned per frame, metres
-    // moved per frame.
+    // moved per frame, and whether the way is a cave.
     let paths = [
-        ("standing, level", 1.7, 0.0, 0.6, 0.0),
-        ("standing, down", 1.7, -30.0, 0.6, 0.0),
-        ("sprinting", 1.7, -5.0, 0.1, 0.02),
-        ("flying 30 m", 30.0, -10.0, 0.3, 0.05),
-        ("flying 300 m", 300.0, -20.0, 0.3, 0.5),
-        ("above, down", 100.0, -89.0, 0.3, 0.05),
-        ("underground", -10.0, 0.0, 0.6, 0.02),
+        ("standing, level", 1.7, 0.0, 0.6, 0.0, false),
+        ("standing, down", 1.7, -30.0, 0.6, 0.0, false),
+        ("sprinting", 1.7, -5.0, 0.1, 0.02, false),
+        ("flying 30 m", 30.0, -10.0, 0.3, 0.05, false),
+        ("flying 300 m", 300.0, -20.0, 0.3, 0.5, false),
+        ("above, down", 100.0, -89.0, 0.3, 0.05, false),
+        ("underground", -10.0, 0.0, 0.6, 0.02, false),
+        ("in a cave", -10.0, 0.0, 0.6, 0.02, true),
     ];
-    for (name, above, pitch, turn, speed) in paths {
+    for (name, above, pitch, turn, speed, is_cave) in paths {
         let mut view = camera(settings);
         view.pitch = f32::to_radians(pitch);
         let start = view.position;
         view.position[1] = ground(start[0], start[2]) + above;
+        if is_cave {
+            let length = f64::from(frames) * speed;
+            dig(&mut headless.streamer, [start[0], start[2]], above, length);
+        }
         headless.settle(&view)?;
         let (mut trace, mut total) = (Vec::new(), Vec::new());
         // The first time read belongs to a thumbnail.

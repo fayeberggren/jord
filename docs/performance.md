@@ -59,7 +59,7 @@ Print the times of each second while you play:
 JORD_TIMING=1 ./target/release/jord
 ```
 
-Fly seven fixed paths without a window:
+Fly eight fixed paths without a window:
 
 ```sh
 cargo run --release --example headless -- benchmark
