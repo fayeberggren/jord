@@ -11,9 +11,6 @@ loading screens or stand-ins.
 The [star and its bodies](space.md) that exist now are the first part of it. The rest builds on
 that:
 
-**Voxels on every body.** Only the first planet has them so far. The camera will count from the
-centre of the body that it is closest to, and change to the next one on the way between them.
-
 **Stars and galaxies** follow from the seed, as terrain does. Bright ones are looked up in a large
 region and faint ones only near the camera, so their number stays bounded. Every star that you see
 is a place that you can fly to. The glow of a galaxy is computed from the same density as its stars.
@@ -36,7 +33,7 @@ Undecided are:
   of their own colours.
 - Caves and other shapes that a height for each column cannot describe.
 - Edits that show at any distance. They now end at level 6, about 14 kilometres away.
-- Edits on several planets.
+- Edits on several planets. The game now forgets those on a planet that you leave.
 
 ## Rendering
 

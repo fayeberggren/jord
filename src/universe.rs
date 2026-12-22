@@ -3,6 +3,7 @@
 use crate::{
     terrain::{DEFAULT_SEED, Terrain},
     vector::{Vector, cross, dot, length, sum, unit},
+    view::loading_height,
     world::{EARTH_RADIUS, START, SUN},
 };
 
@@ -56,15 +57,25 @@ pub struct Body {
     pub terrain: Terrain,
 }
 impl Body {
+    /// From how far above the ground it is seen in voxels, in metres.
+    fn loading_height(&self) -> f64 {
+        loading_height(self.terrain)
+    }
     fn radius(&self) -> f64 {
         self.terrain.globe().radius
     }
 }
 
+/// By how much closer another body has to be before a camera is relative to that one, so that it
+/// does not go back and forth between two.
+const LEAD: f64 = 0.9;
+
 /// A star with everything that belongs to it. Nothing in it moves.
 #[derive(Clone, Debug, PartialEq)]
 pub struct System {
     pub star: Star,
+    /// Any two are so far apart that never more than one is seen in voxels, and that the camera is
+    /// relative to it by then.
     pub bodies: Vec<Body>,
 }
 impl System {
@@ -110,11 +121,40 @@ impl System {
         }
     }
 
+    /// The body that the camera should be relative to, if it is at a place relative to the body
+    /// `now`: the first one to be seen in voxels. O(bodies).
+    pub fn closest(&self, now: usize, position: Vector) -> usize {
+        let remoteness = |index: usize| {
+            let body = self.bodies[index];
+            let distance = length(self.way(now, position, body.location));
+            (distance - body.radius()) / body.loading_height()
+        };
+        let closest = (0..self.bodies.len())
+            .map(|index| (remoteness(index), index))
+            .min_by(|a, b| a.0.total_cmp(&b.0));
+        match closest {
+            Some((least, index)) if least < LEAD * remoteness(now) => index,
+            _ => now,
+        }
+    }
     /// The way from a camera, which is at a place relative to the body `now`, to a location.
     pub fn way(&self, now: usize, position: Vector, to: Location) -> Vector {
         let way = to.from(self.bodies[now].location);
         sum([(1.0, way), (-1.0, position)])
     }
+    /// How far such a camera is from the closest surface of the star or of any body but `now`, in
+    /// metres, if it is outside of them. O(bodies).
+    pub fn clearance(&self, now: usize, position: Vector) -> f64 {
+        let star = (self.star.location, self.star.radius);
+        let bodies = (self.bodies.iter().enumerate())
+            .filter(|(index, _)| *index != now)
+            .map(|(_, body)| (body.location, body.radius()));
+        bodies
+            .chain([star])
+            .map(|(location, radius)| length(self.way(now, position, location)) - radius)
+            .fold(f64::INFINITY, f64::min)
+    }
+
     /// What such a camera sees. O(bodies).
     pub fn sky(&self, now: usize, position: Vector) -> Sky {
         let star = self.star;
@@ -196,6 +236,39 @@ mod tests {
         assert!((way[0] - 0.001).abs() < 1e-9);
         assert_eq!(way[1..], [0.0, 1e7]);
         assert_eq!(far.from(start)[1], -4.0);
+    }
+
+    #[test]
+    fn never_more_than_one_body_is_seen_in_voxels() {
+        let system = System::home();
+        assert!(system.bodies.len() < MOST_BODIES);
+        for (index, body) in system.bodies.iter().enumerate() {
+            for other in &system.bodies[..index] {
+                let apart = length(body.location.from(other.location));
+                let gap = apart - body.radius() - other.radius();
+                let [one, two] = [body, other].map(Body::loading_height);
+                assert!(gap > (one + two / LEAD).max(one / LEAD + two));
+            }
+            let to_star = length(body.location.from(system.star.location));
+            assert!(to_star - system.star.radius > 10.0 * body.loading_height());
+        }
+    }
+
+    #[test]
+    fn a_camera_belongs_to_the_body_whose_voxels_it_sees() {
+        let system = System::home();
+        for (index, body) in system.bodies.iter().enumerate() {
+            for (now, other) in system.bodies.iter().enumerate() {
+                let height = body.radius() + LEAD * body.loading_height();
+                let way = body.location.from(other.location);
+                let position = sum([(1.0, way), (height, START)]);
+                assert_eq!(system.closest(now, position), index, "from {now}");
+                assert_eq!(
+                    system.closest(index, START.map(|axis| axis * height)),
+                    index
+                );
+            }
+        }
     }
 
     #[test]

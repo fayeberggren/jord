@@ -26,10 +26,10 @@ Minecraft at a sensitivity of 57 %.
 
 ## Physics
 
-You fly. There is no gravity, and nothing stops you at a surface: you can pass through the
-ground and look out from inside it. Only the planet's [core](limits.md#how-far-things-reach) stops
-you. While you are inside solid ground, a line of sight shows nothing until it reaches air, so the
-way through a surface is clear.
+You fly. There is no gravity, and nothing stops you at a surface: you can pass through the ground
+and look out from inside it. Only the [core](limits.md#how-far-things-reach) of a planet and the
+star stop you, and there is an end to space 10¹⁴ metres from the star. While you are inside solid
+ground, a line of sight shows nothing until it reaches air, so the way through a surface is clear.
 
 ### Speed
 
@@ -43,8 +43,9 @@ and you slow down by yourself on arrival. In one second you cover this much:
 
 Close to the ground, the least speed counts: up to 10 m above it for normal movement, and up to 6 m
 for a sprint. It counts below the ground as well, so you do not get deep into it by accident. A
-sprint from the ground to a height of 6.000 km takes about 15 seconds. Moving in several directions
-at once is not faster. Speed changes at once, and the field of view follows within half a second.
+sprint from the ground to a height of 6.000 km takes about 15 seconds. Moving in
+several directions at once is not faster. Speed changes at once, and the field of view follows
+within half a second.
 
 ### Up and ahead
 

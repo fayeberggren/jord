@@ -339,6 +339,17 @@ impl Renderer {
         Ok(())
     }
 
+    /// Forgets everything about the streamer of the last frame, so that the next one can come from
+    /// another. Waits for all frames.
+    pub fn forget_streamer(&mut self) -> Result<()> {
+        self.wait_until_unfinished(0)?;
+        self.openness = Openness::default();
+        for slot in &mut self.slots {
+            slot.written = [u64::MAX; LEVELS];
+        }
+        Ok(())
+    }
+
     /// Submits one frame of the current output size. `update` holds everything that the
     /// streamer returned since the last submitted frame, and is empty afterwards.
     ///

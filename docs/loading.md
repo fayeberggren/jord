@@ -182,7 +182,8 @@ Sectors live in blocks of 67 megabytes that the graphics card reads and the proc
 writes. [storage.rs](../src/storage.rs) hands out places in them, each just as large as its
 sector. A sector is freed only once no frame still reads it. Free places next to each other become
 one, and a new sector goes into the smallest that is large enough. After 25 kilometres of flight,
-about an eighth of the blocks is empty. Blocks are never given back while the game runs.
+about an eighth of the blocks is empty. Blocks are given back only when you
+[change over to another body](space.md#one-body-in-voxels-at-a-time).
 
 Jord takes a new block only while its own use stays below 90 % of what the driver grants it, which
 leaves room for other programs. If the processor can reach only a small part of the graphics

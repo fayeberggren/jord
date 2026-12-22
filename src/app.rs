@@ -1,7 +1,7 @@
 //! The loop that turns input into frames.
 
 use crate::{
-    camera::{Camera, Movement, Surroundings},
+    camera::Movement,
     clock::FrameClock,
     gpu::{Gpu, GpuBlocks, Instance, Result},
     level::Update,
@@ -10,11 +10,11 @@ use crate::{
     storage::SectorStorage,
     streaming::Streamer,
     system::processor_time,
-    terrain::Terrain,
+    traveller::Traveller,
     universe::System,
     view::View,
     window::Window,
-    world::{START, World},
+    world::World,
 };
 use std::{
     thread,
@@ -99,12 +99,6 @@ impl Timing {
     }
 }
 
-/// Above the ground there, looking slightly down.
-fn first_camera(terrain: Terrain) -> Camera {
-    let distance = terrain.ground(START) + 2.0;
-    Camera::new(START, distance, f64::to_radians(-15.0))
-}
-
 /// Leaves most of the processor to other programs.
 fn worker_count() -> usize {
     thread::available_parallelism().map_or(1, |count| (count.get() / 4).clamp(1, 8))
@@ -119,18 +113,18 @@ pub fn run() -> Result<()> {
     let gpu = Gpu::new(Instance::new()?, Some(window.device()))?;
     let mut presenter = Presenter::new(gpu.clone(), &mut window)?;
     let mut renderer = Renderer::new(gpu.clone(), Mode::Normal)?;
-    let system = System::home();
-    let terrain = system.bodies[0].terrain;
-    let mut camera = first_camera(terrain);
-    let mut streamer = Streamer::new(
-        World::new(terrain),
-        SectorStorage::new(Box::new(GpuBlocks::new(gpu))),
-        worker_count(),
-        {
-            let waker = window.waker();
-            move || waker.wake()
-        },
-    )?;
+    let waker = window.waker();
+    let stream = |terrain| {
+        let waker = waker.clone();
+        Streamer::new(
+            World::new(terrain),
+            SectorStorage::new(Box::new(GpuBlocks::new(gpu.clone()))),
+            worker_count(),
+            move || waker.wake(),
+        )
+    };
+    let mut traveller = Traveller::new(System::home());
+    let mut streamer = stream(traveller.terrain())?;
 
     let mut timing = std::env::var_os("JORD_TIMING").map(|_| Timing::new());
     let mut clock = FrameClock::new();
@@ -165,20 +159,31 @@ pub fn run() -> Result<()> {
             clock.resume();
         }
         let [right, up] = window.input.take_look();
-        let around = Surroundings::above(terrain, camera.position);
-        camera.look(right, up, &around);
-        camera.update(movement, clock.step() as f32, &around);
+        traveller.look(right, up);
+        if traveller.go(movement, clock.step() as f32) {
+            // No voxels are in sight between two bodies.
+            renderer.forget_streamer()?;
+            let left = std::mem::replace(&mut streamer, stream(traveller.terrain())?);
+            // Giving back its memory takes longer than a frame.
+            thread::spawn(move || drop(left));
+            update = Update::default();
+        }
 
         let (extent, is_new) = presenter.resize(&mut window, size)?;
         if is_new {
             drawn = None;
         }
         update.merge(streamer.update(
-            View::new(&camera, terrain.globe(), streamer.range(), extent.height),
+            View::new(
+                &traveller.camera,
+                traveller.terrain().globe(),
+                streamer.range(),
+                extent.height,
+            ),
             renderer.progress()?,
         ));
         let is_changed = update.changed || renderer.is_unfinished();
-        if !is_changed && drawn == Some((camera, size)) {
+        if !is_changed && drawn == Some((traveller.camera, size)) {
             settled = Some((movement, size));
             continue;
         }
@@ -190,16 +195,21 @@ pub fn run() -> Result<()> {
         // The mouse may have moved meanwhile.
         window.receive(Some(Duration::ZERO))?;
         let [right, up] = window.input.take_look();
-        camera.look(right, up, &around);
+        traveller.look(right, up);
         // SAFETY: the presenter made the image and its semaphores, and waits for the graphics
         // card before it releases them.
         unsafe {
-            let sky = system.sky(0, camera.position);
-            renderer.render(&camera, &sky, &streamer, &mut update, image.output)?;
+            renderer.render(
+                &traveller.camera,
+                &traveller.sky(),
+                &streamer,
+                &mut update,
+                image.output,
+            )?;
         }
         // SAFETY: the renderer has just submitted this frame.
         unsafe { presenter.present(&mut window, image, size)? };
-        drawn = Some((camera, size));
+        drawn = Some((traveller.camera, size));
         if let Some(timing) = &mut timing {
             let gpu = renderer.gpu_time(FRAMES_IN_FLIGHT - 1)?;
             timing.record(gpu.total(), !streamer.is_loading());

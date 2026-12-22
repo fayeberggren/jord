@@ -4,6 +4,7 @@ use crate::{
     camera::Camera,
     globe::{Face, Globe},
     level::SPANS,
+    terrain::Terrain,
     vector::{Vector, length},
     world::{SECTOR_EDGE, VOXEL_EDGE},
 };
@@ -27,6 +28,15 @@ pub struct View {
 /// How much wider than the way to the ground a box has to be before it is loaded, so that this
 /// is over when the box is needed.
 const HEADSTART: f64 = 1.25;
+/// From how far above its highest ground a body needs no level, however many pixels an image has,
+/// in metres.
+pub fn loading_height(terrain: Terrain) -> f64 {
+    HEADSTART * box_reach(*SPANS.end()) * f64::from(1u32 << terrain.levels())
+}
+/// How far a box of full-size voxels, `span` sectors wide, reaches from its middle, in metres.
+fn box_reach(span: i64) -> f64 {
+    0.5 * span as f64 * SECTOR_EDGE as f64 * VOXEL_EDGE
+}
 impl View {
     /// What a camera sees of a planet in an image of that many rows of pixels. The planet has
     /// something between the heights of its `range`, in voxels.
@@ -51,8 +61,7 @@ impl View {
     /// The finest level that is needed: no box of a finer one would hold anything, as that is
     /// at most `summit` metres from the planet's centre. From far away, no level is needed.
     pub fn finest(&self, summit: f64) -> u32 {
-        let box_reach = 0.5 * self.span as f64 * SECTOR_EDGE as f64 * VOXEL_EDGE;
-        let boxes = (self.distance - summit) / (HEADSTART * box_reach);
+        let boxes = (self.distance - summit) / (HEADSTART * box_reach(self.span));
         boxes.max(1.0).log2().ceil() as u32
     }
 }
@@ -85,11 +94,7 @@ impl Sight {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        terrain::{DEFAULT_SEED, Terrain},
-        vector::unit,
-        world::EARTH_RADIUS,
-    };
+    use crate::{terrain::DEFAULT_SEED, vector::unit, world::EARTH_RADIUS};
 
     const UP: Vector = [0.0, 1.0, 0.0];
 

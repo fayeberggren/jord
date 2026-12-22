@@ -25,6 +25,7 @@ mod surface;
 mod system;
 mod terrain;
 mod torus;
+pub mod traveller;
 mod tree;
 pub mod universe;
 pub mod vector;

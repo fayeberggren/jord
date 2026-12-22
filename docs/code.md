@@ -12,7 +12,7 @@
 | `src/offers.rs` | Which images the compositor takes, and with which card it draws |
 | `src/system.rs` | Linux system calls |
 | `src/camera.rs` | Position, direction, field of view |
-| `src/universe.rs` | The star and the bodies in space |
+| `src/universe.rs`, `src/traveller.rs` | The star and the bodies in space, the camera's way among them |
 | `src/globe.rs`, `src/placement.rs` | The planet's grid and the flat map of it, which ground each part of the map shows |
 | `src/vector.rs` | Vectors in space, and complex numbers for points in a plane |
 | `src/world.rs`, `src/terrain.rs` | Voxels, edits, generated heights |
@@ -57,7 +57,8 @@ flowchart LR
     protocol --> offers --> window
     fences --> window
     camera --> view --> streaming
-    universe --> app
+    view --> universe --> traveller --> app
+    camera --> traveller
     universe --> sky --> frame
     globe --> placement --> sector
     globe --> view
