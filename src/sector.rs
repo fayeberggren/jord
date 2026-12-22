@@ -98,7 +98,7 @@ impl ColumnSource {
         let z = self.column.z * CHUNKS as i64 + cz as i64;
         self.edits
             .iter()
-            .filter(move |(p, _)| p.x >> level == x && p.y >> level == y && p.z >> level == z)
+            .filter(move |(p, _)| p.y >> level == y && p.x >> level == x && p.z >> level == z)
     }
 }
 
@@ -277,9 +277,9 @@ impl ColumnBuilder<'_> {
             let (x, y, z) = (inside(position.x), inside(position.y), inside(position.z));
             let mask = low_bits(edge as u32) << y;
             for (row, source) in snapshot.columns(level).chunks(edge).enumerate() {
-                for (column, bits) in source.iter().enumerate() {
-                    let target = &mut dense[(z + row) * CHUNK_EDGE + x + column];
-                    *target = *target & !mask | bits << y;
+                let target = &mut dense[(z + row) * CHUNK_EDGE + x..][..edge];
+                for (column, bits) in target.iter_mut().zip(source) {
+                    *column = *column & !mask | bits << y;
                 }
             }
         }
@@ -445,21 +445,25 @@ fn compress(dense: &DenseChunk, surface: &Surface, words: &mut Vec<u64>) -> Comp
         node += NODE_WORDS;
         let count = mixed.count_ones() as usize;
         words.resize(leaves + 2 * count, 0);
-        for (rank, leaf) in set_bits(mixed).enumerate() {
+        let place = |leaf: u32| {
             let [lx, ly, lz] = chunk_offset(leaf as usize);
-            let [lx, ly, lz] = [bx * 4 + lx, by * 4 + ly, bz * 4 + lz];
-            let mask = leaf_mask(dense, [lx, ly, lz]);
-            words[leaves + rank] = mask;
-            let is_generated = (surface.before_edits)
-                .is_none_or(|before| mask == leaf_mask(before, [lx, ly, lz]));
-            words[leaves + count + rank] = if is_generated {
-                let tile = &surface.tiles[lz * SECTOR_LEAVES + lx];
-                let centre = surface.bottom + (ly * LEAF_EDGE + LEAF_EDGE / 2) as i32;
-                let distance = (tile.height - centre as f32) * tile.normal[1];
-                Plane { normal: tile.normal, distance }.packed()
-            } else {
-                Plane::NONE
-            };
+            [bx * 4 + lx, by * 4 + ly, bz * 4 + lz]
+        };
+        for (rank, leaf) in set_bits(mixed).enumerate() {
+            let [lx, ly, lz] = place(leaf);
+            words[leaves + rank] = leaf_mask(dense, [lx, ly, lz]);
+            let tile = &surface.tiles[lz * SECTOR_LEAVES + lx];
+            let centre = surface.bottom + (ly * LEAF_EDGE + LEAF_EDGE / 2) as i32;
+            let distance = (tile.height - centre as f32) * tile.normal[1];
+            words[leaves + count + rank] = Plane { normal: tile.normal, distance }.packed();
+        }
+        if let Some(before) = surface.before_edits {
+            // Changed leaves no longer approximate the surface.
+            for (rank, leaf) in set_bits(mixed).enumerate() {
+                if words[leaves + rank] != leaf_mask(before, place(leaf)) {
+                    words[leaves + count + rank] = Plane::NONE;
+                }
+            }
         }
     }
     let slab = enclosed.map_or(&Slab::NONE, |surface| surface.chunk);
