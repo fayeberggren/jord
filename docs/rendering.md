@@ -87,9 +87,10 @@ on, and the pixel becomes their average.
 
 [trace_edges.comp](../shaders/trace_edges.comp) takes the pixels that this leaves: small far
 voxels, the sky line, and places where something else lies between the two faces. Each gets four
-more rays. The five rays divide the pixel's width and its height evenly, so an edge at any angle
-gets five shades. A ray gives up after 48 steps and takes the colour of the furthest thing around
-the pixel, because a few long rays would hold up the whole image.
+more rays. The five rays divide the pixel's width and its height evenly, so an upright or level
+edge gets four shades between the colours on its two sides. A ray gives up after 48 steps and
+takes the colour of the furthest thing around the pixel, because a few long rays would hold up
+the whole image.
 
 Where something near ends in front of something far, the average counts in full. On a connected
 surface, it counts only as far as the pixel shows single voxels or ground seen from its side.
