@@ -13,13 +13,16 @@
 
 Milliseconds on the reference card, with everything loaded and a camera that stands still:
 
-| View | Rays | Shading | Edges | Copy | Total | Total at full speed |
-| --- | --- | --- | --- | --- | --- | --- |
-| Standing, looking level | 1,27 | 0,39 | 0,60 | 0,04 | 2,30 | 1,24 |
-| Standing, looking 15° down | 1,51 | 0,55 | 0,54 | 0,04 | 2,64 | 1,43 |
-| Standing, looking 30° down | 1,66 | 0,62 | 0,59 | 0,04 | 2,91 | 1,59 |
-| 150 m up, looking 15° down | 1,76 | 0,33 | 0,37 | 0,04 | 2,50 | 1,34 |
-| 10 m underground, looking level | 2,77 | 0,09 | 0,86 | 0,04 | 3,76 | 1,98 |
+| View | Rays | Shading | Edges | Copy | Total |
+| --- | --- | --- | --- | --- | --- |
+| Standing, looking level | 1,54 | 0,38 | 0,58 | 0,04 | 2,54 |
+| Standing, looking 15° down | 1,67 | 0,47 | 0,61 | 0,04 | 2,79 |
+| Standing, looking 30° down | 1,85 | 0,57 | 0,60 | 0,04 | 3,06 |
+| 150 m up, looking 15° down | 1,96 | 0,34 | 0,39 | 0,04 | 2,73 |
+| 100 km up, looking 60° down | 2,41 | 0,35 | 0,19 | 0,04 | 2,99 |
+| 10 m underground, looking level | 2,10 | 0,12 | 0,70 | 0,04 | 2,96 |
+| Standing at a corner of the grid, looking level | 3,34 | 0,63 | 1,61 | 0,04 | 5,62 |
+| 10 m underground at a corner, looking level | 9,22 | 0,10 | 0,91 | 0,04 | 10,27 |
 
 *Rays* includes the [beams](rendering.md#following-a-ray), and *Edges* all three steps that
 [find and smooth them](rendering.md#edges). Measuring openness costs nothing while the camera
@@ -27,28 +30,30 @@ stands still. The table leaves out the processor. For each frame it only moves t
 camera, decides what to load, and tells the graphics card what to do, which takes about 0,15
 milliseconds.
 
-The card only runs as fast as its work calls for. The first five columns are times at 1,64 GHz,
-where it mostly stays while the game keeps up with a 300 Hz screen. After half a second of drawing
-without a pause it speeds up, to between 3,0 and 3,1 GHz.
+The card only runs as fast as its work calls for. All times here are at about 1,5 GHz, where it
+mostly stays while the game keeps up with a 300 Hz screen. When it speeds up to between 3,0 and
+3,1 GHz, the same work takes about 54 % of the time.
 
 The [benchmark](building.md#run-the-benchmark) moves the camera along eight paths, for 600 frames
-each, while the world loads around it. The card starts each path slowly and speeds up on the way,
-so the slowest frames are those at the start:
+each, while the world loads around it:
 
 | Path | Median | 99,5 % take less than |
 | --- | --- | --- |
-| Standing, turning, looking level | 1,59 | 2,53 |
-| Standing, turning, looking down | 1,54 | 1,70 |
-| Sprinting | 1,32 | 1,38 |
-| Flying 30 m above the ground | 1,86 | 2,58 |
-| Flying 300 m above the ground | 1,66 | 2,72 |
-| 100 m up, looking straight down | 1,64 | 2,04 |
-| Inside solid ground, 10 m deep | 1,99 | 3,81 |
-| In a cave, 10 m deep | 1,46 | 2,62 |
+| Standing, turning, looking level | 2,72 | 2,96 |
+| Standing, turning, looking down | 3,12 | 3,49 |
+| Sprinting | 2,31 | 2,84 |
+| Flying 30 m above the ground | 2,53 | 2,83 |
+| Flying 300 m above the ground | 1,89 | 3,13 |
+| 100 m up, looking straight down | 2,22 | 2,34 |
+| Inside solid ground, 10 m deep | 3,29 | 4,68 |
+| In a cave, 10 m deep | 2,76 | 4,25 |
 
 Inside solid ground is the slowest place: you see through it, and rays pass close under the surface
 for kilometres before they come out of it. Rays also take long where they pass close above the
 ground without touching it, because empty space can only be skipped where nothing is near.
+
+Near the eight [corners of the grid](world.md#the-grid) a ray needs more lines to follow its curve,
+and voxels are narrower.
 
 ## Next to the desktop
 
@@ -71,14 +76,14 @@ The whole view at the start takes about 5 seconds of processor time to generate,
 
 ## Memory
 
-At the reference settings the game uses about 1,2 gigabytes of graphics memory at the start:
+At the reference settings the game uses about 1,1 gigabytes of graphics memory at the start:
 
 | What | Megabytes | Grows with |
 | --- | --- | --- |
-| Sectors | 940, in blocks of 67 | The area of ground in the boxes |
+| Sectors | 872, in blocks of 67 | The area of ground in the boxes |
 | Images and lists between the steps of a frame | 118 | Pixels, 32 bytes for each |
 | Up to four images shared with the compositor | 59 | Pixels, 4 bytes for each in each image |
-| Table of sectors | 50 | Levels, 64³ entries of 16 bytes for each |
+| Table of sectors | 59 | Levels, 64³ entries of 16 bytes for each |
 | Openness cubes | 29 | Cubes, 128³ measurements of one byte for each |
 
 [Memory](loading.md#memory) in the page about loading says what happens when it runs out. In main

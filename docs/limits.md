@@ -34,10 +34,10 @@ wide.
 
 ## Where voxels are not cubes
 
-Around eight places on the planet, the corners of its [grid](world.md#the-grid), voxels are up to
-a third longer one way than the other, and at the corners themselves 2,6 centimetres wide at
-6,25 centimetres of height. Frames take longer there as well: a view from the ground at a corner
-costs up to twice as much as elsewhere.
+Around eight places on the planet, the corners of its [grid](world.md#the-grid), voxels are up to a
+third longer one way than the other, and at the corners themselves 2,6 centimetres wide at 6,25
+centimetres of height. Frames take longer there as well: from the ground right at a corner about
+twice as long as elsewhere, and from inside solid ground more than three times.
 
 ## Where edits look worse than generated ground
 
