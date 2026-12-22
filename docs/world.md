@@ -18,11 +18,11 @@ squares and blown up into a sphere. It does so *conformally*: a small square of 
 a square on the ball, only its size differs from place to place. Where two faces meet, the rows of
 voxels run on straight across the edge, so nothing there shows that a face ends.
 
-The only odd places are the eight corners of the cube, where three faces meet instead of four. On
-a planet like Earth, neighbouring ones are 7.800 kilometres apart. Squares would shrink to nothing towards a
-corner. Within 476 kilometres of it, in its *cap*, the grid is therefore spaced more evenly, and
-voxels become up to a third longer one way than the other. All caps together take up 1 % of the
-planet.
+The only odd places are the eight corners of the cube, where three faces meet instead of four. On a
+planet like Earth, neighbouring ones are 7.800 kilometres apart. Squares would shrink to nothing
+towards a corner. Within 476 kilometres of it, in its *cap*, the grid is therefore spaced more
+evenly, and voxels become up to a third longer one way than the other. All caps together take up 1 %
+of the planet.
 
 | Voxels, by the shorter side of their top | Share of the planet's ground |
 | --- | --- |
@@ -100,6 +100,13 @@ There are no caves, water, or plants, and all ground is of one [material](light.
 The heights of a grid of columns cost O(columns). The code for them exists three times in the
 game, for processors with vectors of 128, 256, and 512 bits, and Jord picks the widest that yours
 has. All three give the same bits.
+
+### Planets of other sizes
+
+`Terrain::new` takes any radius from 2 metres on, although the game shows only the planet above.
+Every planet with a radius of 10 kilometres or more has hills as described. For smaller ones, all
+widths and heights are halved until the hills fit a planet of at least that size. A planet with a
+radius of 2 kilometres has hills an eighth as large, up to 73 metres high, and three levels fewer.
 
 ## Edits
 

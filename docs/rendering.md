@@ -55,7 +55,7 @@ nothing in between is sky.
 **Summit and bedrock.** The game knows the highest solid voxel that is loaded, and the depth
 below which nothing loaded holds air. A ray that is above the first and does not descend is sky.
 A ray that is [inside the ground](#inside-the-ground) and stays below the second shows nothing.
-Both end at once.
+Both end at once. A ray that comes down from above the first starts there.
 
 ## Curved rays
 
@@ -78,7 +78,8 @@ centre.
 The search covers the curve with short straight lines that never stray from it by more
 than an eighth of a voxel of the level they cross. They are up to 631 metres long on level 0 and
 29 kilometres on level 11, so a box takes only a few of them. Near a corner they are shorter,
-because the grid itself bends there.
+because the grid itself bends there. Where that alone bends a ray, a seventh of a pixel is allowed
+as well.
 
 ## Inside the ground
 

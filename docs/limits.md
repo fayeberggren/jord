@@ -29,6 +29,7 @@ wide.
 | Generated ground | From -297 m to 585 m | The [layers](world.md#terrain) of the terrain |
 | Full-size voxels | 224 m from the camera | The box of level 0 |
 | Edits | 14 km from the camera | Only levels 0 to 6 hold them |
+| Smallest planet | A radius of 2 m | The generator |
 | Sharpness of far levels | Up to 3.170 lines at 85° | Boxes of at most 60 sectors |
 
 ## Where voxels are not cubes

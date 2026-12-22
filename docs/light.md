@@ -10,7 +10,7 @@ material × (direct light + indirect light × openness) × contact
 ## Material
 
 The base colour is pure white. Each full-size voxel is up to 15 % darker, by an amount that is
-random but fixed for its place in the world. This is its *grain*.
+random but always the same for the same voxel. This is its *grain*.
 [material.glsl](../shaders/material.glsl) holds both.
 
 ## Direct and indirect light
