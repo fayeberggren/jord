@@ -85,12 +85,20 @@ impl ColumnGrid {
     }
 }
 
-type Row = [f32; ROW];
-
 vectorised! {
 fn heights(seed: u32, grid: ColumnGrid, out: &mut [f32]) {
+    if grid.size == 1 {
+        evaluate::<LANES>(seed, grid, out);
+    } else {
+        evaluate::<ROW>(seed, grid, out);
+    }
+}
+}
+/// Writes a grid's heights with rows of `N` columns, of which it may use fewer.
+#[inline(always)]
+fn evaluate<const N: usize>(seed: u32, grid: ColumnGrid, out: &mut [f32]) {
     let points_shift = FINEST_POINTS_SHIFT - grid.stride_shift / 3;
-    let noise = |salt, shift| Noise::new(seed ^ salt, shift, points_shift, grid);
+    let noise = |salt, shift| Noise::<N>::new(seed ^ salt, shift, points_shift, grid);
     let mut noises = [
         noise(BROAD_SEEDS[0], BROAD_WAVELENGTH_SHIFTS[0]),
         noise(BROAD_SEEDS[1], BROAD_WAVELENGTH_SHIFTS[1]),
@@ -102,7 +110,7 @@ fn heights(seed: u32, grid: ColumnGrid, out: &mut [f32]) {
     // Noises with the same points share their warps.
     let owner = points.map(|own| points.iter().position(|other| *other == own).unwrap());
 
-    let mut values = [[0.0; ROW]; 4];
+    let mut values = [[0.0; N]; 4];
     for (row, out) in out.chunks_exact_mut(grid.size).enumerate() {
         for i in 0..noises.len() {
             while noises[i].is_short_of(row) {
@@ -112,8 +120,8 @@ fn heights(seed: u32, grid: ColumnGrid, out: &mut [f32]) {
             noises[i].row(row, &mut values[i]);
         }
         let [broad_low, broad_high, ridge, detail] = &values;
-        let mut heights = [0.0; ROW];
-        for i in 0..ROW {
+        let mut heights = [0.0; N];
+        for i in 0..N {
             let broad = BROAD_SHARES[0] * broad_low[i] + BROAD_SHARES[1] * broad_high[i];
             let ridge = 1.0 - ridge[i].abs();
             let mask = (broad - RIDGE_ONSET[0]) / (RIDGE_ONSET[1] - RIDGE_ONSET[0]);
@@ -126,7 +134,6 @@ fn heights(seed: u32, grid: ColumnGrid, out: &mut [f32]) {
         }
         out.copy_from_slice(&heights[..grid.size]);
     }
-}
 }
 vectorised! {
 /// The [`solid_top`] of every height. O(heights).
@@ -143,7 +150,7 @@ pub fn solid_tops(heights: &[f32], level: u32, out: &mut [i32]) {
 const FINEST_POINTS_SHIFT: u32 = 7;
 
 /// A gradient noise over a grid. Its rows have to be asked for in order.
-struct Noise {
+struct Noise<const N: usize> {
     seed: u32,
     wavelength_shift: u32,
     grid: ColumnGrid,
@@ -152,15 +159,15 @@ struct Noise {
     points: ColumnGrid,
     /// For each column, the first of the four points in a row that shape the curve through
     /// it, and their weights.
-    first: [u32; ROW],
-    weights: [Row; 4],
+    first: [u32; N],
+    weights: [[f32; N]; 4],
     /// The last four rows of points, with curves already followed to every column.
-    rows: [Row; 4],
+    rows: [[f32; N]; 4],
     /// Rows of points evaluated so far.
     count: usize,
 }
-impl Noise {
-    /// O(ROW).
+impl<const N: usize> Noise<N> {
+    /// O(N).
     #[inline(always)]
     fn new(seed: u32, wavelength_shift: u32, points_shift: u32, grid: ColumnGrid) -> Self {
         let mut noise = Self {
@@ -168,9 +175,9 @@ impl Noise {
             wavelength_shift,
             grid,
             points: grid,
-            first: [0; ROW],
-            weights: [[0.0; ROW]; 4],
-            rows: [[0.0; ROW]; 4],
+            first: [0; N],
+            weights: [[0.0; N]; 4],
+            rows: [[0.0; N]; 4],
             count: 0,
         };
         let stride_shift = wavelength_shift - points_shift;
@@ -181,9 +188,9 @@ impl Noise {
                 .map(|c| ((c >> stride_shift) - 1) << stride_shift);
             noise.points.stride_shift = stride_shift;
             // Arrays of their own let the loop vectorise.
-            let (mut first, mut weights) = ([0; ROW], [[0.0; ROW]; 4]);
+            let (mut first, mut weights) = ([0; N], [[0.0; N]; 4]);
             let [w0, w1, w2, w3] = &mut weights;
-            for i in 0..ROW {
+            for i in 0..N {
                 let share;
                 (first[i], share) = noise.place(0, i);
                 [w0[i], w1[i], w2[i], w3[i]] = curve_weights(share);
@@ -219,15 +226,15 @@ impl Noise {
         self.count <= last
     }
 
-    /// Evaluates the next row of points, each moved along x and z. O(ROW).
+    /// Evaluates the next row of points, each moved along x and z. O(N).
     #[inline(always)]
-    fn push(&mut self, [dx, dz]: &[Row; 2]) {
+    fn push(&mut self, [dx, dz]: &[[f32; N]; 2]) {
         let ColumnGrid {
             origin,
             stride_shift,
             size,
         } = self.points;
-        let mut known = [0.0; ROW];
+        let mut known = [0.0; N];
         for start in (0..size).step_by(LANES) {
             let block = Block {
                 x: origin[0].wrapping_add((start as i64) << stride_shift),
@@ -246,15 +253,15 @@ impl Noise {
             return;
         }
         let [w0, w1, w2, w3] = &self.weights;
-        for i in 0..ROW {
-            let at = |step: usize| known[(self.first[i] as usize + step) % ROW];
+        for i in 0..N {
+            let at = |step: usize| known[(self.first[i] as usize + step) % N];
             row[i] = (w0[i] * at(0) + w1[i] * at(1)) + (w2[i] * at(2) + w3[i] * at(3));
         }
     }
 
-    /// Values at a row of the grid that is not short of points. O(ROW).
+    /// Values at a row of the grid that is not short of points. O(N).
     #[inline(always)]
-    fn row(&self, row: usize, out: &mut Row) {
+    fn row(&self, row: usize, out: &mut [f32; N]) {
         if self.points == self.grid {
             *out = self.rows[row % 4];
             return;
@@ -262,7 +269,7 @@ impl Noise {
         let (first, share) = self.place(1, row);
         let [w0, w1, w2, w3] = curve_weights(share);
         let [r0, r1, r2, r3] = [0, 1, 2, 3].map(|i| &self.rows[(first as usize + i) % 4]);
-        for i in 0..ROW {
+        for i in 0..N {
             out[i] = (w0 * r0[i] + w1 * r1[i]) + (w2 * r2[i] + w3 * r3[i]);
         }
     }
@@ -282,30 +289,30 @@ fn curve_weights(t: f32) -> [f32; 4] {
 
 /// How far the columns of a grid are moved before a noise is looked up. The rows have to be
 /// asked for in order.
-struct Warps {
-    noises: [Noise; 2],
+struct Warps<const N: usize> {
+    noises: [Noise<N>; 2],
     row: Option<usize>,
-    moved: [Row; 2],
+    moved: [[f32; N]; 2],
 }
-impl Warps {
+impl<const N: usize> Warps<N> {
     #[inline(always)]
     fn new(seed: u32, points_shift: u32, grid: ColumnGrid) -> Self {
         Self {
             noises: WARP_SEEDS
                 .map(|salt| Noise::new(seed ^ salt, WARP_WAVELENGTH_SHIFT, points_shift, grid)),
             row: None,
-            moved: [[0.0; ROW]; 2],
+            moved: [[0.0; N]; 2],
         }
     }
 
-    /// The distances along x and z for a row, in voxels. O(ROW).
+    /// The distances along x and z for a row, in voxels. O(N).
     #[inline(always)]
-    fn row(&mut self, row: usize) -> &[Row; 2] {
+    fn row(&mut self, row: usize) -> &[[f32; N]; 2] {
         if self.row != Some(row) {
             self.row = Some(row);
             for (noise, moved) in self.noises.iter_mut().zip(&mut self.moved) {
                 while noise.is_short_of(row) {
-                    noise.push(&[[0.0; ROW]; 2]);
+                    noise.push(&[[0.0; N]; 2]);
                 }
                 noise.row(row, moved);
                 for distance in moved {
