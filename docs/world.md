@@ -1,0 +1,57 @@
+# World
+
+## Voxels and coordinates
+
+The world is a grid of cubes, each 1/16 metre wide and either solid or air. A voxel's
+position is three signed 64-bit whole numbers: x, y, and z, with y upwards. The grid
+reaches 5,8·10¹⁷ metres in every direction, about 61 light-years.
+
+Everything in the game agrees on these positions. The camera's position is stored in
+metres as 64-bit floating-point numbers. The graphics card receives positions relative to
+the camera, which keeps them exact enough at any distance from the origin.
+
+## The planet's curve
+
+The grid itself is flat and has no edge. It is bent when it is drawn: a view ray, which is
+straight in space, becomes a curve through the flat grid. The curve is that of a planet with
+Earth's mean radius, 6371 kilometres, so land sinks behind the horizon as it does on Earth.
+
+From standing height the curve hardly shows. At 1440 lines and an 85° field of view, the
+middle of the horizon stands about 8 pixels above its ends from 600 metres up, 20 from
+3 kilometres, 40 from 12, and 90 from 55.
+
+The planet has no other side: you can go straight on forever without coming back.
+[Plans](plans.md) describes real round planets.
+
+## Terrain
+
+A function computes the height of the ground at every column of voxels from the world's
+seed. The same seed always gives the same world, bit for bit, on every processor.
+
+`Terrain::heights` in [terrain.rs](../src/terrain.rs) adds up four layers of gradient noise,
+which is smooth random relief of one typical width:
+
+| Layer | Width | Height |
+| --- | --- | --- |
+| Broad hills | 2048 m and 1024 m, mixed 70 to 30 | up to 288 m up or down |
+| Ridges, only on higher ground | 512 m | up to 160 m |
+| Detail | 128 m | up to 20 m up or down |
+
+Two more layers push the others sideways by up to 256 metres, which bends the hills into
+less regular shapes. The ground lies between -244 and 532 metres. All numbers are in
+[terrain.constants](../terrain.constants).
+
+A voxel is solid when its centre is not above this surface. There are no caves, water,
+plants, or materials.
+
+## Edits
+
+`World` keeps the seed and every 64³ chunk with a voxel that differs from the generated
+one. An edit that restores the generated voxel is forgotten again.
+
+Changing a voxel rebuilds the sectors that hold it on levels 0 to 6. In the coarser levels,
+a voxel is solid if at least half of what it covers is. Edits do not appear beyond level 6,
+which is about 14 kilometres away.
+
+The game has no input for digging or building yet. The storage, loading, and light for it
+are in place and tested.

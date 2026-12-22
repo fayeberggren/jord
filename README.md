@@ -14,52 +14,10 @@ of Earth's size when drawn, without seams, poles, or edges.
 
 ## How it works
 
-Terrain is generated from the constants in `terrain.constants`. `World` holds the
-seed and the voxels that differ from the generated ones.
-
-**Loading.** Twelve nested cubes of voxels surround the camera. Each level's voxels
-are twice as wide as those of the next finer one, and the coarsest level ends behind
-the horizon for cameras up to 57 km high. The cubes are divided into sectors of 256³
-voxels, which background threads generate nearest first and write straight into
-graphics memory. Every level starts with a small cube, so that the whole view is there
-early, and grows afterwards. A cube that has to move or grow is replaced at once when all
-of it is ready, so what is visible never has holes.
-
-**Level of detail.** The cubes are as large as the image needs: a coarser level takes
-over where its voxels are smaller than 0,45 pixels at the image's centre. Window size
-and field of view therefore change how much is loaded. The largest cube has 60 sectors
-along each edge, which is enough down to a vertical field of view of about 48° at 1440
-lines; narrower views show slightly larger coarse voxels. When graphics memory runs out,
-cubes shrink instead of leaving gaps.
-
-**Drawing.** A frame passes through these steps:
-
-1. *Openness* measures how much of the space around the camera is solid, in 14 nested
-   cubes from a quarter of a metre per texel up to kilometres. Only what the camera's
-   movement or an edit has changed is measured again.
-2. *Beams*, one for each corner of the image's 8×8-pixel tiles, find between which
-   distances the rays of a tile might meet anything.
-3. *Rays*, one per pixel, search that stretch in sparse trees with 4×4×4 children per node.
-   Every node also stores two parallel planes that enclose its part of the surface, so a
-   ray jumps to where it passes between them, or over the whole node.
-4. *Shading* turns what the rays hit into colours.
-5. *Edges*: pixels that an edge between voxels crosses get four more rays, and SMAA
-   smooths what is left.
-
-**Underground.** While the camera is inside solid ground, voxels stay invisible to a ray
-until it has reached air, so the way through a surface is clear.
-
-**Light.** Every face of a voxel has one brightness: its material's colour with a slight
-random grain, times the light on it. Direct light depends on the direction a face looks in.
-Indirect light also depends on the openness around it, so hollows and caves are darker
-without dimming what is lit directly. Voxels at least three pixels wide are drawn face by
-face. For smaller ones, every group of 4×4×4 voxels stores the flat surface it lies on, and
-the pixel gets the average light of the full-size voxels that make up this surface. Coarse
-levels are lit the same way, as the full-size voxels they stand for.
-
-**Pacing.** Frames follow the display's refresh rate. Nothing is drawn while the view
-stands still and nothing new has loaded. Generation uses a quarter of the processor's
-threads, at most eight, with lowered priority.
+Jord draws no triangles: for each pixel, the graphics card follows a ray through trees of
+voxels. Nested cubes of voxels surround the camera, each twice as coarse as the one inside
+it, up to beyond the horizon. The [wiki](docs/README.md) describes all of it: the world,
+loading, rendering, light, movement, performance, and what is planned.
 
 | File | Responsibility |
 | --- | --- |
