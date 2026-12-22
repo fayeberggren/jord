@@ -4,7 +4,7 @@
 use crate::{
     camera::Camera,
     frame::{FRAME_BYTES, FrameUniform, GROUPS_OFFSET, JOBS_OFFSET},
-    gpu::{Access, Buffer, COLOUR, Gpu, Image, Result, STORAGE_IMAGES, Use, image_barrier},
+    gpu::{Buffer, COLOUR, Gpu, Image, Reader, Result, STORAGE_IMAGES, Use, image_barrier},
     openness::{self, CUBE_EDGE, FillJob, Openness},
     pass::{Bindings, Kind, Pipeline, Sampler, shader},
     streaming::{FrameProgress, LEVELS, Patches, SectorTable, Streamer, TableEntry, Update},
@@ -233,17 +233,14 @@ impl Renderer {
             let slots = (commands.into_iter())
                 .map(|commands| {
                     Ok(Slot {
-                        frame: Buffer::new(&gpu, FRAME_BYTES as u64, Access::Upload)?,
+                        frame: Buffer::new(&gpu, FRAME_BYTES as u64, Reader::Gpu)?,
                         written: Default::default(),
                         commands,
                     })
                 })
                 .collect::<Result<_>>()?;
-            let table = Arc::new(Buffer::new(
-                &gpu,
-                (SectorTable::ENTRIES * size_of::<TableEntry>()) as u64,
-                Access::Upload,
-            )?);
+            let bytes = SectorTable::ENTRIES * size_of::<TableEntry>();
+            let table = Arc::new(Buffer::new(&gpu, bytes as u64, Reader::Gpu)?);
             let entries = SectorTable::new(table.mapped.cast(), table.clone());
             let renderer = Self {
                 mode,
@@ -311,7 +308,7 @@ impl Renderer {
             results: Buffer::new(
                 &self.gpu,
                 size_of_val(&NO_RESULTS) as u64 + 2 * pixels * size_of::<u32>() as u64,
-                Access::Local,
+                Reader::Gpu,
             )?,
         };
         let bindings = [

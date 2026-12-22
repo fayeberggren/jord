@@ -340,8 +340,7 @@ unsafe fn suitable_queue_family(
     }
 }
 
-/// A buffer the CPU writes and the GPU reads, in graphics memory when the
-/// processor can reach it there.
+/// Memory that both the CPU and the GPU reach.
 pub struct Buffer {
     gpu: Arc<Gpu>,
     pub handle: vk::Buffer,
@@ -355,41 +354,56 @@ pub struct Buffer {
 unsafe impl Send for Buffer {}
 unsafe impl Sync for Buffer {}
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Access {
-    /// Written by the CPU, read by the GPU.
-    Upload,
-    /// Like `Upload`, for data that the GPU uses too often to fetch it from system
-    /// memory. Only devices that show the CPU a small window of their memory do so.
-    Local,
-    /// Written by the GPU, read by the CPU.
-    Readback,
+/// Which side reads a buffer, and so has its memory near.
+#[derive(Clone, Copy)]
+pub enum Reader {
+    Gpu,
+    Cpu,
 }
 
+/// What all memory of buffers offers: the CPU can write it without telling the GPU.
+const MAPPED: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::from_raw(
+    vk::MemoryPropertyFlags::HOST_VISIBLE.as_raw()
+        | vk::MemoryPropertyFlags::HOST_COHERENT.as_raw(),
+);
+
 impl Buffer {
-    /// Creates a mapped, zeroed buffer. O(size).
-    pub fn new(gpu: &Arc<Gpu>, size: u64, access: Access) -> Result<Self> {
-        let buffer = Self::allocate(gpu, size, access, true)?.ok_or("Out of graphics memory")?;
+    /// Creates a buffer that holds zeros. O(size).
+    pub fn new(gpu: &Arc<Gpu>, size: u64, reader: Reader) -> Result<Self> {
+        let near = match reader {
+            Reader::Gpu => vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            Reader::Cpu => vk::MemoryPropertyFlags::HOST_CACHED,
+        };
+        let buffer = Self::in_first_of(gpu, size, |needs| {
+            [MAPPED | near, MAPPED].map(|wanted| gpu.memory_type(needs.memory_type_bits, wanted))
+        });
+        let buffer = buffer?.ok_or("Out of graphics memory")?;
         // SAFETY: the mapping covers `size` bytes and nothing else uses it yet.
         unsafe { buffer.mapped.write_bytes(0, size as usize) };
         Ok(buffer)
     }
 
-    /// Creates a mapped buffer, or `None` when there is no memory for it. One that
-    /// is not needed at all costs leaves some for everything else.
-    fn allocate(
+    /// Creates a buffer that the GPU reads often but the game can do without: `None` when it
+    /// would take memory that others need. What it holds at first is not defined.
+    pub fn if_room(gpu: &Arc<Gpu>, size: u64) -> Result<Option<Self>> {
+        Self::in_first_of(gpu, size, |needs| {
+            let find = |wanted| gpu.memory_type(needs.memory_type_bits, wanted);
+            let near = find(MAPPED | vk::MemoryPropertyFlags::DEVICE_LOCAL);
+            // System memory is slow, so it only has to do where the CPU reaches no more than a
+            // window of the graphics card's own.
+            let far = find(MAPPED).filter(|_| !near.is_some_and(|near| gpu.is_reachable(near)));
+            [near, far].map(|memory_type| {
+                memory_type.filter(|memory_type| gpu.has_room(*memory_type, needs.size))
+            })
+        })
+    }
+
+    /// Creates a mapped buffer in the first of some types of memory that has room for it.
+    fn in_first_of(
         gpu: &Arc<Gpu>,
         size: u64,
-        access: Access,
-        is_needed: bool,
+        memory_types: impl Fn(&vk::MemoryRequirements) -> [Option<u32>; 2],
     ) -> Result<Option<Self>> {
-        let coherent =
-            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-        let preferred = coherent
-            | match access {
-                Access::Upload | Access::Local => vk::MemoryPropertyFlags::DEVICE_LOCAL,
-                Access::Readback => vk::MemoryPropertyFlags::HOST_CACHED,
-            };
         // SAFETY: every handle is live, and each failure path releases what the
         // steps before it created.
         unsafe {
@@ -404,15 +418,7 @@ impl Buffer {
                 None,
             )?;
             let requirements = gpu.device.get_buffer_memory_requirements(handle);
-            let find = |wanted| gpu.memory_type(requirements.memory_type_bits, wanted);
-            let best = find(preferred);
-            let is_enough =
-                access == Access::Local && !is_needed && best.is_some_and(|t| gpu.is_reachable(t));
-            let other = find(coherent).filter(|_| !is_enough);
-            for memory_type in best.into_iter().chain(other) {
-                if !is_needed && !gpu.has_room(memory_type, requirements.size) {
-                    continue;
-                }
+            for memory_type in memory_types(&requirements).into_iter().flatten() {
                 let mut flags = vk::MemoryAllocateFlagsInfo::default()
                     .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
                 let allocation = vk::MemoryAllocateInfo::default()
@@ -501,7 +507,7 @@ impl BlockMemory for GpuBlocks {
     fn allocate_block(&self) -> Option<Place> {
         // The shader reads a whole tree node even where only a leaf's word is stored.
         let size = (BLOCK_BYTES + NODE_WORDS * size_of::<u64>()) as u64;
-        let buffer = Buffer::allocate(&self.gpu, size, Access::Local, false).ok()??;
+        let buffer = Buffer::if_room(&self.gpu, size).ok()??;
         let block = Place {
             words: buffer.mapped.as_ptr().cast(),
             address: buffer.address,

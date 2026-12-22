@@ -11,7 +11,7 @@
 use ash::vk;
 use jord::{
     camera::Camera,
-    gpu::{Access, Buffer, Gpu, GpuBlocks, Image, Instance, Result},
+    gpu::{Buffer, Gpu, GpuBlocks, Image, Instance, Reader, Result},
     renderer::{COLOUR_FORMAT, FRAMES_IN_FLIGHT, GpuTime, Mode, Output, Renderer},
     storage::SectorStorage,
     streaming::{Streamer, Update, View},
@@ -132,7 +132,7 @@ impl Headless {
     fn save(&self, path: &str) -> Result<()> {
         self.renderer.wait_until_unfinished(0)?;
         let pixels = self.extent.width as usize * self.extent.height as usize;
-        let buffer = Buffer::new(&self.gpu, pixels as u64 * 4, Access::Readback)?;
+        let buffer = Buffer::new(&self.gpu, pixels as u64 * 4, Reader::Cpu)?;
         let region = vk::BufferImageCopy::default()
             .image_subresource(vk::ImageSubresourceLayers {
                 aspect_mask: vk::ImageAspectFlags::COLOR,
