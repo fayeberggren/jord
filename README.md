@@ -36,7 +36,7 @@ loading, rendering, light, movement, performance, and what is planned.
 | `src/frame.rs` | What the shaders know about a frame |
 | `src/openness.rs` | Which parts of the openness cubes to measure |
 | `src/renderer.rs`, `src/pass.rs` | The steps of a frame, their pipelines and bindings |
-| `src/presentation.rs` | Images that the window can show, fences |
+| `src/presentation.rs`, `src/fences.rs` | Images that the window can show, taking turns with the compositor |
 | `src/gpu.rs` | Device, memory |
 | `src/glsl.rs` | Comparing the shaders with Rust in tests |
 | `shaders/world.glsl` | Looking up voxels |
@@ -61,6 +61,7 @@ Jord also uses these Wayland protocols where the compositor has them:
 | --- | --- |
 | `wp_fractional_scale_manager_v1`, `wp_viewporter` | One pixel for each unit of the window's size |
 | `wp_fifo_manager_v1` | Each frame waits until the compositor asks for it |
+| `wp_linux_drm_syncobj_manager_v1` | An unfinished frame may show if the compositor does not wait for the fences of an image's memory |
 | `wp_presentation` | Finished frames may queue up, so input shows a little later |
 | `zwp_relative_pointer_manager_v1` | The mouse only turns the view as far as the cursor can move |
 | `zwp_pointer_constraints_v1` | The hidden cursor can leave the window |

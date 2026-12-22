@@ -2,14 +2,14 @@
 //! two from using one at the same time.
 
 use crate::{
+    fences::{Card, Fences},
     gpu::{Gpu, Result},
     renderer::{COLOUR_FORMAT, FRAMES_IN_FLIGHT, Output},
-    system,
-    window::{BufferId, Offers, PATIENCE, SharedImage, Size, Window},
+    window::{Buffer, Offers, PATIENCE, SharedImage, Size, Window},
 };
 use ash::vk;
 use std::{
-    os::fd::{AsFd, FromRawFd, IntoRawFd, OwnedFd},
+    os::fd::{AsFd, FromRawFd, IntoRawFd, OwnedFd, RawFd},
     sync::Arc,
 };
 
@@ -24,16 +24,19 @@ const DMA_BUF: vk::ExternalMemoryHandleTypeFlags = vk::ExternalMemoryHandleTypeF
 const SYNC_FILE: vk::ExternalSemaphoreHandleTypeFlags =
     vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD;
 
+/// Stands for the file of a fence that nobody has to wait for.
+const ALREADY_SIGNALLED: RawFd = -1;
+
 /// A layout of images by its modifier, and how many memory planes it has.
 type Layout = (u64, usize);
 
 struct WindowImage {
     handle: vk::Image,
     memory: vk::DeviceMemory,
-    dma_buf: OwnedFd,
-    buffer: BufferId,
+    fences: Fences,
+    buffer: Buffer,
     /// The frame it was last used for.
-    frame: u64,
+    frame: Option<u64>,
 }
 
 /// An image to draw the next frame into.
@@ -53,13 +56,15 @@ pub struct Presenter {
     /// Signalled when an image may be written and when it has been, for each frame in
     /// flight.
     semaphores: Vec<[vk::Semaphore; 2]>,
+    /// Where to make timelines, if the compositor knows them too.
+    card: Option<Arc<Card>>,
     memory_files: ash::khr::external_memory_fd::Device,
     semaphore_files: ash::khr::external_semaphore_fd::Device,
     modifiers: ash::ext::image_drm_format_modifier::Device,
     gpu: Arc<Gpu>,
 }
 impl Presenter {
-    pub fn new(gpu: Arc<Gpu>) -> Result<Self> {
+    pub fn new(gpu: Arc<Gpu>, window: &Window) -> Result<Self> {
         let (instance, device) = (&gpu.instance.handle, &gpu.device);
         let semaphore = || {
             let mut export = vk::ExportSemaphoreCreateInfo::default().handle_types(SYNC_FILE);
@@ -75,6 +80,7 @@ impl Presenter {
             semaphores: (0..FRAMES_IN_FLIGHT)
                 .map(|_| Ok([semaphore()?, semaphore()?]))
                 .collect::<Result<_>>()?,
+            card: (gpu.render_node.filter(|_| window.has_timelines())).and_then(Card::open),
             memory_files: ash::khr::external_memory_fd::Device::new(instance, device),
             semaphore_files: ash::khr::external_semaphore_fd::Device::new(instance, device),
             modifiers: ash::ext::image_drm_format_modifier::Device::new(instance, device),
@@ -118,7 +124,7 @@ impl Presenter {
     pub fn acquire(&mut self, window: &mut Window, frame: u64) -> Result<Option<Acquired>> {
         let free = |images: &[WindowImage], window: &Window| {
             (images.iter().enumerate())
-                .filter(|(_, image)| !window.holds(image.buffer))
+                .filter(|(_, image)| image.fences.is_free(window, image.buffer, image.frame))
                 .min_by_key(|(_, image)| image.frame)
                 .map(|(index, _)| index)
         };
@@ -136,16 +142,16 @@ impl Presenter {
             return Ok(None);
         };
         let image = &mut self.images[index];
-        image.frame = frame;
+        let last = image.frame.replace(frame);
         let [acquired, finished] = self.semaphores[(frame % FRAMES_IN_FLIGHT) as usize];
-        let fence = system::fence_of_use(image.dma_buf.as_fd())
+        let fence = (image.fences.end_of_use(last))
             .map_err(|error| format!("Cannot wait for the compositor: {error}"))?;
         // The import takes the descriptor over only when it succeeds.
         let info = vk::ImportSemaphoreFdInfoKHR::default()
             .semaphore(acquired)
             .flags(vk::SemaphoreImportFlags::TEMPORARY)
             .handle_type(SYNC_FILE)
-            .fd(fence.into_raw_fd());
+            .fd(fence.map_or(ALREADY_SIGNALLED, IntoRawFd::into_raw_fd));
         // SAFETY: the frame that last waited for this semaphore has finished.
         unsafe { self.semaphore_files.import_semaphore_fd(&info)? };
         Ok(Some(Acquired {
@@ -173,15 +179,13 @@ impl Presenter {
             .semaphore(acquired.finished)
             .handle_type(SYNC_FILE);
         // SAFETY: a submitted frame signals the semaphore, and nobody else owns the
-        // resulting descriptor, which is negative if that has happened already.
+        // resulting file.
         let fence = unsafe {
             let descriptor = self.semaphore_files.get_semaphore_fd(&info)?;
-            (descriptor >= 0).then(|| OwnedFd::from_raw_fd(descriptor))
+            (descriptor != ALREADY_SIGNALLED).then(|| OwnedFd::from_raw_fd(descriptor))
         };
-        if let Some(fence) = fence {
-            system::add_write_fence(image.dma_buf.as_fd(), fence.as_fd())
-                .map_err(|error| format!("Cannot let the compositor wait: {error}"))?;
-        }
+        (image.fences.hand_over(window, frame, fence))
+            .map_err(|error| format!("Cannot let the compositor wait: {error}"))?;
         window.show(image.buffer, size, frame)
     }
 
@@ -245,18 +249,22 @@ impl Presenter {
                 );
                 *plane = [layout.offset.try_into()?, layout.row_pitch.try_into()?];
             }
+            let fences = Fences::new(self.card.as_ref(), dma_buf.as_fd())
+                .map_err(|error| format!("Cannot make fences for an image: {error}"))?;
+            let timeline = fences.share()?;
             let buffer = window.add_buffer(&SharedImage {
                 dma_buf: dma_buf.as_fd(),
                 size: [self.extent.width, self.extent.height],
                 modifier,
                 planes: &planes[..count],
+                timeline: timeline.as_ref().map(OwnedFd::as_fd),
             })?;
             Ok(WindowImage {
                 handle,
                 memory,
-                dma_buf,
+                fences,
                 buffer,
-                frame: 0,
+                frame: None,
             })
         }
     }

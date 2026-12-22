@@ -47,11 +47,6 @@ struct Control {
     kind: c_int,
     descriptors: [RawFd; MAXIMUM_DESCRIPTORS],
 }
-#[repr(C)]
-struct SyncFile {
-    flags: u32,
-    descriptor: RawFd,
-}
 
 unsafe extern "C" {
     fn eventfd(initial: c_uint, flags: c_int) -> c_int;
@@ -157,6 +152,21 @@ pub fn receive(
     Ok(received)
 }
 
+/// Runs a request of a file on a structure.
+///
+/// # Safety
+/// The request takes a `T`, whose pointers are valid for it.
+pub unsafe fn control<T>(file: BorrowedFd, request: c_ulong, argument: &mut T) -> io::Result<()> {
+    loop {
+        // SAFETY: guaranteed by the caller.
+        let result = unsafe { ioctl(file.as_raw_fd(), request, ptr::from_mut(argument)) };
+        match check(result as isize) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            result => return result.map(|_| ()),
+        }
+    }
+}
+
 pub const READABLE: c_short = 1;
 pub const WRITABLE: c_short = 4;
 
@@ -216,46 +226,4 @@ impl AsFd for Waker {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.0.as_fd()
     }
-}
-
-const DMA_BUF_IOCTL_EXPORT_SYNC_FILE: c_ulong = 0xc008_6202;
-const DMA_BUF_IOCTL_IMPORT_SYNC_FILE: c_ulong = 0x4008_6203;
-const DMA_BUF_SYNC_WRITE: u32 = 2;
-
-/// A fence that is signalled when all use of a dma-buf so far has ended, so that it may be
-/// written. O(fences of the dma-buf).
-pub fn fence_of_use(dma_buf: BorrowedFd) -> io::Result<OwnedFd> {
-    let mut file = SyncFile {
-        flags: DMA_BUF_SYNC_WRITE,
-        descriptor: -1,
-    };
-    // SAFETY: the request takes and fills this structure, and nobody else owns the
-    // descriptor in it.
-    unsafe {
-        let result = ioctl(
-            dma_buf.as_raw_fd(),
-            DMA_BUF_IOCTL_EXPORT_SYNC_FILE,
-            &raw mut file,
-        );
-        check(result as isize)?;
-        Ok(OwnedFd::from_raw_fd(file.descriptor))
-    }
-}
-
-/// Makes everyone who reads a dma-buf from now on wait for a fence. O(fences of the
-/// dma-buf).
-pub fn add_write_fence(dma_buf: BorrowedFd, fence: BorrowedFd) -> io::Result<()> {
-    let file = SyncFile {
-        flags: DMA_BUF_SYNC_WRITE,
-        descriptor: fence.as_raw_fd(),
-    };
-    // SAFETY: the request only reads this structure.
-    let result = unsafe {
-        ioctl(
-            dma_buf.as_raw_fd(),
-            DMA_BUF_IOCTL_IMPORT_SYNC_FILE,
-            &raw const file,
-        )
-    };
-    check(result as isize).map(|_| ())
 }

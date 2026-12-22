@@ -1,6 +1,7 @@
 //! The window: its size and the images it shows.
 
 use crate::{
+    fences,
     gpu::Result,
     input::{Input, KEYBOARD_ON_KEYMAP},
     system::Waker,
@@ -99,6 +100,11 @@ const BUFFER_PLANES_CREATE_IMMED: u16 = 3;
 const BUFFER_PLANES_ON_FAILED: u16 = 1;
 const BUFFER_DESTROY: u16 = 0;
 const BUFFER_ON_RELEASE: u16 = 0;
+const TIMELINES_GET_SURFACE: u16 = 1;
+const TIMELINES_IMPORT_TIMELINE: u16 = 2;
+const TIMELINE_DESTROY: u16 = 0;
+const POINTS_SET_ACQUIRE_POINT: u16 = 1;
+const POINTS_SET_RELEASE_POINT: u16 = 2;
 const PRESENTATION_FEEDBACK: u16 = 1;
 const PRESENTATION_ON_PRESENTED: u16 = 1;
 const FIFO_GET_FIFO: u16 = 1;
@@ -123,10 +129,17 @@ pub struct SharedImage<'a> {
     pub modifier: u64,
     /// Offset and bytes per row of each memory plane.
     pub planes: &'a [[u32; 2]],
+    /// Where the [`fences::points`] of its frames are, for a compositor that
+    /// [`Window::has_timelines`].
+    pub timeline: Option<BorrowedFd<'a>>,
 }
 
-/// The name of a [`SharedImage`] that the compositor knows.
-pub type BufferId = u32;
+/// A [`SharedImage`] that the compositor knows, by the names it has there.
+#[derive(Clone, Copy)]
+pub struct Buffer {
+    id: u32,
+    timeline: Option<u32>,
+}
 
 /// Layouts of images that the compositor takes, by their modifiers: groups that it likes
 /// ever less.
@@ -151,7 +164,8 @@ struct Configuration {
 pub struct Window {
     connection: Connection<Object>,
     waker: Waker,
-    /// The worker threads have called [`Waker::wake`], or the compositor has made new offers.
+    /// Someone has called [`Waker::wake`], a timeline has given an image back, or the
+    /// compositor has made new offers.
     pub is_woken: bool,
     pub is_closing: bool,
     /// Nobody can see the window.
@@ -171,8 +185,12 @@ pub struct Window {
     formats: Formats,
     offers: Offers,
     device: u64,
-    /// Buffers that the compositor uses, and whether to destroy them after that.
-    held: Vec<(BufferId, bool)>,
+    /// Buffers without a timeline that the compositor uses, and whether to destroy them
+    /// after that.
+    held: Vec<(u32, bool)>,
+    timelines: Option<u32>,
+    /// Takes the points of each frame. Once it exists, no frame may lack them.
+    points: Option<u32>,
     presentation: Option<u32>,
     fifo: Option<u32>,
     /// The last frame that the compositor was given.
@@ -208,6 +226,7 @@ impl Window {
             .bind(&mut connection, "xdg_wm_base", [1, 6])
             .ok_or("The compositor does not support xdg_wm_base")?;
         let presentation = globals.bind(&mut connection, "wp_presentation", [1, 1]);
+        let timelines = globals.bind(&mut connection, "wp_linux_drm_syncobj_manager_v1", [1, 1]);
 
         let object = Object::Silent("wl_surface");
         let surface = connection.make(compositor, COMPOSITOR_CREATE_SURFACE, object, &[]);
@@ -254,6 +273,8 @@ impl Window {
             offers: Offers::new(),
             device: 0,
             held: Vec::new(),
+            timelines,
+            points: None,
             presentation,
             fifo,
             given: None,
@@ -291,6 +312,10 @@ impl Window {
     }
     pub fn offers(&self) -> &Offers {
         &self.offers
+    }
+    /// Whether the compositor takes fences by points on timelines.
+    pub fn has_timelines(&self) -> bool {
+        self.timelines.is_some()
     }
     pub fn size(&self) -> Size {
         let to_pixels = |axis: i32| {
@@ -349,7 +374,7 @@ impl Window {
     }
 
     /// Makes an image known to the compositor. O(planes).
-    pub fn add_buffer(&mut self, image: &SharedImage) -> Result<BufferId> {
+    pub fn add_buffer(&mut self, image: &SharedImage) -> Result<Buffer> {
         let object = Object::BufferPlanes;
         let planes = (self.connection).make(self.dma_bufs, DMA_BUF_CREATE_PARAMS, object, &[]);
         for (index, [offset, pitch]) in image.planes.iter().enumerate() {
@@ -363,40 +388,62 @@ impl Window {
             ];
             (self.connection).request(planes, BUFFER_PLANES_ADD, &arguments);
         }
-        let buffer = self.connection.create(Object::Buffer);
+        let id = self.connection.create(Object::Buffer);
         let [width, height] = image.size.map(Uint);
-        let arguments = [Uint(buffer), width, height, Uint(FORMAT), Uint(0)];
+        let arguments = [Uint(id), width, height, Uint(FORMAT), Uint(0)];
         (self.connection).request(planes, BUFFER_PLANES_CREATE_IMMED, &arguments);
         (self.connection).destroy(planes, BUFFER_PLANES_DESTROY);
-        Ok(buffer)
+        let timeline = match (self.timelines, image.timeline) {
+            (Some(timelines), Some(file)) => {
+                self.connection.attach(file.try_clone_to_owned()?);
+                Some(self.add_timeline(timelines))
+            }
+            _ => None,
+        };
+        Ok(Buffer { id, timeline })
     }
 
-    /// Forgets a buffer, but not before the compositor has stopped using it: until then
-    /// it may be what the window shows. O(buffers).
-    pub fn remove_buffer(&mut self, buffer: BufferId) {
-        match self.held.iter_mut().find(|(held, _)| *held == buffer) {
+    /// Names the timeline whose file is attached.
+    fn add_timeline(&mut self, timelines: u32) -> u32 {
+        let connection = &mut self.connection;
+        if self.points.is_none() {
+            let object = Object::Silent("wp_linux_drm_syncobj_surface_v1");
+            let surface = [self.surface];
+            self.points = Some(connection.make(timelines, TIMELINES_GET_SURFACE, object, &surface));
+        }
+        let object = Object::Silent("wp_linux_drm_syncobj_timeline_v1");
+        connection.make(timelines, TIMELINES_IMPORT_TIMELINE, object, &[])
+    }
+
+    /// Forgets a buffer, one without a timeline not before the compositor has stopped using
+    /// it. The window may go on showing it, so its image must not change any more. O(buffers).
+    pub fn remove_buffer(&mut self, buffer: Buffer) {
+        if let Some(timeline) = buffer.timeline {
+            self.connection.destroy(timeline, TIMELINE_DESTROY);
+        }
+        match self.held.iter_mut().find(|(held, _)| *held == buffer.id) {
             Some((_, is_removed)) => *is_removed = true,
-            None => self.connection.destroy(buffer, BUFFER_DESTROY),
+            None => self.connection.destroy(buffer.id, BUFFER_DESTROY),
         }
     }
 
-    /// Whether the compositor may still read a buffer. Even after that, the image has
-    /// fences that have to be waited for. O(buffers).
-    pub fn holds(&self, buffer: BufferId) -> bool {
-        self.held.iter().any(|(held, _)| *held == buffer)
+    /// Whether the compositor may still read a buffer without a timeline. Even after that,
+    /// the image has fences that have to be waited for. O(buffers).
+    pub fn holds(&self, buffer: Buffer) -> bool {
+        self.held.iter().any(|(held, _)| *held == buffer.id)
     }
 
     /// Shows a buffer from the next free refresh of the display on. It holds frame number
     /// `frame`, drawn for `size`. Without a queue in the compositor, this waits until it asks
     /// for the frame.
-    pub fn show(&mut self, buffer: BufferId, size: Size, frame: u64) -> Result<()> {
+    pub fn show(&mut self, buffer: Buffer, size: Size, frame: u64) -> Result<()> {
         if self.fifo.is_none() {
             // The frame would replace the last one.
             self.wait_while(Some(PATIENCE), |window| window.turned < window.given)?;
         }
         self.answer(size);
         let (connection, surface) = (&mut self.connection, self.surface);
-        connection.request(surface, SURFACE_ATTACH, &[Uint(buffer), Int(0), Int(0)]);
+        connection.request(surface, SURFACE_ATTACH, &[Uint(buffer.id), Int(0), Int(0)]);
         let everything = [Int(0), Int(0), Int(i32::MAX), Int(i32::MAX)];
         connection.request(surface, SURFACE_DAMAGE_BUFFER, &everything);
         if let Some(fifo) = self.fifo {
@@ -409,8 +456,16 @@ impl Window {
             let shown = [Uint(surface), Uint(connection.create(Object::Shown(frame)))];
             connection.request(presentation, PRESENTATION_FEEDBACK, &shown);
         }
+        if let (Some(points), Some(timeline)) = (self.points, buffer.timeline) {
+            let opcodes = [POINTS_SET_ACQUIRE_POINT, POINTS_SET_RELEASE_POINT];
+            for (opcode, point) in opcodes.into_iter().zip(fences::points(frame)) {
+                let arguments = [timeline, (point >> 32) as u32, point as u32].map(Uint);
+                connection.request(points, opcode, &arguments);
+            }
+        } else {
+            self.held.push((buffer.id, false));
+        }
         connection.request(surface, SURFACE_COMMIT, &[]);
-        self.held.push((buffer, false));
         connection.flush()
     }
 
@@ -721,13 +776,14 @@ pub(crate) mod tests {
                 .collect();
             (answered, [count(SURFACE_ATTACH), count(SURFACE_COMMIT)])
         }
-        fn add_buffer(&mut self) -> BufferId {
+        fn add_buffer(&mut self) -> Buffer {
             let file = temporary_file(&[]);
             let image = SharedImage {
                 dma_buf: file.as_fd(),
                 size: [1, 1],
                 modifier: 0,
                 planes: &[[0, 4]],
+                timeline: self.window.has_timelines().then(|| file.as_fd()),
             };
             self.window.add_buffer(&image).unwrap()
         }
@@ -789,13 +845,37 @@ pub(crate) mod tests {
         scene.window.show(shown, size, 0).unwrap();
         scene.requests();
         scene.window.remove_buffer(unused);
-        assert_eq!(scene.requests(), [(unused, BUFFER_DESTROY, vec![])]);
+        assert_eq!(scene.requests(), [(unused.id, BUFFER_DESTROY, vec![])]);
         scene.window.remove_buffer(shown);
         assert!(scene.window.holds(shown));
         assert_eq!(scene.requests(), []);
-        scene.send(shown, BUFFER_ON_RELEASE, &[]).unwrap();
-        assert_eq!(scene.requests(), [(shown, BUFFER_DESTROY, vec![])]);
+        scene.send(shown.id, BUFFER_ON_RELEASE, &[]).unwrap();
+        assert_eq!(scene.requests(), [(shown.id, BUFFER_DESTROY, vec![])]);
         assert!(!scene.window.holds(shown));
+    }
+
+    #[test]
+    fn frames_name_their_points_on_the_timeline_of_their_image() {
+        let mut scene = Scene::new(&["wp_linux_drm_syncobj_manager_v1"]);
+        let size = scene.window.size();
+        let buffer = scene.add_buffer();
+        let (points, timeline) = (scene.window.points.unwrap(), buffer.timeline.unwrap());
+        scene.window.show(buffer, size, 1 << 32).unwrap();
+        let named: Vec<_> = (scene.requests().into_iter())
+            .filter(|(id, _, _)| *id == points)
+            .collect();
+        let expected = [
+            (points, POINTS_SET_ACQUIRE_POINT, vec![timeline, 2, 1]),
+            (points, POINTS_SET_RELEASE_POINT, vec![timeline, 2, 2]),
+        ];
+        assert_eq!(named, expected);
+        // No release of the buffer has to come.
+        scene.window.remove_buffer(buffer);
+        let expected = [
+            (timeline, TIMELINE_DESTROY, vec![]),
+            (buffer.id, BUFFER_DESTROY, vec![]),
+        ];
+        assert_eq!(scene.requests(), expected);
     }
 
     #[test]

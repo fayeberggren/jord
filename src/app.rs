@@ -182,7 +182,7 @@ pub fn run() -> Result<()> {
         return Ok(());
     }
     let gpu = Gpu::new(Instance::new()?, Some(window.device()))?;
-    let mut presenter = Presenter::new(gpu.clone())?;
+    let mut presenter = Presenter::new(gpu.clone(), &window)?;
     let mut renderer = Renderer::new(gpu.clone(), Mode::Normal)?;
     let world = World::default();
     let mut camera = first_camera(&world);

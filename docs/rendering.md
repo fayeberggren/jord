@@ -91,9 +91,18 @@ on the display, one waiting behind it, and two being drawn. Jord and the composi
 which arrangements of pixels in memory they can use, and the driver picks the best that both
 know. A full-screen image can then go to the display without another copy.
 
-Each image carries fences from the kernel. The compositor waits for Jord's fence before it
-reads an image, and Jord's next frame waits for the compositor's fence before it writes to that
-image again. The processor waits for neither.
+Jord and the compositor take turns with each image through fences from the kernel, which tell
+when a graphics card has finished. The compositor waits for Jord's fence before it reads an
+image, and Jord's next frame waits for the compositor's fence before it writes to that image
+again. The processor waits for neither.
+
+[fences.rs](../src/fences.rs) hands the fences over in one of two ways:
+
+- With the protocol `linux-drm-syncobj-v1`, each frame names two points on a timeline of its
+  image: one for Jord's fence and one for the compositor's.
+- Without it, the kernel keeps the fences with the image's memory. The driver may tell the kernel
+  not to act on them by itself, as the one for AMD cards does, so the compositor has to look for
+  them. A compositor that does not, such as Cage, may show an unfinished frame.
 
 Every refresh of the display shows one new image. Jord starts a frame only when the one before
 the last has reached the display, so finished images do not pile up and your input shows soon.

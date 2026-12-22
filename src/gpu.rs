@@ -70,6 +70,8 @@ pub struct Gpu {
     pub largest_image: u32,
     /// The compositor draws with this device too.
     pub is_compositors: bool,
+    /// The number of the file through which the kernel offers the device for drawing only.
+    pub render_node: Option<u64>,
     has_memory_budget: bool,
     memory: vk::PhysicalDeviceMemoryProperties,
 }
@@ -93,11 +95,15 @@ impl Gpu {
                     candidates.push((physical, family, extensions, properties));
                 }
             }
-            let is_compositors = |physical, extensions: &Extensions| {
-                compositor.is_some_and(|number| {
-                    extensions.has(ash::ext::physical_device_drm::NAME)
-                        && device_numbers(&instance.handle, physical).contains(&Some(number))
-                })
+            let numbers = |physical, extensions: &Extensions| {
+                if extensions.has(ash::ext::physical_device_drm::NAME) {
+                    device_numbers(&instance.handle, physical)
+                } else {
+                    [None; 2]
+                }
+            };
+            let is_compositors = |numbers: [Option<u64>; 2]| {
+                compositor.is_some_and(|compositor| numbers.contains(&Some(compositor)))
             };
             let (physical, queue_family, extensions, properties) = candidates
                 .into_iter()
@@ -110,13 +116,15 @@ impl Gpu {
                         vk::PhysicalDeviceType::VIRTUAL_GPU => 1,
                         _ => 0,
                     };
-                    (is_compositors(*physical, extensions), speed)
+                    (is_compositors(numbers(*physical, extensions)), speed)
                 })
                 .ok_or(
                     "No graphics card supports Vulkan 1.3 with 64-bit shader integers, scalar \
                      block layout, 18 storage images of 8-bit and other formats, compute \
                      groups of 512, and, for a window, sharing images with other programs",
                 )?;
+
+            let numbers = numbers(physical, &extensions);
 
             let mut names = Vec::new();
             if compositor.is_some() {
@@ -161,7 +169,8 @@ impl Gpu {
                 queue: device.get_device_queue(queue_family, 0),
                 timestamp_period: properties.limits.timestamp_period,
                 largest_image: properties.limits.max_image_dimension2_d,
-                is_compositors: is_compositors(physical, &extensions),
+                is_compositors: is_compositors(numbers),
+                render_node: numbers[1],
                 has_memory_budget,
                 memory: instance
                     .handle
