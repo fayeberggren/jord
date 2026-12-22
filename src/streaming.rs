@@ -323,7 +323,7 @@ pub struct Streamer {
     rebuilt: HashMap<(usize, SectorPosition), u64>,
     /// Allocations to free once the given number of frames has completed.
     retired: VecDeque<(u64, Allocation)>,
-    /// Span asked for last, and the largest one that memory has allowed since.
+    /// Span asked for last, and the largest one to try in the memory there is.
     wanted_span: i64,
     span_limit: i64,
     /// When to try again after memory ran out, and how long to wait the next time.
@@ -377,7 +377,7 @@ impl Streamer {
             rebuilt: HashMap::new(),
             retired: VecDeque::new(),
             wanted_span: 0,
-            span_limit: 0,
+            span_limit: *SPANS.end(),
             memory_retry: None,
             retry_delay: MEMORY_RETRY,
             is_starved: false,
@@ -405,11 +405,16 @@ impl Streamer {
     pub fn groups(&self, level: usize) -> (&Groups, u64) {
         (&self.levels[level].groups, self.levels[level].version)
     }
+    /// Whether memory has kept boxes small and may be tried again.
+    fn may_grow(&self) -> bool {
+        self.span_limit < self.wanted_span && self.memory_retry.is_none()
+    }
     /// Whether more will appear without a change of the view.
     pub fn is_loading(&self) -> bool {
         self.jobs > 0
             || !self.edited.is_empty()
             || self.is_blocked
+            || self.may_grow()
             || self.levels.iter().any(|level| level.target.is_some())
     }
     /// How soon [`Self::update`] should run again even if the view stays the same;
@@ -418,8 +423,9 @@ impl Streamer {
         if self.is_loading() {
             return Some(LOADING_CHECK);
         }
+        let is_short = self.is_starved || self.span_limit < self.wanted_span;
         (self.memory_retry)
-            .filter(|_| self.is_starved || !self.postponed.is_empty())
+            .filter(|_| is_short || !self.postponed.is_empty())
             .map(|retry| retry.saturating_duration_since(Instant::now()))
     }
 
@@ -462,10 +468,10 @@ impl Streamer {
             self.edited.append(&mut self.postponed);
         }
         (self.is_starved, self.is_blocked) = (false, false);
-        if view.span != self.wanted_span {
-            self.wanted_span = view.span;
-            self.span_limit = *SPANS.end();
-            self.retry_delay = MEMORY_RETRY;
+        self.wanted_span = view.span;
+        // Step by step, so that running out again costs little.
+        if self.may_grow() && self.levels.iter().all(|level| level.target.is_none()) {
+            self.span_limit += 2;
         }
         let wanted = view.span.min(self.span_limit);
         let mut is_covered = false;
@@ -508,6 +514,8 @@ impl Streamer {
             level.visible = None;
             level.version += 1;
             is_smaller = true;
+            // What it held is enough for its next box.
+            self.memory_retry = self.memory_retry.map(|_| Instant::now());
         }
         if let Some(target) = level.target.take() {
             if !is_useful(&target.bounds) {
@@ -518,7 +526,9 @@ impl Streamer {
             } else {
                 if !target.failed {
                     level.visible = Some(target.bounds);
-                    self.retry_delay = MEMORY_RETRY;
+                    if self.span_limit >= self.wanted_span {
+                        self.retry_delay = MEMORY_RETRY;
+                    }
                 }
                 is_smaller = true;
             }
@@ -669,9 +679,12 @@ impl Streamer {
                 let cancelled = self.queue.cancel(target.revision);
                 target.outstanding -= cancelled;
                 self.jobs -= cancelled;
-                self.span_limit = (self.span_limit)
-                    .min(target.bounds.span * 3 / 8 * 2)
-                    .max(*SPANS.start());
+                // The next box is as large as the one that fitted, or a quarter smaller.
+                let span = target.bounds.span;
+                let fitting = (level.visible.map(|visible| visible.span))
+                    .filter(|visible| *visible < span)
+                    .unwrap_or(span * 3 / 8 * 2);
+                self.span_limit = self.span_limit.min(fitting).max(*SPANS.start());
             }
         }
         if !has_failed {
@@ -1243,8 +1256,25 @@ mod tests {
             fixture.frame(camera, 0.0);
             std::thread::sleep(Duration::from_millis(1));
         }
-        assert_eq!(fixture.streamer.span_limit, 44);
+        assert_eq!(fixture.streamer.span_limit, SPAN);
         assert_eq!(fixture.streamer.visible(0).unwrap().span, SPAN);
+        fixture.assert_matches_world(camera);
+
+        // Later attempts find the largest box that fits.
+        let start = Instant::now();
+        while fixture.streamer.next_update() == Some(LOADING_CHECK)
+            || fixture.streamer.span_limit == SPAN
+        {
+            if fixture.streamer.span_limit == SPAN {
+                fixture.streamer.memory_retry = Some(Instant::now());
+            }
+            assert!(start.elapsed() < Duration::from_secs(120), "never settled");
+            fixture.frame(camera, 0.0);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let span = fixture.streamer.visible(0).unwrap().span;
+        assert!(span > SPAN && span < 60, "{span}");
+        assert_eq!(fixture.streamer.span_limit, span);
         fixture.assert_matches_world(camera);
     }
 }
