@@ -24,8 +24,22 @@ use std::{
     time::{Duration, Instant},
 };
 
+const NAMES: [&str; 10] = [
+    "width", "height", "mode", "x", "z", "above", "yaw", "pitch", "fov", "frames",
+];
+
 struct Settings(HashMap<String, String>);
 impl Settings {
+    fn new(arguments: impl Iterator<Item = String>) -> Result<Self> {
+        let mut settings = HashMap::new();
+        for argument in arguments {
+            let (name, value) = (argument.split_once('='))
+                .filter(|(name, _)| NAMES.contains(name))
+                .ok_or_else(|| format!("{argument} is no setting"))?;
+            settings.insert(name.to_owned(), value.to_owned());
+        }
+        Ok(Self(settings))
+    }
     fn number(&self, name: &str, default: f64) -> f64 {
         self.0.get(name).map_or(default, |value| {
             value
@@ -245,14 +259,7 @@ fn main() -> Result<()> {
     let mut arguments = std::env::args().skip(1);
     let command = arguments.next().unwrap_or_default();
     let file = (command == "image").then(|| arguments.next().expect("a file name"));
-    let settings = Settings(
-        arguments
-            .map(|argument| {
-                let (name, value) = argument.split_once('=').expect("name=value");
-                (name.to_owned(), value.to_owned())
-            })
-            .collect(),
-    );
+    let settings = Settings::new(arguments)?;
     match (command.as_str(), file) {
         ("image", Some(file)) => {
             let mut headless = Headless::new(&settings)?;
