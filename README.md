@@ -52,7 +52,8 @@ loading, rendering, light, movement, performance, and what is planned.
 - `glslc`
 - The Vulkan loader, and a graphics card and driver with Vulkan 1.3, 64-bit shader integers,
   scalar block layout, and images shared as dma-bufs with format modifiers
-- A Wayland compositor with `xdg_wm_base` and version 4 of `zwp_linux_dmabuf_v1`
+- A Wayland compositor with `xdg_wm_base` and version 4 of `wl_compositor` and
+  `zwp_linux_dmabuf_v1`
 
 Jord also uses these Wayland protocols where the compositor has them:
 
