@@ -707,66 +707,76 @@ mod tests {
         [0, 0, slab << 32, air | solid << 32]
     }
 
+    /// Checks what the slabs of a column's sectors promise, and returns the share of points
+    /// near their nodes that they promise something about.
+    fn promised_share(world: &World, column: SectorColumn, heights: Range<i64>) -> f64 {
+        let (mut promised, mut checked) = (0, 0);
+        let mut builder = SectorBuilder::default();
+        let mut sectors = builder.begin(ColumnSource::capture(world, column, heights.clone()));
+        for y in heights {
+            let SectorContent::Tree(words) = sectors.build(y) else {
+                continue;
+            };
+            let table = table_node(words);
+            for i in 0..50_000usize {
+                let voxel = [i * 37 % 256, i * 101 % 256, (i * 157 + i / 256) % 256];
+                let is_solid = tree_voxel(words, voxel);
+                let plane = stored_plane(words, voxel);
+                let mut node = 0;
+                for scale in [6, 4, 2] {
+                    let place = || format!("{column:?} y {y} {voxel:?} {scale}");
+                    let edge = 4usize << scale;
+                    for corner in 0..8usize {
+                        let point = std::array::from_fn(|axis| {
+                            let inside = voxel[axis] % edge + (corner >> axis & 1);
+                            inside as f64 - edge as f64 / 2.0
+                        });
+                        checked += 1;
+                        if scale == 6
+                            && let Some(promise) = slab_says(&table, point)
+                        {
+                            assert_eq!(promise, is_solid, "{} in the table", place());
+                            assert_eq!(slab_says(words, point), Some(is_solid));
+                        }
+                        if let Some(promise) = slab_says(&words[node..], point) {
+                            promised += 1;
+                            assert_eq!(promise, is_solid, "{}", place());
+                        }
+                    }
+                    if let Some(plane) = plane.filter(|plane| *plane != Plane::NONE) {
+                        let (normal, spread) = cone(&words[node..]);
+                        let inside = Plane::unpacked(plane).normal;
+                        let apart = |i: usize| (inside[i] - normal[i]).abs();
+                        assert!(apart(0) + apart(2) <= spread, "{}", place());
+                    }
+                    let child = child_index(voxel, scale);
+                    if scale == 2 || words[node + 1] >> child & 1 == 0 {
+                        break;
+                    }
+                    node = child_offset(&words[node..], child, scale - 2);
+                }
+            }
+        }
+        f64::from(promised) / f64::from(checked)
+    }
+
     #[test]
     fn slabs_enclose_the_surface_of_every_node() {
-        let mut world = World::default();
-        let ground = world.terrain().height(3 * 256 + 100, -2 * 256 + 30) as i64;
-        let edited = VoxelCoordinate {
+        let generated = World::default();
+        let ground = generated.terrain().height(3 * 256 + 100, -2 * 256 + 30) as i64;
+        let voxel = VoxelCoordinate {
             x: 3 * 256 + 100,
             y: ground + 9,
             z: -2 * 256 + 30,
         };
-        world.set_voxel(edited, Voxel::Solid);
-        let mut builder = SectorBuilder::default();
+        let mut edited = World::default();
+        edited.set_voxel(voxel, Voxel::Solid);
         for level in [0, 1, 6, 11] {
-            let (mut promised, mut checked) = (0, 0);
             let column = SectorColumn { level, x: 3, z: -2 };
-            let y = (edited.y >> level).div_euclid(256);
-            for y in y - 1..=y + 1 {
-                let mut sectors = builder.begin(ColumnSource::capture(&world, column, y..y + 1));
-                let SectorContent::Tree(words) = sectors.build(y) else {
-                    continue;
-                };
-                for i in 0..100_000usize {
-                    let voxel = [i * 37 % 256, i * 101 % 256, (i * 157 + i / 256) % 256];
-                    let is_solid = tree_voxel(words, voxel);
-                    let plane = stored_plane(words, voxel);
-                    let mut node = 0;
-                    let table = table_node(words);
-                    for scale in [6, 4, 2] {
-                        let edge = 4usize << scale;
-                        for corner in 0..8usize {
-                            let point = std::array::from_fn(|axis| {
-                                let inside = voxel[axis] % edge + (corner >> axis & 1);
-                                inside as f64 - edge as f64 / 2.0
-                            });
-                            checked += 1;
-                            if scale == 6
-                                && let Some(promise) = slab_says(&table, point)
-                            {
-                                assert_eq!(promise, is_solid, "{level} {voxel:?} in the table");
-                                assert_eq!(slab_says(words, point), Some(is_solid));
-                            }
-                            if let Some(promise) = slab_says(&words[node..], point) {
-                                promised += 1;
-                                assert_eq!(promise, is_solid, "{level} {voxel:?} {scale}");
-                            }
-                        }
-                        if let Some(plane) = plane.filter(|plane| *plane != Plane::NONE) {
-                            let (normal, spread) = cone(&words[node..]);
-                            let inside = Plane::unpacked(plane).normal;
-                            let apart = |i: usize| (inside[i] - normal[i]).abs();
-                            assert!(apart(0) + apart(2) <= spread, "{level} {voxel:?} {scale}");
-                        }
-                        let child = child_index(voxel, scale);
-                        if scale == 2 || words[node + 1] >> child & 1 == 0 {
-                            break;
-                        }
-                        node = child_offset(&words[node..], child, scale - 2);
-                    }
-                }
-            }
-            println!("level {level}: {promised} of {checked}");
+            let y = (voxel.y >> level).div_euclid(256);
+            let share = promised_share(&generated, column, y - 1..y + 2);
+            assert!(share > 0.9, "level {level}: {share}");
+            promised_share(&edited, column, y - 1..y + 2);
         }
     }
 
