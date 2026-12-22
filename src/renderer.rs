@@ -36,6 +36,9 @@ pub struct Output {
     pub image: vk::Image,
     pub layout: vk::ImageLayout,
     pub next_owner: u32,
+    /// The image is written after the first semaphore is signalled, and ready when the second is.
+    pub acquired: Option<vk::Semaphore>,
+    pub finished: Option<vk::Semaphore>,
 }
 
 /// GPU time of one frame in milliseconds.
@@ -336,23 +339,20 @@ impl Renderer {
     }
 
     /// Submits one frame of the current output size. `update` holds everything that the
-    /// streamer returned since the last submitted frame, and is empty afterwards. The output
-    /// is written after `acquired` and is ready when `finished` is signalled.
+    /// streamer returned since the last submitted frame, and is empty afterwards.
     ///
     /// On the CPU this takes O(patches + groups of the levels that have changed), besides
     /// [`Openness::advance`] and [`Openness::uniform`].
     ///
     /// # Safety
-    /// The output's image and the semaphores belong to the renderer's device and live until
-    /// the frame has finished. Something signals `acquired`, and `finished` is not signalled.
+    /// The output's image and semaphores belong to the renderer's device and live until the frame
+    /// has finished. Something signals the first semaphore, and the second one is not signalled.
     pub unsafe fn render(
         &mut self,
         camera: &Camera,
         streamer: &Streamer,
         update: &mut Update,
         output: Output,
-        acquired: Option<vk::Semaphore>,
-        finished: Option<vk::Semaphore>,
     ) -> Result<()> {
         self.wait_until_unfinished(FRAMES_IN_FLIGHT - 1)?;
         let targets = (self.targets.as_ref()).ok_or("The renderer has no size yet")?;
@@ -404,7 +404,7 @@ impl Renderer {
             device.end_command_buffer(commands)?;
 
             let all = vk::PipelineStageFlags2::ALL_COMMANDS;
-            let wait: Vec<_> = acquired
+            let wait: Vec<_> = (output.acquired)
                 .into_iter()
                 .map(|semaphore| {
                     vk::SemaphoreSubmitInfo::default()
@@ -418,7 +418,7 @@ impl Renderer {
                     .value(self.submitted + 1)
                     .stage_mask(all),
             ];
-            signal.extend(finished.map(|semaphore| {
+            signal.extend(output.finished.map(|semaphore| {
                 vk::SemaphoreSubmitInfo::default()
                     .semaphore(semaphore)
                     .stage_mask(all)

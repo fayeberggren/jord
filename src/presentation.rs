@@ -40,8 +40,7 @@ pub struct Acquired {
     index: usize,
     frame: u64,
     pub output: Output,
-    pub acquired: vk::Semaphore,
-    pub finished: vk::Semaphore,
+    finished: vk::Semaphore,
 }
 
 pub struct Presenter {
@@ -162,8 +161,9 @@ impl Presenter {
                 image: image.handle,
                 layout: vk::ImageLayout::GENERAL,
                 next_owner: vk::QUEUE_FAMILY_FOREIGN_EXT,
+                acquired: Some(acquired),
+                finished: Some(finished),
             },
-            acquired,
             finished,
         }))
     }
@@ -171,7 +171,8 @@ impl Presenter {
     /// Shows an image that was drawn for `size`.
     ///
     /// # Safety
-    /// The renderer has submitted the image's frame, which signals its semaphore `finished`.
+    /// The renderer has submitted the image's frame, which signals the output's semaphore
+    /// `finished`.
     pub unsafe fn present(
         &mut self,
         window: &mut Window,

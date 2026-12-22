@@ -193,14 +193,7 @@ pub fn run() -> Result<()> {
         // SAFETY: the presenter made the image and its semaphores, and waits for the graphics
         // card before it releases them.
         unsafe {
-            renderer.render(
-                &camera,
-                &streamer,
-                &mut update,
-                image.output,
-                Some(image.acquired),
-                Some(image.finished),
-            )?;
+            renderer.render(&camera, &streamer, &mut update, image.output)?;
         }
         // SAFETY: the renderer has just submitted this frame.
         unsafe { presenter.present(&mut window, image, size)? };
