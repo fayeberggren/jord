@@ -8,6 +8,8 @@ const SOURCES: &[&str] = &[
     include_str!("../shaders/edges.glsl"),
     include_str!("../shaders/image.glsl"),
     include_str!("../shaders/openness.glsl"),
+    include_str!("../shaders/lighting.glsl"),
+    include_str!("../shaders/material.glsl"),
     include_str!("../shaders/inspect.comp"),
 ];
 

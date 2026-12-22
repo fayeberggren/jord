@@ -137,6 +137,10 @@ impl Camera {
     pub fn right(&self) -> Vector {
         cross(self.above, self.ahead)
     }
+    /// Half as high as the image is one metre away.
+    pub fn half_height(&self) -> f32 {
+        (self.fov.to_radians() * 0.5).tan()
+    }
     /// Where the camera faces if it looks neither up nor down there, with length one.
     pub fn heading(&self) -> Vector {
         let up = self.up();

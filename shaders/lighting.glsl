@@ -8,6 +8,8 @@ const float contact_strength = 0.4;
 
 // How much light the sun gives to a face that looks straight at it.
 const float sunlight = 0.71;
+// How much light level ground gets from all around.
+const float skylight = 0.35;
 // How high the sun has to stand, as the sine of its angle to the horizon, until all of its light
 // arrives. Lower, the planet begins to hide it.
 const vec2 sunrise = vec2(-0.01, 0.03);
@@ -22,7 +24,7 @@ vec3 face_lights(bvec3 is_positive, vec3 to_sun, float openness)
         * (sunlight * smoothstep(sunrise.x, sunrise.y, to_sun.y));
     // The ground is brighter below faces that look past the sun than below others.
     vec3 indirect = 0.258 - 0.117 * to_sun * to_sun;
-    indirect.y = is_positive.y ? 0.35 : 0.14;
+    indirect.y = is_positive.y ? skylight : 0.14;
     return direct + indirect * openness;
 }
 

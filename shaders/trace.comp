@@ -32,7 +32,7 @@ void main()
     if (!is_in_image(pixel)) {
         return;
     }
-    Hit hit = no_hit();
+    Hit hit = no_hit(range == buried_range);
     if (range.x < range.y) {
         uint steps_left = ample_steps;
         hit = trace(view_ray(vec2(pixel) + 0.5), range.x, range.y, steps_left);

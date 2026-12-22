@@ -42,11 +42,11 @@ float margin_at(vec3 direction, float t)
 }
 
 // How far the rays around a beam can go without seeing anything, in metres. Ends at the first
-// child not empty that is up to `node_width` wide, relative to its distance. O(children of any
-// size crossed).
-float first_contact(vec3 direction, bool starts_inside)
+// child not empty that is up to `node_width` wide, relative to its distance. If there is none, the
+// `walk` tells whether the rays are still in solid ground. O(children of any size crossed).
+float first_contact(vec3 direction, bool starts_inside, out Walk walk)
 {
-    Walk walk = Walk(starts_inside, ample_steps);
+    walk = Walk(starts_inside, ample_steps);
     Reached place = reached_after(direction, starts_inside ? 0.0 : way_through_space(direction, node_width));
     // How deep the beam is when it leaves the largest box.
     float last_height = starts_inside ? ray_path(direction, frame.range).y : 0.0;
@@ -169,8 +169,9 @@ void main()
         results.is_camera_inside = is_inside ? 1u : 0u;
     }
     vec3 direction = view_ray(vec2(beam - 1) * float(tile));
-    vec2 range = empty_range;
-    float nearest = first_contact(direction, is_inside);
+    Walk walk;
+    float nearest = first_contact(direction, is_inside, walk);
+    vec2 range = walk.is_inside ? buried_range : empty_range;
     if (nearest < endless) {
         // Rays from the air end where they meet the ground, so nothing behind it matters.
         bool is_final = !is_inside && ray_path(direction, frame.range).y < 0.0;

@@ -37,20 +37,20 @@ air costs little. Above the trees, one step crosses up to 64 empty
 
 The cost of a ray is O(cubes of any size crossed), from 1.024 voxels wide down to single ones.
 
-**Slabs.** Every node of the tree stores two parallel planes that enclose its part of the
-ground. The ray jumps straight to where it passes between them. If it never does, it skips
-the node. This more than halves the number of steps. The table that says where each sector's
-tree is also holds the planes around the whole sector, so a ray skips a sector without
-reading its tree. The idea comes from the contours in
-[Efficient Sparse Voxel Octrees](https://research.nvidia.com/publication/2010-02_efficient-sparse-voxel-octrees)
-by Laine and Karras.
+**Slabs.** Every node of the tree stores two parallel planes that enclose its part of the ground.
+The ray jumps straight to where it passes between them. If it never does, it skips the node. This
+more than halves the number of steps. The table that says where each sector's tree is also holds the
+planes around the whole sector, so a ray skips a sector without reading its tree. The idea comes
+from the contours in [Efficient Sparse Voxel
+Octrees](https://research.nvidia.com/publication/2010-02_efficient-sparse-voxel-octrees) by Laine
+and Karras.
 
 **Beams.** Neighbouring rays take almost the same way. One beam for each corner of every
 8×8-pixel tile looks for the first place where any ray around it could meet something, and
 for the last one. A beam stops at any cube of the tree that is not empty and appears less than
 about 50 pixels wide, so it takes far fewer steps than a ray. The rays of the tile search only
 between the nearest and the furthest place that the 4×4 beams around it have found. A tile with
-nothing in between is sky.
+nothing in between is sky, or black if its beams never leave solid ground.
 
 **Summit and bedrock.** The game knows the highest solid voxel that is loaded, and the depth
 below which nothing loaded holds air. A ray that is above the first and does not descend is sky.
@@ -144,7 +144,6 @@ finds out from the voxels, so such a filter would only bend edges that are right
 Light is added up in linear units, which is how light behaves. Each step stores its colours as
 sRGB, the display's own scale, with 8 bits for each of red, green, and blue. Smoothing turns them
 back into linear units before it averages them. There is no fog, and distance changes no colour.
-The sky is black. [sky.glsl](../shaders/sky.glsl) draws what else is in it: the planet as a smooth
-ball, where it is too far away for [voxels](loading.md#which-levels-are-loaded).
+The sky is black, and shows the star and all [bodies](space.md#bodies-from-afar) around it.
 
 The finished image then goes [to the window](window.md#sharing-images-with-the-compositor).

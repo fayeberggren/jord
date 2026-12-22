@@ -8,11 +8,13 @@ use crate::{
     globe::{self, Chart},
     level::{Contents, Groups, LEVELS, LevelBox},
     openness::{FillJob, JOBS, SCALES, ScaleUniform},
+    sky::{self, BallUniform, Ground},
     streaming::Streamer,
     torus::slot,
+    universe::{MOST_BODIES, Sky},
     vector::{Complex, Vector, divide, dot, length, multiply, square_length},
     view::Sight,
-    world::{SECTOR_EDGE, SUN, VOXEL_EDGE},
+    world::{SECTOR_EDGE, VOXEL_EDGE},
 };
 
 /// Cells at the border of a level's box that rays never enter, so that lookups
@@ -94,17 +96,17 @@ pub struct FrameUniform {
     image: [f32; 2],
     range: f32,
     top: f32,
-    ball_radius: f32,
-    ball_tangent: f32,
     first_level: u32,
     end_level: u32,
     corner_count: u32,
+    ball_count: u32,
     table: u64,
     chart: [[f32; 2]; PATH_TERMS],
     corners: [CornerUniform; 8],
     cap: f32,
     cap_angle: f32,
     from_corner: [f32; 2],
+    balls: [BallUniform; MOST_BODIES],
     levels: [LevelUniform; LEVELS],
     scales: [ScaleUniform; SCALES],
 }
@@ -116,15 +118,16 @@ pub const FRAME_BYTES: usize = JOBS_OFFSET + JOBS * size_of::<FillJob>();
 
 impl FrameUniform {
     /// Describes the camera, which is where the streamer's last update has seen it, and the
-    /// boxes that are visible now. O(LEVELS + PATH_TERMS^2).
+    /// boxes that are visible now. O(LEVELS + PATH_TERMS^2 + balls * log balls).
     pub fn new(
         camera: &Camera,
+        sky: &Sky,
         image: [u32; 2],
         streamer: &Streamer,
         table: u64,
         scales: [ScaleUniform; SCALES],
     ) -> Self {
-        let half_height = (camera.fov.to_radians() * 0.5).tan();
+        let half_height = camera.half_height();
         let half_width = half_height * image[0] as f32 / image[1] as f32;
         let distance = length(camera.position);
         let terrain = streamer.terrain();
@@ -155,12 +158,13 @@ impl FrameUniform {
         };
         let bend = bend.hypot(1.0 / globe.radius);
         // Close to the ground, what has not loaded yet stays black: nothing there is smooth.
-        let [_, highest] = terrain.range();
-        let ball = if !streamer.is_covered() && streamer.camera()[1] > highest {
-            globe.distance(terrain.middle())
-        } else {
-            0.0
+        let [lowest, highest] = terrain.range();
+        let is_smooth = !streamer.is_covered() && streamer.camera()[1] > highest;
+        let ground = Ground {
+            radius: globe.distance(if is_smooth { terrain.middle() } else { lowest }),
+            is_lit: is_smooth,
         };
+        let (ball_count, balls) = sky::balls(sky, ground, camera, image, on_map);
         for (index, level) in levels.iter_mut().enumerate().rev() {
             if let Some(visible) = streamer.visible(index) {
                 let uniform = level_uniform(
@@ -188,21 +192,21 @@ impl FrameUniform {
             distance: distance as f32,
             forward: ahead,
             pixel: 2.0 * half_height / image[1] as f32,
-            sun: on_map(SUN),
+            sun: on_map(sky.sun),
             image: image.map(|axis| axis as f32),
             range: sight.range as f32,
             top: globe.distance(streamer.camera()[1] + f64::from(summit)) as f32,
-            ball_radius: ball as f32,
-            ball_tangent: ((distance - ball) * (distance + ball)).sqrt() as f32,
             first_level: first_level as u32,
             end_level: end_level as u32,
             corner_count: corner_count as u32,
+            ball_count,
             table,
             chart: chart_terms,
             corners: corners.map(CornerUniform::from),
             cap: globe.cap() as f32,
             cap_angle: globe::cap_angle() as f32,
             from_corner: single(corners[0].uncapped_way()),
+            balls,
             levels,
             scales,
         }
@@ -290,8 +294,8 @@ mod tests {
         assert_eq!(glsl::layout("Level"), (level, size_of::<LevelUniform>()));
         let mut frame = fields!(
             FrameUniform: right, radius, up, distance, forward, pixel, sun, image, range,
-            top, ball_radius, ball_tangent, first_level, end_level, corner_count, table, chart, corners, cap, cap_angle,
-            from_corner, levels, scales
+            top, first_level, end_level, corner_count, ball_count, table, chart, corners, cap,
+            cap_angle, from_corner, balls, levels, scales
         );
         for (name, offset) in [("groups", GROUPS_OFFSET), ("jobs", JOBS_OFFSET)] {
             frame.push(Field {

@@ -90,9 +90,10 @@ finest levels are left out as well, since their boxes would not reach down to th
 | 1.000 km | 3.464 km | 12 and 13 |
 | 2.500 km | 5.009 km | None |
 
-Beyond level 13 the planet is drawn as a smooth ball, which is what its ground looks like from
-there: from 205 kilometres up it begins to show at the horizon, and from 2.300 kilometres up it is
-all there is. Below the highest peaks the ball never shows, not even while levels are missing.
+Beyond level 13 the planet is drawn as a [smooth ball](space.md#bodies-from-afar), which is what its
+ground looks like from there: from 205 kilometres up it begins to show at the horizon, and from
+2.300 kilometres up it is all there is. Below the highest peaks the ball never shows, not even while
+levels are missing.
 
 While boxes are small, more levels are needed. The last one then grows until it reaches the
 horizon.

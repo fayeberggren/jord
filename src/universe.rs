@@ -1,0 +1,231 @@
+//! Which bodies there are in space, where they are, and how bright.
+
+use crate::{
+    terrain::{DEFAULT_SEED, Terrain},
+    vector::{Vector, cross, dot, length, sum, unit},
+    world::{EARTH_RADIUS, START, SUN},
+};
+
+/// The distance from Earth to the sun, in metres.
+pub const ASTRONOMICAL_UNIT: f64 = 149_597_870_700.0;
+/// The most bodies around one star, itself included.
+pub const MOST_BODIES: usize = 16;
+
+/// A place in space, in steps of 2^-32 metres from a middle that all of space shares. The numbers
+/// reach 45 times as far as the universe that can be observed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Location([i128; 3]);
+const STEPS: f64 = (1u64 << 32) as f64;
+impl Location {
+    /// Some metres away from here.
+    pub fn beside(self, way: Vector) -> Self {
+        Self(std::array::from_fn(|i| {
+            self.0[i] + (way[i] * STEPS).round() as i128
+        }))
+    }
+    /// The way from another place to this one, in metres.
+    pub fn from(self, other: Self) -> Vector {
+        std::array::from_fn(|i| (self.0[i] - other.0[i]) as f64 / STEPS)
+    }
+}
+
+/// A ball of fire.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Star {
+    pub location: Location,
+    /// In metres.
+    pub radius: f64,
+    /// How much light it gives, relative to the sun.
+    pub power: f64,
+}
+impl Star {
+    /// Its light on a face that looks at it from some metres away. A star of magnitude zero gives
+    /// one unit.
+    fn light(&self, distance: f64) -> f64 {
+        /// The sun's light on Earth, of which the magnitude is -26,74.
+        const SUNLIGHT: f64 = 4.97e10;
+        let share = ASTRONOMICAL_UNIT / distance;
+        SUNLIGHT * self.power * share * share
+    }
+}
+
+/// A ball of voxels: a planet, a moon, or an asteroid.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Body {
+    pub location: Location,
+    pub terrain: Terrain,
+}
+impl Body {
+    fn radius(&self) -> f64 {
+        self.terrain.globe().radius
+    }
+}
+
+/// A star with everything that belongs to it. Nothing in it moves.
+#[derive(Clone, Debug, PartialEq)]
+pub struct System {
+    pub star: Star,
+    pub bodies: Vec<Body>,
+}
+impl System {
+    /// Where the game starts: on the first body.
+    pub fn home() -> Self {
+        let star = Star {
+            location: Location::default(),
+            radius: 6.957e8,
+            power: 1.0,
+        };
+        // Planets stand around it in one plane, some degrees from the first one.
+        let beside = unit(cross(SUN, START));
+        let planet = |units: f64, degrees: f64, radius: f64, seed: u32| {
+            let (sine, cosine) = degrees.to_radians().sin_cos();
+            let way = sum([(-cosine, unit(SUN)), (sine, beside)]);
+            Body {
+                location: (star.location).beside(way.map(|axis| axis * units * ASTRONOMICAL_UNIT)),
+                terrain: Terrain::new(seed, radius),
+            }
+        };
+        let moon = |planet: Body, way: Vector, radius: f64, seed: u32| Body {
+            location: planet.location.beside(way),
+            terrain: Terrain::new(seed, radius),
+        };
+        let home = planet(1.0, 0.0, EARTH_RADIUS, DEFAULT_SEED);
+        let small = planet(1.52, 25.0, 3.39e6, 5);
+        Self {
+            star,
+            bodies: vec![
+                home,
+                // In sight from the start: to the north, a little to the right.
+                moon(home, [-3.0e7, 1.158e8, -9.1e6], 1.737e6, 1),
+                // Two that are nearly too small to walk on.
+                moon(home, [5.3e6, 2.0e7, 1.23e7], 2000.0, 2),
+                moon(home, [1.8e7, -5.0e6, 6.0e6], 300.0, 3),
+                planet(0.72, -70.0, 6.05e6, 4),
+                small,
+                moon(small, [1.6e7, 1.5e7, -1.4e7], 1.1e4, 6),
+                planet(0.39, 130.0, 2.44e6, 7),
+                planet(5.2, -40.0, 5.0e6, 8),
+                planet(30.1, 160.0, 1.19e6, 9),
+            ],
+        }
+    }
+
+    /// The way from a camera, which is at a place relative to the body `now`, to a location.
+    pub fn way(&self, now: usize, position: Vector, to: Location) -> Vector {
+        let way = to.from(self.bodies[now].location);
+        sum([(1.0, way), (-1.0, position)])
+    }
+    /// What such a camera sees. O(bodies).
+    pub fn sky(&self, now: usize, position: Vector) -> Sky {
+        let star = self.star;
+        let sunlight = |to: Location| unit(star.location.from(to));
+        let ball = |body: &Body| {
+            let to_star = length(star.location.from(body.location));
+            Ball {
+                way: self.way(now, position, body.location),
+                radius: body.radius(),
+                sun: Some(sunlight(body.location)),
+                light: star.light(to_star),
+            }
+        };
+        let way = self.way(now, position, star.location);
+        let star = Ball {
+            way,
+            radius: star.radius,
+            sun: None,
+            light: star.light(length(way)),
+        };
+        Sky {
+            sun: sunlight(self.bodies[now].location),
+            ground: now,
+            balls: self.bodies.iter().map(ball).chain([star]).collect(),
+        }
+    }
+}
+
+/// A star or a body as a camera sees it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ball {
+    /// From the camera to its middle, in metres.
+    pub way: Vector,
+    pub radius: f64,
+    /// The direction from there to the star, unless it is one.
+    pub sun: Option<Vector>,
+    /// The light that a star gives to the camera, or that falls on a body: as [`Star::light`].
+    pub light: f64,
+}
+impl Ball {
+    /// Metres from the camera to where a line of sight touches it, or `None` from the inside.
+    /// Of two balls, the one for which it is less stands in front of the other.
+    pub fn tangent(&self) -> Option<f64> {
+        let distance = length(self.way);
+        let square = (distance - self.radius) * (distance + self.radius);
+        (square > 0.0).then(|| square.sqrt())
+    }
+    /// How much of the light from the side of a body that faces the star reaches the camera: from
+    /// 1 with the star behind the camera to 0 with it behind the body.
+    pub fn phase(&self) -> f64 {
+        let Some(sun) = self.sun else { return 1.0 };
+        let cosine = (-dot(unit(self.way), sun)).clamp(-1.0, 1.0);
+        let angle = cosine.acos();
+        (angle.sin() + (std::f64::consts::PI - angle) * cosine) / std::f64::consts::PI
+    }
+}
+
+/// What a camera sees in space.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sky {
+    /// The direction from the body that the camera is relative to to the star.
+    pub sun: Vector,
+    /// Which of the balls that is.
+    pub ground: usize,
+    pub balls: Vec<Ball>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn locations_are_exact_across_the_universe() {
+        let start = Location::default();
+        // 13 thousand million light-years.
+        let far = start.beside([1.2e26, -4.0, 0.0]);
+        let near = far.beside([0.001, 0.0, 1e7]);
+        let way = near.from(far);
+        assert!((way[0] - 0.001).abs() < 1e-9);
+        assert_eq!(way[1..], [0.0, 1e7]);
+        assert_eq!(far.from(start)[1], -4.0);
+    }
+
+    #[test]
+    fn the_sun_and_the_moon_are_as_bright_as_ours() {
+        let system = System::home();
+        let sky = system.sky(0, START.map(|axis| axis * (EARTH_RADIUS + 2.0)));
+        assert!(length(sum([(1.0, sky.sun), (-1.0, unit(SUN))])) < 1e-9);
+        let magnitude = |light: f64| -2.5 * light.log10();
+        let star = sky.balls.last().unwrap();
+        assert!((magnitude(star.light) + 26.74).abs() < 0.01);
+        assert_eq!(star.phase(), 1.0);
+        // Ours is a dark grey, and three times as far away.
+        let moon = sky.balls[1];
+        let share = moon.radius / 3.844e8;
+        let full = magnitude(moon.light * share * share * 2.0 / 3.0 * 0.12);
+        assert!((full + 12.7).abs() < 0.5, "{full}");
+        assert!((0.5..1.0).contains(&moon.phase()));
+    }
+
+    #[test]
+    fn a_ball_is_seen_from_where_its_star_stands() {
+        let ball = |sun: Vector| Ball {
+            way: [0.0, 0.0, 10.0],
+            radius: 1.0,
+            sun: Some(sun),
+            light: 1.0,
+        };
+        assert_eq!(ball([0.0, 0.0, -1.0]).phase(), 1.0);
+        assert!((ball([1.0, 0.0, 0.0]).phase() - 1.0 / std::f64::consts::PI).abs() < 1e-12);
+        assert!(ball([0.0, 0.0, 1.0]).phase().abs() < 1e-12);
+        assert_eq!(ball(START).tangent(), Some(99f64.sqrt()));
+    }
+}

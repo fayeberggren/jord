@@ -15,12 +15,13 @@ random but always the same for the same voxel. This is its *grain*.
 
 ## Direct and indirect light
 
-Direct light comes from the sun, which stands still in space, in the same direction from everywhere
-on the planet. The planet therefore has a day side and a night side, and around it you pass from
-one to the other. A face gets 0,71 times the cosine of the angle between the way it looks and the
-way to the sun, and nothing if it looks away from it. This never depends on what stands around the
-face: nothing casts a shadow except the planet, whose horizon takes the light away while the sun
-sinks from 1,7° above it to 0,6° below.
+Direct light comes from the [star](space.md#bodies), the sun of all bodies around it. It stands
+still, in the same direction from everywhere on a planet, and is equally strong on all of them. The
+planet therefore has a day side and a night side, and around it you pass from one to the other. A
+face gets 0,71 times the cosine of the angle between the way it looks and the way to the sun, and
+nothing if it looks away from it. This never depends on what stands around the face: nothing casts a
+shadow except the planet, whose horizon takes the light away while the sun sinks from 1,7° above it
+to 0,6° below.
 
 Indirect light comes from all around, by day and by night. It is weaker where the surroundings
 block it, so caves and hollows are darker while a sunlit wall next to them keeps its full

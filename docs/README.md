@@ -5,6 +5,7 @@ These pages describe what Jord is and how it works. Each covers one subject.
 | Page | What it covers |
 | --- | --- |
 | [World](world.md) | The planet, its voxels, coordinates, terrain, and edits |
+| [Space](space.md) | The star and the bodies around it, their distances, and how they look from afar |
 | [Levels and loading](loading.md) | What is loaded around the camera, in which order, and where it is stored |
 | [Rendering](rendering.md) | How a frame is drawn, from the first ray to the finished image |
 | [Light](light.md) | Where the brightness of a pixel comes from |
@@ -23,6 +24,7 @@ These pages describe what Jord is and how it works. Each covers one subject.
 | Voxel | A cube of the world, about 1/16 metre wide unless a level is named |
 | Face | One of the six sides of the cube from which the planet's [grid](world.md#the-grid) comes. Elsewhere, one side of a voxel |
 | Map | The grid around the camera, rolled out flat |
+| Body | A solid ball of voxels: a planet, a moon, or an asteroid |
 | Seed | The number from which all terrain follows |
 | Edit | A change to a voxel, kept apart from the generated ground |
 | Level | A copy of the world in voxels of one size. Level 0 is full size, and each further level doubles it |

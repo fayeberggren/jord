@@ -54,10 +54,10 @@ Hit trace(vec3 direction, float start, float limit, inout uint steps_left)
 {
     start = max(start, way_through_space(direction, 0.0));
     limit = min(limit, frame.range);
-    if (start >= limit) {
-        return no_hit();
-    }
     bool starts_inside = results.is_camera_inside != 0u;
+    if (start >= limit) {
+        return no_hit(starts_inside);
+    }
     Walk walk;
     Reached place = reached_after(direction, start);
     walk.is_inside = starts_inside && (start == 0.0 || is_solid_at(place.position));
@@ -72,7 +72,7 @@ Hit trace(vec3 direction, float start, float limit, inout uint steps_left)
         Level level = frame.levels[index];
         [[dont_unroll]] for (int i = 0; i < line_limit; ++i) {
             if (place.t >= limit || walk.steps_left == 0u) {
-                return no_hit();
+                return no_hit(walk.is_inside);
             }
             Stretch stretch = stretch_at(level, direction, place, ray_pixels);
             // Rays only ever bend upwards. Beyond its lowest point, a ray would only come out
@@ -83,7 +83,7 @@ Hit trace(vec3 direction, float start, float limit, inout uint steps_left)
                 ? max(height, last_height) < level.bedrock || direction.y < 0.0 && place.t > lowest_point
                 : height > level.summit && stretch.line.velocity.y >= 0.0;
             if (is_over) {
-                return no_hit();
+                return no_hit(walk.is_inside);
             }
             if (stretch.end <= 0.0) {
                 break;
@@ -103,7 +103,7 @@ Hit trace(vec3 direction, float start, float limit, inout uint steps_left)
             }
         }
     }
-    return no_hit();
+    return no_hit(walk.is_inside);
 }
 
 #endif

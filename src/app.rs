@@ -11,6 +11,7 @@ use crate::{
     streaming::Streamer,
     system::processor_time,
     terrain::Terrain,
+    universe::System,
     view::View,
     window::Window,
     world::{START, World},
@@ -118,11 +119,11 @@ pub fn run() -> Result<()> {
     let gpu = Gpu::new(Instance::new()?, Some(window.device()))?;
     let mut presenter = Presenter::new(gpu.clone(), &mut window)?;
     let mut renderer = Renderer::new(gpu.clone(), Mode::Normal)?;
-    let world = World::default();
-    let terrain = world.terrain();
+    let system = System::home();
+    let terrain = system.bodies[0].terrain;
     let mut camera = first_camera(terrain);
     let mut streamer = Streamer::new(
-        world,
+        World::new(terrain),
         SectorStorage::new(Box::new(GpuBlocks::new(gpu))),
         worker_count(),
         {
@@ -193,7 +194,8 @@ pub fn run() -> Result<()> {
         // SAFETY: the presenter made the image and its semaphores, and waits for the graphics
         // card before it releases them.
         unsafe {
-            renderer.render(&camera, &streamer, &mut update, image.output)?;
+            let sky = system.sky(0, camera.position);
+            renderer.render(&camera, &sky, &streamer, &mut update, image.output)?;
         }
         // SAFETY: the renderer has just submitted this frame.
         unsafe { presenter.present(&mut window, image, size)? };

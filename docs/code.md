@@ -12,6 +12,7 @@
 | `src/offers.rs` | Which images the compositor takes, and with which card it draws |
 | `src/system.rs` | Linux system calls |
 | `src/camera.rs` | Position, direction, field of view |
+| `src/universe.rs` | The star and the bodies in space |
 | `src/globe.rs`, `src/placement.rs` | The planet's grid and the flat map of it, which ground each part of the map shows |
 | `src/vector.rs` | Vectors in space, and complex numbers for points in a plane |
 | `src/world.rs`, `src/terrain.rs` | Voxels, edits, generated heights |
@@ -23,7 +24,7 @@
 | `src/storage.rs` | Where sectors lie in memory |
 | `src/workers.rs` | Building sectors in the background |
 | `src/bits.rs`, `src/vectorised.rs` | Masks of 64 bits, loops compiled for each kind of processor |
-| `src/frame.rs` | What the shaders know about a frame |
+| `src/frame.rs`, `src/sky.rs` | What the shaders know about a frame, and about the balls in the sky |
 | `src/openness.rs` | Which parts of the openness cubes to measure |
 | `src/renderer.rs`, `src/pass.rs` | The steps of a frame, their pipelines and bindings |
 | `src/presentation.rs` | Images that the graphics card draws and the window shows |
@@ -56,6 +57,8 @@ flowchart LR
     protocol --> offers --> window
     fences --> window
     camera --> view --> streaming
+    universe --> app
+    universe --> sky --> frame
     globe --> placement --> sector
     globe --> view
     globe --> frame

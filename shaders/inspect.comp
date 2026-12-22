@@ -21,7 +21,7 @@ vec3 point_sample(vec2 pixel)
     vec3 direction = view_ray(pixel);
     Hit hit = trace(direction, 0.0, frame.range, steps_left);
     if (!hit.is_found) {
-        return sky_colour(direction);
+        return colour_beyond(hit, direction);
     }
     float shade = hit.level == 0 ? grain(world_voxel(0, hit.cell)) : mean_grain;
     return base_colour() * face_light(hit, shade, openness_at(light_position(hit, hit_plane(hit))));

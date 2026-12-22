@@ -31,7 +31,7 @@ impl View {
     /// What a camera sees of a planet in an image of that many rows of pixels. The planet has
     /// something between the heights of its `range`, in voxels.
     pub fn new(camera: &Camera, globe: Globe, range: [f64; 2], image_height: u32) -> Self {
-        let half_height = f64::from(camera.fov.to_radians() * 0.5).tan();
+        let half_height = f64::from(camera.half_height());
         // Pixels covered by something as large as it is far away.
         let focal = f64::from(image_height) * 0.5 / half_height;
         // Level n + 1 begins half a box, or span / 2 * SECTOR_EDGE voxels of level n, away

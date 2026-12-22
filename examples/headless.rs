@@ -5,9 +5,10 @@
 //! headless benchmark [name=value]...
 //! ```
 //!
-//! Names: `width`, `height`, `mode` (normal, reference, steps), `latitude`, `longitude`
-//! (degrees), `north`, `east` (metres from there), `above` (metres above the ground), `yaw`
-//! (degrees to the right of north), `pitch`, `fov`, `frames`.
+//! Names: `width`, `height`, `mode` (normal, reference, steps), `body` (its number around the
+//! first star, from 0), `latitude`, `longitude` (degrees), `north`, `east` (metres from there),
+//! `above` (metres above the ground), `yaw` (degrees to the right of north), `pitch`, `fov`,
+//! `frames`.
 
 use ash::vk;
 use jord::{
@@ -17,6 +18,7 @@ use jord::{
     renderer::{COLOUR_FORMAT, FRAMES_IN_FLIGHT, GpuTime, Mode, Output, Renderer},
     storage::SectorStorage,
     streaming::Streamer,
+    universe::System,
     vector::{Vector, cross, length},
     view::View,
     world::{VOXEL_EDGE, Voxel, World},
@@ -28,10 +30,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-const NAMES: [&str; 12] = [
+const NAMES: [&str; 13] = [
     "width",
     "height",
     "mode",
+    "body",
     "latitude",
     "longitude",
     "north",
@@ -81,6 +84,9 @@ const THUMBNAIL: vk::Extent2D = vk::Extent2D {
 };
 
 struct Headless {
+    system: System,
+    /// The one that cameras are relative to.
+    body: usize,
     streamer: Streamer,
     renderer: Renderer,
     gpu: Arc<Gpu>,
@@ -100,8 +106,13 @@ impl Headless {
         let target = Image::new(&gpu, extent.into(), COLOUR_FORMAT, usage)?;
         let renderer = Renderer::new(gpu.clone(), settings.mode())?;
         let storage = SectorStorage::new(Box::new(GpuBlocks::new(gpu.clone())));
-        let streamer = Streamer::new(World::default(), storage, WORKERS, || {})?;
+        let system = System::home();
+        let body = settings.number("body", 0.0) as usize;
+        let world = World::new(system.bodies[body].terrain);
+        let streamer = Streamer::new(world, storage, WORKERS, || {})?;
         Ok(Self {
+            system,
+            body,
             streamer,
             renderer,
             gpu,
@@ -109,6 +120,10 @@ impl Headless {
             extent,
             update: Update::default(),
         })
+    }
+    /// The planet without edits.
+    fn world(&self) -> World {
+        World::new(self.streamer.terrain())
     }
     fn stream(&mut self, camera: &Camera) -> Result<()> {
         let (globe, range) = (self.streamer.terrain().globe(), self.streamer.range());
@@ -140,8 +155,10 @@ impl Headless {
             acquired: None,
             finished: None,
         };
+        let sky = self.system.sky(self.body, camera.position);
+        let (streamer, update) = (&self.streamer, &mut self.update);
         // SAFETY: the target is dropped after the renderer, which waits for its frames.
-        unsafe { (self.renderer).render(camera, &self.streamer, &mut self.update, output) }
+        unsafe { (self.renderer).render(camera, &sky, streamer, update, output) }
     }
 
     /// Writes the last frame as a binary PPM file. O(pixels).
@@ -192,7 +209,7 @@ fn set_height(camera: &mut Camera, world: &World, above: f64) {
 /// Digs a cave as wide as it is high at a height above the ground, some metres along the way to
 /// the right of a camera. O(length * radius^3 edits).
 fn dig(streamer: &mut Streamer, mut camera: Camera, above: f64, length: f64) {
-    let world = World::default();
+    let world = World::new(streamer.terrain());
     for step in 0..=length.ceil() as i32 {
         set_height(&mut camera, &world, above);
         // Wide and narrow places in turn.
@@ -220,8 +237,8 @@ fn dig(streamer: &mut Streamer, mut camera: Camera, above: f64, length: f64) {
     }
 }
 
-/// The camera that the settings describe, with a view that leads up by `pitch` degrees.
-fn camera(settings: &Settings, pitch: f64) -> Camera {
+/// The camera that the settings describe in a world, with a view that leads up by `pitch` degrees.
+fn camera(settings: &Settings, world: &World, pitch: f64) -> Camera {
     let [latitude, longitude] = [("latitude", 20.0), ("longitude", 90.0)]
         .map(|(name, default)| settings.number(name, default).to_radians());
     let up = [
@@ -229,11 +246,10 @@ fn camera(settings: &Settings, pitch: f64) -> Camera {
         latitude.sin(),
         latitude.cos() * longitude.sin(),
     ];
-    let world = World::default();
     let mut camera = Camera::new(up, world.globe().radius, pitch.to_radians());
     let [east, north] = ["east", "north"].map(|name| settings.number(name, 0.0));
     camera.walk([east, 0.0, north], 0.0);
-    set_height(&mut camera, &world, settings.number("above", 2.0));
+    set_height(&mut camera, world, settings.number("above", 2.0));
     camera.turn_right(settings.number("yaw", 0.0).to_radians());
     camera.fov = settings.number("fov", 85.0) as f32;
     camera
@@ -245,7 +261,7 @@ fn percentile(sorted: &[f64], share: f64) -> f64 {
 
 fn benchmark(settings: &Settings) -> Result<()> {
     let mut headless = Headless::new(settings)?;
-    let world = World::default();
+    let world = headless.world();
     let frames = settings.number("frames", 600.0) as u32;
     // Name, height above the ground, pitch, degrees turned per frame, metres
     // moved per frame, and whether the way is a cave.
@@ -260,7 +276,7 @@ fn benchmark(settings: &Settings) -> Result<()> {
         ("in a cave", -10.0, 0.0, 0.6, 0.02, true),
     ];
     for (name, above, pitch, turn, speed, is_cave) in paths {
-        let mut view = camera(settings, pitch);
+        let mut view = camera(settings, &world, pitch);
         set_height(&mut view, &world, above);
         if is_cave {
             let length = f64::from(frames) * speed;
@@ -308,7 +324,11 @@ fn main() -> Result<()> {
     match (command.as_str(), file) {
         ("image", Some(file)) => {
             let mut headless = Headless::new(&settings)?;
-            let camera = camera(&settings, settings.number("pitch", -15.0));
+            let camera = camera(
+                &settings,
+                &headless.world(),
+                settings.number("pitch", -15.0),
+            );
             headless.settle(&camera)?;
             let mut best = GpuTime::default();
             for frame in 0..settings.number("frames", 1.0) as u32 {

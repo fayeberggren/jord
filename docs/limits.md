@@ -9,8 +9,8 @@ This page lists how far the present game goes. [Plans](plans.md) describes what 
 | Moving | You fly. There is no gravity, and only the planet's core stops you |
 | Changing the world | No key digs or builds, although [edits](world.md#edits) work inside the game |
 | Ground | One material, and no caves, water, or plants |
-| Light | A sun that stands still and that you cannot see, no shadows, and a black sky |
-| Space | One planet, with nothing around it |
+| Light | A star that stands still, no shadows, and a black sky |
+| Space | One star with ten bodies, which all stand still. Only the first planet has its voxels |
 | Saving | Nothing is written to disk. Each start shows the same world from the same place |
 | Other players | None |
 | Sound, menus, settings, text on the screen | None |

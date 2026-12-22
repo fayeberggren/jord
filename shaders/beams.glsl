@@ -26,12 +26,15 @@ vec2 beam_around(ivec2 of_tile, int index)
     return imageLoad(beams, of_tile + ivec2(index % beams_per_tile, index / beams_per_tile)).rg;
 }
 const vec2 empty_range = vec2(endless, 0.0);
+// That of a beam of which all rays end in solid ground. It counts for less than any range that is
+// not empty, and for more than one that is.
+const vec2 buried_range = vec2(endless, -1e-30);
 vec2 widened(vec2 range, vec2 other)
 {
-    return vec2(min(range.x, other.x), max(range.y, other.y));
+    return vec2(min(range.x, other.x), abs(range.y) > abs(other.y) ? range.y : other.y);
 }
 // Between which distances the rays through the tile that contains a pixel have to be traced.
-// Empty if only sky can be seen. O(beams).
+// Empty if only sky can be seen, and `buried_range` if nothing can be. O(beams).
 vec2 tile_range(ivec2 pixel)
 {
     vec2 range = empty_range;

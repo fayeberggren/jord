@@ -20,6 +20,7 @@ const int scale_count = 14;
 const int path_terms = 7;
 const float path_reach = 0.25;
 const int corner_terms = 8;
+const int most_balls = 16;
 const int slots = 64;            // Sectors along each edge of a level.
 const int groups = slots / 4;
 const int cell_limit = slots * 256;
@@ -88,6 +89,20 @@ struct Corner {
     vec2 pivot;              // The place of that,
     vec2 turn;               // and by how much the map is turned there.
 };
+// The star, or a body that is lit by it, as in src/sky.rs. The planet itself is one as well: behind
+// its voxels, it is a smooth ball.
+struct Ball {
+    vec3 way;                // From the camera to its middle, in metres.
+    float radius;
+    vec3 sun;                // The direction from there to the star.
+    float tangent;           // Metres from the camera to where rays touch it.
+    // The dot that stands for it if it is too small to be seen as a ball:
+    vec2 pixel;              // where that is in the image,
+    float size;              // the ball's radius in pixels,
+    float dot_light;         // and how bright the dot is.
+    float is_lit;            // Zero for a ball that only hides what is behind it.
+    float glow;              // One for a star.
+};
 layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Frame {
     vec3 right;              // Scaled so that the image spans -1 to 1.
     float radius;            // Of the planet at sea level, in voxels as high as there.
@@ -99,13 +114,11 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Fra
     vec2 image;
     float range;             // No ray meets terrain further away, in metres,
     float top;               // or further than this from the planet's centre.
-    // The planet as a smooth ball, where it is in sight beyond all loaded levels, in metres:
-    float ball_radius;       // zero if it is not,
-    float ball_tangent;      // and how far from the camera rays touch it.
     // Only these levels are loaded, up to but without the last one.
     uint first_level;
     uint end_level;
     uint corner_count;       // Of the corners that rays may get close to, closest first.
+    uint ball_count;
     Table table;
     // For places closer than any corner: a power series of how far it is to the closest one.
     vec2 chart[path_terms];
@@ -113,6 +126,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Fra
     float cap;               // How far the caps around corners reach,
     float cap_angle;         // and that as seen from the planet's centre.
     vec2 from_corner;        // The way from the closest corner to the camera, but for the cap.
+    Ball balls[most_balls];  // Those further back come first.
     Level levels[level_count];
     Scale scales[scale_count];
     Contents groups[level_count * groups * groups * groups];

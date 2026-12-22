@@ -9,6 +9,7 @@ use crate::{
     openness::{self, CUBE_EDGE, FillJob, Openness},
     pass::{Bindings, Kind, Pipeline, Sampler, shader},
     streaming::{FrameProgress, Streamer},
+    universe::Sky,
 };
 use ash::vk;
 use std::sync::Arc;
@@ -350,6 +351,7 @@ impl Renderer {
     pub unsafe fn render(
         &mut self,
         camera: &Camera,
+        sky: &Sky,
         streamer: &Streamer,
         update: &mut Update,
         output: Output,
@@ -361,6 +363,7 @@ impl Renderer {
         let jobs = self.openness.advance(position, visible, &update.replaced);
         let uniform = FrameUniform::new(
             camera,
+            sky,
             [targets.extent.width, targets.extent.height],
             streamer,
             self.table.address,

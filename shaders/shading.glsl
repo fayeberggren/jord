@@ -331,6 +331,11 @@ const vec2 stepped_slant = vec2(0.03, 0.05);
 const float full_slant = 0.05;
 const float visible_slant = 0.03;
 
+// What a view ray sees that hit nothing.
+vec3 colour_beyond(Hit hit, vec3 direction)
+{
+    return hit.is_buried ? vec3(0.0) : sky_colour(direction);
+}
 // What a pixel sees around the point its centre ray hit. Voxels a few pixels wide are
 // looked up, smaller ones follow from the plane they approximate. `sharpness` is how much
 // more rays through the pixel would improve the colour: not where a plane fills it.
@@ -338,7 +343,7 @@ vec3 surface_colour(Hit hit, vec3 direction, out float sharpness)
 {
     sharpness = 0.0;
     if (!hit.is_found) {
-        return sky_colour(direction);
+        return colour_beyond(hit, direction);
     }
     float pixels = 1.0
         / (crowding(hit.ground) * hit.t * dot(direction, frame.forward) * frame.pixel);

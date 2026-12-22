@@ -103,10 +103,11 @@ has. All three give the same bits.
 
 ### Planets of other sizes
 
-`Terrain::new` takes any radius from 2 metres on, although the game shows only the planet above.
-Every planet with a radius of 10 kilometres or more has hills as described. For smaller ones, all
-widths and heights are halved until the hills fit a planet of at least that size. A planet with a
-radius of 2 kilometres has hills an eighth as large, up to 73 metres high, and three levels fewer.
+`Terrain::new` takes any radius from 2 metres on. The game has [ten bodies](space.md#bodies), from
+300 metres to the 6.371 kilometres of the planet above. Every planet with a radius of 10 kilometres
+or more has hills as described. For smaller ones, all widths and heights are halved until the hills
+fit a planet of at least that size. A planet with a radius of 2 kilometres has hills an eighth as
+large, up to 73 metres high, and three levels fewer.
 
 ## Edits
 
