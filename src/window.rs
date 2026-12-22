@@ -49,8 +49,8 @@ pub(crate) enum Object {
     Buffer,
     /// Tells when the frame of this number is on the display.
     Shown(u64),
-    /// Tells when the compositor wants another frame.
-    Turn,
+    /// Tells when the compositor wants a frame after that of this number.
+    Turn(u64),
 }
 
 // Numbers of requests and, with `ON_`, of events, by interface.
@@ -96,7 +96,6 @@ const BUFFER_DESTROY: u16 = 0;
 const BUFFER_ON_RELEASE: u16 = 0;
 const PRESENTATION_FEEDBACK: u16 = 1;
 const PRESENTATION_ON_PRESENTED: u16 = 1;
-const PRESENTATION_ON_DISCARDED: u16 = 2;
 const FIFO_GET_FIFO: u16 = 1;
 const FIFO_SET_BARRIER: u16 = 0;
 const FIFO_WAIT_BARRIER: u16 = 1;
@@ -170,11 +169,13 @@ pub struct Window {
     /// Buffers that the compositor uses, and whether to destroy them after that.
     held: Vec<(BufferId, bool)>,
     presentation: Option<u32>,
-    /// Frames that have not reached the display.
-    unshown: Vec<u64>,
     fifo: Option<u32>,
-    /// Without a fifo: the last frame still waits for its turn.
-    is_waiting: bool,
+    /// The last frame that the compositor was given.
+    given: Option<u64>,
+    /// The last frame after which the compositor has asked for another.
+    turned: Option<u64>,
+    /// The last frame that has reached the display.
+    shown: Option<u64>,
 
     pub input: Input,
 }
@@ -251,9 +252,10 @@ impl Window {
             device: 0,
             held: Vec::new(),
             presentation,
-            unshown: Vec::new(),
             fifo,
-            is_waiting: false,
+            given: None,
+            turned: None,
+            shown: None,
             input,
         })
     }
@@ -313,13 +315,19 @@ impl Window {
         Ok(())
     }
 
-    /// Waits until frame number `frame` is on the display, or will never be, so that
-    /// finished frames do not queue up and delay the reaction to input. A compositor
-    /// without a queue tells when it is time for the next frame instead.
+    /// Waits until frame number `frame` or a later one has reached the display, so that
+    /// finished frames do not queue up and delay the reaction to input.
     pub fn wait_until_shown(&mut self, frame: u64, limit: Duration) -> Result<()> {
-        self.wait_while(Some(limit), |window| {
-            window.is_waiting || window.unshown.iter().any(|unshown| *unshown <= frame)
-        })
+        self.wait_while(Some(limit), |window| window.is_pending(frame))
+    }
+
+    /// Whether the compositor has not asked for another frame after this one, or has shown
+    /// neither it nor a later one. It may drop the frames of a window that nobody sees as fast
+    /// as they come, so a dropped frame does not count as shown.
+    fn is_pending(&self, frame: u64) -> bool {
+        // Without a queue, the next frame would replace the last one.
+        let turn = self.fifo.map_or(self.given, |_| Some(frame));
+        self.turned < turn || (self.presentation.is_some() && self.shown < Some(frame))
     }
 
     /// Makes an image known to the compositor. O(planes).
@@ -371,14 +379,12 @@ impl Window {
         if let Some(fifo) = self.fifo {
             connection.request(fifo, FIFO_SET_BARRIER, &[]);
             connection.request(fifo, FIFO_WAIT_BARRIER, &[]);
-        } else {
-            connection.make(surface, SURFACE_FRAME, Object::Turn, &[]);
-            self.is_waiting = true;
         }
+        connection.make(surface, SURFACE_FRAME, Object::Turn(frame), &[]);
+        self.given = Some(frame);
         if let Some(presentation) = self.presentation {
             let shown = [Uint(surface), Uint(connection.create(Object::Shown(frame)))];
             connection.request(presentation, PRESENTATION_FEEDBACK, &shown);
-            self.unshown.push(frame);
         }
         connection.request(surface, SURFACE_COMMIT, &[]);
         self.held.push((buffer, false));
@@ -462,10 +468,8 @@ impl Window {
                     self.connection.destroy(buffer, BUFFER_DESTROY);
                 }
             }
-            (Object::Shown(frame), PRESENTATION_ON_PRESENTED | PRESENTATION_ON_DISCARDED) => {
-                self.unshown.retain(|unshown| *unshown != frame)
-            }
-            (Object::Turn, _) => self.is_waiting = false,
+            (Object::Shown(frame), PRESENTATION_ON_PRESENTED) => self.shown = Some(frame),
+            (Object::Turn(frame), _) => self.turned = Some(frame),
             (Object::Formats, _) => self.handle_formats(event, descriptor)?,
             _ => self.input.handle(&mut self.connection, event)?,
         }
@@ -766,6 +770,27 @@ pub(crate) mod tests {
         scene.send(shown, BUFFER_ON_RELEASE, &[]).unwrap();
         assert_eq!(scene.requests(), [(shown, BUFFER_DESTROY, vec![])]);
         assert!(!scene.window.holds(shown));
+    }
+
+    #[test]
+    fn frames_wait_for_the_display_and_for_their_turn() {
+        let mut scene = Scene::new(&["wp_fifo_manager_v1", "wp_presentation"]);
+        let size = scene.window.size();
+        for frame in 0..3 {
+            let buffer = scene.add_buffer();
+            scene.window.show(buffer, size, frame).unwrap();
+        }
+        let [first, second] = [0, 1].map(|frame| scene.id(Object::Shown(frame)));
+        let turn = scene.id(Object::Turn(1));
+        assert!(scene.window.is_pending(0));
+        // The compositor has dropped it.
+        scene.send(first, 2, &[]).unwrap();
+        assert!(scene.window.is_pending(0));
+        scene.send(second, PRESENTATION_ON_PRESENTED, &[]).unwrap();
+        assert!(scene.window.is_pending(1));
+        scene.send(turn, 0, &[]).unwrap();
+        assert!(!scene.window.is_pending(0) && !scene.window.is_pending(1));
+        assert!(scene.window.is_pending(2));
     }
 
     #[test]
