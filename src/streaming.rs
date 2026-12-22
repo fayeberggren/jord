@@ -837,7 +837,7 @@ mod tests {
     use super::*;
     use crate::{
         glsl::{self, fields},
-        sector::tree_voxel,
+        sector::{SectorContent, tree_voxel},
         storage::tests::{exhaust, host_storage, read},
     };
 
@@ -851,9 +851,19 @@ mod tests {
     }
 
     struct HostTable(Vec<TableEntry>);
+    /// A frame that the graphics card has yet to draw. It may get to it at any time until the
+    /// frame counts as completed.
+    struct Frame {
+        patches: Patches,
+        /// Index, entry, and root of every visible tree.
+        trees: Vec<(usize, TableEntry, [u64; 4])>,
+    }
     struct Fixture {
         streamer: Streamer,
         table: Arc<HostTable>,
+        /// What has changed since the last frame.
+        update: Update,
+        in_flight: VecDeque<Frame>,
         frames: FrameProgress,
         span: i64,
     }
@@ -868,6 +878,8 @@ mod tests {
             Self {
                 streamer,
                 table,
+                update: Update::default(),
+                in_flight: VecDeque::new(),
                 frames: FrameProgress {
                     submitted: 0,
                     completed: 0,
@@ -875,15 +887,28 @@ mod tests {
                 span: SPAN,
             }
         }
-        /// Renders one frame with two more still in flight.
-        fn frame(&mut self, camera: [f64; 3], reach: f64) -> Update {
+        /// Submits one frame, with one more still in flight.
+        fn frame(&mut self, camera: [f64; 3], reach: f64) {
             let view = View {
                 camera,
                 reach,
                 span: self.span,
             };
-            let update = self.streamer.update(view, self.frames);
-            for (index, entry) in &update.patches {
+            (self.update).merge(self.streamer.update(view, self.frames));
+            self.in_flight.push_back(Frame {
+                patches: std::mem::take(&mut self.update).patches,
+                trees: self.visible_trees(),
+            });
+            self.frames.submitted += 1;
+            if self.in_flight.len() > 2 {
+                self.complete_frame();
+            }
+        }
+        /// Draws the oldest frame as late as possible, and checks that it still finds what was
+        /// there when it was submitted.
+        fn complete_frame(&mut self) {
+            let frame = self.in_flight.pop_front().unwrap();
+            for (index, entry) in &frame.patches {
                 // SAFETY: single-threaded access to an entry of the live table.
                 unsafe {
                     (self.table.0.as_ptr().cast_mut())
@@ -891,43 +916,96 @@ mod tests {
                         .write_volatile(*entry);
                 }
             }
-            self.frames.submitted += 1;
-            self.frames.completed = self.frames.submitted.saturating_sub(2);
-            update
+            for (index, entry, root) in &frame.trees {
+                assert_eq!(self.table_entry(*index), *entry, "entry {index}");
+                assert_eq!(read(entry.tree, 4), root, "tree {index}");
+            }
+            self.frames.completed += 1;
         }
-        /// Hands in a finished job for one sector of level 0 that is air or solid: one after
-        /// an edit, or one for the target with revision 1.
-        fn finish(&mut self, [x, y, z]: SectorPosition, is_edit: bool, edits: u64, solid: bool) {
-            let rows = 1 << slot(y);
+        fn table_entry(&self, index: usize) -> TableEntry {
+            // SAFETY: a read of the live table, inside its bounds.
+            unsafe { (&raw const self.table.0[index]).read_volatile() }
+        }
+        /// The trees in all visible boxes, each of which has to be complete.
+        fn visible_trees(&self) -> Vec<(usize, TableEntry, [u64; 4])> {
+            let mut trees = Vec::new();
+            for (index, level) in self.streamer.levels.iter().enumerate() {
+                let Some(visible) = level.visible else {
+                    continue;
+                };
+                for (i, column) in level.columns.iter().enumerate() {
+                    let [x, z] = [i as i64 % SLOTS, i as i64 / SLOTS];
+                    let [x, z] = [(0, x), (2, z)]
+                        .map(|(axis, slot)| torus::sector(visible.minimum[axis], slot as u32));
+                    let rows = visible.rows(x, z);
+                    assert_eq!(column.loaded & rows, rows);
+                    for tree in column.trees.iter().filter(|tree| rows >> tree.row & 1 == 1) {
+                        let place = (index * LEVEL_SLOTS + i * SLOTS as usize) + tree.row as usize;
+                        let entry = TableEntry {
+                            tree: tree.allocation.address(),
+                            slab: tree.slab,
+                        };
+                        trees.push((place, entry, read(entry.tree, 4).try_into().unwrap()));
+                    }
+                }
+            }
+            trees
+        }
+        /// Hands in a finished job for one sector of level 0: one after an edit, or one for the
+        /// target with revision 1.
+        fn finish(
+            &mut self,
+            [x, y, z]: SectorPosition,
+            is_edit: bool,
+            edits: u64,
+            content: SectorContent,
+        ) {
+            let row = slot(y) as u32;
             let job = Job {
                 priority: Default::default(),
                 revision: if is_edit { 0 } else { 1 },
                 column: SectorColumn { level: 0, x, z },
                 bottom: y,
-                rows,
+                rows: 1 << row,
                 is_edit,
             };
-            let built = BuiltColumn {
-                job,
-                edits,
-                occupied: if solid { rows } else { 0 },
-                trees: Vec::new(),
-                failed: 0,
+            let tree = match content {
+                SectorContent::Tree(words) => Some(Tree {
+                    row,
+                    allocation: self.streamer.storage.store(words).unwrap(),
+                    slab: 0,
+                    occupied: [0, SECTOR_EDGE as u32],
+                }),
+                _ => None,
             };
-            (self.streamer).accept(built, self.frames, &mut Update::default());
+            let built = BuiltColumn {
+                occupied: u64::from(content != SectorContent::Air) << row,
+                trees: tree.into_iter().collect(),
+                failed: 0,
+                edits,
+                job,
+            };
+            self.streamer.jobs += 1;
+            (self.streamer).accept(built, self.frames, &mut self.update);
         }
-        fn settle(&mut self, camera: [f64; 3], reach: f64) {
+        /// Submits frames until something has happened.
+        fn wait(&mut self, camera: [f64; 3], reach: f64, is_done: impl Fn(&Self) -> bool) {
             let start = Instant::now();
-            loop {
+            while !is_done(self) {
+                assert!(start.elapsed() < PATIENCE, "waited in vain");
                 self.frame(camera, reach);
-                if !self.streamer.is_loading() {
-                    return;
-                }
-                assert!(start.elapsed() < PATIENCE, "never settled");
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
-        /// Looks a voxel up exactly like the shader: box, table, tree.
+        /// Waits until everything is loaded and every frame drawn.
+        fn settle(&mut self, camera: [f64; 3], reach: f64) {
+            self.frame(camera, reach);
+            self.wait(camera, reach, |fixture| !fixture.streamer.is_loading());
+            while !self.in_flight.is_empty() {
+                self.complete_frame();
+            }
+        }
+        /// Looks a voxel up exactly like the last frame's shaders: box, table, tree.
         fn voxel(&self, level: usize, voxel: [i64; 3]) -> Option<bool> {
             let sector = voxel.map(|axis| axis >> 8);
             let visible = self.streamer.visible(level)?;
@@ -943,11 +1021,14 @@ mod tests {
             let is_occupied = group.occupied >> bit & 1 == 1;
             let solid = if group.mixed >> bit & 1 == 1 {
                 assert!(is_occupied);
-                let slot = level * LEVEL_SLOTS + slot_index(sector);
-                // SAFETY: in-bounds read of the live table.
-                let entry = unsafe { self.table.0.as_ptr().add(slot).read_volatile() };
+                let index = level * LEVEL_SLOTS + slot_index(sector);
+                let mut patches = self.in_flight.iter().rev().map(|frame| &frame.patches);
+                let entry = (patches
+                    .find_map(|patches| patches.get(&(index as u32)))
+                    .copied())
+                .unwrap_or_else(|| self.table_entry(index));
                 let words = read(entry.tree, 60_000);
-                tree_voxel(&words, voxel.map(|axis| (axis & 255) as usize))
+                tree_voxel(words, voxel.map(|axis| (axis & 255) as usize))
             } else {
                 is_occupied
             };
@@ -1015,9 +1096,9 @@ mod tests {
         for step in 0..600 {
             let before = fixture.streamer.visible(0);
             // Let the workers catch up now and then, however busy the machine is.
-            while step % 20 == 0 && fixture.streamer.levels[0].target.is_some() {
-                fixture.frame(camera, 6000.0);
-                std::thread::sleep(Duration::from_millis(1));
+            if step % 20 == 0 {
+                let is_idle = |fixture: &Fixture| fixture.streamer.levels[0].target.is_none();
+                fixture.wait(camera, 6000.0, is_idle);
             }
             // Up to 11 voxels per frame: over a hundred times sprinting speed.
             camera[0] += 9.0;
@@ -1035,50 +1116,82 @@ mod tests {
         fixture.assert_matches_world(camera);
     }
 
+    /// The checks are those of every [`Frame`].
     #[test]
-    fn slots_are_never_rewritten_while_a_frame_may_read_them() {
+    fn frames_in_flight_see_no_change_while_boxes_move_and_resize() {
         let mut fixture = Fixture::new(World::default(), 16);
         let mut camera = [0.0, ground(0, 0), 0.0];
         fixture.settle(camera, 0.0);
-        let mut in_flight: VecDeque<Option<(LevelBox, Vec<TableEntry>)>> = VecDeque::new();
-        let snapshot = |fixture: &Fixture, visible: LevelBox| -> Vec<TableEntry> {
-            let mut entries = Vec::new();
-            for z in 0..visible.span {
-                for x in 0..visible.span {
-                    for y in 0..visible.span {
-                        let position = [
-                            visible.minimum[0] + x,
-                            visible.minimum[1] + y,
-                            visible.minimum[2] + z,
-                        ];
-                        // SAFETY: in-bounds read of the live table.
-                        entries.push(unsafe {
-                            fixture
-                                .table
-                                .0
-                                .as_ptr()
-                                .add(slot_index(position))
-                                .read_volatile()
-                        });
-                    }
-                }
-            }
-            entries
-        };
-        for step in 0..200 {
-            camera[0] += 40.0;
-            fixture.span = if step % 80 < 40 { 28 } else { 40 };
-            fixture.frame(camera, 0.0);
-            for (visible, entries) in in_flight.iter().flatten() {
-                assert!(*entries == snapshot(&fixture, *visible));
-            }
-            let visible = fixture.streamer.visible(0);
-            in_flight.push_back(visible.map(|visible| (visible, snapshot(&fixture, visible))));
-            if in_flight.len() > 2 {
-                in_flight.pop_front();
-            }
-            std::thread::sleep(Duration::from_millis(3));
+        for change in 0..10 {
+            fixture.span = [28, 40][change % 2];
+            let before = fixture.streamer.visible(0).unwrap();
+            camera[0] += 3.0 * SECTOR_EDGE as f64;
+            fixture.wait(camera, 0.0, |fixture| {
+                fixture.streamer.visible(0) != Some(before)
+            });
         }
+    }
+
+    #[test]
+    fn an_edited_sector_stays_right_while_it_goes_from_one_box_to_the_next() {
+        let mut fixture = Fixture::new(World::default(), 16);
+        let mut camera = [0.0, ground(0, 0), 0.0];
+        fixture.settle(camera, 0.0);
+        let row = fixture.streamer.levels[0].columns[column_index(0, 0)].trees[0].row;
+        let bottom = fixture.streamer.visible(0).unwrap().minimum[1];
+        let sector = [0, torus::sector(bottom, row), 0];
+        let mut version = 0;
+        let mut edit = |fixture: &mut Fixture| {
+            version += 1;
+            fixture.finish(sector, true, version, SectorContent::Tree(&[version; 4]));
+        };
+
+        // The next box lacks nothing but one job that never ends.
+        camera[0] += 3.0 * SECTOR_EDGE as f64;
+        fixture.frame(camera, 0.0);
+        let target = |fixture: &mut Fixture| fixture.streamer.levels[0].target.take();
+        let mut next = target(&mut fixture).unwrap();
+        next.outstanding += 1;
+        fixture.streamer.levels[0].target = Some(next);
+        fixture.wait(camera, 0.0, |fixture| {
+            let target = fixture.streamer.levels[0].target.as_ref();
+            target.unwrap().outstanding == 1
+        });
+        for _ in 0..3 {
+            edit(&mut fixture);
+            fixture.frame(camera, 0.0);
+        }
+        // The camera leaves the visible box, but not the next one.
+        camera[0] += 12.5 * SECTOR_EDGE as f64;
+        for _ in 0..3 {
+            edit(&mut fixture);
+            fixture.frame(camera, 0.0);
+            assert_eq!(fixture.streamer.visible(0), None);
+        }
+        let mut next = target(&mut fixture).unwrap();
+        next.outstanding -= 1;
+        fixture.streamer.levels[0].target = Some(next);
+        for _ in 0..5 {
+            fixture.frame(camera, 0.0);
+            assert!(fixture.streamer.visible(0).is_some());
+        }
+    }
+
+    #[test]
+    fn a_box_waits_for_the_memory_that_the_last_one_dropped() {
+        let mut fixture = Fixture::new(World::default(), 16);
+        let mut camera = [0.0, ground(0, 0), 0.0];
+        fixture.settle(camera, 0.0);
+        let before = fixture.streamer.visible(0);
+        camera[0] += 3.0 * SECTOR_EDGE as f64;
+        fixture.wait(camera, 0.0, |fixture| fixture.streamer.visible(0) != before);
+        // The older one of the two frames in flight may read what has just been dropped.
+        camera[0] += 3.0 * SECTOR_EDGE as f64;
+        fixture.frame(camera, 0.0);
+        assert!(fixture.streamer.levels[0].target.is_none());
+        assert!(fixture.streamer.is_loading());
+        fixture.frame(camera, 0.0);
+        assert!(fixture.streamer.levels[0].target.is_some());
     }
 
     #[test]
@@ -1097,17 +1210,12 @@ mod tests {
                 assert!(fixture.streamer.set_voxel(voxel, Voxel::Solid));
             }
         }
-        let start = Instant::now();
-        while fixture.voxel(0, [5, top + 59, 5]) != Some(true)
-            || fixture.voxel(1, [3, (top + 50) >> 1, 3]) != Some(true)
-        {
-            assert!(start.elapsed() < PATIENCE);
-            fixture.frame(camera, 6000.0);
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        for _ in 0..5 {
-            fixture.frame(camera, 6000.0);
-        }
+        fixture.wait(camera, 6000.0, |fixture| {
+            fixture.voxel(0, [5, top + 59, 5]) == Some(true)
+                && fixture.voxel(1, [3, (top + 50) >> 1, 3]) == Some(true)
+        });
+        fixture.settle(camera, 6000.0);
+        fixture.frame(camera, 6000.0);
         assert!(fixture.streamer.retired.is_empty());
         fixture.assert_matches_world(camera);
     }
@@ -1129,7 +1237,8 @@ mod tests {
         assert_eq!(fixture.streamer.jobs, 1);
 
         let sector = fixture.streamer.rebuilding.first().unwrap().1;
-        fixture.finish(sector, true, 1, true);
+        fixture.finish(sector, true, 1, SectorContent::Solid);
+        fixture.streamer.jobs -= 1;
         assert_eq!(fixture.streamer.jobs, 0);
         fixture.frame(camera, 0.0);
         assert_eq!(fixture.streamer.jobs, 1);
@@ -1147,18 +1256,19 @@ mod tests {
             column.occupied >> slot(y) & 1 == 1
         };
         assert!(is_solid(&fixture));
-        fixture.streamer.jobs = 3;
         fixture.streamer.levels[0].target = Some(Target {
             bounds,
             revision: 1,
-            outstanding: 2,
+            outstanding: 3,
             failed: false,
         });
-        fixture.finish(bounds.minimum, true, 2, false);
+        // Another one is still to come.
+        fixture.streamer.jobs = 1;
+        fixture.finish(bounds.minimum, true, 2, SectorContent::Air);
         assert!(!is_solid(&fixture));
-        fixture.finish(bounds.minimum, false, 1, true);
+        fixture.finish(bounds.minimum, false, 1, SectorContent::Solid);
         assert!(!is_solid(&fixture));
-        fixture.finish(bounds.minimum, false, 2, true);
+        fixture.finish(bounds.minimum, false, 2, SectorContent::Solid);
         assert!(is_solid(&fixture));
     }
 
@@ -1256,12 +1366,9 @@ mod tests {
         // Two blocks hold boxes of 28 sectors, but not of 60.
         assert!(fixture.streamer.memory_retry.is_none());
         fixture.span = 60;
-        let start = Instant::now();
-        while fixture.streamer.memory_retry.is_none() {
-            assert!(start.elapsed() < PATIENCE, "never ran out");
-            fixture.frame(camera, 0.0);
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        fixture.wait(camera, 0.0, |fixture| {
+            fixture.streamer.memory_retry.is_some()
+        });
         assert_eq!(fixture.streamer.span_limit, SPAN);
         assert_eq!(fixture.streamer.visible(0).unwrap().span, SPAN);
         fixture.assert_matches_world(camera);

@@ -82,6 +82,12 @@ impl SectorStorage {
 
     /// The caller guarantees that the GPU no longer reads the sector. O(1).
     pub fn free(&self, allocation: Allocation) {
+        // Whoever still reads the sector in a test finds nonsense.
+        #[cfg(test)]
+        // SAFETY: the place is mapped, and nobody may read it any more.
+        unsafe {
+            allocation.place.words.write_bytes(0xff, UNIT_WORDS);
+        }
         self.free.lock().unwrap()[allocation.class as usize].push(allocation.place);
     }
 
@@ -180,10 +186,10 @@ pub(crate) mod tests {
         one_each.into_iter().chain(rest).collect()
     }
     /// Reads `count` words of a stored sector the way the shader addresses it.
-    pub fn read(entry: u64, count: usize) -> Vec<u64> {
+    pub fn read(entry: u64, count: usize) -> &'static [u64] {
         // SAFETY: the entry names a live allocation in a block of [`HostMemory`] with
-        // at least `count` words behind it.
-        unsafe { std::slice::from_raw_parts(entry as *const u64, count) }.to_vec()
+        // at least `count` words behind it. Blocks are never unmapped.
+        unsafe { std::slice::from_raw_parts(entry as *const u64, count) }
     }
 
     #[test]
@@ -212,7 +218,7 @@ pub(crate) mod tests {
             }
         }
         for (allocation, words) in &live {
-            assert_eq!(&read(allocation.address(), words.len()), words);
+            assert_eq!(read(allocation.address(), words.len()), words);
         }
     }
 

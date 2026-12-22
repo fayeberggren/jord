@@ -73,7 +73,7 @@ edits can go on meanwhile.
 | --- | --- |
 | Terrain | Against a second, plain version of the same function with more exact numbers, on every level and at far places |
 | Sectors | Voxel by voxel against the world, with edits. The planes in the trees must never call air solid or solid air |
-| Loading | A camera flies through the world while every visible cube has to be complete and correct. Memory runs out on purpose |
+| Loading | A camera flies through the world while every visible cube has to be complete and correct. Memory runs out on purpose. Every frame is drawn as late as possible, and still has to find all that it was made for |
 | Openness cubes | Every block that claims to be measured has to hold the right place |
 | Shaders | Their source is read, and each structure and number that Rust shares with them is compared |
 | Window and input | The test plays the compositor over a pair of sockets |
