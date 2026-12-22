@@ -137,7 +137,7 @@ impl FrameUniform {
         let (pitch_sine, pitch_cosine) = camera.pitch.sin_cos();
         let mixed = |a: f32, b: f32| std::array::from_fn(|i| a * ahead[i] + b * up[i]);
 
-        let sight = Sight::from(terrain, distance);
+        let sight = Sight::from(globe, streamer.range(), distance);
         let corner_count = chart.corners_within(sight.angle, PATH_REACH);
         let corners = chart.corners(globe.locate(streamer.map().tile, camera.up()));
         let mut power = [1.0, 0.0];

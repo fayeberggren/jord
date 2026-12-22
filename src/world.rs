@@ -19,10 +19,10 @@ pub const VOXEL_EDGE: f64 = 1.0 / 16.0;
 pub const EARTH_RADIUS: f64 = 6_371_000.0;
 /// The direction in which a new game starts from the planet's centre: on the line from pole to
 /// pole through the middle of a face, where the grid runs from south to north.
-pub const START: Vector = [0.0, 0.342_020, 0.939_693];
-/// The direction to the sun, which has length one. The sun stands 25 degrees high at the start,
-/// behind someone who looks north.
-pub const SUN: Vector = [0.394_157, -0.622_704, 0.675_907];
+pub const START: Vector = [0.0, 0.342_020_143_325_668_7, 0.939_692_620_785_908_4];
+/// The direction to the sun. It stands 25 degrees high at the start, behind someone who looks
+/// north.
+pub const SUN: Vector = [0.394_163, -0.622_713, 0.675_917];
 /// Edge of a logical chunk in voxels.
 pub const CHUNK_EDGE: usize = 64;
 /// Edge of a sector in voxels of its level.
@@ -157,6 +157,8 @@ pub const SKY: i64 = 16_384;
 pub struct World {
     terrain: Terrain,
     edits: BTreeMap<ChunkPosition, EditSnapshot>,
+    /// Voxels above sea level to the top of the highest voxel ever placed.
+    highest_edit: i64,
 }
 impl Default for World {
     fn default() -> Self {
@@ -168,6 +170,7 @@ impl World {
         Self {
             terrain,
             edits: BTreeMap::new(),
+            highest_edit: i64::MIN,
         }
     }
     pub fn globe(&self) -> Globe {
@@ -175,6 +178,12 @@ impl World {
     }
     pub fn terrain(&self) -> Terrain {
         self.terrain
+    }
+    /// Between these heights, in voxels, lies everything that can be seen from afar: the ground
+    /// before any edit, and what has been built on it.
+    pub fn range(&self) -> [f64; 2] {
+        let [lowest, highest] = self.terrain.range();
+        [lowest, highest.max(self.highest_edit as f64)]
     }
     /// How far from the planet's centre the ground is before any edit, in metres, in a
     /// direction of length one. O(BLOCK_EDGE).
@@ -223,6 +232,9 @@ impl World {
     pub fn set_voxel(&mut self, p: VoxelCoordinate, value: Voxel) -> bool {
         if self.voxel_at(p) == value {
             return false;
+        }
+        if value == Voxel::Solid {
+            self.highest_edit = self.highest_edit.max(p.y + 1);
         }
         let position = p.chunk();
         let terrain = self.terrain;
@@ -348,6 +360,24 @@ mod tests {
         assert!(world.set_voxel(ground, Voxel::Solid));
         assert_eq!(world.edit_count(), 0);
         assert!(world.edits.is_empty());
+    }
+
+    #[test]
+    fn what_is_built_above_the_highest_peaks_counts_as_in_sight() {
+        let mut world = World::default();
+        let ground = world.range();
+        world.set_voxel(at(0, 3, 0), Voxel::Solid);
+        assert_eq!(world.range(), ground);
+        world.set_voxel(at(0, SKY, 0), Voxel::Solid);
+        assert_eq!(world.range(), [ground[0], (SKY + 1) as f64]);
+    }
+
+    #[test]
+    fn directions_have_length_one() {
+        for direction in [START, SUN] {
+            assert!((length(direction) - 1.0).abs() < 1e-6);
+        }
+        assert!((length(START) - 1.0).abs() < 1e-15);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Keeps nested boxes of voxels loaded around the camera.
 //!
 //! The boxes lie in the flat [`Map`] of the planet, where the camera's place never jumps.
-//! [`Level`] `n` is a cube of sectors whose voxels have an edge of 2^n full-size ones.
+//! [`Level`] `n` is a box of sectors whose voxels have an edge of 2^n full-size ones.
 //! [`Workers`] build the sectors; [`Streamer::update`] only decides what to load, and in how
 //! much memory.
 //!
@@ -146,8 +146,9 @@ impl Rebuilds {
 
 pub struct Streamer {
     scene: Arc<RwLock<Scene>>,
-    /// The scene's.
+    /// The scene's, and the [range](World::range) of its world.
     terrain: Terrain,
+    range: [f64; 2],
     map: Map,
     /// On the map, in full-size voxels: along x and z, and above sea level along y.
     camera: [f64; 3],
@@ -168,7 +169,7 @@ impl Streamer {
         workers: usize,
         notify: impl Fn() + Send + Sync + 'static,
     ) -> std::io::Result<Self> {
-        let terrain = world.terrain();
+        let (terrain, range) = (world.terrain(), world.range());
         let map = Map::new(terrain.globe(), [0.0, 1.0, 0.0]);
         let scene = Arc::new(RwLock::new(Scene { world, map }));
         let storage = Arc::new(storage);
@@ -176,6 +177,7 @@ impl Streamer {
             workers: Workers::new(workers, &scene, &storage, notify)?,
             scene,
             terrain,
+            range,
             map,
             camera: [0.0; 3],
             storage,
@@ -194,6 +196,10 @@ impl Streamer {
 
     pub fn terrain(&self) -> Terrain {
         self.terrain
+    }
+    /// As [`World::range`].
+    pub fn range(&self) -> [f64; 2] {
+        self.range
     }
     /// How the planet was rolled out in the last update.
     pub fn map(&self) -> &Map {
@@ -232,7 +238,10 @@ impl Streamer {
     /// Changes one voxel; the affected sectors are rebuilt in the background. The cost of
     /// [`World::set_voxel`], and O(log columns to rebuild).
     pub fn set_voxel(&mut self, p: VoxelCoordinate, value: Voxel) -> bool {
-        let changed = self.scene.write().unwrap().world.set_voxel(p, value);
+        let mut scene = self.scene.write().unwrap();
+        let changed = scene.world.set_voxel(p, value);
+        self.range = scene.world.range();
+        drop(scene);
         if changed {
             let globe = self.terrain.globe();
             for level in 0..self.terrain.levels().min(MAXIMUM_EDIT_LEVEL + 1) {
@@ -282,7 +291,9 @@ impl Streamer {
     pub fn update(&mut self, view: View, frames: FrameProgress) -> Update {
         let mut update = Update::default();
         let [x, z] = self.follow(view.direction);
-        let camera = [x, view.height, z];
+        let globe = self.terrain.globe();
+        let camera = [x, globe.height(view.distance), z];
+        let finest = view.finest(globe.distance(self.range[1]));
         self.camera = camera;
         (self.retired).advance(frames.submitted, frames.completed, &self.storage);
         while let Some(built) = self.workers.finished() {
@@ -319,11 +330,11 @@ impl Streamer {
             let wanted = furthest.min(view.span).min(limit).max(FIRST_SPAN);
             let camera = in_sectors(index);
             // One that the camera has just risen above may soon be needed again.
-            let is_needed = index + 1 >= view.finest;
+            let is_needed = index + 1 >= finest;
             update.changed |= level.finish_boxes(camera, is_needed, &mut self.retired);
             // A level is needed when it reaches the ground, and the finer boxes end before the
             // horizon as they are now.
-            if index < view.finest || is_enough {
+            if index < finest || is_enough {
                 continue;
             }
             (self.workers).submit(level.start_box(camera, wanted, limit, frames.completed));
@@ -424,13 +435,12 @@ mod tests {
             }
         }
         fn frame(&mut self, [x, height, z]: [f64; 3], reach: f64) {
-            let tile = Face::of(UP).tile();
+            let globe = self.streamer.terrain().globe();
             self.show(View {
-                direction: self.streamer.terrain().globe().direction(tile, [x, z]),
-                height,
+                direction: globe.direction(Face::of(UP).tile(), [x, z]),
+                distance: globe.distance(height),
                 reach,
                 span: self.span,
-                finest: 0,
             });
         }
         /// Submits one frame, with one more still in flight.
@@ -825,7 +835,7 @@ mod tests {
         let levels = 0..terrain.levels() as usize;
         for (height, are_voxels_visible) in [(20.0, true), (1e5, false), (300.0, true)] {
             let camera = Camera::new(UP, 300.0 + height, 0.0);
-            let view = View::new(&camera, terrain, 1440);
+            let view = View::new(&camera, terrain.globe(), terrain.range(), 1440);
             fixture.show(view);
             while fixture.streamer.is_loading() {
                 std::thread::sleep(Duration::from_millis(1));
@@ -842,8 +852,28 @@ mod tests {
 
     #[test]
     fn the_way_around_a_corner_shows_every_face_in_its_place() {
-        let mut fixture = Fixture::new(World::new(Terrain::new(DEFAULT_SEED, 2000.0)), 16);
-        let mut changes = 0;
+        let mut world = World::new(Terrain::new(DEFAULT_SEED, 2000.0));
+        // Blocks on the ground of all three faces around the corner where the axes are alike:
+        // the lowest voxel of each.
+        let edge = 8;
+        let blocks: Vec<_> = (0..60)
+            .map(|i| {
+                let apart = [37, 53, 71].map(|step| 0.06 * f64::from(i * step % 61) / 61.0);
+                let (face, column) = world.globe().column(unit(apart.map(|axis| 1.0 + axis)));
+                let [x, z] = column.map(|axis| axis / edge * edge);
+                let height = world.terrain().height(face, [x, z]) as i64;
+                let y = (height / edge + 12) * edge;
+                for i in 0..edge.pow(3) {
+                    let (x, y, z) = (x + i % edge, y + i / edge % edge, z + i / edge / edge);
+                    world.set_voxel(VoxelCoordinate { face, x, y, z }, Voxel::Solid);
+                }
+                VoxelCoordinate { face, x, y, z }
+            })
+            .collect();
+        let faces: BTreeSet<_> = blocks.iter().map(|block| block.face).collect();
+        assert_eq!(faces.len(), 3);
+        let mut fixture = Fixture::new(world, 16);
+        let (mut changes, mut found) = (0, 0);
         for step in 0..24 {
             // Around the corner where the three axes are alike, a few sectors away.
             let turn = f64::from(step) * std::f64::consts::PI / 12.0;
@@ -854,10 +884,9 @@ mod tests {
             let before = *fixture.streamer.map();
             let view = View {
                 direction,
-                height: 1000.0,
-                reach: 0.0,
+                distance: 2062.0,
+                reach: 6000.0,
                 span: *SPANS.start(),
-                finest: 0,
             };
             let start = Instant::now();
             fixture.show(view);
@@ -870,8 +899,23 @@ mod tests {
             let [x, height, z] = fixture.streamer.camera();
             let middle = fixture.middle as f64;
             fixture.assert_matches_world([x - middle, height, z - middle]);
+            for (square, tile) in fixture.streamer.map().tiles() {
+                for block in blocks.iter().filter(|block| block.face == tile.face()) {
+                    let edge = fixture.streamer.terrain().globe().edge;
+                    let shown = tile.shown(edge, [block.x, block.z]);
+                    let [x, z] = [0, 1].map(|i| square[i] * edge + shown[i] - fixture.middle);
+                    for level in 0..3 {
+                        let solid = |y: i64| {
+                            fixture.voxel(level, [x, block.y + y, z].map(|axis| axis >> level))
+                        };
+                        found += usize::from(solid(0).is_some());
+                        assert!(solid(0) != Some(false) && solid(8) != Some(true), "{level}");
+                    }
+                }
+            }
         }
         assert!(changes >= 6, "{changes}");
+        assert!(found > 3000, "{found}");
     }
 
     #[test]

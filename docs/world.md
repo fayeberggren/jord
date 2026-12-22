@@ -116,6 +116,8 @@ ends about 14 kilometres away. [After an edit](loading.md#what-happens-after-an-
 sectors follow.
 
 An edit costs O(log edited chunks + 64²). Edits work at any height, also far above the ground.
+Around you, [levels](loading.md#which-levels-are-loaded) are loaded as if the peaks reached as high
+as the highest voxel ever placed.
 
 The game has no input for digging or building. The storage, loading, and light for it are in
 place, and the benchmark uses them to [dig a cave](building.md#run-the-benchmark). Edits are not

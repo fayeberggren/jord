@@ -169,7 +169,7 @@ pub fn run() -> Result<()> {
             drawn = None;
         }
         update.merge(streamer.update(
-            View::new(&camera, terrain, extent.height),
+            View::new(&camera, terrain.globe(), streamer.range(), extent.height),
             renderer.progress()?,
         ));
         let is_changed = update.changed || renderer.is_unfinished();
