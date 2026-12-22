@@ -60,6 +60,7 @@ unsafe extern "C" {
     ) -> c_int;
     fn recvmsg(socket: c_int, message: *mut Message, flags: c_int) -> isize;
     fn sendmsg(socket: c_int, message: *const Message, flags: c_int) -> isize;
+    fn setpriority(kind: c_int, who: c_uint, niceness: c_int) -> c_int;
 }
 
 /// File descriptors in one message, as many as other Wayland programs accept.
@@ -166,6 +167,16 @@ pub unsafe fn control<T>(file: BorrowedFd, request: c_ulong, argument: &mut T) -
             result => return result.map(|_| ()),
         }
     }
+}
+
+/// Lets other threads of the computer go before the calling one, the more so the higher
+/// `niceness` is: from 0, which is normal, to 19.
+pub fn lower_priority(niceness: c_int) -> io::Result<()> {
+    const PRIO_PROCESS: c_int = 0;
+    const CALLING_THREAD: c_uint = 0;
+    // SAFETY: a plain system call. On Linux it applies to a single thread.
+    check(unsafe { setpriority(PRIO_PROCESS, CALLING_THREAD, niceness) } as isize)?;
+    Ok(())
 }
 
 pub const READABLE: c_short = 1;

@@ -4,6 +4,7 @@ use crate::{
     bits::set_bits,
     sector::{ColumnSource, SectorBuilder, SectorColumn, SectorContent},
     storage::{Allocation, SectorStorage},
+    system::lower_priority,
     torus,
     tree::{root_slab, vertical_extent},
     world::World,
@@ -17,6 +18,8 @@ use std::{
     },
     thread::JoinHandle,
 };
+
+const NICENESS: i32 = 10;
 
 /// Boxes that only grow come last, then the nearest columns of the finest level first.
 pub type Priority = (bool, u32, i64);
@@ -172,7 +175,9 @@ fn work(
     results: &Sender<BuiltColumn>,
     notify: &(impl Fn() + ?Sized),
 ) {
-    yield_to_other_programs();
+    // Building must not compete with the desktop or the main thread. If this fails, the
+    // normal priority does no harm.
+    let _ = lower_priority(NICENESS);
     let mut builder = SectorBuilder::default();
     while let Some(job) = queue.next() {
         // The same rows, but with the one of the sector at the bottom as bit 0.
@@ -207,15 +212,4 @@ fn work(
         }
         notify();
     }
-}
-
-/// Lowers this thread's priority so world generation never competes with the
-/// desktop or the render thread.
-fn yield_to_other_programs() {
-    unsafe extern "C" {
-        fn setpriority(which: i32, who: u32, priority: i32) -> i32;
-    }
-    // SAFETY: a plain system call; on Linux it applies to this thread only.
-    // A failure leaves the normal priority, which is harmless.
-    unsafe { setpriority(0, 0, 10) };
 }
