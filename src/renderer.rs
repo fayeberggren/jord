@@ -7,7 +7,7 @@ use crate::{
     gpu::{Access, Buffer, COLOUR, Gpu, Image, Result, STORAGE_IMAGES, Use, image_barrier},
     openness::{self, CUBE_EDGE, Job, Openness},
     pass::{Bindings, Kind, Pipeline, Sampler, shader},
-    streaming::{FrameProgress, LEVELS, SectorTable, Streamer, TableEntry, Update},
+    streaming::{FrameProgress, LEVELS, Patches, SectorTable, Streamer, TableEntry, Update},
 };
 use ash::vk;
 use std::sync::Arc;
@@ -62,7 +62,7 @@ impl GpuTime {
 struct Push {
     frame: u64,
     results: u64,
-    scale: u32,
+    scale_index: u32,
     first_job: u32,
 }
 
@@ -101,6 +101,15 @@ struct Targets {
     results: Buffer,
 }
 
+/// What each of the frames in flight has of its own.
+struct Slot {
+    /// A [`FrameUniform`], the groups of all levels, and jobs.
+    frame: Buffer,
+    /// Versions of the levels' groups in it.
+    written: [u64; LEVELS],
+    commands: vk::CommandBuffer,
+}
+
 pub struct Renderer {
     mode: Mode,
     compute: Compute,
@@ -109,16 +118,13 @@ pub struct Renderer {
     _cubes: Vec<Image>,
     openness: Openness,
     targets: Option<Targets>,
-    frames: Vec<Buffer>,
+    slots: Vec<Slot>,
     table: Arc<Buffer>,
     pool: vk::CommandPool,
-    commands: Vec<vk::CommandBuffer>,
     queries: vk::QueryPool,
     /// Counts finished frames.
     timeline: vk::Semaphore,
     submitted: u64,
-    /// Versions of the levels' groups in each of `frames`.
-    written: [[u64; LEVELS]; FRAMES_IN_FLIGHT as usize],
     gpu: Arc<Gpu>,
 }
 
@@ -147,10 +153,20 @@ const COPY_READ: Use = (
 pub const COLOUR_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
 /// Pixels per side of a group of the passes that cover the image. Matches the shaders.
 const TILE: u32 = 8;
-/// Bytes that describe each of the two lists of pixels, and bytes of the results before the
-/// lists themselves.
-const LIST_HEADER: u64 = 16;
-const RESULTS_HEADER: u64 = 2 * LIST_HEADER + 4;
+/// The results of a frame that has found nothing yet: for each of two lists of pixels the
+/// dispatch of the pass that goes through it and its length, and then no camera in the
+/// ground. The lists follow.
+const NO_RESULTS: [u32; 9] = [0, 1, 1, 0, 0, 1, 1, 0, 0];
+const LIST_BYTES: u64 = 16;
+
+/// Groups of a pass that covers an image.
+fn tiles(image: vk::Extent2D) -> [u32; 2] {
+    [image.width, image.height].map(|size| size.div_ceil(TILE))
+}
+/// Beams through the corners of an image's tiles and one more on every side.
+fn beams(image: vk::Extent2D) -> [u32; 2] {
+    tiles(image).map(|tiles| tiles + 3)
+}
 
 impl Renderer {
     /// Also returns the table that the shaders read, for the streamer that fills it.
@@ -214,8 +230,14 @@ impl Renderer {
             for binding in [SAMPLED_CUBES_BINDING, WRITTEN_CUBES_BINDING] {
                 (compute.bindings).write(binding, &views);
             }
-            let frames = (0..FRAMES_IN_FLIGHT)
-                .map(|_| Buffer::new(&gpu, FRAME_BYTES as u64, Access::Upload))
+            let slots = (commands.into_iter())
+                .map(|commands| {
+                    Ok(Slot {
+                        frame: Buffer::new(&gpu, FRAME_BYTES as u64, Access::Upload)?,
+                        written: Default::default(),
+                        commands,
+                    })
+                })
                 .collect::<Result<_>>()?;
             let table = Arc::new(Buffer::new(
                 &gpu,
@@ -230,14 +252,12 @@ impl Renderer {
                 _cubes: cubes,
                 openness: Openness::default(),
                 targets: None,
-                frames,
+                slots,
                 table,
                 pool,
-                commands,
                 queries,
                 timeline,
                 submitted: 0,
-                written: Default::default(),
                 gpu,
             };
             Ok((renderer, entries))
@@ -278,11 +298,8 @@ impl Renderer {
         self.targets = None;
         let storage = vk::ImageUsageFlags::STORAGE;
         let image = |format, usage| Image::new(&self.gpu, extent.into(), format, usage);
-        // The corners of all tiles and one more on every side.
-        let beams = vk::Extent2D {
-            width: extent.width.div_ceil(TILE) + 3,
-            height: extent.height.div_ceil(TILE) + 3,
-        };
+        let [width, height] = beams(extent);
+        let beams = vk::Extent2D { width, height };
         let pixels = u64::from(extent.width * extent.height);
         // In the formats that the shaders declare.
         let targets = Targets {
@@ -293,7 +310,7 @@ impl Renderer {
             beams: Image::new(&self.gpu, beams.into(), vk::Format::R32G32_SFLOAT, storage)?,
             results: Buffer::new(
                 &self.gpu,
-                RESULTS_HEADER + 2 * pixels * size_of::<u32>() as u64,
+                size_of_val(&NO_RESULTS) as u64 + 2 * pixels * size_of::<u32>() as u64,
                 Access::Local,
             )?,
         };
@@ -325,38 +342,36 @@ impl Renderer {
         finished: Option<vk::Semaphore>,
     ) -> Result<()> {
         self.wait_until_unfinished(FRAMES_IN_FLIGHT - 1)?;
-        let extent = (self.targets.as_ref())
-            .ok_or("The renderer has no size yet")?
-            .extent;
+        let targets = (self.targets.as_ref()).ok_or("The renderer has no size yet")?;
         let position = camera.position;
         let visible = |level| streamer.visible(level);
         let jobs = self.openness.advance(position, visible, &update.replaced);
         let uniform = FrameUniform::new(
             camera,
-            [extent.width, extent.height],
+            [targets.extent.width, targets.extent.height],
             streamer,
             self.table.address,
             self.openness.uniform(position),
         );
-        let slot = (self.submitted % FRAMES_IN_FLIGHT) as usize;
-        let buffer = &self.frames[slot];
+        let index = (self.submitted % FRAMES_IN_FLIGHT) as usize;
+        let slot = &mut self.slots[index];
         // SAFETY: the wait above means that no frame reads this slot's buffer.
         unsafe {
-            buffer.write(0, std::slice::from_ref(&uniform));
-            for (level, written) in self.written[slot].iter_mut().enumerate() {
+            slot.frame.write(0, std::slice::from_ref(&uniform));
+            for (level, written) in slot.written.iter_mut().enumerate() {
                 let contents = streamer.contents(level);
                 if *written != contents.version {
                     let groups = &*contents.groups;
-                    buffer.write(GROUPS_OFFSET + level * size_of_val(groups), groups);
+                    (slot.frame).write(GROUPS_OFFSET + level * size_of_val(groups), groups);
                     *written = contents.version;
                 }
             }
             let list: Vec<_> = jobs.iter().map(|(_, job)| *job).collect();
-            buffer.write(JOBS_OFFSET, &list);
+            slot.frame.write(JOBS_OFFSET, &list);
         }
-        let commands = self.commands[slot];
-        // SAFETY: the slot's command buffer and queries are idle, all handles are
-        // live, and only this thread uses the queue.
+        let (commands, frame) = (slot.commands, slot.frame.address);
+        // SAFETY: the slot's command buffer and timestamps are idle, all handles are live
+        // until this frame has finished, and only this thread uses the queue.
         unsafe {
             let device = &self.gpu.device;
             device.begin_command_buffer(
@@ -364,7 +379,14 @@ impl Renderer {
                 &vk::CommandBufferBeginInfo::default()
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )?;
-            self.record(commands, slot as u32, buffer.address, update, &jobs, output);
+            let recording = Recording {
+                renderer: self,
+                targets,
+                commands,
+                frame,
+                first_timestamp: index as u32 * TIMESTAMPS,
+            };
+            recording.record(&update.patches, &jobs, output);
             device.end_command_buffer(commands)?;
 
             let all = vk::PipelineStageFlags2::ALL_COMMANDS;
@@ -397,173 +419,6 @@ impl Renderer {
         self.submitted += 1;
         *update = Update::default();
         Ok(())
-    }
-
-    /// # Safety
-    /// `commands` is recording, `slot` belongs to the frame being recorded, and the
-    /// renderer has a size.
-    unsafe fn record(
-        &self,
-        commands: vk::CommandBuffer,
-        slot: u32,
-        frame: u64,
-        update: &Update,
-        jobs: &[(usize, Job)],
-        output: Output,
-    ) {
-        let targets = self.targets.as_ref().expect("the renderer has a size");
-        let extent = targets.extent;
-        let device = &self.gpu.device;
-        let undefined = vk::ImageLayout::UNDEFINED;
-        let general = vk::ImageLayout::GENERAL;
-        let written = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
-        let first_query = slot * TIMESTAMPS;
-        let results = &targets.results;
-        // SAFETY: guaranteed by the caller; all handles are live.
-        unsafe {
-            let images = |images: &[vk::ImageMemoryBarrier2]| {
-                let info = vk::DependencyInfo::default().image_memory_barriers(images);
-                device.cmd_pipeline_barrier2(commands, &info);
-            };
-            let memory = |before: &[Use], after: &[Use]| {
-                let all = |uses: &[Use]| {
-                    (uses.iter()).fold(Use::default(), |all, one| (all.0 | one.0, all.1 | one.1))
-                };
-                let (before, after) = (all(before), all(after));
-                let barrier = [vk::MemoryBarrier2::default()
-                    .src_stage_mask(before.0)
-                    .src_access_mask(before.1)
-                    .dst_stage_mask(after.0)
-                    .dst_access_mask(after.1)];
-                let info = vk::DependencyInfo::default().memory_barriers(&barrier);
-                device.cmd_pipeline_barrier2(commands, &info);
-            };
-            let timestamp = |stage, index| {
-                device.cmd_write_timestamp2(commands, stage, self.queries, first_query + index);
-            };
-            device.cmd_reset_query_pool(commands, self.queries, first_query, TIMESTAMPS);
-            timestamp(vk::PipelineStageFlags2::TOP_OF_PIPE, 0);
-
-            memory(&[COMPUTE_WRITE, DISPATCH_READ], &[COPY_WRITE]);
-            for (index, entry) in &update.patches {
-                device.cmd_update_buffer(
-                    commands,
-                    self.table.handle,
-                    u64::from(*index) * size_of::<TableEntry>() as u64,
-                    [entry.tree, entry.slab]
-                        .map(u64::to_ne_bytes)
-                        .as_flattened(),
-                );
-            }
-            let empty = [0u32, 1, 1, 0, 0, 1, 1, 0, 0].map(u32::to_ne_bytes);
-            device.cmd_update_buffer(commands, results.handle, 0, empty.as_flattened());
-            memory(&[COPY_WRITE], &[COMPUTE_READ, COMPUTE_WRITE]);
-
-            let compute = vk::PipelineBindPoint::COMPUTE;
-            let Bindings { layout, set, .. } = self.compute.bindings;
-            device.cmd_bind_descriptor_sets(commands, compute, layout, 0, &[set], &[]);
-            let bind = |pipeline: &Pipeline, scale: usize, first_job: usize| {
-                let push = Push {
-                    frame,
-                    results: results.address,
-                    scale: scale as u32,
-                    first_job: first_job as u32,
-                };
-                // SAFETY: `Push` is plain data without padding.
-                let bytes = std::slice::from_raw_parts((&raw const push).cast(), size_of::<Push>());
-                device.cmd_bind_pipeline(commands, compute, pipeline.handle);
-                let stage = vk::ShaderStageFlags::COMPUTE;
-                device.cmd_push_constants(commands, layout, stage, 0, bytes);
-            };
-            let mut first_job = 0;
-            for jobs in jobs.chunk_by(|a, b| a.0 == b.0) {
-                bind(&self.compute.fill_openness, jobs[0].0, first_job);
-                device.cmd_dispatch(commands, jobs.len() as u32, 1, 1);
-                first_job += jobs.len();
-            }
-            memory(&[COMPUTE_WRITE], &[COMPUTE_READ]);
-            timestamp(vk::PipelineStageFlags2::COMPUTE_SHADER, 1);
-
-            let smoothed = targets.smoothed.handle;
-            let discarded =
-                |image, before| image_barrier(image, [undefined, general], before, COMPUTE_WRITE);
-            images(&[
-                discarded(smoothed, COPY_READ),
-                discarded(targets.colour.handle, COMPUTE_READ),
-                discarded(targets.hits.handle, COMPUTE_READ),
-                discarded(targets.beams.handle, COMPUTE_READ),
-            ]);
-            let tiles = [extent.width, extent.height].map(|size| size.div_ceil(TILE));
-            bind(&self.compute.trace_beams, 0, 0);
-            let [across, down] = tiles.map(|tiles| (tiles + 3).div_ceil(TILE));
-            device.cmd_dispatch(commands, across, down, 1);
-            memory(&[COMPUTE_WRITE], &[COMPUTE_READ]);
-            let traced = vk::PipelineStageFlags2::COMPUTE_SHADER;
-            if self.mode == Mode::Normal {
-                bind(&self.compute.trace, 0, 0);
-                device.cmd_dispatch(commands, tiles[0], tiles[1], 1);
-                timestamp(traced, 2);
-                memory(&[COMPUTE_WRITE], &[COMPUTE_READ]);
-                bind(&self.compute.shade, 0, 0);
-                device.cmd_dispatch(commands, tiles[0], tiles[1], 1);
-                timestamp(traced, 3);
-                memory(&[COMPUTE_WRITE], &[COMPUTE_READ]);
-                bind(&self.compute.find_edges, 0, 0);
-                device.cmd_dispatch(commands, tiles[0], tiles[1], 1);
-                let lists = [&self.compute.smooth_edges, &self.compute.trace_edges];
-                for (list, pass) in lists.into_iter().enumerate() {
-                    memory(
-                        &[COMPUTE_WRITE],
-                        &[COMPUTE_READ, COMPUTE_WRITE, DISPATCH_READ],
-                    );
-                    bind(pass, 0, 0);
-                    let dispatch = list as u64 * LIST_HEADER;
-                    device.cmd_dispatch_indirect(commands, results.handle, dispatch);
-                }
-            } else {
-                bind(&self.compute.inspect, 0, 0);
-                device.cmd_dispatch(commands, tiles[0], tiles[1], 1);
-                timestamp(traced, 2);
-                timestamp(traced, 3);
-            }
-            timestamp(traced, 4);
-
-            memory(&[COMPUTE_WRITE], &[COPY_READ]);
-            // Chains to the semaphore wait, which covers the same stage.
-            let before = (COPY_WRITE.0, vk::AccessFlags2::NONE);
-            images(&[image_barrier(
-                output.image,
-                [undefined, written],
-                before,
-                COPY_WRITE,
-            )]);
-            let layers = vk::ImageSubresourceLayers {
-                aspect_mask: COLOUR.aspect_mask,
-                layer_count: 1,
-                ..Default::default()
-            };
-            let region = vk::ImageCopy::default()
-                .src_subresource(layers)
-                .dst_subresource(layers)
-                .extent(extent.into());
-            device.cmd_copy_image(
-                commands,
-                smoothed,
-                general,
-                output.image,
-                written,
-                &[region],
-            );
-            let after = (
-                vk::PipelineStageFlags2::ALL_COMMANDS,
-                vk::AccessFlags2::MEMORY_READ,
-            );
-            let handover = image_barrier(output.image, [written, output.layout], COPY_WRITE, after)
-                .src_queue_family_index(self.gpu.queue_family)
-                .dst_queue_family_index(output.next_owner);
-            images(&[handover]);
-            timestamp(vk::PipelineStageFlags2::ALL_COMMANDS, 5);
-        }
     }
 
     /// GPU time of the frame submitted `age` frames before the last one, for ages
@@ -612,6 +467,221 @@ impl Drop for Renderer {
     }
 }
 
+/// Writes the commands of one frame.
+///
+/// Whoever makes one guarantees that `commands` is recording, that the frame's timestamps are
+/// idle, and that everything the frame uses lives until it has finished.
+struct Recording<'a> {
+    renderer: &'a Renderer,
+    targets: &'a Targets,
+    commands: vk::CommandBuffer,
+    /// Address of what the shaders know about the frame.
+    frame: u64,
+    first_timestamp: u32,
+}
+impl Recording<'_> {
+    /// O(patches + jobs).
+    fn record(&self, patches: &Patches, jobs: &[(usize, Job)], output: Output) {
+        let Renderer {
+            gpu,
+            queries,
+            compute,
+            mode,
+            ..
+        } = self.renderer;
+        // SAFETY: guaranteed by the maker.
+        unsafe {
+            let device = &gpu.device;
+            device.cmd_reset_query_pool(self.commands, *queries, self.first_timestamp, TIMESTAMPS);
+            let Bindings { layout, set, .. } = compute.bindings;
+            let point = vk::PipelineBindPoint::COMPUTE;
+            device.cmd_bind_descriptor_sets(self.commands, point, layout, 0, &[set], &[]);
+        }
+        self.timestamp(0, vk::PipelineStageFlags2::TOP_OF_PIPE);
+        self.prepare(patches);
+        self.fill_openness(jobs);
+        self.timestamp(1, COMPUTE_WRITE.0);
+        self.find_ranges();
+        if *mode == Mode::Normal {
+            self.over_image(&compute.trace);
+            self.timestamp(2, COMPUTE_WRITE.0);
+            self.over_image(&compute.shade);
+            self.timestamp(3, COMPUTE_WRITE.0);
+            self.smooth_edges();
+        } else {
+            self.over_image(&compute.inspect);
+            self.timestamp(2, COMPUTE_WRITE.0);
+            self.timestamp(3, COMPUTE_WRITE.0);
+        }
+        self.timestamp(4, COMPUTE_WRITE.0);
+        self.copy_to(output);
+        self.timestamp(5, vk::PipelineStageFlags2::ALL_COMMANDS);
+    }
+
+    /// Changes entries of the sector table, and empties the results of the last frame.
+    fn prepare(&self, patches: &Patches) {
+        self.memory(&[COMPUTE_WRITE, DISPATCH_READ], &[COPY_WRITE]);
+        let write = |buffer: &Buffer, offset: u64, bytes: &[u8]| {
+            let device = &self.renderer.gpu.device;
+            // SAFETY: guaranteed by the maker.
+            unsafe { device.cmd_update_buffer(self.commands, buffer.handle, offset, bytes) };
+        };
+        for (index, entry) in patches {
+            let offset = u64::from(*index) * size_of::<TableEntry>() as u64;
+            let words = [entry.tree, entry.slab].map(u64::to_ne_bytes);
+            write(&self.renderer.table, offset, words.as_flattened());
+        }
+        let nothing = NO_RESULTS.map(u32::to_ne_bytes);
+        write(&self.targets.results, 0, nothing.as_flattened());
+        self.memory(&[COPY_WRITE], &[COMPUTE_READ, COMPUTE_WRITE]);
+    }
+
+    /// The jobs are sorted by their scale.
+    fn fill_openness(&self, jobs: &[(usize, Job)]) {
+        let mut first_job = 0;
+        for jobs in jobs.chunk_by(|a, b| a.0 == b.0) {
+            self.bind(&self.renderer.compute.fill_openness, jobs[0].0, first_job);
+            self.dispatch([jobs.len() as u32, 1]);
+            first_job += jobs.len();
+        }
+    }
+
+    /// Discards the last frame's images and follows a beam around every corner of the tiles.
+    fn find_ranges(&self) {
+        self.memory(&[COMPUTE_WRITE], &[COMPUTE_READ]);
+        let new = [vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL];
+        let targets = self.targets;
+        self.images(
+            &[
+                (&targets.smoothed, COPY_READ),
+                (&targets.colour, COMPUTE_READ),
+                (&targets.hits, COMPUTE_READ),
+                (&targets.beams, COMPUTE_READ),
+            ]
+            .map(|(image, before)| image_barrier(image.handle, new, before, COMPUTE_WRITE)),
+        );
+        self.bind(&self.renderer.compute.trace_beams, 0, 0);
+        self.dispatch(beams(self.targets.extent).map(|beams| beams.div_ceil(TILE)));
+    }
+
+    /// Runs a pass over the whole image, after all that came before.
+    fn over_image(&self, pass: &Pipeline) {
+        self.memory(&[COMPUTE_WRITE], &[COMPUTE_READ]);
+        self.bind(pass, 0, 0);
+        self.dispatch(tiles(self.targets.extent));
+    }
+
+    fn smooth_edges(&self) {
+        let compute = &self.renderer.compute;
+        self.over_image(&compute.find_edges);
+        for (list, pass) in (0..).zip([&compute.smooth_edges, &compute.trace_edges]) {
+            self.memory(
+                &[COMPUTE_WRITE],
+                &[COMPUTE_READ, COMPUTE_WRITE, DISPATCH_READ],
+            );
+            self.bind(pass, 0, 0);
+            let (device, results) = (&self.renderer.gpu.device, &self.targets.results);
+            // SAFETY: guaranteed by the maker. Each list begins with its dispatch.
+            unsafe {
+                device.cmd_dispatch_indirect(self.commands, results.handle, list * LIST_BYTES);
+            }
+        }
+    }
+
+    fn copy_to(&self, output: Output) {
+        self.memory(&[COMPUTE_WRITE], &[COPY_READ]);
+        let written = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+        // Chains to the semaphore wait, which covers the same stage.
+        let before = (COPY_WRITE.0, vk::AccessFlags2::NONE);
+        let layouts = [vk::ImageLayout::UNDEFINED, written];
+        self.images(&[image_barrier(output.image, layouts, before, COPY_WRITE)]);
+        let layers = vk::ImageSubresourceLayers {
+            aspect_mask: COLOUR.aspect_mask,
+            layer_count: 1,
+            ..Default::default()
+        };
+        let region = vk::ImageCopy::default()
+            .src_subresource(layers)
+            .dst_subresource(layers)
+            .extent(self.targets.extent.into());
+        // SAFETY: guaranteed by the maker.
+        unsafe {
+            self.renderer.gpu.device.cmd_copy_image(
+                self.commands,
+                self.targets.smoothed.handle,
+                vk::ImageLayout::GENERAL,
+                output.image,
+                written,
+                &[region],
+            );
+        }
+        let after = (
+            vk::PipelineStageFlags2::ALL_COMMANDS,
+            vk::AccessFlags2::MEMORY_READ,
+        );
+        let handover = image_barrier(output.image, [written, output.layout], COPY_WRITE, after)
+            .src_queue_family_index(self.renderer.gpu.queue_family)
+            .dst_queue_family_index(output.next_owner);
+        self.images(&[handover]);
+    }
+
+    /// Chooses the pass that runs next, and what it is told besides the frame.
+    fn bind(&self, pass: &Pipeline, scale: usize, first_job: usize) {
+        let push = Push {
+            frame: self.frame,
+            results: self.targets.results.address,
+            scale_index: scale as u32,
+            first_job: first_job as u32,
+        };
+        // SAFETY: guaranteed by the maker, and `Push` is plain data without padding.
+        unsafe {
+            let bytes = std::slice::from_raw_parts((&raw const push).cast(), size_of::<Push>());
+            let device = &self.renderer.gpu.device;
+            let point = vk::PipelineBindPoint::COMPUTE;
+            device.cmd_bind_pipeline(self.commands, point, pass.handle);
+            let layout = self.renderer.compute.bindings.layout;
+            let stage = vk::ShaderStageFlags::COMPUTE;
+            device.cmd_push_constants(self.commands, layout, stage, 0, bytes);
+        }
+    }
+
+    fn dispatch(&self, [across, down]: [u32; 2]) {
+        // SAFETY: guaranteed by the maker.
+        unsafe { (self.renderer.gpu.device).cmd_dispatch(self.commands, across, down, 1) };
+    }
+
+    /// Lets later uses of memory see what earlier ones wrote.
+    fn memory(&self, before: &[Use], after: &[Use]) {
+        let all = |uses: &[Use]| {
+            (uses.iter()).fold(Use::default(), |all, one| (all.0 | one.0, all.1 | one.1))
+        };
+        let (before, after) = (all(before), all(after));
+        let barrier = [vk::MemoryBarrier2::default()
+            .src_stage_mask(before.0)
+            .src_access_mask(before.1)
+            .dst_stage_mask(after.0)
+            .dst_access_mask(after.1)];
+        self.barrier(&vk::DependencyInfo::default().memory_barriers(&barrier));
+    }
+
+    fn images(&self, barriers: &[vk::ImageMemoryBarrier2]) {
+        self.barrier(&vk::DependencyInfo::default().image_memory_barriers(barriers));
+    }
+
+    fn barrier(&self, info: &vk::DependencyInfo) {
+        // SAFETY: guaranteed by the maker.
+        unsafe { (self.renderer.gpu.device).cmd_pipeline_barrier2(self.commands, info) };
+    }
+
+    /// Notes the time at which everything before has passed a stage.
+    fn timestamp(&self, index: u32, stage: vk::PipelineStageFlags2) {
+        let (device, queries) = (&self.renderer.gpu.device, self.renderer.queries);
+        let index = self.first_timestamp + index;
+        // SAFETY: guaranteed by the maker.
+        unsafe { device.cmd_write_timestamp2(self.commands, stage, queries, index) };
+    }
+}
+
 /// The images of [`Openness`], in the layout they always stay in.
 fn openness_cubes(gpu: &Arc<Gpu>) -> Result<Vec<Image>> {
     let extent = vk::Extent3D {
@@ -631,4 +701,26 @@ fn openness_cubes(gpu: &Arc<Gpu>) -> Result<Vec<Image>> {
     // SAFETY: the images are new, and the renderer that uses the queue does not exist yet.
     unsafe { gpu.run_now(|device, commands| device.cmd_pipeline_barrier2(commands, &info))? };
     Ok(cubes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::glsl::{self, fields};
+
+    #[test]
+    fn results_and_constants_match_the_shaders() {
+        glsl::assert_constants(&[
+            ("tile", TILE.into()),
+            ("reference_mode", Mode::Reference as u32 as f64),
+            ("steps_mode", Mode::Steps as u32 as f64),
+        ]);
+        let push = fields!(Push: frame, results, scale_index, first_job);
+        assert_eq!(glsl::layout("Push"), (push, size_of::<Push>()));
+        let (fields, size) = glsl::layout("Results");
+        assert_eq!(size, size_of_val(&NO_RESULTS));
+        // Whether the camera is inside comes last.
+        assert_eq!(fields[1].offset, size - 4);
+        assert_eq!(glsl::layout("PixelList").1 as u64, LIST_BYTES);
+    }
 }
