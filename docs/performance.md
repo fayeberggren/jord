@@ -14,15 +14,16 @@ Milliseconds on the reference card, with everything loaded and a camera that sta
 
 | View | Rays | Shading | Edges | Copy | Total |
 | --- | --- | --- | --- | --- | --- |
-| Standing, looking level | 1,48 | 0,43 | 1,29 | 0,03 | 3,23 |
-| Standing, looking 15° down | 1,73 | 0,59 | 1,38 | 0,03 | 3,73 |
-| Standing, looking 30° down | 1,98 | 0,64 | 1,20 | 0,03 | 3,85 |
-| 150 m up, looking 15° down | 2,07 | 0,31 | 0,51 | 0,02 | 2,91 |
-| 10 m underground, looking level | 3,50 | 0,13 | 1,65 | 0,02 | 5,30 |
+| Standing, looking level | 1,25 | 0,41 | 1,05 | 0,03 | 2,74 |
+| Standing, looking 15° down | 1,50 | 0,59 | 1,17 | 0,03 | 3,29 |
+| Standing, looking 30° down | 1,67 | 0,65 | 1,03 | 0,03 | 3,38 |
+| 150 m up, looking 15° down | 1,70 | 0,32 | 0,50 | 0,02 | 2,54 |
+| 10 m underground, looking level | 2,82 | 0,10 | 1,28 | 0,02 | 4,22 |
 
 The card ran at 1,64 GHz during these measurements, well below the 2,4 GHz it can reach. At
-full speed the times shrink to about two thirds. The goal is therefore met in most views, and
-underground remains the slowest place.
+full speed the times shrink to about two thirds, which puts every view below 3 milliseconds.
+Underground is still the slowest place: there, rays pass close under the surface for
+kilometres before they come out of it.
 
 Rays take longest where they pass close to the ground without touching it, because empty
 space can only be skipped where nothing is near.
