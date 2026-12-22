@@ -358,6 +358,7 @@ Hit trace_ray(const bool is_beam, float node_width, vec3 direction, float start,
     hit.steps = 0u;
     hit.level = -1;
     float t = start;
+    float lowest_point = -direction.y * (frame.planet_radius + frame.camera_height);
     // How deep the ray is when it leaves the largest box.
     float last_height = is_inside ? ray_path(direction, frame.range).y : 0.0;
     for (int index = 0; index < level_count; ++index) {
@@ -374,7 +375,7 @@ Hit trace_ray(const bool is_beam, float node_width, vec3 direction, float start,
             vec3 velocity = (ray_path(direction, t + level.chord) - from) * (scale / level.chord);
             // A ray that is still in the ground at its lowest point would only come out where
             // the planet curves away from it, up to hundreds of kilometres away.
-            if (!is_beam && is_inside && direction.y < 0.0 && velocity.y > 0.0) {
+            if (!is_beam && is_inside && direction.y < 0.0 && t > lowest_point) {
                 return hit;
             }
             // Seen from here on, no solid or no air can follow. Rays only ever bend upwards.
