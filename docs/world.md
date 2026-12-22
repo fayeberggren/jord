@@ -48,9 +48,9 @@ which is smooth random relief of one typical width:
 | Ridges, only on higher ground | 512 m | up to 160 m |
 | Detail | 128 m | up to 20 m up or down |
 
-Ridges begin where the broad hills are a quarter of their depth below their middle height, and
-have their full height where the hills reach 55 % of theirs. Two more layers, 2048 m wide, push the
-others sideways by up to 256 metres, which bends the hills into less regular shapes.
+The hills lie around a middle height of 64 metres. Ridges begin where the broad hills alone reach
+-8 metres, and have their full height where they reach 222. Two more layers, 2048 metres wide,
+push the others sideways by up to 256 metres, which bends the hills into less regular shapes.
 
 Each layer is computed only at fixed points, 128 along its width for full-size voxels, and
 smooth curves lead from point to point. The ground strays from the exact layers by less than a
