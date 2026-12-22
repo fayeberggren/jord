@@ -6,13 +6,15 @@ These pages describe what Jord is and how it works. Each covers one subject.
 | --- | --- |
 | [World](world.md) | Voxels, coordinates, the planet's curve, terrain, and edits |
 | [Levels and loading](loading.md) | What is loaded around the camera, in which order, and where it is stored |
-| [Rendering](rendering.md) | How a frame is drawn, from the first ray to the display |
+| [Rendering](rendering.md) | How a frame is drawn, from the first ray to the finished image |
 | [Light](light.md) | Where the brightness of a pixel comes from |
 | [Movement](movement.md) | Controls, speeds, and smooth motion |
-| [Performance](performance.md) | Goals, measured times, and the cost of every algorithm |
+| [Window](window.md) | When a frame starts, how it reaches the display, and what the compositor needs |
+| [Performance](performance.md) | Goals, measured times, memory, and the cost of every algorithm |
+| [Limits](limits.md) | How far the present game goes, and what it does not have |
+| [Building](building.md) | Requirements, commands, images without a window, and the benchmark |
+| [Source code](code.md) | Files, how they depend on each other, threads, and tests |
 | [Plans](plans.md) | What is planned, and what is still undecided |
-
-The [project README](../README.md) explains how to build and start the game.
 
 ## Words used here
 
