@@ -448,6 +448,9 @@ fn render(surface: Surface, mailbox: &Arc<Mailbox>) -> Result<()> {
             drawn = None;
             continue;
         };
+        // The image may have been long in coming.
+        let look = std::mem::take(&mut mailbox.events.lock().unwrap().look);
+        camera.look(look[0], look[1]);
         let semaphores = (Some(image.acquired), Some(image.finished));
         renderer.render(
             &camera,
