@@ -4,8 +4,8 @@
 #extension GL_EXT_scalar_block_layout : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 
-// Lists the pixels that one ray does not describe: those that differ clearly from a
-// neighbour because an edge runs between the two.
+// Lists the pixels that one ray does not describe: those between which and a neighbour an
+// edge runs.
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
@@ -17,6 +17,24 @@ const float least_gap = 0.02;            // Relative to the distance.
 const uint group_size = 16u;             // Pixels per group of `trace_edges.comp`.
 const uint greatest_group_count = 65535u;
 
+// Where the face of a hit lies along its axis, with the level and the axis.
+uvec3 face_plane(uvec4 hit)
+{
+    uint axis = hit.y >> 14 & 3u;
+    uint cell = axis == 0u ? hit.x : axis == 1u ? hit.x >> 14 : hit.y;
+    return uvec3(hit.x >> 28, axis, cell & 0x3fffu);
+}
+
+// Two faces that look along the same axis at different heights are joined by a wall at the
+// edge of the higher one. Whether it can be seen, from what the rays to both faces cross.
+bool is_wall_visible(vec3 higher_ray, float higher_distance, vec3 lower_ray, uint axis)
+{
+    vec3 on_higher = higher_ray * higher_distance;
+    // Where the other ray passes beside the higher face. The wall looks that way.
+    vec3 beside_higher = lower_ray * (on_higher[axis] / lower_ray[axis]);
+    return dot(lower_ray, beside_higher - on_higher) < 0.0;
+}
+
 const ivec2 beside[4] = ivec2[](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
 
 void main()
@@ -27,6 +45,8 @@ void main()
     }
     vec3 colour = imageLoad(colours, pixel).rgb;
     float depth = imageLoad(depths, pixel).r;
+    vec3 ray = view_ray(vec2(pixel) + 0.5);
+    uvec3 plane = face_plane(imageLoad(hits, pixel));
     bool is_edge = false;
     for (int i = 0; i < 4; ++i) {
         ivec2 place = clamp(pixel + beside[i], ivec2(0), ivec2(frame.image) - 1);
@@ -35,6 +55,14 @@ void main()
         bool is_apart = abs(abs(depth) - abs(other)) > least_gap * min(abs(depth), abs(other));
         is_edge = is_edge || max(difference.r, max(difference.g, difference.b)) > least_contrast
             && (depth < 0.0 || other < 0.0 || is_apart);
+        // A wall between two similar faces can be too thin to have been hit.
+        uvec3 other_plane = face_plane(imageLoad(hits, place));
+        if (depth < 0.0 && other < 0.0 && plane.xy == other_plane.xy && plane.z != other_plane.z) {
+            vec3 other_ray = view_ray(vec2(place) + 0.5);
+            bool is_higher = plane.z > other_plane.z == ray[plane.y] < 0.0;
+            is_edge = is_edge || (is_higher ? is_wall_visible(ray, -depth, other_ray, plane.y)
+                : is_wall_visible(other_ray, -other, ray, plane.y));
+        }
     }
     if (is_edge) {
         uint index = atomicAdd(edges.count, 1u);

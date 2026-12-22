@@ -43,7 +43,7 @@ cubes shrink instead of leaving gaps.
    Every node also stores two parallel planes that enclose its part of the surface, so a
    ray jumps to where it passes between them, or over the whole node.
 4. *Shading* turns what the rays hit into colours.
-5. *Edges*: pixels that differ clearly from a neighbour get four more rays, and SMAA
+5. *Edges*: pixels that an edge between voxels crosses get four more rays, and SMAA
    smooths what is left.
 
 **Underground.** While the camera is inside solid ground, voxels stay invisible to a ray
