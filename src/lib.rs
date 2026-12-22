@@ -1,19 +1,19 @@
 pub mod app;
 mod bits;
 pub mod camera;
-pub mod frame;
+mod frame;
 #[cfg(test)]
 mod glsl;
 pub mod gpu;
-pub mod openness;
+mod openness;
 mod pass;
 mod presentation;
 pub mod renderer;
-pub mod sector;
+mod sector;
 pub mod storage;
 pub mod streaming;
 mod surface;
-pub mod terrain;
+mod terrain;
 mod torus;
 mod vectorised;
 mod workers;
