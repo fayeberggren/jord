@@ -6,7 +6,7 @@ rust-version = "1.89"
 
 [dependencies]
 ash = "0.38"
-glfw = { version = "0.62", default-features = false, features = ["vulkan", "x11", "wayland", "src-build", "raw-window-handle-v0-6"] }
+glfw = { version = "0.62", default-features = false, features = ["vulkan", "wayland", "src-build", "raw-window-handle-v0-6"] }
 
 [profile.release]
 lto = "thin"

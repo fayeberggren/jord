@@ -40,7 +40,7 @@ loading, rendering, light, movement, performance, and what is planned.
 - Rust 1.89 or newer and Cargo
 - CMake and a C compiler for the bundled GLFW
 - `glslc`
-- Linux development files for X11, Wayland, and xkbcommon
+- Linux development files for Wayland and xkbcommon
 - The `x86_64-pc-windows-gnu` Rust target and a MinGW-w64 x86-64 cross-compiler for
   Windows builds
 - A graphics card and driver with Vulkan 1.3, 64-bit shader integers, and scalar block
