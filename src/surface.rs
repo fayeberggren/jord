@@ -173,8 +173,9 @@ pub fn fit_slabs(tiles: &[Tile], tops: &[i32], edge: usize, slabs: &mut [Slab]) 
             }
         }
         let count = leaves as f32;
-        let spread = LEAF_EDGE as f32 * count * count * (count * count - 1.0) / 12.0;
-        let (slope_x, slope_z) = (along_x / spread, along_z / spread);
+        // The sum of (x - middle)^2 over all tiles, times the tiles' distance.
+        let squares = LEAF_EDGE as f32 * count * count * (count * count - 1.0) / 12.0;
+        let (slope_x, slope_z) = (along_x / squares, along_z / squares);
         let share = 1.0 / (slope_x.abs() + 1.0 + slope_z.abs());
         let stored = octahedral([-slope_x * share, share, -slope_z * share], SLAB_NORMAL_SCALE);
         let normal = Slab::stored_normal(stored);
