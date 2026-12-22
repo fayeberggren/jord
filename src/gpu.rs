@@ -297,14 +297,20 @@ pub enum Access {
 impl Buffer {
     /// Creates a mapped, zeroed buffer. O(size).
     pub fn new(gpu: &Arc<Gpu>, size: u64, access: Access) -> Result<Self> {
-        let buffer = Self::allocate(gpu, size, access)?.ok_or("Out of graphics memory")?;
+        let buffer = Self::allocate(gpu, size, access, true)?.ok_or("Out of graphics memory")?;
         // SAFETY: the mapping covers `size` bytes and nothing else uses it yet.
         unsafe { buffer.mapped.write_bytes(0, size as usize) };
         Ok(buffer)
     }
 
-    /// Creates a mapped buffer, or `None` when that would exhaust memory.
-    fn allocate(gpu: &Arc<Gpu>, size: u64, access: Access) -> Result<Option<Self>> {
+    /// Creates a mapped buffer, or `None` when there is no memory for it. One that
+    /// is not needed at all costs leaves some for everything else.
+    fn allocate(
+        gpu: &Arc<Gpu>,
+        size: u64,
+        access: Access,
+        is_needed: bool,
+    ) -> Result<Option<Self>> {
         let coherent =
             vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
         let preferred = coherent
@@ -328,10 +334,11 @@ impl Buffer {
             let requirements = gpu.device.get_buffer_memory_requirements(handle);
             let find = |wanted| gpu.memory_type(requirements.memory_type_bits, wanted);
             let best = find(preferred);
-            let is_enough = access == Access::Local && best.is_some_and(|t| gpu.is_reachable(t));
+            let is_enough =
+                access == Access::Local && !is_needed && best.is_some_and(|t| gpu.is_reachable(t));
             let other = find(coherent).filter(|_| !is_enough);
             for memory_type in best.into_iter().chain(other) {
-                if !gpu.has_room(memory_type, requirements.size) {
+                if !is_needed && !gpu.has_room(memory_type, requirements.size) {
                     continue;
                 }
                 let mut flags = vk::MemoryAllocateFlagsInfo::default()
@@ -422,7 +429,7 @@ impl BlockMemory for GpuBlocks {
     fn allocate_block(&self) -> Option<Place> {
         // The shader reads a whole tree node even where only a leaf's word is stored.
         let size = (BLOCK_BYTES + NODE_WORDS * size_of::<u64>()) as u64;
-        let buffer = Buffer::allocate(&self.gpu, size, Access::Local).ok()??;
+        let buffer = Buffer::allocate(&self.gpu, size, Access::Local, false).ok()??;
         let block = Place {
             words: buffer.mapped.as_ptr().cast(),
             address: buffer.address,
