@@ -5,6 +5,7 @@ mod frame;
 #[cfg(test)]
 mod glsl;
 pub mod gpu;
+mod input;
 mod openness;
 mod pass;
 mod presentation;

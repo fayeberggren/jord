@@ -1,7 +1,8 @@
-//! The window: its size, the input it receives, and the images it shows.
+//! The window: its size and the images it shows.
 
 use crate::{
     gpu::Result,
+    input::{Input, KEYBOARD_ON_KEYMAP},
     system::Waker,
     wayland::{
         Argument::{Int, Text, Uint},
@@ -24,12 +25,10 @@ const PREFERRED_SIZE: [i32; 2] = [1280, 720];
 const FORMAT: u32 = u32::from_le_bytes(*b"XB24");
 /// Scales come in this part of one.
 const SCALE_UNIT: u32 = 120;
-/// Position of the Escape key, by the kernel's numbers.
-const ESCAPE: u32 = 1;
 
 /// What an object of the connection is, and so what its events mean.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Object {
+pub(crate) enum Object {
     /// One whose events say nothing of use, by its interface.
     Silent(&'static str),
     Registry,
@@ -80,32 +79,6 @@ const SCALE_GET_FRACTIONAL_SCALE: u16 = 1;
 const SCALE_ON_PREFERRED_SCALE: u16 = 0;
 const VIEWPORT_GET_VIEWPORT: u16 = 1;
 const VIEWPORT_SET_DESTINATION: u16 = 2;
-const SEAT_GET_POINTER: u16 = 0;
-const SEAT_GET_KEYBOARD: u16 = 1;
-const SEAT_ON_CAPABILITIES: u16 = 0;
-const SEAT_POINTER: u32 = 1;
-const SEAT_KEYBOARD: u32 = 2;
-const KEYBOARD_RELEASE: u16 = 0;
-const KEYBOARD_ON_KEYMAP: u16 = 0;
-const KEYBOARD_ON_ENTER: u16 = 1;
-const KEYBOARD_ON_LEAVE: u16 = 2;
-const KEYBOARD_ON_KEY: u16 = 3;
-const POINTER_SET_CURSOR: u16 = 0;
-const POINTER_RELEASE: u16 = 1;
-const POINTER_ON_ENTER: u16 = 0;
-const POINTER_ON_MOTION: u16 = 2;
-const RELATIVE_POINTER_GET_RELATIVE_POINTER: u16 = 1;
-const RELATIVE_POINTER_DESTROY: u16 = 0;
-const RELATIVE_POINTER_ON_MOTION: u16 = 0;
-const LOCK_LOCK_POINTER: u16 = 1;
-const LOCK_DESTROY: u16 = 0;
-const LOCK_PERSISTENT: u32 = 2;
-const LOCK_ON_LOCKED: u16 = 0;
-const LOCK_ON_UNLOCKED: u16 = 1;
-const CURSOR_SHAPE_GET_POINTER: u16 = 1;
-const CURSOR_SHAPE_DESTROY: u16 = 0;
-const CURSOR_SHAPE_SET_SHAPE: u16 = 1;
-const CURSOR_SHAPE_DEFAULT: u32 = 1;
 const DMA_BUF_CREATE_PARAMS: u16 = 1;
 const DMA_BUF_GET_SURFACE_FEEDBACK: u16 = 3;
 const FORMATS_ON_DONE: u16 = 0;
@@ -168,18 +141,6 @@ struct Configuration {
     is_hidden: bool,
 }
 
-struct Pointer {
-    id: u32,
-    motion: Option<u32>,
-    shape: Option<u32>,
-    /// Keeps the cursor in its place.
-    lock: Option<u32>,
-    is_locked: bool,
-    /// The event with which the cursor entered the window, which allows changing it.
-    entered: Option<u32>,
-    position: Option<[f64; 2]>,
-}
-
 pub struct Window {
     connection: Connection<Object>,
     waker: Waker,
@@ -212,16 +173,7 @@ pub struct Window {
     /// Without a fifo: the last frame still waits for its turn.
     is_waiting: bool,
 
-    seat: Option<u32>,
-    keyboard: Option<u32>,
-    pointer: Option<Pointer>,
-    relative_pointers: Option<u32>,
-    constraints: Option<u32>,
-    cursor_shapes: Option<u32>,
-    /// The mouse turns the view instead of moving a cursor.
-    is_captured: bool,
-    keys: Vec<u32>,
-    look: [f32; 2],
+    pub input: Input,
 }
 
 impl Window {
@@ -249,11 +201,6 @@ impl Window {
             .bind(&mut connection, "xdg_wm_base", [1, 6])
             .ok_or("The compositor does not support xdg_wm_base")?;
         let presentation = globals.bind(&mut connection, "wp_presentation", [1, 1]);
-        let seat = globals.bind(&mut connection, "wl_seat", [3, 5]);
-        let mut bind = |interface| globals.bind(&mut connection, interface, [1, 1]);
-        let relative_pointers = bind("zwp_relative_pointer_manager_v1");
-        let constraints = bind("zwp_pointer_constraints_v1");
-        let cursor_shapes = bind("wp_cursor_shape_manager_v1");
 
         let object = Object::Silent("wl_surface");
         let surface = connection.make(compositor, COMPOSITOR_CREATE_SURFACE, object, &[]);
@@ -274,6 +221,7 @@ impl Window {
         }
         let object = Object::Silent("wp_fifo_v1");
         let fifo = extend("wp_fifo_manager_v1", FIFO_GET_FIFO, object);
+        let input = Input::new(&mut connection, &globals, surface);
         describe(&mut connection, &globals, shell_surface, title, app_id);
         connection.request(surface, SURFACE_COMMIT, &[]);
 
@@ -303,15 +251,7 @@ impl Window {
             unshown: Vec::new(),
             fifo,
             is_waiting: false,
-            seat,
-            keyboard: None,
-            pointer: None,
-            relative_pointers,
-            constraints,
-            cursor_shapes,
-            is_captured: true,
-            keys: Vec::new(),
-            look: [0.0; 2],
+            input,
         })
     }
 
@@ -327,19 +267,6 @@ impl Window {
     pub fn offers(&self) -> &Offers {
         &self.offers
     }
-    /// Whether the key at a position is down, by the kernel's numbers. O(keys down).
-    pub fn is_down(&self, key: u32) -> bool {
-        self.keys.contains(&key)
-    }
-    /// Whether the mouse has moved since [`Self::take_look`].
-    pub fn has_look(&self) -> bool {
-        self.look != [0.0; 2]
-    }
-    /// How far the mouse has moved to the right and up since the last call.
-    pub fn take_look(&mut self) -> [f32; 2] {
-        std::mem::take(&mut self.look)
-    }
-
     pub fn size(&self) -> Size {
         let to_pixels = |axis: i32| {
             let unit = i64::from(SCALE_UNIT);
@@ -525,18 +452,7 @@ impl Window {
             }
             (Object::Turn, _) => self.is_waiting = false,
             (Object::Formats, _) => self.handle_formats(event, descriptor)?,
-            (Object::Seat, SEAT_ON_CAPABILITIES) => {
-                let capabilities = event.uint()?;
-                self.use_devices(
-                    capabilities & SEAT_KEYBOARD != 0,
-                    capabilities & SEAT_POINTER != 0,
-                );
-            }
-            (Object::Keyboard, _) => self.handle_keyboard(event)?,
-            (Object::Pointer | Object::RelativePointer | Object::Lock, _) => {
-                self.handle_pointer(event)?;
-            }
-            _ => {}
+            _ => self.input.handle(&mut self.connection, event)?,
         }
         Ok(())
     }
@@ -581,162 +497,6 @@ impl Window {
         }
         Ok(())
     }
-
-    fn use_devices(&mut self, has_keyboard: bool, has_pointer: bool) {
-        let Some(seat) = self.seat else { return };
-        let connection = &mut self.connection;
-        if has_keyboard && self.keyboard.is_none() {
-            let keyboard = connection.create(Object::Keyboard);
-            connection.request(seat, SEAT_GET_KEYBOARD, &[Uint(keyboard)]);
-            self.keyboard = Some(keyboard);
-        } else if !has_keyboard && let Some(keyboard) = self.keyboard.take() {
-            connection.destroy(keyboard, KEYBOARD_RELEASE);
-            self.keys.clear();
-        }
-        if has_pointer && self.pointer.is_none() {
-            let id = connection.create(Object::Pointer);
-            connection.request(seat, SEAT_GET_POINTER, &[Uint(id)]);
-            let mut create = |factory: Option<u32>, opcode, object| {
-                factory.map(|factory| {
-                    let created = connection.create(object);
-                    connection.request(factory, opcode, &[Uint(created), Uint(id)]);
-                    created
-                })
-            };
-            let motion = create(
-                self.relative_pointers,
-                RELATIVE_POINTER_GET_RELATIVE_POINTER,
-                Object::RelativePointer,
-            );
-            let shape = create(
-                self.cursor_shapes,
-                CURSOR_SHAPE_GET_POINTER,
-                Object::Silent("wp_cursor_shape_device_v1"),
-            );
-            self.pointer = Some(Pointer {
-                id,
-                motion,
-                shape,
-                lock: None,
-                is_locked: false,
-                entered: None,
-                position: None,
-            });
-            self.apply_capture();
-        } else if !has_pointer && let Some(pointer) = self.pointer.take() {
-            let parts = [
-                (pointer.lock, LOCK_DESTROY),
-                (pointer.motion, RELATIVE_POINTER_DESTROY),
-                (pointer.shape, CURSOR_SHAPE_DESTROY),
-                (Some(pointer.id), POINTER_RELEASE),
-            ];
-            for (part, opcode) in parts {
-                if let Some(part) = part {
-                    connection.destroy(part, opcode);
-                }
-            }
-        }
-    }
-
-    /// O(keys down).
-    fn handle_keyboard(&mut self, mut event: Event<Object>) -> Result<()> {
-        match event.opcode {
-            KEYBOARD_ON_ENTER => {
-                let (_serial, _surface) = (event.uint()?, event.uint()?);
-                self.keys = words(&event.array()?).collect();
-            }
-            KEYBOARD_ON_LEAVE => {
-                self.keys.clear();
-                self.look = [0.0; 2];
-            }
-            KEYBOARD_ON_KEY => {
-                let (_serial, _time) = (event.uint()?, event.uint()?);
-                let (key, is_pressed) = (event.uint()?, event.uint()? == 1);
-                self.keys.retain(|down| *down != key);
-                if is_pressed {
-                    self.keys.push(key);
-                }
-                if is_pressed && key == ESCAPE {
-                    self.is_captured = !self.is_captured;
-                    self.apply_capture();
-                }
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
-    fn handle_pointer(&mut self, mut event: Event<Object>) -> Result<()> {
-        let Some(pointer) = &mut self.pointer else {
-            return Ok(());
-        };
-        match (event.object, event.opcode) {
-            (Object::Pointer, POINTER_ON_ENTER) => {
-                pointer.entered = Some(event.uint()?);
-                pointer.position = None;
-                self.apply_capture();
-            }
-            (Object::Pointer, POINTER_ON_MOTION) => {
-                let _time = event.uint()?;
-                let position = [event.fixed()?, event.fixed()?];
-                // Without relative motion the cursor's own has to do.
-                if let Some(previous) = pointer.position.replace(position)
-                    && pointer.motion.is_none()
-                    && self.is_captured
-                {
-                    self.look[0] += (position[0] - previous[0]) as f32;
-                    self.look[1] -= (position[1] - previous[1]) as f32;
-                }
-            }
-            (Object::RelativePointer, RELATIVE_POINTER_ON_MOTION) => {
-                let _time = [event.uint()?, event.uint()?];
-                let _accelerated = [event.fixed()?, event.fixed()?];
-                let [right, down] = [event.fixed()?, event.fixed()?];
-                if self.is_captured && (pointer.is_locked || self.constraints.is_none()) {
-                    self.look[0] += right as f32;
-                    self.look[1] -= down as f32;
-                }
-            }
-            (Object::Lock, LOCK_ON_LOCKED) => pointer.is_locked = true,
-            (Object::Lock, LOCK_ON_UNLOCKED) => pointer.is_locked = false,
-            _ => {}
-        }
-        Ok(())
-    }
-
-    /// Locks and hides the cursor while the mouse is captured, and gives it back after.
-    fn apply_capture(&mut self) {
-        let Some(pointer) = &mut self.pointer else {
-            return;
-        };
-        let connection = &mut self.connection;
-        if self.is_captured {
-            // Locked, the mouse only reports relative motion.
-            if let Some(constraints) = self.constraints
-                && pointer.motion.is_some()
-                && pointer.lock.is_none()
-            {
-                let lock = connection.create(Object::Lock);
-                let region = 0;
-                let arguments = [lock, self.surface, pointer.id, region, LOCK_PERSISTENT];
-                connection.request(constraints, LOCK_LOCK_POINTER, &arguments.map(Uint));
-                pointer.lock = Some(lock);
-            }
-            if let Some(entered) = pointer.entered {
-                let no_image = [Uint(entered), Uint(0), Int(0), Int(0)];
-                connection.request(pointer.id, POINTER_SET_CURSOR, &no_image);
-            }
-        } else {
-            if let Some(lock) = pointer.lock.take() {
-                connection.destroy(lock, LOCK_DESTROY);
-                pointer.is_locked = false;
-            }
-            if let (Some(shape), Some(entered)) = (pointer.shape, pointer.entered) {
-                let arguments = [Uint(entered), Uint(CURSOR_SHAPE_DEFAULT)];
-                connection.request(shape, CURSOR_SHAPE_SET_SHAPE, &arguments);
-            }
-        }
-    }
 }
 
 /// Makes a surface a window with a title and without borders.
@@ -761,7 +521,7 @@ fn describe(
 }
 
 /// The compositor's interfaces.
-struct Globals {
+pub(crate) struct Globals {
     registry: u32,
     /// Each with its number and version.
     offered: Vec<(u32, String, u32)>,
@@ -789,7 +549,7 @@ impl Globals {
 
     /// Makes an object for an interface, if the compositor has it in one of the versions
     /// from `least` on. It uses none after `most`.
-    fn bind(
+    pub(crate) fn bind(
         &self,
         connection: &mut Connection<Object>,
         interface: &'static str,
@@ -810,7 +570,7 @@ impl Globals {
 }
 
 /// The 32-bit numbers in an array.
-fn words(bytes: &[u8]) -> impl Iterator<Item = u32> {
+pub(crate) fn words(bytes: &[u8]) -> impl Iterator<Item = u32> {
     (bytes.as_chunks::<4>().0.iter()).map(|word| u32::from_ne_bytes(*word))
 }
 

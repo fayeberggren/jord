@@ -22,7 +22,7 @@ loading, rendering, light, movement, performance, and what is planned.
 | File | Responsibility |
 | --- | --- |
 | `src/app.rs` | Frame loop |
-| `src/window.rs` | Window, input, showing images |
+| `src/window.rs`, `src/input.rs` | Window, showing images, keyboard and mouse |
 | `src/wayland.rs`, `src/system.rs` | Messages to the compositor, Linux system calls |
 | `src/camera.rs` | Position, direction, field of view |
 | `src/world.rs`, `src/terrain.rs` | Voxels, edits, generated heights |

@@ -31,7 +31,7 @@ mod key {
 }
 
 fn movement(window: &Window) -> Movement {
-    let is_down = |key| window.is_down(key);
+    let is_down = |key| window.input.is_down(key);
     let axis = |positive, negative| f32::from(i8::from(positive) - i8::from(negative));
     Movement {
         rightward: axis(is_down(key::D), is_down(key::A)),
@@ -215,7 +215,7 @@ pub fn run() -> Result<()> {
         window.receive(Some(Duration::ZERO))?;
         window.wait_while(streamer.next_update(), |window| {
             settled == Some((movement(window), window.size()))
-                && !(window.has_look() || window.is_woken || window.is_closing)
+                && !(window.input.has_look() || window.is_woken || window.is_closing)
         })?;
         let was_hidden = window.is_hidden;
         window.wait_while(None, |window| window.is_hidden && !window.is_closing)?;
@@ -228,7 +228,7 @@ pub fn run() -> Result<()> {
         if settled.take().is_some() || was_hidden {
             clock.resume();
         }
-        let [right, up] = window.take_look();
+        let [right, up] = window.input.take_look();
         camera.look(right, up);
         camera.update(movement, clock.step() as f32);
 
@@ -249,7 +249,7 @@ pub fn run() -> Result<()> {
         };
         // The mouse may have moved meanwhile.
         window.receive(Some(Duration::ZERO))?;
-        let [right, up] = window.take_look();
+        let [right, up] = window.input.take_look();
         camera.look(right, up);
         renderer.render(
             &camera,
