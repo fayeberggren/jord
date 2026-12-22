@@ -121,11 +121,12 @@ ivec3 unpack_slot(uint slot)
 {
     return ivec3(slot >> 8 & 255u, slot & 255u, slot >> 16);
 }
-// Where a cell of a level is in the world, in full-size voxels. Repeats after `cell_limit`.
+// Where a cell of a level is in the world, in full-size voxels: the same for the same place,
+// apart from multiples of `cell_limit`.
 ivec3 world_voxel(int level, ivec3 cell)
 {
     ivec3 origin = unpack_slot(frame.levels[level].origin_slot) << 8;
-    return cell + origin << level & cell_limit - 1;
+    return cell + origin << level;
 }
 // The mixed sector that contains a cell.
 Sector read_sector(int level, uint origin_slot, ivec3 cell)
