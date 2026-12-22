@@ -11,12 +11,12 @@
 use crate::{
     bits::set_bits,
     level::{BoxChange, Contents, FIRST_SPAN, LEVELS, Level, LevelBox, SLACK, SPANS, Update},
-    sector::{SECTOR_EDGE, SectorColumn},
+    sector::SectorColumn,
     storage::{Retired, SectorStorage},
     torus::slot,
     view::View,
     workers::{BuiltColumn, ColumnJob, Workers},
-    world::{MAXIMUM_EDIT_LEVEL, Voxel, VoxelCoordinate, World},
+    world::{MAXIMUM_EDIT_LEVEL, SECTOR_EDGE, Voxel, VoxelCoordinate, World},
 };
 use std::{
     collections::BTreeSet,
@@ -263,8 +263,9 @@ mod tests {
         level::{
             GROUP, GROUPS, Patches, SectorPosition, TABLE_ENTRIES, TableEntry, tests::table_index,
         },
-        sector::{SectorContent, tree_voxel},
+        sector::SectorContent,
         storage::tests::{exhaust, host_storage, read},
+        tree::tree_voxel,
         workers::Tree,
     };
     use std::{collections::VecDeque, sync::Weak};

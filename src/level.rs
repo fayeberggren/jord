@@ -6,10 +6,11 @@
 
 use crate::{
     bits::{low_bits, set_bits},
-    sector::{SECTOR_EDGE, SectorColumn},
+    sector::SectorColumn,
     storage::{Allocation, Retired},
     torus::{SLOTS, slot},
     workers::{BuiltColumn, ColumnJob, Tree},
+    world::SECTOR_EDGE,
 };
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -111,7 +112,7 @@ impl Default for Contents {
 pub struct TableEntry {
     /// Address on the GPU.
     pub tree: u64,
-    /// The slab of the tree's root, as [`root_slab`](crate::sector::root_slab) packs it.
+    /// The slab of the tree's root, as [`root_slab`](crate::tree::root_slab) packs it.
     pub slab: u64,
 }
 /// New entries of the sector table, by index.

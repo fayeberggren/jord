@@ -7,10 +7,9 @@ use crate::{
     camera::Camera,
     level::{Contents, Groups, LEVELS, LevelBox},
     openness::{FillJob, JOBS, SCALES, ScaleUniform},
-    sector::SECTOR_EDGE,
     streaming::Streamer,
     torus::slot,
-    world::{PLANET_RADIUS, VOXEL_EDGE},
+    world::{PLANET_RADIUS, SECTOR_EDGE, VOXEL_EDGE},
 };
 
 /// Cells at the border of a level's box that rays never enter, so that lookups

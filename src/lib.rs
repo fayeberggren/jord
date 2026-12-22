@@ -22,6 +22,7 @@ mod surface;
 mod system;
 mod terrain;
 mod torus;
+mod tree;
 mod vectorised;
 pub mod view;
 mod wayland;

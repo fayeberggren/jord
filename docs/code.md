@@ -13,7 +13,8 @@
 | `src/system.rs` | Linux system calls |
 | `src/camera.rs` | Position, direction, field of view |
 | `src/world.rs`, `src/terrain.rs` | Voxels, edits, generated heights |
-| `src/sector.rs`, `src/surface.rs` | Trees built from the world, planes fitted to its surface |
+| `src/sector.rs` | Sectors built from the world |
+| `src/tree.rs`, `src/surface.rs` | The form in which they are stored, the planes in it |
 | `src/view.rs` | What a camera needs loaded |
 | `src/streaming.rs` | Which cubes to load, in how much memory, and what to build again after edits |
 | `src/level.rs`, `src/torus.rs` | The sectors of one level, its cube, and what the shaders know of them |
@@ -42,7 +43,7 @@
 ```mermaid
 flowchart LR
     terrain --> world --> sector --> workers --> level --> streaming
-    surface --> sector
+    surface --> tree --> sector
     storage --> workers
     streaming --> frame --> renderer
     level --> openness --> renderer

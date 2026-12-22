@@ -8,8 +8,7 @@
 
 use crate::{
     level::{LevelBox, SectorPosition},
-    sector::SECTOR_EDGE,
-    world::VOXEL_EDGE,
+    world::{SECTOR_EDGE, VOXEL_EDGE},
 };
 
 pub const SCALES: usize = 14;

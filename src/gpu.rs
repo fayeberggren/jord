@@ -1,8 +1,8 @@
 //! The Vulkan device, and the buffers and images made on it.
 
 use crate::{
-    sector::NODE_WORDS,
     storage::{BLOCK_BYTES, BlockMemory, Place},
+    tree::NODE_WORDS,
 };
 use ash::vk;
 use std::{

@@ -2,11 +2,10 @@
 
 use crate::{
     bits::set_bits,
-    sector::{
-        ColumnSource, SectorBuilder, SectorColumn, SectorContent, root_slab, vertical_extent,
-    },
+    sector::{ColumnSource, SectorBuilder, SectorColumn, SectorContent},
     storage::{Allocation, SectorStorage},
     torus,
+    tree::{root_slab, vertical_extent},
     world::World,
 };
 use std::{

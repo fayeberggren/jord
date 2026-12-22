@@ -90,7 +90,7 @@ On the processor, only when something changes:
 | Algorithm | Cost | Where |
 | --- | --- | --- |
 | Heights of a sector column | O(256²) | [terrain.rs](../src/terrain.rs) |
-| Building a sector | O(chunks the ground crosses · 64² + leaves stored) | [sector.rs](../src/sector.rs) |
+| Building a sector | O(chunks the ground crosses · 64² + leaves stored) | [sector.rs](../src/sector.rs), [tree.rs](../src/tree.rs) |
 | Storing a sector | O(bytes of its tree) | [storage.rs](../src/storage.rs) |
 | Freeing a sector | O(1) | [storage.rs](../src/storage.rs) |
 | Moving a level's cube | O(64² sector columns · (16 groups + log waiting jobs)) | [level.rs](../src/level.rs) |

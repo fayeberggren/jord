@@ -3,9 +3,8 @@
 use crate::{
     camera::Camera,
     level::SPANS,
-    sector::SECTOR_EDGE,
     terrain::{MAXIMUM_HEIGHT, MINIMUM_HEIGHT},
-    world::{PLANET_RADIUS, VOXEL_EDGE},
+    world::{PLANET_RADIUS, SECTOR_EDGE, VOXEL_EDGE},
 };
 
 /// Largest edge of a voxel on the screen, in pixels at the image's centre, where a level

@@ -4,10 +4,14 @@
 //! Every square under a node has a [`Slab`], which encloses the voxels' surface there.
 
 use crate::{
-    sector::{LEAF_EDGE, SECTOR_EDGE, SECTOR_LEAVES},
     vectorised::vectorised,
-    world::CHUNK_EDGE,
+    world::{CHUNK_EDGE, SECTOR_EDGE},
 };
+
+/// Edge of a leaf in voxels.
+pub const LEAF_EDGE: usize = 4;
+/// Leaves along the edge of a sector.
+pub const SECTOR_LEAVES: usize = SECTOR_EDGE / LEAF_EDGE;
 
 /// A flat surface: the points `p`, measured from the centre of a leaf in voxels of
 /// its level, with `normal . p == distance`. The normal's absolute components add up
