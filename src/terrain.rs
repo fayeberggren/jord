@@ -73,6 +73,20 @@ const MINIMUM_HEIGHT: f32 = BASE_HEIGHT - HIGHEST_NOISE * (BROAD_AMPLITUDE + DET
 const MAXIMUM_HEIGHT: f32 =
     BASE_HEIGHT + HIGHEST_NOISE * (BROAD_AMPLITUDE + DETAIL_AMPLITUDE) + RIDGE_AMPLITUDE;
 
+/// How much of their height ridges have where the broad hills, from -1 to 1, reach `broad`.
+#[inline(always)]
+const fn ridge_share(broad: f32) -> f32 {
+    let share = (broad - RIDGE_ONSET[0]) / (RIDGE_ONSET[1] - RIDGE_ONSET[0]);
+    let share = share.clamp(0.0, 1.0);
+    share * share * (3.0 - 2.0 * share)
+}
+/// The value of the ridges' noise for voxels too large to show them, and the mean height that
+/// ridges have there, as a share of their amplitude.
+const FLAT_RIDGE: f32 = 0.2283;
+const MEAN_RIDGE: f32 = (1.0 - FLAT_RIDGE) * (1.0 - FLAT_RIDGE);
+/// Of all ground from [`FLAT_LEVEL`] on.
+const FLAT_HEIGHT: f32 = BASE_HEIGHT + ridge_share(0.0) * MEAN_RIDGE * RIDGE_AMPLITUDE;
+
 /// Planets with a smaller radius than this, in metres, have smaller hills too.
 const LARGE_RADIUS: f64 = 10_000.0;
 
@@ -106,12 +120,15 @@ impl Terrain {
     /// Of a planet with some radius in metres, which is no less than two.
     pub fn new(seed: u32, radius: f64) -> Self {
         let shrink = (LARGE_RADIUS / radius).log2().ceil().max(0.0) as u32;
-        let coarsest = FLAT_LEVEL - 1;
+        let globe = Globe::new(radius, FLAT_LEVEL - 1 - shrink);
         Self {
             seed,
-            globe: Globe::new(radius, coarsest - shrink),
+            globe,
             shrink,
-            large: Globe::new(radius * f64::from(1u32 << shrink), coarsest),
+            large: Globe {
+                radius: radius * f64::from(1u32 << shrink),
+                edge: globe.edge << shrink,
+            },
         }
     }
     pub fn globe(self) -> Globe {
@@ -129,9 +146,9 @@ impl Terrain {
     pub fn range(self) -> [f64; 2] {
         [MINIMUM_HEIGHT, MAXIMUM_HEIGHT].map(|height| f64::from(self.shrunk(height)))
     }
-    /// The height in voxels around which the hills lie.
+    /// The height in voxels of all ground on levels that show no hills.
     pub fn middle(self) -> f64 {
-        f64::from(self.shrunk(BASE_HEIGHT))
+        f64::from(self.shrunk(FLAT_HEIGHT))
     }
 
     /// Writes the surface heights of a block in voxels, row by row along x, each for the middle
@@ -287,6 +304,10 @@ fn evaluate<const N: usize>(
         noises.iter().position(is_same).unwrap_or(i)
     });
 
+    if noises[2].is_flat {
+        noises[2].rows = [[FLAT_RIDGE; N]; 4];
+    }
+
     for noise in &mut noises {
         noise.skip_to(rows.start);
     }
@@ -308,12 +329,9 @@ fn evaluate<const N: usize>(
         for i in 0..N {
             let broad = BROAD_SHARES[0] * broad_low[i] + BROAD_SHARES[1] * broad_high[i];
             let ridge = 1.0 - ridge[i].abs();
-            let mask = (broad - RIDGE_ONSET[0]) / (RIDGE_ONSET[1] - RIDGE_ONSET[0]);
-            let mask = mask.clamp(0.0, 1.0);
-            let mask = mask * mask * (3.0 - 2.0 * mask);
             heights[i] = BASE_HEIGHT
                 + broad * BROAD_AMPLITUDE
-                + ridge * ridge * mask * RIDGE_AMPLITUDE
+                + ridge * ridge * ridge_share(broad) * RIDGE_AMPLITUDE
                 + detail[i] * DETAIL_AMPLITUDE;
         }
         out[..part.size].copy_from_slice(&heights[..part.size]);
@@ -428,6 +446,15 @@ impl Patch {
     /// Whether the terms are good for all columns of the part.
     fn reaches(&self, part: Part) -> bool {
         self.is_good_for(part.radius())
+    }
+    /// Whether they are for some points.
+    fn covers(&self, points: Points) -> bool {
+        let last = (points.size - 1) as f64 * points.stride();
+        let [x, z] = [0, 1].map(|axis| {
+            let first = points.first[axis] - self.middle[axis];
+            first.abs().max((first + last).abs())
+        });
+        self.is_good_for(x.hypot(z))
     }
     /// Whether the terms are good up to some voxels from the middle.
     fn is_good_for(&self, radius: f64) -> bool {
@@ -579,19 +606,15 @@ impl<const N: usize> Noise<N> {
         if noise.is_flat {
             return noise;
         }
-        let stride_shift = wave.length - wave.precision.saturating_sub(level).div_ceil(3);
-        if stride_shift <= wanted.stride_shift {
+        // As far apart as the curves allow, or as the patch does.
+        let widest = wave.length - wave.precision.saturating_sub(level).div_ceil(3);
+        let Some(points) = (wanted.stride_shift + 1..=widest)
+            .rev()
+            .map(|stride_shift| wanted.around(stride_shift))
+            .find(|points| patch.covers(*points))
+        else {
             return noise;
-        }
-        let points = wanted.around(stride_shift);
-        let last = (points.size - 1) as f64 * points.stride();
-        let furthest = |axis: usize| {
-            let first = points.first[axis] - patch.middle[axis];
-            first.abs().max((first + last).abs())
         };
-        if !patch.is_good_for(furthest(0).hypot(furthest(1))) {
-            return noise;
-        }
         noise.points = points;
         // Arrays of their own let the loop vectorise.
         let (mut first, mut weights) = ([0; N], [[0.0; N]; 4]);
@@ -862,7 +885,7 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
 #[inline(always)]
 pub fn solid_top(height: f32, level: u32) -> i32 {
     let voxels = height * (1.0 / (1u32 << level) as f32) + 0.5;
-    // SAFETY: the terrain envelope keeps every height within [`MAXIMUM_HEIGHT`] voxels of zero.
+    // SAFETY: all heights of the terrain lie between [`NO_GROUND`] and [`MAXIMUM_HEIGHT`].
     unsafe { voxels.floor().to_int_unchecked() }
 }
 
@@ -914,6 +937,11 @@ mod tests {
             .sum();
         let ridge = 1.0 - noise(warped, RIDGE_WAVE, RIDGE_SEED).abs();
         let [begin, end] = RIDGE_ONSET.map(f64::from);
+        let ridge = if RIDGE_WAVE.length < level + 2 {
+            1.0 - f64::from(FLAT_RIDGE)
+        } else {
+            ridge
+        };
         let mask = ((broad - begin) / (end - begin)).clamp(0.0, 1.0);
         let mask = mask * mask * (3.0 - 2.0 * mask);
         let height = f64::from(BASE_HEIGHT)
@@ -930,6 +958,19 @@ mod tests {
             (column as f64 + 0.5) * stride - globe.edge as f64 * 0.5
         });
         globe.direction(block.face.tile(), place)
+    }
+
+    #[test]
+    fn ridges_keep_their_mean_height_where_voxels_are_too_large_for_them() {
+        let lattice = Lattice::around([1.5e7, -2.2e7, 3.1e7], RIDGE_WAVE.length, 77);
+        let count = 400_000u32;
+        let heights = (0..count).map(|i| {
+            let place = FACTORS.map(|factor| (i.wrapping_mul(factor) >> 8) as f32);
+            let [x, y, z] = place;
+            f64::from((1.0 - lattice.noise(x, y, z).abs()).powi(2))
+        });
+        let mean = heights.sum::<f64>() / f64::from(count);
+        assert!((mean - f64::from(MEAN_RIDGE)).abs() < 0.002, "{mean}");
     }
 
     #[test]
@@ -1008,7 +1049,7 @@ mod tests {
                     if i % 31 == 0 {
                         let expected = reference(terrain, direction(globe, block, column), level);
                         let voxel = f64::from(1u32 << level);
-                        assert!((height - expected).abs() < 0.2 * voxel);
+                        assert!((height - expected).abs() < 0.05 * voxel);
                     }
                 }
                 // Hills are gone where levels end, and not before.

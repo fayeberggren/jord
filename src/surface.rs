@@ -150,7 +150,8 @@ pub fn fit_tiles(heights: &[f32], tops: &[i32], level: u32, tiles: &mut [Tile]) 
             let share = 1.0 / (slope_x.abs() + 1.0 + slope_z.abs());
             // Neighbouring columns can be lower by the slope, rounded up.
             let steepest = slope_x.abs().max(slope_z.abs());
-            // SAFETY: slopes between heights of the terrain are finite and small.
+            // SAFETY: heights of the terrain differ by little more than that of columns without
+            // ground, so slopes are numbers far below 2^31.
             let hidden: i32 = unsafe { steepest.to_int_unchecked() };
             let (low, high) = (lowest[x], highest[x]);
             *tile = Tile {

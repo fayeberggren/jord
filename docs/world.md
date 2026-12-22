@@ -92,8 +92,8 @@ The ground lies between -297 and 585 metres. All numbers are at the top of
 A voxel is solid when its centre is not above this surface. A coarse level asks for the height
 in the middle of each of its columns, so it follows the same surface within half of its own
 voxels. A layer with fewer than 4 voxels along a wave is left out there, as it would only turn into
-random dots. From voxels of 1.024 metres on, all ground would lie at the middle height, and the planet would be a
-[smooth ball](loading.md#which-levels-are-loaded).
+random dots. Its mean height remains. From voxels of 1.024 metres on, all ground would lie 86
+metres high, and the planet would be a [smooth ball](loading.md#which-levels-are-loaded).
 
 There are no caves, water, or plants, and all ground is of one [material](light.md#material).
 
