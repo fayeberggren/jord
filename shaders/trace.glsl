@@ -32,15 +32,14 @@ Stretch stretch_at(Level level, vec3 direction, float t)
 
 // Finds the first voxel that is visible along a view ray between two distances from the
 // camera, in metres. None lies closer than `start`. While the camera is in solid ground,
-// voxels stay invisible until the ray has reached air. `steps` tells how much work it took.
-// O(children of any size crossed).
-Hit trace(vec3 direction, float start, float limit, out uint steps)
+// voxels stay invisible until the ray has reached air. Finds nothing if that takes more steps
+// than are left, of which it keeps count. O(children of any size crossed).
+Hit trace(vec3 direction, float start, float limit, inout uint steps_left)
 {
     bool starts_inside = results.is_camera_inside != 0u;
     Walk walk;
     walk.is_inside = starts_inside && (start == 0.0 || is_solid_at(ray_path(direction, start)));
-    walk.steps = 0u;
-    steps = 0u;
+    walk.steps_left = steps_left;
     float t = start;
     float lowest_point = -direction.y * (frame.planet_radius + frame.camera_height);
     // How deep the ray is when it leaves the largest box.
@@ -51,7 +50,7 @@ Hit trace(vec3 direction, float start, float limit, out uint steps)
         }
         Level level = frame.levels[index];
         [[dont_unroll]] for (int i = 0; i < line_limit; ++i) {
-            if (t >= limit) {
+            if (t >= limit || walk.steps_left == 0u) {
                 return no_hit();
             }
             Stretch stretch = stretch_at(level, direction, t);
@@ -71,7 +70,7 @@ Hit trace(vec3 direction, float start, float limit, out uint steps)
             Find find;
             bool is_found = search(false, single_ray, index, level, stretch.line, 0.0,
                 stretch.end, starts_inside, walk, find);
-            steps = walk.steps;
+            steps_left = walk.steps_left;
             if (is_found) {
                 return make_hit(index, find.cell, find.axis, t + find.entry, find.plane, direction);
             }

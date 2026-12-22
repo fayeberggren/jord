@@ -3,7 +3,6 @@
 // Smooths listed pixels with several rays spread over each. Every invocation traces one
 // ray, so that long ones do not add up.
 
-#include "beams.glsl"
 #include "edges.glsl"
 #include "image.glsl"
 #include "shading.glsl"
@@ -16,6 +15,9 @@ const vec2 offsets[sample_count] = vec2[](
 layout(local_size_x = sample_count * edges_per_group) in;
 shared vec3 lights[sample_count * edges_per_group];
 
+// Steps for one ray. The few that need more would keep the whole image waiting.
+const uint sample_steps = 48u;
+
 void main()
 {
     uint invocation = gl_LocalInvocationIndex;
@@ -24,21 +26,28 @@ void main()
     uint edge = is_listed ? results.edge_pixels[index] : 0u;
     ivec2 pixel = edge_pixel(edge);
     if (is_listed) {
-        // Assume that nothing lies closer than what the rays around this pixel have met, apart
-        // from what a slope or a step changes between two pixels.
         float nearest = endless;
+        float furthest = 0.0;
+        ivec2 behind = pixel;
         for (int i = 0; i < 9; ++i) {
             ivec2 beside = pixel + ivec2(i % 3, i / 3) - 1;
             beside = clamp(beside, ivec2(0), ivec2(frame.image) - 1);
-            nearest = min(nearest, hit_distance(imageLoad(hits, beside)));
+            float distance = hit_distance(imageLoad(hits, beside));
+            nearest = min(nearest, distance);
+            if (distance > furthest) {
+                furthest = distance;
+                behind = beside;
+            }
         }
-        float start = max(nearest * 0.98 - 0.5, 0.0);
-        vec2 place = vec2(pixel) + 0.5 + offsets[invocation % sample_count];
-        vec3 direction = view_ray(place);
-        uint steps;
+        // Assume that nothing lies closer or further than what the rays around this pixel have
+        // met, apart from what a slope or a step changes between two pixels.
+        vec2 range = vec2(max(nearest * 0.98 - 0.5, 0.0), furthest * 1.02 + 0.5);
+        vec3 direction = view_ray(vec2(pixel) + 0.5 + offsets[invocation % sample_count]);
+        uint steps_left = sample_steps;
+        Hit hit = trace(direction, range.x, range.y, steps_left);
         float sharpness;
-        Hit hit = trace(direction, start, tile_range(pixel).y, steps);
-        lights[invocation] = surface_colour(hit, direction, sharpness);
+        lights[invocation] = hit.is_found ? surface_colour(hit, direction, sharpness)
+            : decoded(imageLoad(colours, behind).rgb);
     }
     barrier();
     if (is_listed && invocation % sample_count == 0u) {

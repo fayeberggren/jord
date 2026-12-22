@@ -67,7 +67,8 @@ steps along such an edge are what makes an image look jagged.
 visible step in colour next to a single voxel face or to ground seen from its side, or
 together with a step in distance. It can also be a wall between two steps that is thinner than a
 pixel, so that no ray has met it. Smooth ground therefore costs nothing extra. Each listed pixel
-gets four more rays.
+gets four more rays. Such a ray gives up after 48 steps and takes the colour of the furthest thing
+around the pixel, because a few long rays would hold up the whole image.
 
 Where something near ends in front of something far, the pixel's colour becomes the average of
 all five rays. On a connected surface, the average counts only as far as the pixel shows single

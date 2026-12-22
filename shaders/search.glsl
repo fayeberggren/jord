@@ -73,8 +73,10 @@ const Beam single_ray = Beam(vec2(0.0), vec2(0.0));
 // What a search along a ray keeps from one line to the next.
 struct Walk {
     bool is_inside;          // In solid ground, which it first has to leave.
-    uint steps;              // Taken so far.
+    uint steps_left;         // Before it gives up.
 };
+// More than any search needs: only an error would keep one going for longer.
+const uint ample_steps = 1u << 14;
 // Where a line enters the child that a search ended in.
 struct Find {
     float entry;             // Metres along the line.
@@ -182,9 +184,6 @@ bool faces_away(Chord chord, Spot spot)
     return dot(read_plane(Words(spot.sector), offset).normal, velocity) > 0.0;
 }
 
-// More than any chord needs: only an error would keep a search going for longer.
-const uint step_limit = 1u << 14;
-
 // Follows a chord from `spot` to the first solid voxel, between `begin` and `end` in metres
 // along it. Ends inside the largest child full of the same. O(children of any size crossed).
 //
@@ -206,7 +205,7 @@ bool advance(const bool is_beam, Beam beam, int level, uint origin_slot, Chord c
     float reached = begin;
     bool is_found = false;
     uint step_index = 0u;
-    [[dont_unroll]] for (; step_index < step_limit; ++step_index) {
+    [[dont_unroll]] for (; step_index < walk.steps_left; ++step_index) {
         Bounds bounds;       // Only read right after reaching a node or sector.
         if (is_new) {
             children = read_children(level, chord, spot, walk.is_inside, bounds);
@@ -286,7 +285,7 @@ bool advance(const bool is_beam, Beam beam, int level, uint origin_slot, Chord c
             walk.is_inside = !walk.is_inside;
         }
     }
-    walk.steps += step_index;
+    walk.steps_left -= step_index;
     return is_found;
 }
 

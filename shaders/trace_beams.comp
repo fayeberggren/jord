@@ -24,7 +24,7 @@ Beam beam_at(Level level, float t, float direction)
 // size crossed).
 float first_contact(vec3 direction, bool starts_inside)
 {
-    Walk walk = Walk(starts_inside, 0u);
+    Walk walk = Walk(starts_inside, ample_steps);
     float t = 0.0;
     // How deep the beam is when it leaves the largest box.
     float last_height = starts_inside ? ray_path(direction, frame.range).y : 0.0;
@@ -84,7 +84,7 @@ float last_contact(vec3 direction, float nearest)
 {
     int index = finer_level(level_count);
     float t = frame.range;
-    Walk walk = Walk(ray_path(direction, t).y < frame.levels[index].bedrock, 0u);
+    Walk walk = Walk(ray_path(direction, t).y < frame.levels[index].bedrock, ample_steps);
     while (index >= 0) {
         Level level = frame.levels[index];
         int finer = finer_level(index);

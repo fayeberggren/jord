@@ -17,8 +17,8 @@ const int reference_samples = 8;
 
 vec3 point_sample(vec2 pixel)
 {
-    uint steps;
-    Hit hit = trace(view_ray(pixel), 0.0, frame.range, steps);
+    uint steps_left = ample_steps;
+    Hit hit = trace(view_ray(pixel), 0.0, frame.range, steps_left);
     if (!hit.is_found) {
         return vec3(0.0);
     }
@@ -43,9 +43,9 @@ void main()
     } else {
         vec2 range = tile_range(pixel);
         if (range.x < range.y) {
-            uint steps;
-            Hit hit = trace(view_ray(vec2(pixel) + 0.5), range.x, range.y, steps);
-            colour = vec3(steps, hit.is_found ? hit.level + 1 : 0, 0.0) / 255.0;
+            uint steps_left = ample_steps;
+            Hit hit = trace(view_ray(vec2(pixel) + 0.5), range.x, range.y, steps_left);
+            colour = vec3(ample_steps - steps_left, hit.is_found ? hit.level + 1 : 0, 0.0) / 255.0;
         }
     }
     imageStore(colours, pixel, vec4(colour, 1.0));

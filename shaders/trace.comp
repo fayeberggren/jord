@@ -34,8 +34,8 @@ void main()
     }
     Hit hit = no_hit();
     if (range.x < range.y) {
-        uint steps;
-        hit = trace(view_ray(vec2(pixel) + 0.5), range.x, range.y, steps);
+        uint steps_left = ample_steps;
+        hit = trace(view_ray(vec2(pixel) + 0.5), range.x, range.y, steps_left);
     }
     imageStore(hits, pixel, packed_hit(hit));
 }
