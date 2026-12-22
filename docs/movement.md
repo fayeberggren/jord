@@ -51,8 +51,8 @@ flight stutter.
 
 - A frame that starts a little early or late barely disturbs the line.
 - A frame that is off by more than three quarters of the usual interval is a hitch. The camera
-  moves by the time that has really passed, and the line stays.
-- A second such frame in a row means that the pace has changed, and the clock starts a new line.
+  moves by the time that has really passed, and the line goes on from there at its old pace.
+- If the next frame is off as well, the pace has changed, and the clock starts a new line.
 
 No frame moves the camera by more than a tenth of a second, so after a long stop you do not jump.
 Each frame costs the clock O(1).
