@@ -667,6 +667,13 @@ fn gather(flags: u64) -> u64 {
     ((flags & 0x1111) * 0x1248) >> 12 & 0xf
 }
 
+/// Word offset of a mixed child of a node, whose own children are 2^`shift` voxels wide.
+fn child_offset(node: &[u64], child: u32, shift: u32) -> usize {
+    let rank = (node[1] & low_bits(child)).count_ones() as usize;
+    let size = if shift == 0 { 1 } else { NODE_WORDS };
+    (node[2] & 0xffff_ffff) as usize + rank * size
+}
+
 /// Lowest solid voxel and the end of the highest one in a stored sector.
 /// O(nodes along its lowest and highest rows).
 pub fn vertical_extent(words: &[u64]) -> [u32; 2] {
@@ -685,17 +692,15 @@ pub fn vertical_extent(words: &[u64]) -> [u32; 2] {
         if scale == 0 {
             return outermost(words[node], highest).1 + u32::from(highest);
         }
-        let [occupied, mixed, children] =
-            [words[node], words[node + 1], words[node + 2] & 0xffff_ffff];
+        let [occupied, mixed] = [words[node], words[node + 1]];
         let (candidates, y) = outermost(occupied, highest);
-        let size = if scale == 2 { 1 } else { NODE_WORDS };
         let inside = if candidates & !mixed != 0 {
             // A solid child reaches its own border.
             if highest { 1 << scale } else { 0 }
         } else {
             let extents = set_bits(candidates).map(|child| {
-                let rank = (mixed & low_bits(child)).count_ones() as usize;
-                descend(words, children as usize + rank * size, scale - 2, highest)
+                let inner = child_offset(&words[node..], child, scale - 2);
+                descend(words, inner, scale - 2, highest)
             });
             if highest {
                 extents.max()
@@ -716,20 +721,17 @@ pub fn tree_voxel(words: &[u64], voxel: [usize; 3]) -> bool {
     let mut node = 0;
     for scale in [6, 4, 2] {
         let child = child_index(voxel, scale);
-        let [occupied, mixed, children] =
-            [words[node], words[node + 1], words[node + 2] & 0xffff_ffff];
+        let [occupied, mixed] = [words[node], words[node + 1]];
         if mixed >> child & 1 == 0 {
             return occupied >> child & 1 == 1;
         }
-        let rank = (mixed & low_bits(child as u32)).count_ones() as usize;
-        let size = if scale == 2 { 1 } else { NODE_WORDS };
-        node = children as usize + rank * size;
+        node = child_offset(&words[node..], child, scale - 2);
     }
     words[node] >> child_index(voxel, 0) & 1 == 1
 }
 #[cfg(test)]
-fn child_index([x, y, z]: [usize; 3], scale: u32) -> usize {
-    (y >> scale & 3) | (x >> scale & 3) << 2 | (z >> scale & 3) << 4
+fn child_index([x, y, z]: [usize; 3], scale: u32) -> u32 {
+    ((y >> scale & 3) | (x >> scale & 3) << 2 | (z >> scale & 3) << 4) as u32
 }
 
 #[cfg(test)]
@@ -840,16 +842,14 @@ mod tests {
         let mut node = 0;
         for scale in [6, 4, 2] {
             let child = child_index(voxel, scale);
-            let [_, mixed, children] =
-                [words[node], words[node + 1], words[node + 2] & 0xffff_ffff];
+            let mixed = words[node + 1];
             if mixed >> child & 1 == 0 {
                 return None;
             }
-            let rank = (mixed & low_bits(child as u32)).count_ones() as usize;
+            node = child_offset(&words[node..], child, scale - 2);
             if scale == 2 {
-                return Some(words[children as usize + mixed.count_ones() as usize + rank]);
+                return Some(words[node + mixed.count_ones() as usize]);
             }
-            node = children as usize + rank * NODE_WORDS;
         }
         None
     }
@@ -974,12 +974,10 @@ mod tests {
                             assert!(apart(0) + apart(2) <= spread, "{level} {voxel:?} {scale}");
                         }
                         let child = child_index(voxel, scale);
-                        let mixed = words[node + 1];
-                        if scale == 2 || mixed >> child & 1 == 0 {
+                        if scale == 2 || words[node + 1] >> child & 1 == 0 {
                             break;
                         }
-                        let rank = (mixed & low_bits(child as u32)).count_ones() as usize;
-                        node = (words[node + 2] & 0xffff_ffff) as usize + rank * NODE_WORDS;
+                        node = child_offset(&words[node..], child, scale - 2);
                     }
                 }
             }
