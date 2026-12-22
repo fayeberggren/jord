@@ -52,7 +52,7 @@ Once a second this prints a line of this form:
 | --- | --- |
 | `loaded` or `loading` | Whether terrain is still on its way |
 | `interval` | Time from one frame to the next |
-| `CPU` | Time the processor spent on a frame |
+| `CPU` | Time the processor spent on a frame, without waits and without building sectors |
 | `GPU` | Time the graphics card spent on a frame |
 | `median` | Half of the frames took less |
 | `P99.5` | 99,5 % of the frames took less |

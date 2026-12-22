@@ -8,6 +8,7 @@ use crate::{
     renderer::{FRAMES_IN_FLIGHT, Mode, Renderer},
     storage::SectorStorage,
     streaming::{Streamer, Update, View},
+    system::processor_time,
     window::Window,
     world::{VOXEL_EDGE, World},
 };
@@ -46,7 +47,9 @@ fn movement(window: &Window) -> Movement {
 struct Timing {
     since: Instant,
     last_frame: Instant,
-    /// Milliseconds between frames, of CPU work, and of GPU work.
+    /// Processor time of this thread at the end of the last frame.
+    last_cpu: Duration,
+    /// Milliseconds between frames, of this thread's work, and of GPU work.
     samples: [Vec<f64>; 3],
 }
 impl Timing {
@@ -54,15 +57,18 @@ impl Timing {
         Self {
             since: Instant::now(),
             last_frame: Instant::now(),
+            last_cpu: processor_time(),
             samples: Default::default(),
         }
     }
 
     /// O(n log n) in the frames of the last second, once a second.
-    fn record(&mut self, cpu: Duration, gpu: f64, is_settled: bool) {
-        let interval = self.last_frame.elapsed().as_secs_f64() * 1e3;
+    fn record(&mut self, gpu: f64, is_settled: bool) {
+        let milliseconds = |time: Duration| time.as_secs_f64() * 1e3;
+        let interval = milliseconds(self.last_frame.elapsed());
         self.last_frame = Instant::now();
-        let values = [interval, cpu.as_secs_f64() * 1e3, gpu];
+        let before = std::mem::replace(&mut self.last_cpu, processor_time());
+        let values = [interval, milliseconds(self.last_cpu - before), gpu];
         for (samples, value) in self.samples.iter_mut().zip(values) {
             samples.push(value);
         }
@@ -153,7 +159,6 @@ pub fn run() -> Result<()> {
         }
         window.is_woken = false;
         let (movement, size) = (movement(&window), window.size());
-        let work = Instant::now();
         if settled.take().is_some() || was_hidden {
             clock.resume();
         }
@@ -192,13 +197,12 @@ pub fn run() -> Result<()> {
                 Some(image.finished),
             )?;
         }
-        let work = work.elapsed();
         // SAFETY: the renderer has just submitted this frame.
         unsafe { presenter.present(&mut window, image, size)? };
         drawn = Some((camera, size));
         if let Some(timing) = &mut timing {
             let gpu = renderer.gpu_time(FRAMES_IN_FLIGHT - 1)?;
-            timing.record(work, gpu.total(), !streamer.is_loading());
+            timing.record(gpu.total(), !streamer.is_loading());
         }
     }
 }

@@ -49,6 +49,7 @@ struct Control {
 }
 
 unsafe extern "C" {
+    fn clock_gettime(clock: c_int, time: *mut TimeSpan) -> c_int;
     fn eventfd(initial: c_uint, flags: c_int) -> c_int;
     fn ioctl(descriptor: c_int, request: c_ulong, ...) -> c_int;
     fn ppoll(
@@ -195,6 +196,18 @@ pub fn wait<const N: usize>(
         Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok([false; N]),
         Err(error) => Err(error),
     }
+}
+
+/// Time for which processors have worked on this thread so far.
+pub fn processor_time() -> Duration {
+    const CLOCK_THREAD_CPUTIME_ID: c_int = 3;
+    let mut time = TimeSpan {
+        seconds: 0,
+        nanoseconds: 0,
+    };
+    // SAFETY: the structure is writable. The call fails only for clocks that do not exist.
+    unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut time) };
+    Duration::new(time.seconds as u64, time.nanoseconds as u32)
 }
 
 /// Ends another thread's [`wait`].
