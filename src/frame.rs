@@ -7,7 +7,7 @@ use crate::{
     camera::Camera,
     openness::{FillJob, JOBS, SCALES, ScaleUniform},
     sector::SECTOR_EDGE,
-    streaming::{Groups, LEVELS, Streamer},
+    streaming::{Contents, Groups, LEVELS, LevelBox, Streamer},
     torus::slot,
     world::{PLANET_RADIUS, VOXEL_EDGE},
 };
@@ -76,7 +76,8 @@ impl FrameUniform {
         let (mut summit, mut bedrock) = (f32::NEG_INFINITY, f32::INFINITY);
         let mut range = 0.0f32;
         for (index, level) in levels.iter_mut().enumerate().rev() {
-            if let Some(uniform) = level_uniform(streamer, index, position) {
+            if let Some(visible) = streamer.visible(index) {
+                let uniform = level_uniform(index, visible, streamer.contents(index), position);
                 summit = summit.max(uniform.summit);
                 bedrock = bedrock.min(uniform.bedrock);
                 range = range.max((uniform.maximum[0] - uniform.minimum[0]) as f32 * uniform.voxel);
@@ -112,9 +113,13 @@ impl FrameUniform {
     }
 }
 
-fn level_uniform(streamer: &Streamer, index: usize, camera: [f64; 3]) -> Option<LevelUniform> {
-    let visible = streamer.visible(index)?;
-    let contents = streamer.contents(index);
+/// Describes a level's visible box around a camera position in base voxels. O(1).
+fn level_uniform(
+    index: usize,
+    visible: LevelBox,
+    contents: &Contents,
+    camera: [f64; 3],
+) -> LevelUniform {
     let edge = SECTOR_EDGE as i64;
     let scale = f64::from(1u32 << index);
     let voxel = VOXEL_EDGE * scale;
@@ -130,7 +135,7 @@ fn level_uniform(streamer: &Streamer, index: usize, camera: [f64; 3]) -> Option<
     let buried = corner[1] + contents.buried as i32;
     // In cells.
     let above_camera = |row: i32| f64::from(row - camera_cell[1]) - (camera[1] - camera[1].floor());
-    Some(LevelUniform {
+    LevelUniform {
         camera_cell,
         voxel: voxel as f32,
         camera_fraction: camera.map(|axis| (axis - axis.floor()) as f32),
@@ -150,7 +155,7 @@ fn level_uniform(streamer: &Streamer, index: usize, camera: [f64; 3]) -> Option<
             f32::NEG_INFINITY
         },
         loaded: 1,
-    })
+    }
 }
 
 #[cfg(test)]
@@ -178,5 +183,41 @@ mod tests {
         }
         assert_eq!(glsl::layout("Frame"), (frame, JOBS_OFFSET));
         glsl::assert_constants(&[("voxel_edge", VOXEL_EDGE)]);
+    }
+
+    #[test]
+    fn a_level_is_described_from_its_origin_and_the_camera() {
+        let visible = LevelBox {
+            minimum: [-10, 3, 5],
+            span: 20,
+        };
+        assert_eq!(visible.origin(), [-12, 0, 4]);
+        let mut contents = Contents::default();
+        (contents.occupied, contents.buried) = ([100, 1300], 64);
+        // Ten and a half cells of level 1 above everything solid.
+        let cells = [-3.25, (3 * 256 + 1300) as f64 + 10.5, (5 * 256 + 7) as f64];
+        let camera = cells.map(|axis| axis * 2.0);
+        let expected = LevelUniform {
+            camera_cell: [12 * 256 - 4, 768 + 1310, 256 + 7],
+            voxel: 0.125,
+            camera_fraction: [0.75, 0.5, 0.0],
+            chord: (PLANET_RADIUS * 0.125).sqrt() as f32,
+            minimum: [512 + 4, 768 + 4, 256 + 4],
+            summit: (-10.5 + 0.25) * 0.125,
+            maximum: [512, 768, 256].map(|corner| corner + 20 * 256 - 4),
+            origin_slot: 52 << 8 | 4 << 16,
+            lowest: 768 + 100,
+            highest: 768 + 1300,
+            buried: 768 + 64,
+            bedrock: (64.0 - 1300.0 - 10.5 - 0.25) * 0.125,
+            loaded: 1,
+        };
+        assert_eq!(level_uniform(1, visible, &contents, camera), expected);
+
+        // Rays stay off the box's border, and nothing below them is known to be solid.
+        (contents.occupied, contents.buried) = ([0, 20 * 256], 0);
+        let uniform = level_uniform(1, visible, &contents, camera);
+        assert_eq!([uniform.lowest, uniform.highest], [768 + 4, 768 + 5120 - 4]);
+        assert_eq!(uniform.bedrock, f32::NEG_INFINITY);
     }
 }

@@ -115,6 +115,16 @@ pub struct Contents {
     /// Changes whenever the rest does.
     pub version: u64,
 }
+impl Default for Contents {
+    fn default() -> Self {
+        Self {
+            groups: Box::new([Group::default(); _]),
+            occupied: [0; 2],
+            buried: 0,
+            version: 0,
+        }
+    }
+}
 
 /// New values, by index, of table entries that frames in flight may be reading.
 pub type Patches = BTreeMap<u32, TableEntry>;
@@ -324,12 +334,7 @@ impl Streamer {
                 .map(|_| Level {
                     columns: (0..SLOTS * SLOTS).map(|_| Column::default()).collect(),
                     visible: None,
-                    contents: Contents {
-                        groups: Box::new([Group::default(); _]),
-                        occupied: [0; 2],
-                        buried: 0,
-                        version: 0,
-                    },
+                    contents: Contents::default(),
                     is_stale: false,
                     exclusive_after: 0,
                     freed_after: 0,
