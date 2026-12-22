@@ -271,15 +271,11 @@ impl ColumnBuilder<'_> {
         }
         self.memory.generated.copy_from_slice(&**dense);
         for (position, snapshot) in edits {
-            if level == 0 {
-                dense.copy_from_slice(snapshot.occupancy());
-                continue;
-            }
             let edge = CHUNK_EDGE >> level;
             let inside = |chunk: i64| (chunk & ((1 << level) - 1)) as usize * edge;
             let (x, y, z) = (inside(position.x), inside(position.y), inside(position.z));
             let mask = low_bits(edge as i32) << y;
-            for (row, source) in snapshot.coarse().columns(level).chunks(edge).enumerate() {
+            for (row, source) in snapshot.columns(level).chunks(edge).enumerate() {
                 for (column, bits) in source.iter().enumerate() {
                     let target = &mut dense[(z + row) * CHUNK_EDGE + x + column];
                     *target = *target & !mask | bits << y;

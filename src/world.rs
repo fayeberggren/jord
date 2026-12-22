@@ -64,7 +64,7 @@ struct EditedChunk {
 }
 
 /// Majority-reduced copies of an edited chunk for voxel levels 1 to 6.
-pub struct CoarseChunk {
+struct CoarseChunk {
     levels: [Vec<u64>; MAXIMUM_EDIT_LEVEL as usize],
 }
 impl CoarseChunk {
@@ -93,23 +93,23 @@ impl CoarseChunk {
         });
         Self { levels }
     }
-    /// Columns of the chunk at `level`, `z * edge + x`, bits along y.
-    pub fn columns(&self, level: u32) -> &[u64] {
-        &self.levels[level as usize - 1]
-    }
 }
 
 /// A cheap, immutable view of an edited chunk that worker threads can hold.
 #[derive(Clone)]
 pub struct EditSnapshot(Arc<EditedChunk>);
 impl EditSnapshot {
-    pub fn occupancy(&self) -> &DenseChunk {
-        &self.0.occupancy
-    }
-    pub fn coarse(&self) -> &CoarseChunk {
-        self.0
-            .coarse
-            .get_or_init(|| CoarseChunk::reduce(&self.0.occupancy))
+    /// Columns of the chunk in voxels of `level`, up to [`MAXIMUM_EDIT_LEVEL`]:
+    /// `z * edge + x`, bits along y. O(1) once the coarse copies exist.
+    pub fn columns(&self, level: u32) -> &[u64] {
+        let chunk = &*self.0;
+        match level {
+            0 => &*chunk.occupancy,
+            _ => {
+                let coarse = (chunk.coarse).get_or_init(|| CoarseChunk::reduce(&chunk.occupancy));
+                &coarse.levels[level as usize - 1]
+            }
+        }
     }
 }
 
@@ -146,7 +146,7 @@ impl World {
         match self.edits.get(&p.chunk()) {
             Some(edits) => {
                 let (column, bit) = local(p);
-                if edits.occupancy()[column] >> bit & 1 == 1 {
+                if edits.columns(0)[column] >> bit & 1 == 1 {
                     Voxel::Solid
                 } else {
                     Voxel::Air
@@ -282,7 +282,7 @@ mod tests {
         world.set_voxel(at(1, SKY + 2, 3), Voxel::Solid);
         let snapshot = snapshot_at_sky(&world);
         world.set_voxel(at(1, SKY + 5, 3), Voxel::Solid);
-        assert_eq!(snapshot.occupancy()[3 * 64 + 1], 1 << 2);
+        assert_eq!(snapshot.columns(0)[3 * 64 + 1], 1 << 2);
         assert_eq!(world.voxel_at(at(1, SKY + 5, 3)), Voxel::Solid);
     }
 
@@ -298,11 +298,11 @@ mod tests {
         }
         let snapshot = snapshot_at_sky(&world);
         // Five solid layers: two and a half coarse voxels, rounded up on ties.
-        assert_eq!(snapshot.coarse().columns(1)[0], 0b111);
-        assert_eq!(snapshot.coarse().columns(1)[4], 0);
-        assert_eq!(snapshot.coarse().columns(2)[0], 0b11);
-        assert_eq!(snapshot.coarse().columns(3)[0], 0b1);
-        assert_eq!(snapshot.coarse().columns(6), [0]);
+        assert_eq!(snapshot.columns(1)[0], 0b111);
+        assert_eq!(snapshot.columns(1)[4], 0);
+        assert_eq!(snapshot.columns(2)[0], 0b11);
+        assert_eq!(snapshot.columns(3)[0], 0b1);
+        assert_eq!(snapshot.columns(6), [0]);
     }
 
     #[test]
