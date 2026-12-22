@@ -70,9 +70,7 @@ pub struct Openness {
 }
 impl Default for Openness {
     fn default() -> Self {
-        let mut order: Vec<_> = (0..BLOCKS * BLOCKS * BLOCKS)
-            .map(|i| [i % BLOCKS, i / BLOCKS % BLOCKS, i / BLOCKS / BLOCKS])
-            .collect();
+        let mut order: Vec<_> = offsets().collect();
         order.sort_by_key(|offset| {
             let from_centre = offset.map(|axis| 2 * axis + 1 - BLOCKS);
             from_centre.iter().map(|axis| axis * axis).sum::<i64>()
@@ -167,11 +165,8 @@ impl Scale {
     }
 
     fn blocks(&self) -> impl Iterator<Item = [i64; 3]> + use<> {
-        let [x0, y0, z0] = self.origin;
-        (0..BLOCKS * BLOCKS * BLOCKS).map(move |i| {
-            let [x, y, z] = [i % BLOCKS, i / BLOCKS % BLOCKS, i / BLOCKS / BLOCKS];
-            [x0 + x, y0 + y, z0 + z]
-        })
+        let origin = self.origin;
+        offsets().map(move |offset| std::array::from_fn(|i| origin[i] + offset[i]))
     }
 
     /// Moves the cube to a camera position in blocks, over what is visible now.
@@ -222,10 +217,11 @@ impl Scale {
         order: &[[i64; 3]],
         jobs: &mut Vec<(usize, Job)>,
     ) -> bool {
+        // A copy, because it changes on the way: only for blocks that have had their turn.
         let mask = if is_outdated {
-            &self.outdated
+            self.outdated
         } else {
-            &self.missing
+            self.missing
         };
         let Some(visible) = self.visible.filter(|_| mask.iter().any(|word| *word != 0)) else {
             return false;
@@ -233,12 +229,7 @@ impl Scale {
         let corner = visible.origin().map(|axis| axis * SECTOR_EDGE as i64);
         for offset in order {
             let block: [i64; 3] = std::array::from_fn(|i| self.origin[i] + offset[i]);
-            let mask = if is_outdated {
-                &self.outdated
-            } else {
-                &self.missing
-            };
-            if !is_set(mask, block) || !self.can_fill(block) {
+            if !is_set(&mask, block) || !self.can_fill(block) {
                 continue;
             }
             if jobs.len() == JOBS {
@@ -277,6 +268,11 @@ impl Scale {
             .fold(REACH, f32::min)
             .max(0.0)
     }
+}
+
+/// A cube's blocks, counted from its lowest one: x fastest, then y.
+fn offsets() -> impl Iterator<Item = [i64; 3]> {
+    (0..BLOCKS * BLOCKS * BLOCKS).map(|i| [i % BLOCKS, i / BLOCKS % BLOCKS, i / BLOCKS / BLOCKS])
 }
 
 /// The word and bit of a block.
