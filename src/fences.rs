@@ -1,10 +1,7 @@
 //! Fences of the kernel that keep Jord and the compositor from using an image at the same
 //! time. A fence tells when work of a graphics card has ended, and travels as a file.
 
-use crate::{
-    system::{self, Waker},
-    window::{Window, WindowBuffer},
-};
+use crate::system::{self, Waker};
 use std::{
     ffi::c_ulong,
     fs::{self, File, OpenOptions},
@@ -20,60 +17,6 @@ use std::{
 /// is drawn, and when the compositor no longer uses it.
 pub fn points(frame: u64) -> [u64; 2] {
     [2 * frame + 1, 2 * frame + 2]
-}
-
-/// How an image is handed over and comes back.
-pub enum Fences {
-    /// Both sides know a timeline and name its [`points`] with each frame.
-    Timeline(Timeline),
-    /// The kernel keeps the fences with the memory. That binds only a compositor that looks
-    /// for them there.
-    Memory(OwnedFd),
-}
-impl Fences {
-    /// Fences for an image in the memory `dma_buf`, on a timeline if a card is given.
-    pub fn new(card: Option<&Arc<Card>>, dma_buf: BorrowedFd) -> io::Result<Self> {
-        match card {
-            Some(card) => Ok(Self::Timeline(Timeline::new(card)?)),
-            None => Ok(Self::Memory(dma_buf.try_clone_to_owned()?)),
-        }
-    }
-
-    /// The timeline that the compositor has to know, if any.
-    pub fn share(&self) -> io::Result<Option<OwnedFd>> {
-        match self {
-            Self::Timeline(timeline) => timeline.share().map(Some),
-            Self::Memory(_) => Ok(None),
-        }
-    }
-
-    /// Whether the compositor has given back the image, last shown as frame number `frame`.
-    /// The card may still read it, until [`Self::end_of_use`]. O(buffers in use).
-    pub fn is_free(&self, window: &Window, buffer: WindowBuffer, frame: Option<u64>) -> bool {
-        match self {
-            Self::Timeline(timeline) => frame.is_none_or(|frame| timeline.is_given_back(frame)),
-            Self::Memory(_) => !window.holds(buffer),
-        }
-    }
-
-    /// The fence to wait for before writing to a free image, last shown as frame number
-    /// `frame`.
-    pub fn end_of_use(&self, frame: Option<u64>) -> io::Result<Option<OwnedFd>> {
-        match self {
-            Self::Timeline(timeline) => (frame.map(|frame| timeline.end_of_use(frame))).transpose(),
-            Self::Memory(dma_buf) => fence_of_use(dma_buf.as_fd()).map(Some),
-        }
-    }
-
-    /// Makes the compositor wait for a fence, or for nothing, before it reads the image as
-    /// frame number `frame`. Call it before showing the frame.
-    pub fn hand_over(&self, window: &Window, frame: u64, drawn: Option<OwnedFd>) -> io::Result<()> {
-        match (self, drawn) {
-            (Self::Timeline(timeline), drawn) => timeline.hand_over(frame, drawn, &window.waker()),
-            (Self::Memory(dma_buf), Some(drawn)) => add_write_fence(dma_buf.as_fd(), drawn.as_fd()),
-            (Self::Memory(_), None) => Ok(()),
-        }
-    }
 }
 
 // The structures of `drm.h` and the numbers of the requests that take them.
@@ -171,7 +114,7 @@ pub struct Timeline {
     card: Arc<Card>,
 }
 impl Timeline {
-    fn new(card: &Arc<Card>) -> io::Result<Self> {
+    pub fn new(card: &Arc<Card>) -> io::Result<Self> {
         let mut creation = Creation {
             object: 0,
             flags: 0,
@@ -184,7 +127,8 @@ impl Timeline {
         })
     }
 
-    fn share(&self) -> io::Result<OwnedFd> {
+    /// The file through which the compositor gets to know the same timeline.
+    pub fn share(&self) -> io::Result<OwnedFd> {
         self.to_file(0)
     }
 
@@ -230,23 +174,25 @@ impl Timeline {
         Ok(point)
     }
 
-    /// See [`Fences::is_free`].
-    fn is_given_back(&self, frame: u64) -> bool {
+    /// Whether the compositor has given back the image that it was handed as a frame. The
+    /// card may still read it, until [`Self::end_of_use`].
+    pub fn is_given_back(&self, frame: u64) -> bool {
         let [_, given_back] = points(frame);
         // After a failure, asking for the fence says what is wrong.
         (self.request_point(QUERY, 0, HAS_FENCE)).map_or(true, |last| last >= given_back)
     }
 
-    /// See [`Fences::end_of_use`].
-    fn end_of_use(&self, frame: u64) -> io::Result<OwnedFd> {
+    /// The fence to wait for before writing to an image that has been given back.
+    pub fn end_of_use(&self, frame: u64) -> io::Result<OwnedFd> {
         let [_, given_back] = points(frame);
         let carrier = Self::new(&self.card)?;
         carrier.copy(0, self, given_back)?;
         carrier.to_file(AS_FENCE)
     }
 
-    /// See [`Fences::hand_over`]. Wakes the window once the image is given back.
-    fn hand_over(&self, frame: u64, fence: Option<OwnedFd>, waker: &Waker) -> io::Result<()> {
+    /// Makes the compositor wait for a fence, or for nothing, before it reads the image as a
+    /// frame. Wakes the window once the image is given back.
+    pub fn hand_over(&self, frame: u64, fence: Option<OwnedFd>, waker: &Waker) -> io::Result<()> {
         let [drawn, given_back] = points(frame);
         if let Some(fence) = fence {
             let carrier = Self::new(&self.card)?;
@@ -296,7 +242,7 @@ const DMA_BUF_SYNC_WRITE: u32 = 2;
 
 /// A fence that is signalled when all use of a dma-buf so far has ended, so that it may be
 /// written. O(fences of the dma-buf).
-fn fence_of_use(dma_buf: BorrowedFd) -> io::Result<OwnedFd> {
+pub fn fence_of_use(dma_buf: BorrowedFd) -> io::Result<OwnedFd> {
     let mut fence = MemoryFence {
         flags: DMA_BUF_SYNC_WRITE,
         file: -1,
@@ -310,7 +256,7 @@ fn fence_of_use(dma_buf: BorrowedFd) -> io::Result<OwnedFd> {
 
 /// Makes everyone who reads a dma-buf from now on wait for a fence. O(fences of the
 /// dma-buf).
-fn add_write_fence(dma_buf: BorrowedFd, fence: BorrowedFd) -> io::Result<()> {
+pub fn add_write_fence(dma_buf: BorrowedFd, fence: BorrowedFd) -> io::Result<()> {
     let mut fence = MemoryFence {
         flags: DMA_BUF_SYNC_WRITE,
         file: fence.as_raw_fd(),
@@ -320,15 +266,20 @@ fn add_write_fence(dma_buf: BorrowedFd, fence: BorrowedFd) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::system::{READABLE, wait};
     use std::time::Duration;
 
-    /// Any card with timelines.
-    fn card() -> Option<Arc<Card>> {
-        (fs::read_dir("/dev/dri").ok()?.flatten())
-            .find_map(|entry| Card::open(entry.metadata().ok()?.rdev()))
+    /// The device number of any card with timelines.
+    pub fn card_with_timelines() -> Option<u64> {
+        let number = (fs::read_dir("/dev/dri").ok()?.flatten())
+            .filter_map(|entry| Some(entry.metadata().ok()?.rdev()))
+            .find(|number| Card::open(*number).is_some());
+        if number.is_none() {
+            eprintln!("skipped: no graphics card with timelines");
+        }
+        number
     }
     fn is_readable(file: &impl AsFd) -> bool {
         wait([(file.as_fd(), READABLE)], Some(Duration::ZERO)).unwrap() == [true]
@@ -336,8 +287,7 @@ mod tests {
 
     #[test]
     fn an_image_goes_to_the_compositor_and_comes_back() {
-        let Some(card) = card() else {
-            eprintln!("skipped: no graphics card with timelines");
+        let Some(card) = card_with_timelines().and_then(Card::open) else {
             return;
         };
         let waker = Waker::new().unwrap();

@@ -1,7 +1,7 @@
 //! The window: its size and the images it shows.
 
 use crate::{
-    fences,
+    fences::{self, Card, Timeline},
     gpu::Result,
     input::{Input, KEYBOARD_ON_KEYMAP},
     offers::{FORMAT, FORMATS_ON_FORMAT_TABLE, Formats, Offers},
@@ -13,7 +13,9 @@ use crate::{
     },
 };
 use std::{
-    os::fd::{AsFd, BorrowedFd},
+    io,
+    os::fd::{AsFd, BorrowedFd, OwnedFd},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -88,16 +90,48 @@ pub struct SharedImage<'a> {
     pub modifier: u64,
     /// Offset and bytes per row of each memory plane.
     pub planes: &'a [[u32; 2]],
-    /// Where the [`fences::points`] of its frames are, for a compositor that
-    /// [`Window::has_timelines`].
-    pub timeline: Option<BorrowedFd<'a>>,
 }
 
-/// A [`SharedImage`] that the compositor knows, by the names it has there.
-#[derive(Clone, Copy)]
+/// A [`SharedImage`] that the compositor knows.
 pub struct WindowBuffer {
     id: u32,
-    timeline: Option<u32>,
+    fences: Fences,
+    /// The frame that it last showed.
+    pub frame: Option<u64>,
+}
+
+/// How a buffer goes to the compositor and comes back.
+enum Fences {
+    /// Both sides know a timeline and name its [`fences::points`] with each frame.
+    Timeline {
+        timeline: Timeline,
+        /// What the compositor calls it.
+        id: u32,
+        /// The object that takes the points of the window's frames.
+        points: u32,
+    },
+    /// The kernel keeps the fences with this memory. That binds only a compositor that looks
+    /// for them there.
+    Memory(OwnedFd),
+}
+
+impl WindowBuffer {
+    /// The fence to wait for before writing to the image while [`Window::is_free`] holds.
+    pub fn end_of_use(&self) -> io::Result<Option<OwnedFd>> {
+        match &self.fences {
+            Fences::Timeline { timeline, .. } => {
+                (self.frame.map(|frame| timeline.end_of_use(frame))).transpose()
+            }
+            Fences::Memory(dma_buf) => fences::fence_of_use(dma_buf.as_fd()).map(Some),
+        }
+    }
+}
+
+/// What it takes to make a [`Fences::Timeline`].
+struct Timelines {
+    card: Arc<Card>,
+    factory: u32,
+    points: u32,
 }
 
 /// What the compositor asked for last.
@@ -131,12 +165,10 @@ pub struct Window {
     dma_bufs: u32,
     formats: Formats,
     offers: Offers,
+    timelines: Option<Timelines>,
     /// Buffers without a timeline that the compositor uses, and whether to destroy them
     /// after that.
     held: Vec<(u32, bool)>,
-    timelines: Option<u32>,
-    /// Takes the points of each frame. Once it exists, no frame may lack them.
-    points: Option<u32>,
     presentation: Option<u32>,
     fifo: Option<u32>,
     /// The last frame that the compositor was given.
@@ -172,7 +204,6 @@ impl Window {
             .bind(&mut connection, "xdg_wm_base", [1, 6])
             .ok_or("The compositor does not support xdg_wm_base")?;
         let presentation = globals.bind(&mut connection, "wp_presentation", [1, 1]);
-        let timelines = globals.bind(&mut connection, "wp_linux_drm_syncobj_manager_v1", [1, 1]);
 
         let object = Object::Silent("wl_surface");
         let surface = connection.make(compositor, COMPOSITOR_CREATE_SURFACE, object, &[]);
@@ -218,9 +249,8 @@ impl Window {
             dma_bufs,
             formats: Formats::default(),
             offers: Offers::new(),
+            timelines: None,
             held: Vec::new(),
-            timelines,
-            points: None,
             presentation,
             fifo,
             given: None,
@@ -247,6 +277,25 @@ impl Window {
         Err(format!("The compositor has not given the window {missing}").into())
     }
 
+    /// Passes fences on through timelines, if the compositor and the graphics card with this
+    /// device number both have them. Call it before adding buffers: once it has succeeded, the
+    /// compositor takes no frame without points on a timeline.
+    pub fn use_timelines(&mut self, card: u64) {
+        let interface = "wp_linux_drm_syncobj_manager_v1";
+        if let Some(card) = Card::open(card)
+            && let Some(factory) = (self.globals).bind(&mut self.connection, interface, [1, 1])
+        {
+            let object = Object::Silent("wp_linux_drm_syncobj_surface_v1");
+            let surface = [self.surface];
+            let points = (self.connection).make(factory, TIMELINES_GET_SURFACE, object, &surface);
+            self.timelines = Some(Timelines {
+                card,
+                factory,
+                points,
+            });
+        }
+    }
+
     /// Wakes the window's thread from others.
     pub fn waker(&self) -> Waker {
         self.waker.clone()
@@ -257,10 +306,6 @@ impl Window {
     }
     pub fn offers(&self) -> &Offers {
         &self.offers
-    }
-    /// Whether the compositor takes fences by points on timelines.
-    pub fn has_timelines(&self) -> bool {
-        self.timelines.is_some()
     }
     pub fn size(&self) -> Size {
         let to_pixels = |axis: i32| {
@@ -338,33 +383,36 @@ impl Window {
         let arguments = [Uint(id), width, height, Uint(FORMAT), Uint(0)];
         (self.connection).request(planes, BUFFER_PLANES_CREATE_IMMED, &arguments);
         (self.connection).destroy(planes, BUFFER_PLANES_DESTROY);
-        let timeline = match (self.timelines, image.timeline) {
-            (Some(timelines), Some(file)) => {
-                self.connection.attach(file.try_clone_to_owned()?);
-                Some(self.add_timeline(timelines))
-            }
-            _ => None,
-        };
-        Ok(WindowBuffer { id, timeline })
+        let fences = (self.add_fences(image.dma_buf))
+            .map_err(|error| format!("Cannot make fences for an image: {error}"))?;
+        Ok(WindowBuffer {
+            id,
+            fences,
+            frame: None,
+        })
     }
 
-    /// Names the timeline whose file is attached.
-    fn add_timeline(&mut self, timelines: u32) -> u32 {
-        let connection = &mut self.connection;
-        if self.points.is_none() {
-            let object = Object::Silent("wp_linux_drm_syncobj_surface_v1");
-            let surface = [self.surface];
-            self.points = Some(connection.make(timelines, TIMELINES_GET_SURFACE, object, &surface));
-        }
+    /// Fences for an image in the memory `dma_buf`.
+    fn add_fences(&mut self, dma_buf: BorrowedFd) -> io::Result<Fences> {
+        let Some(timelines) = &self.timelines else {
+            return Ok(Fences::Memory(dma_buf.try_clone_to_owned()?));
+        };
+        let timeline = Timeline::new(&timelines.card)?;
+        self.connection.attach(timeline.share()?);
         let object = Object::Silent("wp_linux_drm_syncobj_timeline_v1");
-        connection.make(timelines, TIMELINES_IMPORT_TIMELINE, object, &[])
+        let opcode = TIMELINES_IMPORT_TIMELINE;
+        Ok(Fences::Timeline {
+            timeline,
+            id: (self.connection).make(timelines.factory, opcode, object, &[]),
+            points: timelines.points,
+        })
     }
 
     /// Forgets a buffer, one without a timeline not before the compositor has stopped using
     /// it. The window may go on showing it, so its image must not change any more. O(buffers).
     pub fn remove_buffer(&mut self, buffer: WindowBuffer) {
-        if let Some(timeline) = buffer.timeline {
-            self.connection.destroy(timeline, TIMELINE_DESTROY);
+        if let Fences::Timeline { id, .. } = buffer.fences {
+            self.connection.destroy(id, TIMELINE_DESTROY);
         }
         match self.held.iter_mut().find(|(held, _)| *held == buffer.id) {
             Some((_, is_removed)) => *is_removed = true,
@@ -372,16 +420,27 @@ impl Window {
         }
     }
 
-    /// Whether the compositor may still read a buffer without a timeline. Even after that,
-    /// the image has fences that have to be waited for. O(buffers).
-    pub fn holds(&self, buffer: WindowBuffer) -> bool {
-        self.held.iter().any(|(held, _)| *held == buffer.id)
+    /// Whether the compositor has given back a buffer. The graphics card may still read it,
+    /// until [`WindowBuffer::end_of_use`]. O(buffers).
+    pub fn is_free(&self, buffer: &WindowBuffer) -> bool {
+        match &buffer.fences {
+            Fences::Timeline { timeline, .. } => {
+                (buffer.frame).is_none_or(|frame| timeline.is_given_back(frame))
+            }
+            Fences::Memory(_) => self.held.iter().all(|(held, _)| *held != buffer.id),
+        }
     }
 
     /// Shows a buffer from the next free refresh of the display on. It holds frame number
-    /// `frame`, drawn for `size`. Without a queue in the compositor, this waits until it asks
-    /// for the frame.
-    pub fn show(&mut self, buffer: WindowBuffer, size: Size, frame: u64) -> Result<()> {
+    /// `frame`, drawn for `size`, once the fence `drawn` is signalled. Without a queue in the
+    /// compositor, this waits until it asks for the frame.
+    pub fn show(
+        &mut self,
+        buffer: &mut WindowBuffer,
+        size: Size,
+        frame: u64,
+        drawn: Option<OwnedFd>,
+    ) -> Result<()> {
         if self.fifo.is_none() {
             // The frame would replace the last one.
             self.wait_while(Some(PATIENCE), |window| window.turned < window.given)?;
@@ -401,14 +460,27 @@ impl Window {
             let shown = [Uint(surface), Uint(connection.create(Object::Shown(frame)))];
             connection.request(presentation, PRESENTATION_FEEDBACK, &shown);
         }
-        if let (Some(points), Some(timeline)) = (self.points, buffer.timeline) {
-            let opcodes = [POINTS_SET_ACQUIRE_POINT, POINTS_SET_RELEASE_POINT];
-            for (opcode, point) in opcodes.into_iter().zip(fences::points(frame)) {
-                let arguments = [timeline, (point >> 32) as u32, point as u32].map(Uint);
-                connection.request(points, opcode, &arguments);
+        buffer.frame = Some(frame);
+        let failure = |error: io::Error| format!("Cannot let the compositor wait: {error}");
+        match &buffer.fences {
+            Fences::Timeline {
+                timeline,
+                id,
+                points,
+            } => {
+                (timeline.hand_over(frame, drawn, &self.waker)).map_err(failure)?;
+                let opcodes = [POINTS_SET_ACQUIRE_POINT, POINTS_SET_RELEASE_POINT];
+                for (opcode, point) in opcodes.into_iter().zip(fences::points(frame)) {
+                    let arguments = [*id, (point >> 32) as u32, point as u32].map(Uint);
+                    connection.request(*points, opcode, &arguments);
+                }
             }
-        } else {
-            self.held.push((buffer.id, false));
+            Fences::Memory(dma_buf) => {
+                if let Some(drawn) = drawn {
+                    fences::add_write_fence(dma_buf.as_fd(), drawn.as_fd()).map_err(failure)?;
+                }
+                self.held.push((buffer.id, false));
+            }
         }
         connection.request(surface, SURFACE_COMMIT, &[]);
         connection.flush()
@@ -526,6 +598,7 @@ fn describe(
 pub(crate) mod tests {
     use super::*;
     use crate::{
+        fences::tests::card_with_timelines,
         offers::FORMATS_ON_DONE,
         protocol::{REGISTRY_ON_GLOBAL, REGISTRY_ON_GLOBAL_REMOVE},
         wayland::{
@@ -619,16 +692,18 @@ pub(crate) mod tests {
                 size: [1, 1],
                 modifier: 0,
                 planes: &[[0, 4]],
-                timeline: self.window.has_timelines().then(|| file.as_fd()),
             };
             self.window.add_buffer(&image).unwrap()
+        }
+        fn show(&mut self, buffer: &mut WindowBuffer, size: Size, frame: u64) {
+            self.window.show(buffer, size, frame, None).unwrap();
         }
     }
 
     #[test]
     fn each_frame_answers_the_size_it_was_drawn_for() {
         let mut scene = Scene::new(&[]);
-        let buffer = scene.add_buffer();
+        let mut buffer = scene.add_buffer();
         scene.configure(1, [800, 600], &[]);
         scene.configure(2, [900, 600], &[]);
         let second = scene.window.size();
@@ -636,9 +711,9 @@ pub(crate) mod tests {
         let third = scene.window.size();
         assert_eq!(scene.answers(), (vec![], [0, 0]));
         // The answer to an event covers those before it.
-        scene.window.show(buffer, second, 0).unwrap();
+        scene.show(&mut buffer, second, 0);
         assert_eq!(scene.answers(), (vec![2], [1, 1]));
-        scene.window.show(buffer, second, 1).unwrap();
+        scene.show(&mut buffer, second, 1);
         assert_eq!(scene.answers(), (vec![], [1, 1]));
 
         // Hidden, no frame answers.
@@ -646,7 +721,7 @@ pub(crate) mod tests {
         assert!(scene.window.is_hidden);
         assert_eq!(scene.answers(), (vec![4], [0, 1]));
         // This frame was begun before.
-        scene.window.show(buffer, third, 2).unwrap();
+        scene.show(&mut buffer, third, 2);
         assert_eq!(scene.answers(), (vec![], [1, 1]));
         scene.configure(5, [0, 0], &[]);
         assert!(!scene.window.is_hidden);
@@ -657,40 +732,54 @@ pub(crate) mod tests {
     fn removed_buffers_live_until_the_compositor_releases_them() {
         let mut scene = Scene::new(&[]);
         let size = scene.window.size();
-        let [shown, unused] = [scene.add_buffer(), scene.add_buffer()];
-        scene.window.show(shown, size, 0).unwrap();
+        let [mut shown, unused] = [scene.add_buffer(), scene.add_buffer()];
+        let release = |scene: &mut Scene, id| scene.send(id, BUFFER_ON_RELEASE, &[]).unwrap();
+        for frame in 0..2 {
+            scene.show(&mut shown, size, frame);
+            assert!(!scene.window.is_free(&shown) && scene.window.is_free(&unused));
+            release(&mut scene, shown.id);
+            assert!(scene.window.is_free(&shown));
+        }
+        scene.show(&mut shown, size, 2);
         scene.requests();
+        let [shown_id, unused_id] = [shown.id, unused.id];
         scene.window.remove_buffer(unused);
-        assert_eq!(scene.requests(), [(unused.id, BUFFER_DESTROY, vec![])]);
+        assert_eq!(scene.requests(), [(unused_id, BUFFER_DESTROY, vec![])]);
         scene.window.remove_buffer(shown);
-        assert!(scene.window.holds(shown));
         assert_eq!(scene.requests(), []);
-        scene.send(shown.id, BUFFER_ON_RELEASE, &[]).unwrap();
-        assert_eq!(scene.requests(), [(shown.id, BUFFER_DESTROY, vec![])]);
-        assert!(!scene.window.holds(shown));
+        release(&mut scene, shown_id);
+        assert_eq!(scene.requests(), [(shown_id, BUFFER_DESTROY, vec![])]);
     }
 
     #[test]
     fn frames_name_their_points_on_the_timeline_of_their_image() {
+        let Some(card) = card_with_timelines() else {
+            return;
+        };
         let mut scene = Scene::new(&["wp_linux_drm_syncobj_manager_v1"]);
+        scene.window.use_timelines(card);
         let size = scene.window.size();
-        let buffer = scene.add_buffer();
-        let (points, timeline) = (scene.window.points.unwrap(), buffer.timeline.unwrap());
-        scene.window.show(buffer, size, 1 << 32).unwrap();
+        let mut buffer = scene.add_buffer();
+        assert!(scene.window.is_free(&buffer));
+        let Fences::Timeline { id, points, .. } = buffer.fences else {
+            panic!("no timeline");
+        };
+        scene.show(&mut buffer, size, 1 << 32);
+        assert!(!scene.window.is_free(&buffer));
         let named: Vec<_> = (scene.requests().into_iter())
             .filter(|(id, _, _)| *id == points)
             .collect();
         let expected = [
-            (points, POINTS_SET_ACQUIRE_POINT, vec![timeline, 2, 1]),
-            (points, POINTS_SET_RELEASE_POINT, vec![timeline, 2, 2]),
+            (points, POINTS_SET_ACQUIRE_POINT, vec![id, 2, 1]),
+            (points, POINTS_SET_RELEASE_POINT, vec![id, 2, 2]),
         ];
         assert_eq!(named, expected);
         // No release of the buffer has to come.
-        scene.window.remove_buffer(buffer);
         let expected = [
-            (timeline, TIMELINE_DESTROY, vec![]),
+            (id, TIMELINE_DESTROY, vec![]),
             (buffer.id, BUFFER_DESTROY, vec![]),
         ];
+        scene.window.remove_buffer(buffer);
         assert_eq!(scene.requests(), expected);
     }
 
@@ -699,8 +788,8 @@ pub(crate) mod tests {
         let mut scene = Scene::new(&["wp_fifo_manager_v1", "wp_presentation"]);
         let size = scene.window.size();
         for frame in 0..3 {
-            let buffer = scene.add_buffer();
-            scene.window.show(buffer, size, frame).unwrap();
+            let mut buffer = scene.add_buffer();
+            scene.show(&mut buffer, size, frame);
         }
         let [first, second] = [0, 1].map(|frame| scene.id(Object::Shown(frame)));
         let turn = scene.id(Object::Turn(1));
@@ -719,17 +808,17 @@ pub(crate) mod tests {
     fn without_a_queue_a_frame_waits_for_the_turn_of_the_last() {
         let mut scene = Scene::new(&[]);
         let size = scene.window.size();
-        let buffers = [scene.add_buffer(), scene.add_buffer()];
-        scene.window.show(buffers[0], size, 0).unwrap();
+        let mut buffers = [scene.add_buffer(), scene.add_buffer()];
+        scene.show(&mut buffers[0], size, 0);
         // It arrives while the next frame waits.
         let turn = scene.id(Object::Turn(0));
         scene.compositor.request(turn, 0, &[]);
         scene.compositor.flush().unwrap();
-        scene.window.show(buffers[1], size, 1).unwrap();
+        scene.show(&mut buffers[1], size, 1);
         assert_eq!(scene.window.turned, Some(0));
         // This one never does.
         let start = Instant::now();
-        scene.window.show(buffers[0], size, 2).unwrap();
+        scene.show(&mut buffers[0], size, 2);
         assert!(start.elapsed() >= PATIENCE);
         assert_eq!(scene.answers(), (vec![], [3, 3]));
     }

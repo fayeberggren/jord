@@ -19,7 +19,8 @@
 | `src/frame.rs` | What the shaders know about a frame |
 | `src/openness.rs` | Which parts of the openness cubes to measure |
 | `src/renderer.rs`, `src/pass.rs` | The steps of a frame, their pipelines and bindings |
-| `src/presentation.rs`, `src/fences.rs` | Images that the window can show, taking turns with the compositor |
+| `src/presentation.rs` | Images that the graphics card draws and the window shows |
+| `src/fences.rs` | The kernel's fences, by which Jord and the compositor take turns |
 | `src/gpu.rs` | Device, memory |
 | `src/glsl.rs` | Comparing the shaders with Rust in tests |
 | `shaders/*.comp` | The [steps of a frame](rendering.md#the-steps-of-a-frame), and `inspect.comp` for the [other modes](building.md#render-without-a-window) |
@@ -44,6 +45,7 @@ flowchart LR
     wayland --> protocol --> input --> window --> presentation --> app
     renderer --> presentation
     protocol --> offers --> window
+    fences --> window
     camera --> streaming
 ```
 
@@ -74,7 +76,7 @@ edits can go on meanwhile.
 | Openness cubes | Every block that claims to be measured has to hold the right place |
 | Shaders | Their source is read, and each structure and number that Rust shares with them is compared |
 | Window and input | The test plays the compositor over a pair of sockets |
-| Fences | With the kernel's own. This test is skipped where no graphics card offers them |
+| Fences | With the kernel's own. These tests are skipped where no graphics card offers them |
 
 No test runs the shaders. `mode=reference` of the
 [headless example](building.md#render-without-a-window) shows what their image has to look like.

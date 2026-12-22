@@ -52,7 +52,8 @@ image, and Jord's next frame waits for the compositor's fence before it writes t
 again. These waits happen on the graphics card. The processor waits only while the compositor
 holds all four images.
 
-[fences.rs](../src/fences.rs) hands the fences over in one of two ways:
+The window hands the fences over in one of two ways, for which
+[fences.rs](../src/fences.rs) holds what the kernel offers:
 
 - With the protocol `linux-drm-syncobj-v1`, each frame names two points on a timeline of its
   image: one for Jord's fence and one for the compositor's.
