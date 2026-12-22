@@ -44,21 +44,17 @@ loading, rendering, light, movement, performance, and what is planned.
 - CMake and a C compiler for the bundled GLFW
 - `glslc`
 - Linux development files for Wayland and xkbcommon
-- The `x86_64-pc-windows-gnu` Rust target and a MinGW-w64 x86-64 cross-compiler for
-  Windows builds
 - A graphics card and driver with Vulkan 1.3, 64-bit shader integers, and scalar block
   layout
 
 ## Build and run
 
 ```sh
-./build.sh run       # build and start the Linux version
-./build.sh release   # build target/release/jord and the Windows jord.exe
-./build.sh install   # install the Linux version for this user
+./build.sh run       # build and start Jord
+./build.sh release   # build target/release/jord
+./build.sh install   # install Jord for this user
 ./build.sh test      # run the tests
 ```
-
-`jord.exe` ends up in `target/x86_64-pc-windows-gnu/release`.
 
 ## Inspect
 

@@ -17,7 +17,6 @@ fi
 case "${1-}" in
     ''|release)
         cargo build --locked --release --jobs 4
-        cargo build --locked --release --jobs 4 --target x86_64-pc-windows-gnu
         ;;
     test)
         exec cargo test --locked --jobs 4

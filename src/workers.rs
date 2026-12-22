@@ -160,24 +160,10 @@ pub fn work(
 /// Lowers this thread's priority so world generation never competes with the
 /// desktop or the render thread.
 fn yield_to_other_programs() {
-    #[cfg(target_os = "linux")]
-    {
-        unsafe extern "C" {
-            fn setpriority(which: i32, who: u32, priority: i32) -> i32;
-        }
-        // SAFETY: a plain system call; on Linux it applies to this thread only.
-        // A failure leaves the normal priority, which is harmless.
-        unsafe { setpriority(0, 0, 10) };
+    unsafe extern "C" {
+        fn setpriority(which: i32, who: u32, priority: i32) -> i32;
     }
-    #[cfg(windows)]
-    {
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn GetCurrentThread() -> *mut std::ffi::c_void;
-            fn SetThreadPriority(thread: *mut std::ffi::c_void, priority: i32) -> i32;
-        }
-        const BELOW_NORMAL: i32 = -1;
-        // SAFETY: plain system calls on this thread. A failure is harmless.
-        unsafe { SetThreadPriority(GetCurrentThread(), BELOW_NORMAL) };
-    }
+    // SAFETY: a plain system call; on Linux it applies to this thread only.
+    // A failure leaves the normal priority, which is harmless.
+    unsafe { setpriority(0, 0, 10) };
 }
