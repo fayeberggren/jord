@@ -48,18 +48,19 @@ pub struct Event<O> {
     pub opcode: u16,
     /// We destroyed the object before the event came.
     pub is_late: bool,
-    arguments: VecDeque<u8>,
+    message: Vec<u8>,
+    /// Bytes of the message that have been taken.
+    taken: usize,
 }
 impl<O> Event<O> {
-    fn take(&mut self, count: usize) -> Result<Vec<u8>> {
-        if count > self.arguments.len() {
-            return Err("The compositor sent an event that is too short".into());
-        }
-        Ok(self.arguments.drain(..count).collect())
+    fn take(&mut self, count: usize) -> Result<&[u8]> {
+        let bytes = (self.message[self.taken..].get(..count))
+            .ok_or("The compositor sent an event that is too short")?;
+        self.taken += count;
+        Ok(bytes)
     }
     pub fn uint(&mut self) -> Result<u32> {
-        let bytes = self.take(4)?;
-        Ok(u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        Ok(u32::from_ne_bytes(self.take(4)?.try_into()?))
     }
     pub fn int(&mut self) -> Result<i32> {
         Ok(self.uint()?.cast_signed())
@@ -68,17 +69,15 @@ impl<O> Event<O> {
     pub fn fixed(&mut self) -> Result<f64> {
         Ok(f64::from(self.int()?) / 256.0)
     }
-    pub fn array(&mut self) -> Result<Vec<u8>> {
+    pub fn array(&mut self) -> Result<&[u8]> {
         let length = self.uint()? as usize;
-        let mut bytes = self.take(length.next_multiple_of(4))?;
-        bytes.truncate(length);
-        Ok(bytes)
+        Ok(&self.take(length.next_multiple_of(4))?[..length])
     }
+    /// O(bytes).
     pub fn text(&mut self) -> Result<String> {
-        let mut bytes = self.array()?;
-        // The terminating zero.
-        bytes.pop();
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        // A zero ends the text.
+        let bytes = self.array()?.split_last().map_or(&[][..], |(_, text)| text);
+        Ok(String::from_utf8_lossy(bytes).into_owned())
     }
 }
 
@@ -272,7 +271,8 @@ impl<O: Copy + Debug> Connection<O> {
                 id: 0,
                 opcode: 0,
                 is_late: false,
-                arguments: self.incoming.drain(..size).collect(),
+                message: self.incoming.drain(..size).collect(),
+                taken: 0,
             };
             event.id = event.uint()?;
             event.opcode = event.uint()? as u16;
@@ -290,7 +290,8 @@ impl<O: Copy + Debug> Connection<O> {
                 id: event.id,
                 opcode: event.opcode,
                 is_late,
-                arguments: event.arguments,
+                message: event.message,
+                taken: event.taken,
             }));
         }
     }

@@ -425,7 +425,7 @@ impl Window {
                             PREFERRED_SIZE[axis]
                         }
                     }),
-                    is_hidden: words(&states).any(|state| state == TOPLEVEL_SUSPENDED),
+                    is_hidden: words(states).any(|state| state == TOPLEVEL_SUSPENDED),
                 };
             }
             (Object::Toplevel, TOPLEVEL_ON_CLOSE) => self.is_closing = true,
@@ -470,8 +470,7 @@ impl Window {
                 }
             }
             FORMATS_ON_MAIN_DEVICE => {
-                let device = event.array()?;
-                let number = <[u8; 8]>::try_from(device.as_slice())
+                let number = <[u8; 8]>::try_from(event.array()?)
                     .map_err(|_| "The compositor's graphics card has no device number")?;
                 self.device = u64::from_ne_bytes(number);
             }

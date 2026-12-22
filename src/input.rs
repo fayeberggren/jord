@@ -178,7 +178,7 @@ impl Input {
         match event.opcode {
             KEYBOARD_ON_ENTER => {
                 let (_serial, _surface) = (event.uint()?, event.uint()?);
-                self.keys = words(&event.array()?).collect();
+                self.keys = words(event.array()?).collect();
             }
             KEYBOARD_ON_LEAVE => {
                 self.keys.clear();
