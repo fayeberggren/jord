@@ -71,13 +71,20 @@ struct Compute {
     bindings: Bindings,
     fill_openness: Pipeline,
     trace_beams: Pipeline,
-    trace: Pipeline,
-    shade: Pipeline,
-    find_edges: Pipeline,
-    smooth_edges: Pipeline,
-    trace_edges: Pipeline,
-    /// Replaces tracing and all that follows in the other modes.
-    inspect: Pipeline,
+    draw: Draw,
+}
+/// What draws the image once the beams are there.
+enum Draw {
+    /// For [`Mode::Normal`].
+    InSteps {
+        trace: Pipeline,
+        shade: Pipeline,
+        find_edges: Pipeline,
+        smooth_edges: Pipeline,
+        trace_edges: Pipeline,
+    },
+    /// For the other modes.
+    AtOnce(Pipeline),
 }
 /// The images' bindings.
 const COLOUR_BINDING: u32 = 0;
@@ -111,7 +118,6 @@ struct Slot {
 }
 
 pub struct Renderer {
-    mode: Mode,
     compute: Compute,
     _sampler: Sampler,
     /// Shares of solid space around the camera, one image per scale.
@@ -188,12 +194,16 @@ impl Renderer {
         let compute = Compute {
             fill_openness: compute(shader!("openness.comp"))?,
             trace_beams: compute(shader!("trace_beams.comp"))?,
-            trace: compute(shader!("trace.comp"))?,
-            shade: compute(shader!("shade.comp"))?,
-            find_edges: compute(shader!("find_edges.comp"))?,
-            smooth_edges: compute(shader!("smooth_edges.comp"))?,
-            trace_edges: compute(shader!("trace_edges.comp"))?,
-            inspect: compute(shader!("inspect.comp"))?,
+            draw: match mode {
+                Mode::Normal => Draw::InSteps {
+                    trace: compute(shader!("trace.comp"))?,
+                    shade: compute(shader!("shade.comp"))?,
+                    find_edges: compute(shader!("find_edges.comp"))?,
+                    smooth_edges: compute(shader!("smooth_edges.comp"))?,
+                    trace_edges: compute(shader!("trace_edges.comp"))?,
+                },
+                Mode::Reference | Mode::Steps => Draw::AtOnce(compute(shader!("inspect.comp"))?),
+            },
             bindings,
         };
         // SAFETY: all handles are live, and create infos outlive their calls. The table is
@@ -243,7 +253,6 @@ impl Renderer {
             let table = Arc::new(Buffer::zeroed(&gpu, bytes as u64)?);
             let entries = SectorTable::new(table.mapped.cast(), table.clone());
             let renderer = Self {
-                mode,
                 compute,
                 _sampler: sampler,
                 _cubes: cubes,
@@ -488,7 +497,6 @@ impl Recording<'_> {
             gpu,
             queries,
             compute,
-            mode,
             ..
         } = self.renderer;
         // SAFETY: guaranteed by the maker.
@@ -504,16 +512,26 @@ impl Recording<'_> {
         self.fill_openness(jobs);
         self.timestamp(1, COMPUTE_WRITE.0);
         self.find_ranges();
-        if *mode == Mode::Normal {
-            self.over_image(&compute.trace);
-            self.timestamp(2, COMPUTE_WRITE.0);
-            self.over_image(&compute.shade);
-            self.timestamp(3, COMPUTE_WRITE.0);
-            self.smooth_edges();
-        } else {
-            self.over_image(&compute.inspect);
-            self.timestamp(2, COMPUTE_WRITE.0);
-            self.timestamp(3, COMPUTE_WRITE.0);
+        match &compute.draw {
+            Draw::InSteps {
+                trace,
+                shade,
+                find_edges,
+                smooth_edges,
+                trace_edges,
+            } => {
+                self.over_image(trace);
+                self.timestamp(2, COMPUTE_WRITE.0);
+                self.over_image(shade);
+                self.timestamp(3, COMPUTE_WRITE.0);
+                self.over_image(find_edges);
+                self.over_edges([smooth_edges, trace_edges]);
+            }
+            Draw::AtOnce(inspect) => {
+                self.over_image(inspect);
+                self.timestamp(2, COMPUTE_WRITE.0);
+                self.timestamp(3, COMPUTE_WRITE.0);
+            }
         }
         self.timestamp(4, COMPUTE_WRITE.0);
         self.copy_to(output);
@@ -573,10 +591,9 @@ impl Recording<'_> {
         self.dispatch(tiles(self.targets.extent));
     }
 
-    fn smooth_edges(&self) {
-        let compute = &self.renderer.compute;
-        self.over_image(&compute.find_edges);
-        for (list, pass) in (0..).zip([&compute.smooth_edges, &compute.trace_edges]) {
+    /// Runs a pass over each of the two lists of pixels on edges, one after the other.
+    fn over_edges(&self, passes: [&Pipeline; 2]) {
+        for (list, pass) in (0..).zip(passes) {
             self.memory(
                 &[COMPUTE_WRITE],
                 &[COMPUTE_READ, COMPUTE_WRITE, DISPATCH_READ],
