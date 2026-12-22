@@ -15,11 +15,10 @@ struct Hit {
     vec3 position;           // Inside the cell, 0 to 1.
     vec3 velocity;           // Of the ray there, in cells per metre.
 };
-const float sky_distance = 1e30;
 
 Hit no_hit()
 {
-    return Hit(false, 0, ivec3(0), 0, sky_distance, 0u, vec3(0.0), vec3(0.0));
+    return Hit(false, 0, ivec3(0), 0, endless, 0u, vec3(0.0), vec3(0.0));
 }
 Hit make_hit(int index, ivec3 cell, int axis, float t, uint plane, vec3 direction)
 {
@@ -71,7 +70,7 @@ Hit unpacked_hit(uvec4 stored, vec3 direction)
 }
 float hit_distance(uvec4 stored)
 {
-    return stored.y == 0u ? sky_distance : uintBitsToFloat(stored.z);
+    return stored.y == 0u ? endless : uintBitsToFloat(stored.z);
 }
 // The plane that the hit face lies in: its level, its axis, and its cell along that.
 uvec3 face_plane(uvec4 stored)

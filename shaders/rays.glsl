@@ -6,6 +6,9 @@
 #define RAYS_GLSL
 #include "world.glsl"
 
+// Distance to what a ray never meets, in metres.
+const float endless = 1e30;
+
 // Direction of the ray through a place in the image, in pixels.
 vec3 view_ray(vec2 pixel)
 {

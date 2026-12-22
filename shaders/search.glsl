@@ -41,6 +41,7 @@ struct Chord {
     vec3 start;              // Position inside it.
     vec3 speed;              // Cells per metre.
     vec3 slowness;
+    vec3 first_side;         // Metres to where it reaches the next cell along each axis.
 };
 Chord make_chord(Line line)
 {
@@ -52,12 +53,117 @@ Chord make_chord(Line line)
     chord.start = mix(line.fraction, 1.0 - line.fraction, chord.is_mirrored);
     chord.speed = abs(line.velocity);
     chord.slowness = abs(line.slowness);
+    chord.first_side = (1.0 - chord.start) * chord.slowness;
     return chord;
 }
 // Turns mirrored cells of the level into real ones and back.
 ivec3 mirrored(Chord chord, ivec3 cell)
 {
     return cell ^ chord.mirror;
+}
+
+// A beam of rays, which a search stands for. Both values are given at the start of a line and
+// by what they grow per metre along it, in cells.
+struct Beam {
+    vec2 width;              // Of the widest children to stop at.
+    vec2 spread;             // How far from the line its rays may be.
+};
+const Beam single_ray = Beam(vec2(0.0), vec2(0.0));
+
+// What a search along a ray keeps from one line to the next.
+struct Walk {
+    bool is_inside;          // In solid ground, which it first has to leave.
+    uint steps;              // Taken so far.
+};
+// Where a line enters the child that a search ended in.
+struct Find {
+    float entry;             // Metres along the line.
+    int axis;                // Of the face that it goes through.
+    ivec3 cell;
+    uint plane;              // Word offset of the plane of the cell's leaf, or zero.
+};
+
+// Where a search is in the tree of a sector.
+struct Spot {
+    ivec3 cell;              // Mirrored like its chord.
+    int shift;               // It is in a child 2^shift cells wide, which is a sector for 8.
+    uint64_t sector;
+    // Word offsets of the smallest nodes around it whose children are 16 and 4 cells wide, and
+    // of its leaf.
+    uint chunk;
+    uint brick;
+    uint leaf;
+};
+// The children among which a search is, all of them equally wide.
+struct Children {
+    uvec2 wanted;            // Those that hold what it looks for.
+    uvec2 mixed;             // As in `Contents`.
+    uint first;              // Word offset of the mixed ones.
+};
+// Where the surfaces in a node are, as in `Node`.
+struct Bounds {
+    uint cone;
+    vec2 slab;
+};
+
+// Reads the children around a spot, and the bounds of their node if they have one. O(1).
+Children read_children(int level, Chord chord, Spot spot, bool is_inside, inout Bounds bounds)
+{
+    if (spot.shift == 0) {
+        return Children(Words(spot.sector).at[spot.leaf], uvec2(0u), 0u);
+    }
+    if (spot.shift == 8) {
+        Contents contents = read_group(level, mirrored(chord, spot.cell));
+        return Children(is_inside ? ~contents.occupied | contents.mixed : contents.occupied,
+            contents.mixed, 0u);
+    }
+    uint offset = spot.shift == 4 ? spot.chunk : spot.shift == 2 ? spot.brick : 0u;
+    Node node = node_at(spot.sector, offset);
+    bounds = Bounds(node.cone, node.slab);
+    Contents contents = node.contents;
+    // Ground ends where at least a whole leaf is air.
+    uvec2 airy = ~contents.occupied | (spot.shift == 2 ? uvec2(0u) : contents.mixed);
+    return Children(is_inside ? airy : contents.occupied, contents.mixed, node.children);
+}
+
+// Moves a spot into a mixed child, to where that has its first own child.
+void enter_child(Children children, uint child, inout Spot spot)
+{
+    uint offset = spot.shift == 8 ? 0u
+        : child_offset(children.mixed, children.first, child, spot.shift - 2);
+    spot.shift -= 2;
+    spot.chunk = spot.shift == 4 ? offset : spot.chunk;
+    spot.brick = spot.shift == 2 ? offset : spot.brick;
+    spot.leaf = offset;
+}
+
+// Moves a cell along a chord to where that leaves the aligned cube of 2^size cells around it,
+// or to `limit` metres along the chord if that comes first. Returns how far along that is.
+float cross_cube(Chord chord, int size, float limit, inout ivec3 cell)
+{
+    ivec3 last = cell | ((1 << size) - 1);
+    vec3 sides = fma(vec3(last - chord.base), chord.slowness, chord.first_side);
+    float leave = min(sides.x, min(sides.y, sides.z));
+    float t = min(leave, limit);
+    // Never leave the cube sideways or backwards, whatever the rounding.
+    ivec3 next = clamp(chord.base + ivec3(chord.start + chord.speed * t), cell, last);
+    cell = limit < leave ? next : mix(next, last + 1, equal(sides, vec3(leave)));
+    return t;
+}
+
+// Where a chord that has `reached` a node might find what it looks for, judged by the
+// node's slab and its mirrored normal: metres along the chord. The same holds for
+// everything within a beam's `spread`. O(1).
+float clear_until(vec3 normal, vec2 slab, Chord chord, Spot spot, float reached, bool is_inside,
+    vec2 spread)
+{
+    int size = min(spot.shift, 6);
+    ivec3 middle = (spot.cell & -4 << size) + (2 << size);
+    float rise = dot(normal, chord.speed);
+    float height = dot(normal, vec3(chord.base - middle) + chord.start) + rise * reached;
+    float gap = (is_inside ? slab.x - height : height - slab.y) - spread.x - spread.y * reached;
+    float approach = (is_inside ? rise : -rise) + spread.y;
+    return gap <= 0.0 ? reached : approach > 0.0 ? reached + gap / approach : endless;
 }
 
 // Word offset of the plane of the leaf around a cell. The planes follow the leaves of the
@@ -68,194 +174,126 @@ uint plane_offset(uint64_t sector, uint brick, ivec3 cell)
     uvec2 mixed = node.contents.mixed;
     return node.children + rank(mixed, child_index(cell, 2)) + count_bits(mixed);
 }
-
-// Where a search has got to.
-struct Walk {
-    bool is_inside;          // Solid ground, which it first has to leave.
-    uint steps;              // Taken so far, over all searches.
-    ivec3 cell;              // Mirrored until the search ends.
-    int shift;               // It is in a child 2^shift cells wide.
-    uint64_t sector;
-    uint brick;              // Word offset of the last node with children of 4 cells.
-    // Where the line enters the child that the search ended in.
-    float entry;             // Metres along it.
-    int axis;                // Of the face.
-};
+// Whether the surface of the voxel at a spot faces the way that a chord goes. O(1).
+bool faces_away(Chord chord, Spot spot)
+{
+    uint offset = plane_offset(spot.sector, spot.brick, mirrored(chord, spot.cell));
+    vec3 velocity = mix(chord.speed, -chord.speed, chord.is_mirrored);
+    return dot(read_plane(Words(spot.sector), offset).normal, velocity) > 0.0;
+}
 
 // More than any chord needs: only an error would keep a search going for longer.
 const uint step_limit = 1u << 14;
 
-// Rays around a beam stay this close to it, relative to the widest child it stops at.
-const float beam_spread = 0.6;
-
-// Where a chord that has `reached` a node might find what it looks for, judged by the
-// node's slab and its mirrored normal: metres along the chord. The same holds for
-// everything as close to the chord as `spread`, which is its value at the chord's start and
-// what it grows by per metre. O(1).
-float clear_until(vec3 normal, vec2 slab, Chord chord, ivec3 cell, int shift, float reached,
-    bool is_inside, vec2 spread)
-{
-    ivec3 middle = (cell & -4 << shift) + (2 << shift);
-    float rise = dot(normal, chord.speed);
-    float height = dot(normal, vec3(chord.base - middle) + chord.start) + rise * reached;
-    float gap = (is_inside ? slab.x - height : height - slab.y) - spread.x - spread.y * reached;
-    float approach = (is_inside ? rise : -rise) + spread.y;
-    return gap <= 0.0 ? reached : approach > 0.0 ? reached + gap / approach : 1e30;
-}
-
-// Follows a chord from `walk.cell` to the first solid voxel, between `begin` and `end` in
-// metres along it. Ends inside the largest child full of the same. O(children of any size
-// crossed).
+// Follows a chord from `spot` to the first solid voxel, between `begin` and `end` in metres
+// along it. Ends inside the largest child full of the same. O(children of any size crossed).
 //
-// If the search `is_inside` solid ground, it first passes that, up to the first aligned block
-// of at least 4x4x4 cells of air, which lies outside the steps of a surface. If the camera
+// If the walk is inside solid ground, it first passes that, up to the first aligned block of
+// at least 4x4x4 cells of air, which lies outside the steps of a surface. If the camera
 // `starts_inside`, surfaces that face away from it count as the ground's inside again.
 //
 // A beam ends sooner: where solid ground does, and in any child that holds what it looks for
-// and is at most `width` cells wide there, which is its value at the chord's start and what it
-// grows by per metre. If the camera `starts_inside`, a beam passes nodes in which every surface
-// certainly faces away.
-bool advance(const bool is_beam, vec2 width, int level, uint origin_slot, Chord chord,
-    float begin, float end, bool starts_inside, inout Walk walk)
+// and is no wider than its width there. If the camera `starts_inside`, a beam passes nodes in
+// which every surface certainly faces away.
+bool advance(const bool is_beam, Beam beam, int level, uint origin_slot, Chord chord, float begin,
+    float end, bool starts_inside, inout Walk walk, inout Spot spot)
 {
     uint child_flip = child_index(chord.mirror, 0);
-    vec3 first_side = (1.0 - chord.start) * chord.slowness;
     float speed = length(chord.speed);
-    bool is_inside = walk.is_inside;
-    ivec3 cell = walk.cell;
-    int shift = 8;
-    uint64_t sector = 0ul;
-    uint chunk = 0u;
-    uint brick = 0u;
-    uint leaf = 0u;
-    uvec2 wanted = uvec2(0u);
-    uvec2 mixed = uvec2(0u);
-    uint children = 0u;
-    bool is_new = true;
+    Children children = Children(uvec2(0u), uvec2(0u), 0u);
+    bool is_new = true;      // The spot is among other children.
     bool is_facing_away = false;
     float reached = begin;
-    bool found = false;
+    bool is_found = false;
     uint step_index = 0u;
     [[dont_unroll]] for (; step_index < step_limit; ++step_index) {
-        uint cone;
-        vec2 slab;
-        if (is_new && shift == 8) {
-            Contents contents = read_group(level, mirrored(chord, cell));
-            mixed = contents.mixed;
-            wanted = is_inside ? ~contents.occupied | mixed : contents.occupied;
-        } else if (is_new && shift == 0) {
-            mixed = uvec2(0u);
-            wanted = Words(sector).at[leaf];
-        } else if (is_new) {
-            uint offset = shift == 4 ? chunk : shift == 2 ? brick : 0u;
-            Node node = node_at(sector, offset);
-            Contents contents = node.contents;
-            children = node.children;
-            mixed = contents.mixed;
-            wanted = !is_inside ? contents.occupied
-                : ~contents.occupied | (shift == 2 ? uvec2(0u) : mixed);
-            cone = node.cone;
-            slab = node.slab;
+        Bounds bounds;       // Only read right after reaching a node or sector.
+        if (is_new) {
+            children = read_children(level, chord, spot, walk.is_inside, bounds);
         }
-        uint child = child_index(cell, shift) ^ child_flip;
+        uint child = child_index(spot.cell, spot.shift) ^ child_flip;
         // The table tells whether a sector is worth entering.
-        bool is_entering = shift == 8 && has_bit(wanted & mixed, child);
+        bool is_entering = spot.shift == 8 && has_bit(children.wanted & children.mixed, child);
         if (is_entering) {
-            Sector entry = read_sector(level, origin_slot, mirrored(chord, cell));
-            sector = entry.tree;
-            cone = entry.cone;
-            slab = unpacked_slab(entry.slab);
+            Sector entry = read_sector(level, origin_slot, mirrored(chord, spot.cell));
+            spot.sector = entry.tree;
+            bounds = Bounds(entry.cone, unpacked_slab(entry.slab));
         }
-        bool has_slab = is_entering || shift > 0 && shift < 8;
+        bool has_bounds = is_entering || spot.shift > 0 && spot.shift < 8;
         // Nothing is wanted before this point of the chord.
         float clear = reached;
-        if (has_slab && (is_entering || is_new)) {
-            vec3 normal = cone_normal(cone);
+        if (has_bounds && (is_entering || is_new)) {
+            vec3 normal = cone_normal(bounds.cone);
             normal = mix(normal, -normal, chord.is_mirrored);
-            clear = clear_until(normal, slab, chord, cell, min(shift, 6), reached, is_inside,
-                is_beam ? beam_spread * width : vec2(0.0));
-            is_facing_away = is_beam && starts_inside && dot(normal, chord.speed)
-                > cone_spread(cone) * speed + beam_spread * width.y;
+            clear = clear_until(normal, bounds.slab, chord, spot, reached, walk.is_inside,
+                beam.spread);
+            is_facing_away = is_beam && starts_inside
+                && dot(normal, chord.speed) > cone_spread(bounds.cone) * speed + beam.spread.y;
         }
         bool is_clear = clear > reached;
-        bool is_turning = is_beam && starts_inside && !is_clear && is_facing_away && has_slab;
+        bool is_turning = is_beam && starts_inside && !is_clear && is_facing_away && has_bounds;
         if (is_turning) {
             // Beyond it, rays may be in the air.
-            is_inside = false;
+            walk.is_inside = false;
             is_clear = true;
-            clear = 1e30;
+            clear = endless;
         }
-        bool is_stopping = !is_clear && has_bit(wanted, child);
+        bool is_stopping = !is_clear && has_bit(children.wanted, child);
         if (!is_stopping) {
             // Cross the child, or all of the 2x2x2 or 4x4x4 around it if none is wanted.
             uint corner = child & 42u;
-            uint around = (corner < 32u ? wanted.x : wanted.y) >> (corner & 31u) & 0x00330033u;
-            int size = shift + (is_entering ? 0
-                : is_clear || wanted == uvec2(0u) ? 2 : around == 0u ? 1 : 0);
-            ivec3 last = cell | ((1 << size) - 1);
-            vec3 sides = fma(vec3(last - chord.base), chord.slowness, first_side);
-            float t = min(sides.x, min(sides.y, sides.z));
-            bool is_crossed = !is_clear || clear >= t;
-            t = is_crossed ? t : clear;
+            uint around = (corner < 32u ? children.wanted.x : children.wanted.y)
+                >> (corner & 31u) & 0x00330033u;
+            int size = spot.shift + (is_entering ? 0
+                : is_clear || children.wanted == uvec2(0u) ? 2 : around == 0u ? 1 : 0);
+            ivec3 cell = spot.cell;
+            float t = cross_cube(chord, size, is_clear ? clear : endless, cell);
             if (t >= end) {
                 break;
             }
             reached = t;
-            // Never leave the current cell sideways or backwards, whatever the rounding.
-            ivec3 next = clamp(chord.base + ivec3(chord.start + chord.speed * t), cell, last);
-            next = is_crossed ? mix(next, last + 1, equal(sides, vec3(t))) : next;
-            int highest = findMSB(uint((cell.x ^ next.x) | (cell.y ^ next.y) | (cell.z ^ next.z)));
-            cell = next;
-            is_new = is_turning || highest >= shift + 2;
-            shift = is_new ? min(highest & ~1, 8) : shift;
+            ivec3 changed = spot.cell ^ cell;
+            int highest = findMSB(uint(changed.x | changed.y | changed.z));
+            spot.cell = cell;
+            is_new = is_turning || highest >= spot.shift + 2;
+            spot.shift = is_new ? min(highest & ~1, 8) : spot.shift;
             if (is_entering && highest < 8) {
                 // Still inside the sector: go on in its root.
                 is_new = true;
-                shift = 6;
+                spot.shift = 6;
             }
-            child = child_index(cell, shift) ^ child_flip;
+            child = child_index(cell, spot.shift) ^ child_flip;
             // The next sector's slab has to be looked up first.
-            is_stopping = !is_new && shift < 8 && has_bit(wanted, child);
+            is_stopping = !is_new && spot.shift < 8 && has_bit(children.wanted, child);
         }
         if (is_stopping) {
             is_new = true;
-            if (is_beam && float(1 << shift) <= width.x + width.y * reached
-                || !has_bit(mixed, child)) {
-                bool is_passed = is_inside;
-                if (!is_beam && starts_inside && !is_inside && shift == 0) {
-                    ivec3 real_cell = mirrored(chord, cell);
-                    Plane plane = read_plane(Words(sector), plane_offset(sector, brick, real_cell));
-                    vec3 velocity = mix(chord.speed, -chord.speed, chord.is_mirrored);
-                    is_passed = dot(plane.normal, velocity) > 0.0;
-                    shift = is_passed ? 2 : 0;
-                }
-                if (is_beam || !is_passed) {
-                    found = true;
-                    break;
-                }
-                // Look at the same place again, now for the opposite.
-                is_inside = !is_inside;
+            bool is_small = is_beam && float(1 << spot.shift) <= beam.width.x + beam.width.y * reached;
+            if (!is_small && has_bit(children.mixed, child)) {
+                enter_child(children, child, spot);
                 continue;
             }
-            uint offset = shift == 8 ? 0u : child_offset(mixed, children, child, shift - 2);
-            shift -= 2;
-            chunk = shift == 4 ? offset : chunk;
-            brick = shift == 2 ? offset : brick;
-            leaf = offset;
+            bool is_passed = walk.is_inside;
+            if (!is_beam && starts_inside && !walk.is_inside && spot.shift == 0) {
+                is_passed = faces_away(chord, spot);
+                spot.shift = is_passed ? 2 : 0;
+            }
+            if (is_beam || !is_passed) {
+                is_found = true;
+                break;
+            }
+            // Look at the same place again, now for the opposite.
+            walk.is_inside = !walk.is_inside;
         }
     }
-    walk.is_inside = is_inside;
-    walk.cell = cell;
-    walk.shift = shift;
-    walk.sector = sector;
-    walk.brick = brick;
     walk.steps += step_index;
-    return found;
+    return is_found;
 }
 
-// Searches a line from `first` to `end` as `advance` does. O(children of any size crossed).
-bool search(const bool is_beam, vec2 width, int index, Level level, Line line, float first,
-    float end, bool starts_inside, inout Walk walk)
+// Searches a line from `first` to `end` as `advance` does. `find` only holds something if the
+// search succeeds. O(children of any size crossed).
+bool search(const bool is_beam, Beam beam, int index, Level level, Line line, float first,
+    float end, bool starts_inside, inout Walk walk, out Find find)
 {
     // Only these rows can end the search. The first solid one below all air is among them,
     // as the ray may come from that air.
@@ -263,7 +301,7 @@ bool search(const bool is_beam, vec2 width, int index, Level level, Line line, f
     int highest = level.highest;
     if (is_beam) {
         // It has to stop in children that reach beyond these rows.
-        float greatest_width = max(1.0, width.x + max(width.y, 0.0) * end);
+        float greatest_width = max(1.0, beam.width.x + max(beam.width.y, 0.0) * end);
         int stop_size = 1 << (findMSB(int(greatest_width)) & ~1);
         lowest &= -stop_size;
         highest = (highest + stop_size - 1) & -stop_size;
@@ -273,25 +311,27 @@ bool search(const bool is_beam, vec2 width, int index, Level level, Line line, f
     float begin = max(first, min(rows.x, rows.y));
     float finish = min(end, max(rows.x, rows.y));
     Chord chord = make_chord(line);
-    walk.cell = chord.base;
+    Spot spot = Spot(chord.base, 8, 0ul, 0u, 0u, 0u);
     if (begin > 0.0) {
-        walk.cell += ivec3(chord.start + chord.speed * begin);
+        spot.cell += ivec3(chord.start + chord.speed * begin);
     }
     if (begin > first) {
-        walk.cell.y = chord.is_mirrored.y ? cell_limit - highest : lowest;
+        spot.cell.y = chord.is_mirrored.y ? cell_limit - highest : lowest;
     }
     // Everything above the highest row is air.
     walk.is_inside = walk.is_inside && line.cell.y < highest;
-    if (begin < finish && advance(is_beam, width, index, level.origin_slot, chord, begin,
-        finish, starts_inside, walk)) {
-        ivec3 corner = walk.cell & -1 << walk.shift;
+    if (begin < finish && advance(is_beam, beam, index, level.origin_slot, chord, begin,
+        finish, starts_inside, walk, spot)) {
+        ivec3 corner = spot.cell & -1 << spot.shift;
         vec3 sides = (vec3(corner - chord.base) - chord.start) * chord.slowness;
-        walk.entry = max(begin, max(sides.x, max(sides.y, sides.z)));
-        walk.axis = sides.x >= max(sides.y, sides.z) ? 0 : sides.y >= sides.z ? 1 : 2;
-        walk.cell = mirrored(chord, walk.cell);
+        find.entry = max(begin, max(sides.x, max(sides.y, sides.z)));
+        find.axis = sides.x >= max(sides.y, sides.z) ? 0 : sides.y >= sides.z ? 1 : 2;
+        find.cell = mirrored(chord, spot.cell);
+        find.plane = is_beam || spot.shift > 0 ? 0u : plane_offset(spot.sector, spot.brick, find.cell);
         return true;
     }
     walk.is_inside = walk.is_inside && (chord.is_mirrored.y || finish >= end);
     return false;
 }
+
 #endif

@@ -140,7 +140,8 @@ ivec3 world_voxel(int level, ivec3 cell)
     ivec3 origin = unpack_slot(frame.levels[level].origin_slot) << 8;
     return cell + origin << level;
 }
-// The mixed sector that contains a cell.
+// The mixed sector that contains a cell. Callers have read the level's `origin_slot` before, and
+// reading it for each cell would cost time.
 Sector read_sector(int level, uint origin_slot, ivec3 cell)
 {
     ivec3 slot = (cell >> 8) + unpack_slot(origin_slot) & slots - 1;
@@ -201,6 +202,23 @@ uvec2 read_leaf(int level, uint origin_slot, ivec3 cell)
         return uvec2(has_bit(place.contents.occupied, child) ? ~0u : 0u);
     }
     return Words(place.sector).at[place.children + rank(place.contents.mixed, child)];
+}
+
+// Whether a position relative to the camera, in metres, is in solid ground at the finest
+// level that is loaded there. O(levels).
+bool is_solid_at(vec3 position)
+{
+    [[dont_unroll]] for (int index = 0; index < level_count; ++index) {
+        if (frame.levels[index].loaded != 0u) {
+            Level level = frame.levels[index];
+            ivec3 cell = level.camera_cell
+                + ivec3(floor(position / level.voxel + level.camera_fraction));
+            if (all(greaterThanEqual(cell, level.minimum)) && all(lessThan(cell, level.maximum))) {
+                return has_bit(read_leaf(index, level.origin_slot, cell), child_index(cell, 0));
+            }
+        }
+    }
+    return false;
 }
 
 // The flat surface whose voxels a leaf holds: points p from the leaf's centre, in

@@ -8,16 +8,15 @@
 
 layout(local_size_x = tile, local_size_y = tile) in;
 
-// Beams this many cells wide have no children large enough to stop at.
-const float greatest_width = 1024.0;
+// Beams this many cells wide are too wide to rely on: even sectors, of 256 cells, may lie
+// between them.
+const float greatest_width = 4.0 * 256.0;
 
-// The next loaded level that is finer than `index`, or -1.
-int finer_level(int index)
+// The rays around a beam from a distance on, for a line that follows it on or back.
+Beam beam_at(Level level, float t, float direction)
 {
-    do {
-        --index;
-    } while (index >= 0 && frame.levels[index].loaded == 0u);
-    return index;
+    vec2 width = node_width / level.voxel * vec2(t, direction);
+    return Beam(width, beam_spread * width);
 }
 
 // How far the rays around a beam can go without seeing anything, in metres. Ends at the first
@@ -25,9 +24,7 @@ int finer_level(int index)
 // size crossed).
 float first_contact(vec3 direction, bool starts_inside)
 {
-    Walk walk;
-    walk.is_inside = starts_inside;
-    walk.steps = 0u;
+    Walk walk = Walk(starts_inside, 0u);
     float t = 0.0;
     // How deep the beam is when it leaves the largest box.
     float last_height = starts_inside ? ray_path(direction, frame.range).y : 0.0;
@@ -38,37 +35,46 @@ float first_contact(vec3 direction, bool starts_inside)
         Level level = frame.levels[index];
         [[dont_unroll]] for (int i = 0; i < line_limit; ++i) {
             if (t >= frame.range) {
-                return sky_distance;
+                return endless;
             }
-            vec3 from = ray_path(direction, t);
-            vec3 velocity = ray_velocity(direction, t, level.chord) / level.voxel;
+            Stretch stretch = stretch_at(level, direction, t);
             // Seen from here on, no ray around the beam can meet anything.
+            float height = stretch.from.y;
             float around = node_width * t;
-            bool is_over = walk.is_inside ? max(from.y, last_height) + around < level.bedrock
-                : from.y - around > level.summit && velocity.y >= node_width / level.voxel;
+            bool is_over = walk.is_inside ? max(height, last_height) + around < level.bedrock
+                : height - around > level.summit
+                    && stretch.line.velocity.y >= node_width / level.voxel;
             if (is_over) {
-                return sky_distance;
+                return endless;
             }
-            Line line = make_line(level, from, velocity);
-            float leave = box_crossing(line, level.minimum, level.maximum).y;
-            if (leave <= 0.0) {
+            if (stretch.end <= 0.0) {
                 break;
             }
-            float end = min(leave, level.chord);
-            vec2 width = node_width / level.voxel * vec2(t, 1.0);
-            if (width.x + width.y * end >= greatest_width) {
+            Beam beam = beam_at(level, t, 1.0);
+            if (beam.width.x + beam.width.y * stretch.end >= greatest_width) {
                 return t;
             }
-            if (search(true, width, index, level, line, 0.0, end, starts_inside, walk)) {
-                return t + walk.entry;
+            Find find;
+            if (search(true, beam, index, level, stretch.line, 0.0, stretch.end, starts_inside,
+                walk, find)) {
+                return t + find.entry;
             }
-            t += end;
-            if (end == leave) {
+            t += stretch.end;
+            if (stretch.is_last) {
                 break;
             }
         }
     }
-    return sky_distance;
+    return endless;
+}
+
+// The next loaded level that is finer than `index`, or -1.
+int finer_level(int index)
+{
+    do {
+        --index;
+    } while (index >= 0 && frame.levels[index].loaded == 0u);
+    return index;
 }
 
 // Where the rays around a beam last meet a surface, if that is further away than
@@ -78,9 +84,7 @@ float last_contact(vec3 direction, float nearest)
 {
     int index = finer_level(level_count);
     float t = frame.range;
-    Walk walk;
-    walk.is_inside = ray_path(direction, t).y < frame.levels[index].bedrock;
-    walk.steps = 0u;
+    Walk walk = Walk(ray_path(direction, t).y < frame.levels[index].bedrock, 0u);
     while (index >= 0) {
         Level level = frame.levels[index];
         int finer = finer_level(index);
@@ -101,13 +105,14 @@ float last_contact(vec3 direction, float nearest)
                 is_last = crossing.x < min(end, crossing.y);
                 end = is_last ? max(crossing.x, 0.0) : end;
             }
-            vec2 width = node_width / level.voxel * vec2(t, -1.0);
-            if (width.x >= greatest_width) {
+            Beam beam = beam_at(level, t, -1.0);
+            if (beam.width.x >= greatest_width) {
                 return t;
             }
             bool was_inside = walk.is_inside;
-            if (search(true, width, index, level, line, first, end, false, walk)) {
-                return t - walk.entry;
+            Find find;
+            if (search(true, beam, index, level, line, first, end, false, walk, find)) {
+                return t - find.entry;
             }
             if (walk.is_inside != was_inside) {
                 return t;
@@ -135,7 +140,7 @@ void main()
     vec3 direction = view_ray(vec2(beam - 1) * float(tile));
     vec2 range = empty_range;
     float nearest = first_contact(direction, is_inside);
-    if (nearest < sky_distance) {
+    if (nearest < endless) {
         // Rays from the air end where they meet the ground, so nothing behind it matters.
         bool is_final = !is_inside && ray_path(direction, frame.range).y < 0.0;
         range = vec2(nearest, is_final ? frame.range : last_contact(direction, nearest));

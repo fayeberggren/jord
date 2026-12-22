@@ -26,7 +26,7 @@ void main()
     if (is_listed) {
         // Assume that nothing lies closer than what the rays around this pixel have met, apart
         // from what a slope or a step changes between two pixels.
-        float nearest = sky_distance;
+        float nearest = endless;
         for (int i = 0; i < 9; ++i) {
             ivec2 beside = pixel + ivec2(i % 3, i / 3) - 1;
             beside = clamp(beside, ivec2(0), ivec2(frame.image) - 1);

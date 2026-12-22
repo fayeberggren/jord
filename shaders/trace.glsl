@@ -12,21 +12,22 @@
 // No ray needs more lines than this to cross a level.
 const int line_limit = 128;
 
-// Whether a position relative to the camera, in metres, is in solid ground at the finest
-// level that is loaded there. O(levels).
-bool is_solid_at(vec3 position)
+// The part of a view ray through a level, from some distance on, that is as good as straight.
+struct Stretch {
+    vec3 from;               // Relative to the camera, in metres.
+    Line line;
+    float end;               // Metres along it. Not positive outside the level's box.
+    bool is_last;            // It ends where the ray leaves the box.
+};
+Stretch stretch_at(Level level, vec3 direction, float t)
 {
-    [[dont_unroll]] for (int index = 0; index < level_count; ++index) {
-        if (frame.levels[index].loaded != 0u) {
-            Level level = frame.levels[index];
-            ivec3 cell = level.camera_cell
-                + ivec3(floor(position / level.voxel + level.camera_fraction));
-            if (all(greaterThanEqual(cell, level.minimum)) && all(lessThan(cell, level.maximum))) {
-                return has_bit(read_leaf(index, level.origin_slot, cell), child_index(cell, 0));
-            }
-        }
-    }
-    return false;
+    Stretch stretch;
+    stretch.from = ray_path(direction, t);
+    stretch.line = make_line(level, stretch.from, ray_velocity(direction, t, level.chord) / level.voxel);
+    float leave = box_crossing(stretch.line, level.minimum, level.maximum).y;
+    stretch.end = min(leave, level.chord);
+    stretch.is_last = leave <= level.chord;
+    return stretch;
 }
 
 // Finds the first voxel that is visible along a view ray between two distances from the
@@ -53,35 +54,34 @@ Hit trace(vec3 direction, float start, float limit, out uint steps)
             if (t >= limit) {
                 return no_hit();
             }
-            vec3 from = ray_path(direction, t);
-            vec3 velocity = ray_velocity(direction, t, level.chord) / level.voxel;
+            Stretch stretch = stretch_at(level, direction, t);
             // Rays only ever bend upwards. Beyond its lowest point, a ray would only come out
             // of the ground where the planet curves away from it, up to hundreds of kilometres
             // away.
+            float height = stretch.from.y;
             bool is_over = walk.is_inside
-                ? max(from.y, last_height) < level.bedrock || direction.y < 0.0 && t > lowest_point
-                : from.y > level.summit && velocity.y >= 0.0;
+                ? max(height, last_height) < level.bedrock || direction.y < 0.0 && t > lowest_point
+                : height > level.summit && stretch.line.velocity.y >= 0.0;
             if (is_over) {
                 return no_hit();
             }
-            Line line = make_line(level, from, velocity);
-            float leave = box_crossing(line, level.minimum, level.maximum).y;
-            if (leave <= 0.0) {
+            if (stretch.end <= 0.0) {
                 break;
             }
-            float end = min(leave, level.chord);
-            bool is_found = search(false, vec2(0.0), index, level, line, 0.0, end, starts_inside, walk);
+            Find find;
+            bool is_found = search(false, single_ray, index, level, stretch.line, 0.0,
+                stretch.end, starts_inside, walk, find);
             steps = walk.steps;
             if (is_found) {
-                uint plane = walk.shift > 0 ? 0u : plane_offset(walk.sector, walk.brick, walk.cell);
-                return make_hit(index, walk.cell, walk.axis, t + walk.entry, plane, direction);
+                return make_hit(index, find.cell, find.axis, t + find.entry, find.plane, direction);
             }
-            t += end;
-            if (end == leave) {
+            t += stretch.end;
+            if (stretch.is_last) {
                 break;
             }
         }
     }
     return no_hit();
 }
+
 #endif
