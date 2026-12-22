@@ -1,46 +1,70 @@
 # World
 
-## Voxels and coordinates
+## The planet
 
-The world is a grid of cubes, each 1/16 metre wide and either solid or air. A voxel's
-position is three signed 64-bit whole numbers: x, y, and z, with y upwards. The grid
-reaches 5,8·10¹⁷ metres in every direction, about 61 light-years.
+You are on a planet of Earth's size: a solid ball with Earth's mean radius, 6.371 kilometres.
+All of its ground consists of voxels, and straight on leads around it, 40.030 kilometres back to
+where you started. Nothing about it is a stand-in: the ball that you see from space is the ground
+that you stand on.
 
-The camera's position is stored in metres as 64-bit floating-point numbers. These are exact to
-a millimetre up to 8,8·10¹² metres from the origin, about 59 times as far as the Sun is from
-Earth. Further out you move in ever larger jumps, which from 5,6·10¹⁴ metres on are wider than
-a voxel. The graphics card receives only positions relative to the camera, so the image loses
-nothing more.
+Voxels are cubes about 1/16 metre wide, each either solid or air. Their tops lie level
+everywhere on the planet, and gravity's direction, straight to the centre, runs along their
+sides. You therefore never stand at an angle to them.
 
-## The planet's curve
+## The grid
 
-The grid itself is flat and has no edge. It is bent when it is drawn: a view ray, which is
-straight in space, becomes a curve through the flat grid. The curve is that of a planet with
-Earth's mean radius, 6.371 kilometres, so land sinks behind the horizon as it does on Earth.
+Squares cannot cover a ball evenly. Jord's grid comes from a cube whose faces are divided into
+squares and blown up into a sphere. It does so *conformally*: a small square of the cube remains
+a square on the ball, only its size differs from place to place. Where two faces meet, the rows of
+voxels run on straight across the edge, so nothing there shows that a face ends.
 
-From standing height the curve hardly shows. In an image of 2560×1440 pixels with an 85° field
-of view, the middle of a bare horizon stands above its ends by:
+The only odd places are the eight corners of the cube, where three faces meet instead of four. On
+a planet like Earth, neighbouring ones are 7.800 kilometres apart. Squares would shrink to nothing towards a
+corner. Within 476 kilometres of it, in its *cap*, the grid is therefore spaced more evenly, and
+voxels become up to a third longer one way than the other. All caps together take up 1 % of the
+planet.
 
-| Height of the camera | Pixels |
+| Voxels, by the shorter side of their top | Share of the planet's ground |
 | --- | --- |
-| 1,7 m | 0,5 |
-| 600 m | 10 |
-| 3 km | 22 |
-| 12 km | 44 |
-| 55 km | 94 |
+| under 2,5 cm | None |
+| under 4,1 cm | 1 % |
+| under 5 cm | 5 % |
+| under 6,25 cm | 50 % |
+| under 6,7 cm | 90 % |
+| over 6,8 cm | None |
 
-Hills on the horizon hide a little of it.
+At height 0, all voxels are 6,25 centimetres high. Further out they grow and further in they
+shrink, by the same share in all directions, so they stay cubes: at 10 kilometres they are 0,16 %
+larger. No voxels exist closer to the centre than a quarter of the radius, and you cannot go there.
 
-The planet has no other side: you can go straight on forever without coming back.
-[Plans](plans.md) describes real round planets.
+[globe.rs](../src/globe.rs) holds the mathematics: series with 20 terms for the way from the
+sphere to the grid and back, exact to far less than a voxel.
+
+## Coordinates
+
+| What | Stored as |
+| --- | --- |
+| Voxel | One of six faces, two whole numbers for its column on the face, and one for its height |
+| Camera | Metres from the planet's centre along three axes, as 64-bit floating-point numbers. On the surface they are exact to a nanometre |
+| What the graphics card gets | Only places relative to the camera |
+
+The six faces only matter for storing the world. Loading and drawing see the grid around the camera
+as a flat map that continues in all directions, however often you cross an edge or go around the
+planet. `Map` in [globe.rs](../src/globe.rs) says which face lies where on it, and
+[placement.rs](../src/placement.rs) which columns of it a part of the map shows.
+
+Around a corner, the map has a quarter too much: four faces fit around a point in the plane, but
+only three around a corner. The missing part always lies behind the corner as seen from you, where
+no line of sight leads. When you pass a corner, the part moves on, and the ground there is
+loaded anew before it comes into view.
 
 ## Terrain
 
 A function computes the height of the ground at every column of voxels from the world's
 seed. The same seed always gives the same world, bit for bit, on every processor.
 
-`Terrain::heights` in [terrain.rs](../src/terrain.rs) adds up four layers of gradient noise,
-which is smooth random relief of one typical width:
+`Terrain::heights` in [terrain.rs](../src/terrain.rs) adds up layers of gradient noise, which is
+smooth random relief of one typical width:
 
 | Layer | Width | Height |
 | --- | --- | --- |
@@ -48,22 +72,30 @@ which is smooth random relief of one typical width:
 | Ridges, only on higher ground | 512 m | up to 160 m |
 | Detail | 128 m | up to 20 m up or down |
 
+The noise fills space, and the ground takes its values where the planet's surface runs through it.
+The hills therefore know nothing of faces, edges, or corners, and close up around the planet by
+themselves.
+
 The hills lie around a middle height of 64 metres. Ridges begin where the broad hills alone reach
--8 metres, and have their full height where they reach 222. Two more layers, 2.048 metres wide,
-push the others sideways by up to 256 metres, which bends the hills into less regular shapes.
+-8 metres, and have their full height where they reach 222. Three more layers, 2.048 metres wide,
+push the others aside by up to 256 metres along each axis, which bends the hills into less regular
+shapes.
 
 Each layer is computed only at fixed points, 128 along its width for full-size voxels, and
 smooth curves lead from point to point. The ground strays from the exact layers by less than a
 twentieth of a voxel and costs about a ninth of computing them for every column. Eight times
 larger voxels use half as many points, which keeps the error as small next to them.
 
-The ground lies between -244 and 532 metres. All numbers are at the top of
+The ground lies between -297 and 585 metres. All numbers are at the top of
 [terrain.rs](../src/terrain.rs).
 
 A voxel is solid when its centre is not above this surface. A coarse level asks for the height
 in the middle of each of its columns, so it follows the same surface within half of its own
-voxels. There are no caves, water, or plants, and all ground is of one
-[material](light.md#material).
+voxels. A layer with fewer than 4 voxels along a wave is left out there, as it would only turn into
+random dots. From voxels of 1.024 metres on, all ground therefore lies at the middle height, and the
+planet is a smooth ball.
+
+There are no caves, water, or plants, and all ground is of one [material](light.md#material).
 
 The heights of a grid of columns cost O(columns). The code for them exists three times in the
 game, for processors with vectors of 128, 256, and 512 bits, and Jord picks the widest that yours
@@ -72,10 +104,10 @@ has. All three give the same bits.
 ## Edits
 
 `World` in [world.rs](../src/world.rs) keeps the seed and every 64³ chunk with a voxel that
-differs from the generated one. An edited chunk holds each of its voxels twice, in one bit each:
-as it is now, and whether it differs from the generated one. With its coarse copies that takes
-about 76 kilobytes of main memory. When no voxel of a chunk differs any more, the chunk is
-forgotten.
+differs from the generated one, named by its face and its place there. An edited chunk holds each
+of its voxels twice, in one bit each: as it is now, and whether it differs from the generated one.
+With its coarse copies that takes about 76 kilobytes of main memory. When no voxel of a chunk
+differs any more, the chunk is forgotten.
 
 Changing a voxel rebuilds the sectors that hold it on levels 0 to 6. Each level follows from the
 next finer one: a voxel is solid if at least four of the eight finer voxels in it are. A small
@@ -83,8 +115,7 @@ edit therefore disappears where levels get coarse, and no edit appears beyond le
 ends about 14 kilometres away. [After an edit](loading.md#what-happens-after-an-edit) says how the
 sectors follow.
 
-An edit costs O(log edited chunks + 64²). Edits work at any height that the grid reaches, also far
-above the ground.
+An edit costs O(log edited chunks + 64²). Edits work at any height, also far above the ground.
 
 The game has no input for digging or building. The storage, loading, and light for it are in
 place, and the benchmark uses them to [dig a cave](building.md#run-the-benchmark). Edits are not

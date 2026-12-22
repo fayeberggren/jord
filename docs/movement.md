@@ -26,7 +26,8 @@ Minecraft at a sensitivity of 57 %.
 ## Physics
 
 You fly. There is no gravity, and nothing stops you at a surface: you can pass through the
-ground and look out from inside it. While you are inside solid ground, a line of sight shows
+ground and look out from inside it. Only the planet's [core](limits.md#how-far-things-reach) stops
+you. While you are inside solid ground, a line of sight shows
 nothing until it reaches air, so the way through a surface is clear.
 
 | Movement | Speed | Vertical field of view |
@@ -35,11 +36,13 @@ nothing until it reaches air, so the way through a surface is clear.
 | Sprint | 6 m/s | 90° |
 
 Moving in several directions at once is not faster. `W` moves you level, whichever way you look
-up or down. Speed changes at once, and the field of view follows within half a second. You can
+up or down, and `Space` moves you away from the planet's centre. Level means along the planet's
+surface: you keep your height and your direction, stay upright, and come back to the same place
+from behind after a whole turn. Speed changes at once, and the field of view follows within half a second. You can
 look up to 89° up or down.
 
-You start at x 96 and z -160, 40 metres high or 2 metres above the ground if that is higher. You
-look along +z and 15° down.
+You start 20° north of the planet's equator, 2 metres above the ground. You look north and 15° down,
+with the sun behind you.
 
 ## Smooth motion
 

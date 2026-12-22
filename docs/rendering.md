@@ -59,19 +59,33 @@ Both end at once.
 
 ## Curved rays
 
-Voxels lie in a flat grid, and the planet's curve is in the rays. `ray_path` in
-[rays.glsl](../shaders/rays.glsl) returns where a ray is after a given distance.
+The search knows only the [map](world.md#coordinates), on which the planet's
+[grid](world.md#the-grid) lies flat. A view ray, which is straight in space, is a curve there.
+`ray_path` in [rays.glsl](../shaders/rays.glsl) returns where a ray is on the map after a given
+distance:
+
+- The height is the logarithm of the distance from the planet's centre, so that voxels are cubes at
+  any height.
+- The place along the ground is a power series with 7 terms around the camera. The processor works
+  the terms out for each frame, since they depend on where the camera is.
+- Beyond a quarter of the way to the nearest corner of the grid, the place comes from another series
+  of 8 terms, around the corner that is closest to it. Only a camera that can see that far needs
+  this: one within 860 kilometres of a corner, or one high above the ground.
+
+All of these start at the camera and count from it, so nothing loses digits far from the planet's
+centre.
+
 The search covers the curve with short straight lines that never stray from it by more
 than an eighth of a voxel of the level they cross. They are 631 metres long on level 0 and
-29 kilometres on level 11, so a cube takes only a few of them.
+29 kilometres on level 11, so a cube takes only a few of them. Near a corner they are shorter,
+because the grid itself bends there.
 
 ## Inside the ground
 
 While the camera is inside solid ground, a ray ignores solid voxels until it has reached
 air, at least a whole leaf of 4×4×4 voxels. You therefore see out of the ground, and passing a
 surface never fills the screen. A ray that goes down and is still in the ground at its lowest
-point shows nothing. It would come out only because the planet is round, hundreds of kilometres
-away.
+point shows nothing. It would come out only on another side of the planet.
 
 Such a ray meets many surfaces from behind before it meets one from the front. Each node
 also stores how far the directions of its surfaces differ. If all of them face away from a

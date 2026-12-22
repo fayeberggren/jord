@@ -6,10 +6,11 @@ This page lists how far the present game goes. [Plans](plans.md) describes what 
 
 | Subject | Now |
 | --- | --- |
-| Moving | You fly. There is no gravity, and nothing stops you |
+| Moving | You fly. There is no gravity, and only the planet's core stops you |
 | Changing the world | No key digs or builds, although [edits](world.md#edits) work inside the game |
 | Ground | One material, and no caves, water, or plants |
-| Light | One direction that never changes, no shadows, and a black sky |
+| Light | A sun that stands still and that you cannot see, no shadows, and a black sky |
+| Space | One planet, with nothing around it |
 | Saving | Nothing is written to disk. Each start shows the same world from the same place |
 | Other players | None |
 | Sound, menus, settings, text on the screen | None |
@@ -23,14 +24,19 @@ wide.
 
 | What | Limit | Reason |
 | --- | --- | --- |
-| Voxels of the world | 5,8·10¹⁷ m from the origin | Signed 64-bit coordinates |
-| Smooth movement | About 10¹³ m from the origin | [Precision of the camera's position](world.md#voxels-and-coordinates) |
-| Generated ground | From -244 m to 532 m | The [layers](world.md#terrain) of the terrain |
+| Down | A quarter of the planet's radius from its centre | Voxels get ever smaller further down |
+| Smooth movement | About 10¹³ m from the planet | [Precision of the camera's position](world.md#coordinates) |
+| Generated ground | From -297 m to 585 m | The [layers](world.md#terrain) of the terrain |
 | Full-size voxels | 224 m from the camera | The cube of level 0 |
 | Edits | 14 km from the camera | Only levels 0 to 6 hold them |
-| View up to the horizon | Up to a height of 57 km | The last level's cube has at most 60 sectors. From higher up, the ground ends before the horizon |
-| Planet | No other side | [The grid is flat](world.md#the-planets-curve), so straight on never leads back |
 | Sharpness of far levels | Up to 3.170 lines at 85° | Cubes of at most 60 sectors |
+
+## Where voxels are not cubes
+
+Around eight places on the planet, the corners of its [grid](world.md#the-grid), voxels are up to
+a third longer one way than the other, and at the corners themselves 2,6 centimetres wide at
+6,25 centimetres of height. Frames take longer there as well: a view from the ground at a corner
+costs up to twice as much as elsewhere.
 
 ## Where edits look worse than generated ground
 

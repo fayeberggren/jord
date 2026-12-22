@@ -15,23 +15,32 @@ random but fixed for its place in the world. This is its *grain*.
 
 ## Direct and indirect light
 
-Direct light comes from a fixed direction. It depends only on the side a face looks to,
-never on what stands around it.
+Direct light comes from the sun, which stands still in space, in the same direction from everywhere
+on the planet. The planet therefore has a day side and a night side, and around it you pass from
+one to the other. A face gets 0,71 times the cosine of the angle between the way it looks and the
+way to the sun, and nothing if it looks away from it. This never depends on what stands around the
+face: nothing casts a shadow except the planet, whose horizon takes the light away while the sun
+sinks from 1,7° above it to 0,6° below.
 
-Indirect light comes from all around. It is weaker where the surroundings block it, so
-caves and hollows are darker while a sunlit wall next to them keeps its full brightness.
+Indirect light comes from all around, by day and by night. It is weaker where the surroundings
+block it, so caves and hollows are darker while a sunlit wall next to them keeps its full
+brightness. A face that looks up gets 0,35 and one that looks down 0,14. Sides get between 0,26,
+where the sun is at a right angle to them, and 0,14, where they look straight at it or away from it.
+
+Where you start, the sun stands 25° high behind you and to your left:
 
 | Face looks to | Direct | Indirect |
 | --- | --- | --- |
 | up | 0,30 | 0,35 |
 | down | 0 | 0,14 |
-| +x | 0 | 0,24 |
-| -x | 0,28 | 0,24 |
-| +z | 0 | 0,18 |
-| -z | 0,58 | 0,18 |
+| the north | 0 | 0,18 |
+| the south | 0,58 | 0,18 |
+| the east | 0 | 0,24 |
+| the west | 0,28 | 0,24 |
 
-A face that looks up from open, flat ground therefore gets up to 0,65, where 1 is the brightest
-white. Nothing casts a shadow. The numbers are in [lighting.glsl](../shaders/lighting.glsl).
+A face that looks up from open, flat ground there gets up to 0,65, where 1 is the brightest white,
+and one by night 0,35. The numbers are in [lighting.glsl](../shaders/lighting.glsl), and the sun's
+direction is `SUN` in [world.rs](../src/world.rs).
 
 ## Openness
 
