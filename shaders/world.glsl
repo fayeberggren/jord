@@ -198,15 +198,26 @@ Place find_place(int level, uint origin_slot, ivec3 cell)
     }
     return place;
 }
-// Occupancy of the 4x4x4 cells around a cell. O(1).
-uvec2 read_leaf(int level, uint origin_slot, ivec3 cell)
+// Occupancy of the 4x4x4 cells around a cell that `find_place` was given. O(1).
+uvec2 leaf_at(Place place, ivec3 cell)
 {
-    Place place = find_place(level, origin_slot, cell);
     uint child = child_index(cell, place.shift);
     if (!has_bit(place.contents.mixed, child)) {
         return uvec2(has_bit(place.contents.occupied, child) ? ~0u : 0u);
     }
     return Words(place.sector).at[place.children + rank(place.contents.mixed, child)];
+}
+uvec2 read_leaf(int level, uint origin_slot, ivec3 cell)
+{
+    return leaf_at(find_place(level, origin_slot, cell), cell);
+}
+// The same where `place` belongs to a cell near by, which often is the place of both.
+uvec2 read_leaf_near(Place place, ivec3 near, int level, uint origin_slot, ivec3 cell)
+{
+    ivec3 changed = (cell ^ near) >> place.shift + 2;
+    bool is_same = (changed.x | changed.y | changed.z) == 0
+        && (place.shift == 2 || !has_bit(place.contents.mixed, child_index(cell, place.shift)));
+    return is_same ? leaf_at(place, cell) : read_leaf(level, origin_slot, cell);
 }
 
 // Whether a position relative to the camera, in metres, is in solid ground at the finest

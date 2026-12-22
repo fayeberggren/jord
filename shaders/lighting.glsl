@@ -38,10 +38,11 @@ float contact_light(int level, ivec3 cell, int axis, int facing)
     ivec3 across = beside_u;
     across[v] += 2;
     uvec2 leaves[4];
-    leaves[0] = read_leaf(level, origin_slot, first);
-    leaves[1] = is_split_u ? read_leaf(level, origin_slot, beside_u) : leaves[0];
-    leaves[2] = is_split_v ? read_leaf(level, origin_slot, beside_v) : leaves[0];
-    leaves[3] = is_split_u && is_split_v ? read_leaf(level, origin_slot, across)
+    Place place = find_place(level, origin_slot, first);
+    leaves[0] = leaf_at(place, first);
+    leaves[1] = is_split_u ? read_leaf_near(place, first, level, origin_slot, beside_u) : leaves[0];
+    leaves[2] = is_split_v ? read_leaf_near(place, first, level, origin_slot, beside_v) : leaves[0];
+    leaves[3] = is_split_u && is_split_v ? read_leaf_near(place, first, level, origin_slot, across)
         : is_split_u ? leaves[1] : leaves[2];
     uint count = 0u;
     for (int i = 0; i < 9; ++i) {
