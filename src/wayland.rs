@@ -8,6 +8,7 @@ use std::{
     collections::VecDeque,
     env,
     fmt::Debug,
+    fs,
     io::ErrorKind,
     os::{
         fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
@@ -96,8 +97,8 @@ pub struct Connection<O> {
     free: Vec<u32>,
 }
 impl<O: Copy + Debug> Connection<O> {
-    /// Connects to the compositor that the environment names. Call it before starting
-    /// threads.
+    /// Connects to the compositor that the environment names. It takes over a connection that
+    /// the program was started with, but only while no other thread runs.
     pub fn open() -> Result<Self> {
         Ok(Self::new(open_socket()?))
     }
@@ -335,9 +336,12 @@ impl<O: Copy + Debug> Connection<O> {
 
 fn open_socket() -> Result<UnixStream> {
     if let Some(inherited) = env::var_os("WAYLAND_SOCKET") {
+        if fs::read_dir("/proc/self/task")?.count() != 1 {
+            return Err("Cannot take over WAYLAND_SOCKET while several threads run".into());
+        }
         // Whatever else looks for a compositor in this process must not use the same
         // connection.
-        // SAFETY: no other thread runs yet, as `Connection::open` asks for.
+        // SAFETY: this is the only thread, so none reads the environment meanwhile.
         unsafe { env::remove_var("WAYLAND_SOCKET") };
         let descriptor = (inherited.to_str())
             .and_then(|text| text.parse::<RawFd>().ok())
