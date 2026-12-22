@@ -49,10 +49,6 @@ impl LevelBox {
     pub fn contains(&self, position: SectorPosition) -> bool {
         (0..3).all(|i| (0..self.span).contains(&(position[i] - self.minimum[i])))
     }
-    fn encloses(&self, other: &Self) -> bool {
-        self.contains(other.minimum)
-            && self.contains(other.minimum.map(|axis| axis + other.span - 1))
-    }
     /// The rows of a column that are inside, as a mask of its torus.
     fn rows(&self, x: i64, z: i64) -> u64 {
         if self.contains([x, self.minimum[1], z]) {
@@ -318,9 +314,7 @@ impl Level {
             let centred = (camera[i] - span as f64 / 2.0).round() as i64;
             centred.clamp(allowed[i][0], allowed[i][1])
         });
-        let bounds = LevelBox { minimum, span };
-        let needs_memory = (self.visible).is_none_or(|visible| !visible.encloses(&bounds));
-        if needs_memory && self.too_wide.is_some_and(|failed| failed <= span) {
+        if self.too_wide.is_some_and(|failed| failed <= span) {
             return Vec::new();
         }
         self.is_blocked = completed < self.freed_after;
@@ -328,7 +322,7 @@ impl Level {
             return Vec::new();
         }
         let target = Target {
-            bounds,
+            bounds: LevelBox { minimum, span },
             jobs: Arc::new(()),
         };
         let jobs = self.missing(&target, camera);
