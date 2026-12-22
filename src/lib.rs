@@ -10,6 +10,7 @@ mod input;
 mod openness;
 mod pass;
 mod presentation;
+mod protocol;
 pub mod renderer;
 mod sector;
 pub mod storage;

@@ -7,7 +7,8 @@
 | `src/main.rs`, `src/lib.rs` | Start, list of modules |
 | `src/app.rs` | Frame loop |
 | `src/window.rs`, `src/input.rs` | Window, showing images, keyboard and mouse |
-| `src/wayland.rs`, `src/system.rs` | Messages to the compositor, Linux system calls |
+| `src/wayland.rs`, `src/protocol.rs` | Messages to the compositor, the objects they are about |
+| `src/system.rs` | Linux system calls |
 | `src/camera.rs` | Position, direction, field of view |
 | `src/world.rs`, `src/terrain.rs` | Voxels, edits, generated heights |
 | `src/sector.rs`, `src/surface.rs` | Trees built from the world, planes fitted to its surface |
@@ -39,7 +40,7 @@ flowchart LR
     storage --> workers
     streaming --> frame --> renderer
     streaming --> openness --> renderer
-    input --> window --> presentation --> app
+    wayland --> protocol --> input --> window --> presentation --> app
     renderer --> presentation
     camera --> streaming
 ```

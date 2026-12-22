@@ -2,7 +2,8 @@
 
 Jord runs under a Wayland *compositor*, the program that draws the desktop and gives each
 window its place. Jord speaks to it directly over a local socket, without a library in between:
-[wayland.rs](../src/wayland.rs) reads and writes the messages, and
+[wayland.rs](../src/wayland.rs) reads and writes the messages,
+[protocol.rs](../src/protocol.rs) tells which of the compositor's objects they are about, and
 [window.rs](../src/window.rs) gives them their meaning.
 
 ## What the window does

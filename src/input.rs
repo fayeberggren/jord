@@ -2,11 +2,11 @@
 
 use crate::{
     gpu::Result,
+    protocol::{Globals, Object, words},
     wayland::{
         Argument::{Int, Uint},
         Connection, Event,
     },
-    window::{Globals, Object, words},
 };
 
 /// Position of the Escape key, by the kernel's numbers.
