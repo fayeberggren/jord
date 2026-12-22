@@ -4,7 +4,7 @@
 // voxel of it. Each level is searched from where the ray leaves the next finer one.
 
 // No ray needs more lines than this to cross a level.
-const int line_limit = 64;
+const int line_limit = 128;
 
 // Whether a position relative to the camera, in metres, is in solid ground at the finest
 // level that is loaded there. O(levels).
