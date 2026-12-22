@@ -67,9 +67,10 @@ plants, or materials.
 `World` keeps the seed and every 64³ chunk with a voxel that differs from the generated
 one. An edit that restores the generated voxel is forgotten again.
 
-Changing a voxel rebuilds the sectors that hold it on levels 0 to 6. In the coarser levels,
-a voxel is solid if at least half of what it covers is. Edits do not appear beyond level 6,
-which is about 14 kilometres away.
+Changing a voxel rebuilds the sectors that hold it on levels 0 to 6. Each level follows from the
+next finer one: a voxel is solid if at least four of the eight finer voxels in it are. A small
+edit therefore disappears where levels get coarse, and no edit appears beyond level 6, which
+ends about 14 kilometres away.
 
 The game has no input for digging or building yet. The storage, loading, and light for it
 are in place and tested.
