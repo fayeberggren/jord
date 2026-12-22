@@ -77,6 +77,7 @@ Jord needs three interfaces of the compositor: `xdg_wm_base`, and version 4 of b
 
 | Protocol | Without it |
 | --- | --- |
+| `wl_seat`, from version 5 on | No keyboard and no mouse |
 | `wp_fractional_scale_manager_v1`, `wp_viewporter` | One pixel for each unit of the window's size |
 | `wp_fifo_manager_v1` | Each frame waits until the compositor asks for it |
 | `wp_linux_drm_syncobj_manager_v1` | An unfinished frame may show if the compositor does not wait for the fences of an image's memory |
