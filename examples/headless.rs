@@ -18,7 +18,12 @@ use jord::{
     streaming::{Streamer, Update},
     world::World,
 };
-use std::{collections::HashMap, io::Write, sync::Arc, time::Instant};
+use std::{
+    collections::HashMap,
+    io::Write,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 struct Settings(HashMap<String, String>);
 impl Settings {
@@ -40,6 +45,8 @@ impl Settings {
 }
 
 const WORKERS: usize = 4;
+/// Between frames while terrain loads, so that the desktop keeps the graphics card.
+const LOADING_PACE: Duration = Duration::from_millis(5);
 const THUMBNAIL: vk::Extent2D = vk::Extent2D {
     width: 16,
     height: 16,
@@ -96,7 +103,7 @@ impl Headless {
             if !self.streamer.is_loading() && !self.renderer.is_unfinished() {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            std::thread::sleep(LOADING_PACE);
         }
         println!("loaded in {:.2} s", start.elapsed().as_secs_f64());
         Ok(())
