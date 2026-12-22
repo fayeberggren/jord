@@ -85,3 +85,7 @@ voxels share a pixel.
 Neighbouring methods are mixed where they meet. On ground seen at a very flat angle, the formula
 also serves voxels up to 3 pixels wide. The formula does not know which level a ray
 ended in, so voxels of 128 metres are lit as the full-size voxels they stand for.
+
+The edge of a hill is thinner than any pixel far away, but the coarse voxels there are not. A
+ray that meets such a voxel on the slope behind the edge gets the light of a slope that rises
+towards you just as steeply. Without this, distant ridges would be lined with bright dots.

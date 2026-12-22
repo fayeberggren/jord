@@ -64,14 +64,16 @@ One ray through a pixel's middle sees one voxel, although an edge may cross the 
 steps along such an edge are what makes an image look jagged.
 
 [find_edges.comp](../shaders/find_edges.comp) lists the pixels on an edge. An edge is a
-visible step in colour next to a single voxel face, or together with a step in distance.
-It can also be a wall between two steps that is thinner than a pixel, so that no ray has met it.
-Smooth ground therefore costs nothing extra. Each listed pixel gets four more rays.
+visible step in colour next to a single voxel face or to ground seen from its side, or
+together with a step in distance. It can also be a wall between two steps that is thinner than a
+pixel, so that no ray has met it. Smooth ground therefore costs nothing extra. Each listed pixel
+gets four more rays.
 
 Where something near ends in front of something far, the pixel's colour becomes the average of
 all five rays. On a connected surface, the average counts only as far as the pixel shows single
-voxels. [Smaller voxels](light.md#voxels-smaller-than-a-pixel) are averaged already, and
-averaging them twice would blur them in a visible ring around you.
+voxels or ground seen from its side. Other
+[small voxels](light.md#voxels-smaller-than-a-pixel) are averaged already, and averaging them
+twice would blur them in a visible ring around you.
 
 The five rays divide the pixel's width and its height evenly, so an edge at any angle gets five
 shades. This is all the anti-aliasing there is. Each frame stands alone: nothing is taken from

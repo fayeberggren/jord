@@ -117,14 +117,13 @@ float stripes(float position, float radius, float width)
     return clamp(sum / (radius * radius), 0.0, 1.0);
 }
 
-// Light of small voxels on the edge of a hill, whose plane faces away from the camera.
-// Where the treads on top can be seen, they hide most other faces.
-float edge_light(Plane plane, Hit hit, float openness)
+// The slope in front of a hill's edge, for a plane behind it that faces away: it shows as much
+// of itself to the `view` as the plane hides, and passes through the same `position`.
+Plane slope_in_front(Plane behind, vec3 view, vec3 position)
 {
-    int tread = tread_axis(plane);
-    int axis = plane.normal[tread] * hit.velocity[tread] < 0.0 ? tread : hit.axis;
-    return face_lights(lessThan(hit.velocity, vec3(0.0)), openness)[axis]
-        * mean_contact_light(plane.normal)[axis];
+    vec3 normal = behind.normal - 2.0 * dot(behind.normal, view) * view;
+    normal /= dot(abs(normal), vec3(1.0));
+    return Plane(normal, dot(normal, position));
 }
 
 // Mean grain over a pixel of the full-size voxels that approximate a plane. The pixel's
@@ -311,46 +310,51 @@ float stepped_light(Plane plane, vec3 position, vec3 velocity, vec3 direction, f
 }
 
 // What a pixel sees around the point its centre ray hit. Voxels a few pixels wide are
-// looked up, smaller ones follow from the plane they approximate. `sharpness` is the share
-// of the colour that belongs to that point alone.
+// looked up, smaller ones follow from the plane they approximate. `sharpness` is how much
+// more rays through the pixel would improve the colour: not where a plane fills it.
 vec3 surface_colour(Hit hit, vec3 direction, out float sharpness)
 {
     float pixels = voxel_edge / (hit.t * dot(direction, frame.forward) * frame.pixel);
     // Voxels narrower than this cannot be told apart.
     float distinct = smoothstep(0.8, 1.1, pixels);
     Plane plane = hit_plane(hit);
-    float slant = dot(plane.normal, normalize(hit.velocity));
-    sharpness = hit.level > 0 ? 0.0 : smoothstep(2.5, 3.5, pixels);
+    vec3 view = normalize(hit.velocity);
+    float slant = dot(plane.normal, view);
+    float single_face = hit.level > 0 ? 0.0 : smoothstep(2.5, 3.5, pixels);
     // Where a plane faces away, it does not describe what can be seen of its voxels.
-    sharpness = max(sharpness, distinct * smoothstep(-0.03, 0.0, slant));
+    single_face = max(single_face, distinct * smoothstep(-0.03, 0.0, slant));
     if (plane.normal == vec3(0.0)) {
-        sharpness = 1.0;
+        single_face = 1.0;
     }
+    // Planes seen from their side fill a pixel only if the ground is perfectly flat.
+    sharpness = max(single_face, smoothstep(-0.05, 0.0, slant));
     float openness = openness_at(light_position(hit, plane));
     vec3 colour = vec3(0.0);
-    if (sharpness > 0.0) {
-        colour = sharpness * point_colour(hit, face_grain(hit, direction), openness);
+    if (single_face > 0.0) {
+        colour = single_face * point_colour(hit, face_grain(hit, direction), openness);
     }
-    if (sharpness < 1.0) {
+    if (single_face < 1.0) {
         vec3 position = vec3(hit.cell & 3) + hit.position - 2.0;
-        float scale = float(1 << hit.level);
-        float light = 0.0;
         if (slant >= 0.0) {
-            light = edge_light(plane, hit, openness) * mean_grain;
-        } else {
-            ivec3 middle = world_voxel(hit.level, (hit.cell & ~3) + 2);
-            // At flat angles a ray passes too many voxels to walk through them.
-            float single = distinct * smoothstep(0.03, 0.05, -slant);
-            if (single > 0.0) {
-                light = single * stepped_light(plane, position, hit.velocity, direction, hit.t, scale,
-                    middle, openness);
-            }
-            if (single < 1.0) {
-                light += (1.0 - single)
-                    * plane_light(plane, position, hit.velocity, direction, hit.t, scale, middle, openness);
-            }
+            // The voxel stands out of the edge of a hill. Of what is that thin, the slope in
+            // front can be seen, not the one behind.
+            plane = slope_in_front(plane, view, position);
+            slant = -slant;
         }
-        colour += (1.0 - sharpness) * light * base_colour();
+        float scale = float(1 << hit.level);
+        ivec3 middle = world_voxel(hit.level, (hit.cell & ~3) + 2);
+        float light = 0.0;
+        // At flat angles a ray passes too many voxels to walk through them.
+        float stepped = distinct * smoothstep(0.03, 0.05, -slant);
+        if (stepped > 0.0) {
+            light = stepped * stepped_light(plane, position, hit.velocity, direction, hit.t, scale,
+                middle, openness);
+        }
+        if (stepped < 1.0) {
+            light += (1.0 - stepped)
+                * plane_light(plane, position, hit.velocity, direction, hit.t, scale, middle, openness);
+        }
+        colour += (1.0 - single_face) * light * base_colour();
     }
     return colour;
 }

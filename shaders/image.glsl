@@ -1,7 +1,7 @@
 // The image being drawn, and the rays through it.
 
-// The image's colours, sRGB-encoded, and the share of each that belongs to a single point
-// and not to all that the pixel covers.
+// The image's colours, sRGB-encoded, and how much more rays through the pixel would improve
+// each, from 0 to 1.
 layout(set = 0, binding = 0, rgba8) uniform image2D colours;
 // What the ray through each pixel's centre hit, as `packed_hit` stores it.
 layout(set = 0, binding = 5, rgba32ui) uniform uimage2D hits;
