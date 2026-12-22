@@ -18,6 +18,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Longest wait for the compositor, so that a window that it does not show still closes
+/// promptly.
+pub const PATIENCE: Duration = Duration::from_millis(100);
 /// Size where the compositor leaves the choice to us.
 const PREFERRED_SIZE: [i32; 2] = [1280, 720];
 /// Format of every [`SharedImage`]: `DRM_FORMAT_XBGR8888`, the kernel's name for the
@@ -317,17 +320,15 @@ impl Window {
 
     /// Waits until frame number `frame` or a later one has reached the display, so that
     /// finished frames do not queue up and delay the reaction to input.
-    pub fn wait_until_shown(&mut self, frame: u64, limit: Duration) -> Result<()> {
-        self.wait_while(Some(limit), |window| window.is_pending(frame))
+    pub fn wait_until_shown(&mut self, frame: u64) -> Result<()> {
+        self.wait_while(Some(PATIENCE), |window| window.is_pending(frame))
     }
 
     /// Whether the compositor has not asked for another frame after this one, or has shown
     /// neither it nor a later one. It may drop the frames of a window that nobody sees as fast
     /// as they come, so a dropped frame does not count as shown.
     fn is_pending(&self, frame: u64) -> bool {
-        // Without a queue, the next frame would replace the last one.
-        let turn = self.fifo.map_or(self.given, |_| Some(frame));
-        self.turned < turn || (self.presentation.is_some() && self.shown < Some(frame))
+        self.turned < Some(frame) || (self.presentation.is_some() && self.shown < Some(frame))
     }
 
     /// Makes an image known to the compositor. O(planes).
@@ -369,8 +370,13 @@ impl Window {
     }
 
     /// Shows a buffer from the next free refresh of the display on. It holds frame number
-    /// `frame`, drawn for `size`.
+    /// `frame`, drawn for `size`. Without a queue in the compositor, this waits until it asks
+    /// for the frame.
     pub fn show(&mut self, buffer: BufferId, size: Size, frame: u64) -> Result<()> {
+        if self.fifo.is_none() {
+            // The frame would replace the last one.
+            self.wait_while(Some(PATIENCE), |window| window.turned < window.given)?;
+        }
         self.answer(size);
         let (connection, surface) = (&mut self.connection, self.surface);
         connection.request(surface, SURFACE_ATTACH, &[Uint(buffer), Int(0), Int(0)]);
@@ -791,6 +797,25 @@ pub(crate) mod tests {
         scene.send(turn, 0, &[]).unwrap();
         assert!(!scene.window.is_pending(0) && !scene.window.is_pending(1));
         assert!(scene.window.is_pending(2));
+    }
+
+    #[test]
+    fn without_a_queue_a_frame_waits_for_the_turn_of_the_last() {
+        let mut scene = Scene::new(&[]);
+        let size = scene.window.size();
+        let buffers = [scene.add_buffer(), scene.add_buffer()];
+        scene.window.show(buffers[0], size, 0).unwrap();
+        // It arrives while the next frame waits.
+        let turn = scene.id(Object::Turn(0));
+        scene.compositor.request(turn, 0, &[]);
+        scene.compositor.flush().unwrap();
+        scene.window.show(buffers[1], size, 1).unwrap();
+        assert_eq!(scene.window.turned, Some(0));
+        // This one never does.
+        let start = Instant::now();
+        scene.window.show(buffers[0], size, 2).unwrap();
+        assert!(start.elapsed() >= PATIENCE);
+        assert_eq!(scene.answers(), (vec![], [3, 3]));
     }
 
     #[test]

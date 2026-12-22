@@ -5,18 +5,14 @@ use crate::{
     gpu::{Gpu, Result},
     renderer::{COLOUR_FORMAT, FRAMES_IN_FLIGHT, Output},
     system,
-    window::{BufferId, Offers, SharedImage, Size, Window},
+    window::{BufferId, Offers, PATIENCE, SharedImage, Size, Window},
 };
 use ash::vk;
 use std::{
     os::fd::{AsFd, FromRawFd, IntoRawFd, OwnedFd},
     sync::Arc,
-    time::Duration,
 };
 
-/// Longest wait for the compositor, so that a window that it does not show still closes
-/// promptly.
-pub const PATIENCE: Duration = Duration::from_millis(100);
 /// One on the display, one queued behind it, and those that are being drawn.
 const IMAGES: usize = 2 + FRAMES_IN_FLIGHT as usize;
 /// Memory planes that an image can have.

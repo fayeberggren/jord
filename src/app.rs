@@ -3,7 +3,7 @@
 use crate::{
     camera::{Camera, Movement},
     gpu::{Gpu, GpuBlocks, Instance, Result},
-    presentation::{PATIENCE, Presenter},
+    presentation::Presenter,
     renderer::{FRAMES_IN_FLIGHT, Mode, Renderer},
     storage::SectorStorage,
     streaming::{Streamer, Update, View},
@@ -209,7 +209,7 @@ pub fn run() -> Result<()> {
         if settled.is_none()
             && let Some(earlier) = frame.checked_sub(FRAMES_IN_FLIGHT)
         {
-            window.wait_until_shown(earlier, PATIENCE)?;
+            window.wait_until_shown(earlier)?;
         }
 
         window.receive(Some(Duration::ZERO))?;

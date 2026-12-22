@@ -59,7 +59,7 @@ Jord also uses these Wayland protocols where the compositor has them:
 | Protocol | Without it |
 | --- | --- |
 | `wp_fractional_scale_manager_v1`, `wp_viewporter` | One pixel for each unit of the window's size |
-| `wp_fifo_manager_v1` | Frames wait for `wl_surface.frame` |
+| `wp_fifo_manager_v1` | Each frame waits until the compositor asks for it |
 | `wp_presentation` | Finished frames may queue up, so input shows a little later |
 | `zwp_relative_pointer_manager_v1` | The mouse only turns the view as far as the cursor can move |
 | `zwp_pointer_constraints_v1` | The hidden cursor can leave the window |
