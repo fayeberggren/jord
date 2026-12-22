@@ -294,7 +294,8 @@ fn device_number(major: u64, minor: u64) -> u64 {
     (major >> 12 << 44) | ((major & 0xfff) << 8) | (minor >> 8 << 20) | (minor & 0xff)
 }
 
-/// A queue family that can compute and measure time, if the device qualifies.
+/// A queue family that can compute and measure time, if the device qualifies: where there is a
+/// choice, one that the desktop does not draw on.
 ///
 /// # Safety
 /// `physical` belongs to the live `instance`.
@@ -326,14 +327,16 @@ unsafe fn suitable_queue_family(
         if needed.contains(&vk::FALSE) {
             return None;
         }
-        instance
-            .get_physical_device_queue_family_properties(physical)
-            .iter()
-            .position(|family| {
+        let families = instance.get_physical_device_queue_family_properties(physical);
+        (0..)
+            .zip(&families)
+            .filter(|(_, family)| {
                 family.queue_flags.contains(vk::QueueFlags::COMPUTE)
                     && family.timestamp_valid_bits > 0
             })
-            .map(|index| index as u32)
+            // The compositor would wait for whole frames on a queue that also draws.
+            .min_by_key(|(_, family)| family.queue_flags.contains(vk::QueueFlags::GRAPHICS))
+            .map(|(index, _)| index)
     }
 }
 

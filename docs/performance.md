@@ -6,7 +6,7 @@
   frames per second. The reference is 2560×1440 pixels at an 85° field of view on a Radeon RX
   9070 XT.
 - Being underground costs no more than being above ground.
-- The rest of the computer stays responsive while terrain loads.
+- The rest of the computer stays responsive while terrain loads and while frames are drawn.
 
 ## Time per frame
 
@@ -27,6 +27,20 @@ kilometres before they come out of it.
 
 Rays take longest where they pass close to the ground without touching it, because empty
 space can only be skipped where nothing is near.
+
+## Next to the desktop
+
+Jord computes on a queue of the graphics card that only computes. The compositor and other
+windows draw on another one, and the card works on both at once. A job the size of a
+compositor's frame, one drawn image of 2560×1440 pixels, therefore finishes about as fast beside
+the game as on an idle card, even while the game draws without a pause:
+
+| Time until the job is done, in milliseconds | Median | 99 % take less than |
+| --- | --- | --- |
+| Idle card | 0,16 | 0,29 |
+| Beside the game | 0,11 | 0,33 |
+
+Where a card has only queues that also draw, the compositor has to wait for whole frames.
 
 ## Loading
 
