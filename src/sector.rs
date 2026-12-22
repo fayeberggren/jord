@@ -19,11 +19,10 @@
 //! when they are solid throughout, so that every visible one has its plane.
 
 use crate::{
+    bits::{low_bits, set_bits},
     terrain::{ColumnGrid, Terrain, solid_tops},
     vectorised::vectorised,
-    world::{
-        CHUNK_EDGE, ChunkPosition, DenseChunk, EditSnapshot, MAXIMUM_EDIT_LEVEL, World, low_bits,
-    },
+    world::{CHUNK_EDGE, ChunkPosition, DenseChunk, EditSnapshot, MAXIMUM_EDIT_LEVEL, World},
 };
 
 use std::ops::Range;
@@ -274,7 +273,7 @@ impl ColumnBuilder<'_> {
             let edge = CHUNK_EDGE >> level;
             let inside = |chunk: i64| (chunk & ((1 << level) - 1)) as usize * edge;
             let (x, y, z) = (inside(position.x), inside(position.y), inside(position.z));
-            let mask = low_bits(edge as i32) << y;
+            let mask = low_bits(edge as u32) << y;
             for (row, source) in snapshot.columns(level).chunks(edge).enumerate() {
                 for (column, bits) in source.iter().enumerate() {
                     let target = &mut dense[(z + row) * CHUNK_EDGE + x + column];
@@ -584,8 +583,8 @@ fn compress(dense: &DenseChunk, surface: &Surface, words: &mut Vec<u64>) -> Comp
     // Solid leaves on the surface count as mixed, which stores them.
     for (index, all) in all.iter_mut().enumerate() {
         let [low, high] = surface.tiles[index / LEAVES * SECTOR_LEAVES + index % LEAVES].rows;
-        let row = |row: i32| (row - surface.bottom).clamp(0, CHUNK_EDGE as i32);
-        let first = row(low) & !(LEAF_EDGE as i32 - 1);
+        let row = |row: i32| (row - surface.bottom).clamp(0, CHUNK_EDGE as i32) as u32;
+        let first = row(low) & !(LEAF_EDGE as u32 - 1);
         *all &= !(low_bits(row(high)) & !low_bits(first));
     }
 
@@ -616,7 +615,8 @@ fn compress(dense: &DenseChunk, surface: &Surface, words: &mut Vec<u64>) -> Comp
     let nodes = words.len();
     words.resize(nodes + mixed_bricks.count_ones() as usize * NODE_WORDS, 0);
     let mut node = nodes;
-    for index in bits(mixed_bricks) {
+    for index in set_bits(mixed_bricks) {
+        let index = index as usize;
         let [bx, by, bz] = chunk_offset(index);
         let [occupied, mixed] = bricks[index];
         let leaves = words.len();
@@ -627,8 +627,8 @@ fn compress(dense: &DenseChunk, surface: &Surface, words: &mut Vec<u64>) -> Comp
         node += NODE_WORDS;
         let count = mixed.count_ones() as usize;
         words.resize(leaves + 2 * count, 0);
-        for (rank, leaf) in bits(mixed).enumerate() {
-            let [lx, ly, lz] = chunk_offset(leaf);
+        for (rank, leaf) in set_bits(mixed).enumerate() {
+            let [lx, ly, lz] = chunk_offset(leaf as usize);
             let [lx, ly, lz] = [bx * 4 + lx, by * 4 + ly, bz * 4 + lz];
             let mask = leaf_mask(dense, [lx, ly, lz]);
             words[leaves + rank] = mask;
@@ -666,17 +666,6 @@ fn leaf_mask(dense: &DenseChunk, [x, y, z]: [usize; 3]) -> u64 {
 fn gather(flags: u64) -> u64 {
     ((flags & 0x1111) * 0x1248) >> 12 & 0xf
 }
-/// Set bit positions, lowest first.
-#[inline(always)]
-fn bits(mut mask: u64) -> impl Iterator<Item = usize> {
-    std::iter::from_fn(move || {
-        (mask != 0).then(|| {
-            let bit = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            bit
-        })
-    })
-}
 
 /// Lowest solid voxel and the end of the highest one in a stored sector.
 /// O(nodes along its lowest and highest rows).
@@ -704,8 +693,8 @@ pub fn vertical_extent(words: &[u64]) -> [u32; 2] {
             // A solid child reaches its own border.
             if highest { 1 << scale } else { 0 }
         } else {
-            let extents = bits(candidates).map(|child| {
-                let rank = (mixed & low_bits(child as i32)).count_ones() as usize;
+            let extents = set_bits(candidates).map(|child| {
+                let rank = (mixed & low_bits(child)).count_ones() as usize;
                 descend(words, children as usize + rank * size, scale - 2, highest)
             });
             if highest {
@@ -732,7 +721,7 @@ pub fn tree_voxel(words: &[u64], voxel: [usize; 3]) -> bool {
         if mixed >> child & 1 == 0 {
             return occupied >> child & 1 == 1;
         }
-        let rank = (mixed & low_bits(child as i32)).count_ones() as usize;
+        let rank = (mixed & low_bits(child as u32)).count_ones() as usize;
         let size = if scale == 2 { 1 } else { NODE_WORDS };
         node = children as usize + rank * size;
     }
@@ -856,7 +845,7 @@ mod tests {
             if mixed >> child & 1 == 0 {
                 return None;
             }
-            let rank = (mixed & low_bits(child as i32)).count_ones() as usize;
+            let rank = (mixed & low_bits(child as u32)).count_ones() as usize;
             if scale == 2 {
                 return Some(words[children as usize + mixed.count_ones() as usize + rank]);
             }
@@ -989,7 +978,7 @@ mod tests {
                         if scale == 2 || mixed >> child & 1 == 0 {
                             break;
                         }
-                        let rank = (mixed & low_bits(child as i32)).count_ones() as usize;
+                        let rank = (mixed & low_bits(child as u32)).count_ones() as usize;
                         node = (words[node + 2] & 0xffff_ffff) as usize + rank * NODE_WORDS;
                     }
                 }

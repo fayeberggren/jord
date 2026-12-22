@@ -10,12 +10,13 @@
 //! fill for the box's next position while frames are in flight.
 
 use crate::{
+    bits::{low_bits, set_bits},
     sector::{
         ColumnSource, SECTOR_EDGE, SectorBuilder, SectorColumn, SectorContent, root_slab,
         vertical_extent,
     },
     storage::{Allocation, SectorStorage},
-    world::{MAXIMUM_EDIT_LEVEL, Voxel, VoxelCoordinate, World, low_bits},
+    world::{MAXIMUM_EDIT_LEVEL, Voxel, VoxelCoordinate, World},
 };
 use std::{
     any::Any,
@@ -90,7 +91,7 @@ impl LevelBox {
     /// The rows of a column that are inside, as a mask of its torus.
     fn rows(&self, x: i64, z: i64) -> u64 {
         if self.contains([x, self.minimum[1], z]) {
-            low_bits(self.span as i32).rotate_left(torus(self.minimum[1]) as u32)
+            low_bits(self.span as u32).rotate_left(torus(self.minimum[1]) as u32)
         } else {
             0
         }
@@ -194,14 +195,6 @@ fn torus(axis: i64) -> usize {
 }
 fn column_index(x: i64, z: i64) -> usize {
     torus(z) * SLOTS as usize + torus(x)
-}
-/// The set bits of a mask, lowest first.
-fn bits(mut mask: u64) -> impl Iterator<Item = u32> {
-    std::iter::from_fn(move || {
-        let bit = (mask != 0).then(|| mask.trailing_zeros());
-        mask &= mask.wrapping_sub(1);
-        bit
-    })
 }
 
 /// The loaded sectors with one x and z. All are inside the level's visible or target
@@ -634,7 +627,7 @@ impl Streamer {
         };
         let mut accepted = stored.rotate_left(turn) & (visible | target);
         if !self.rebuilt.is_empty() {
-            for row in bits(stored) {
+            for row in set_bits(stored) {
                 let position = (index, [x, job.bottom + i64::from(row), z]);
                 if (self.rebuilt.get(&position)).is_some_and(|edits| *edits > built.edits) {
                     accepted &= !(1u64 << row).rotate_left(turn);
@@ -648,7 +641,7 @@ impl Streamer {
         }
 
         let column = &mut level.columns[column_index(x, z)];
-        for row in bits(accepted & column.mixed) {
+        for row in set_bits(accepted & column.mixed) {
             let allocation = column.take_tree(row).expect("mixed rows have trees");
             // Only rows of the visible box can have been read.
             self.retired.push_back((submitted, allocation));
@@ -684,7 +677,7 @@ impl Streamer {
         if accepted & visible != 0 {
             level.is_stale = true;
             update.changed = true;
-            let rows = bits((accepted & visible).rotate_right(turn));
+            let rows = set_bits((accepted & visible).rotate_right(turn));
             (update.replaced).extend(rows.map(|row| (index, [x, job.bottom + i64::from(row), z])));
         }
 
@@ -710,7 +703,7 @@ impl Streamer {
             return;
         }
         if job.is_edit {
-            let rows = bits(built.failed);
+            let rows = set_bits(built.failed);
             let positions = rows.map(|row| (index, [x, job.bottom + i64::from(row), z]));
             self.postponed.extend(positions);
         }
@@ -802,7 +795,7 @@ impl Level {
             }
         }
         for (column, kept) in self.columns.iter_mut().zip(kept) {
-            for row in bits(column.mixed & !kept) {
+            for row in set_bits(column.mixed & !kept) {
                 let allocation = column.take_tree(row).expect("mixed rows have trees");
                 retired.push_back((submitted, allocation));
             }
@@ -902,7 +895,7 @@ fn work(
             failed: 0,
             job,
         };
-        for row in bits(built.job.rows) {
+        for row in set_bits(built.job.rows) {
             match sectors.build(built.job.bottom + i64::from(row)) {
                 SectorContent::Air => continue,
                 SectorContent::Solid => {}

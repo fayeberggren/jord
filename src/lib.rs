@@ -1,4 +1,5 @@
 pub mod app;
+mod bits;
 pub mod camera;
 pub mod frame;
 #[cfg(test)]

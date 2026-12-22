@@ -1,6 +1,9 @@
 //! The authoritative world: procedural terrain plus sparse voxel edits.
 
-use crate::terrain::{ColumnGrid, DEFAULT_SEED, Terrain, solid_top, solid_tops};
+use crate::{
+    bits::low_bits,
+    terrain::{ColumnGrid, DEFAULT_SEED, Terrain, solid_top, solid_tops},
+};
 use std::{
     collections::BTreeMap,
     sync::{Arc, OnceLock},
@@ -44,16 +47,6 @@ pub struct ChunkPosition {
 
 /// Occupancy of 64x64x64 voxels: one word per column, `z * 64 + x`, bits along y.
 pub type DenseChunk = [u64; CHUNK_COLUMNS];
-
-/// A word with the lowest `count` bits set, for any `count`.
-#[inline(always)]
-pub fn low_bits(count: i32) -> u64 {
-    if count >= 64 {
-        !0
-    } else {
-        (1u64 << count.max(0)).wrapping_sub(1)
-    }
-}
 
 #[derive(Clone)]
 struct EditedChunk {
@@ -234,7 +227,7 @@ fn generate_chunk(terrain: Terrain, position: ChunkPosition) -> Box<DenseChunk> 
     terrain.heights(grid, &mut heights);
     solid_tops(&heights, 0, &mut tops);
     for (column, top) in occupancy.iter_mut().zip(tops) {
-        *column = low_bits((i64::from(top) - position.y * edge).clamp(0, 64) as i32);
+        *column = low_bits((i64::from(top) - position.y * edge).clamp(0, 64) as u32);
     }
     occupancy
 }
