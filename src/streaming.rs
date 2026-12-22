@@ -472,19 +472,22 @@ impl Streamer {
             self.retry_delay = MEMORY_RETRY;
         }
         let wanted = view.span.min(self.span_limit);
+        let mut is_covered = false;
         for index in 0..LEVELS {
             let scale = SECTOR_EDGE as f64 * f64::from(1u32 << index);
             // The coarsest level has to end behind the horizon.
             let least = if index + 1 == LEVELS {
-                (view.reach * 2.0 / scale).ceil() as i64
+                2 * (view.reach / scale + SLACK).ceil() as i64
             } else {
                 0
             };
             let span = wanted.max(least).clamp(*SPANS.start(), *SPANS.end());
-            // A level is needed when the next finer box ends before the horizon.
-            let needed = index == 0 || span as f64 / 4.0 * scale < view.reach;
+            // A level is needed when the finer boxes end before the horizon as they are now.
+            let span = (!is_covered).then_some(span);
             let camera = view.camera.map(|axis| axis / scale);
-            self.advance(index, camera, needed.then_some(span), frames, &mut update);
+            self.advance(index, camera, span, frames, &mut update);
+            let span = (self.levels[index].visible).map_or(FIRST_SPAN, |visible| visible.span);
+            is_covered |= (span as f64 / 2.0 - SLACK) * scale >= view.reach;
         }
         update
     }
@@ -1213,6 +1216,19 @@ mod tests {
         assert_eq!(fixture.voxel(0, [5, top + 20, 5]), Some(true));
         assert_eq!(fixture.streamer.next_update(), None);
         fixture.assert_matches_world(camera);
+    }
+
+    #[test]
+    fn a_coarser_level_stands_in_until_the_finer_one_has_grown() {
+        let mut fixture = Fixture::new(World::default(), 16);
+        let camera = [0.0, ground(0, 0), 0.0];
+        // Level 0 reaches this far with its full box, but not with its first one.
+        let reach = 12.0 * SECTOR_EDGE as f64;
+        fixture.settle(camera, reach);
+        assert_eq!(fixture.streamer.visible(0).unwrap().span, SPAN);
+        assert!(fixture.streamer.visible(1).is_some());
+        // The first box of level 2 reaches far enough.
+        assert!(fixture.streamer.visible(3).is_none());
     }
 
     #[test]
