@@ -15,9 +15,9 @@ the voxels until it meets one. The graphics card does all of it in compute shade
 | Smoothing edges | [smooth_edges.comp](../shaders/smooth_edges.comp) | Works out from the faces around such a pixel how much of it each one fills |
 | Tracing edges | [trace_edges.comp](../shaders/trace_edges.comp) | Follows four more rays for each pixel that the faces do not explain |
 
-The steps only meet in the images and lists they hand on. The rays leave behind which voxel face each
-pixel shows, and nothing in that step knows about light. Shadows, reflections, or materials
-can become steps of their own.
+The steps only meet in the images and lists they hand on. The rays leave behind which voxel
+face each pixel shows, and nothing in that step knows about light. Shadows, reflections, or
+materials can become steps of their own.
 
 ## Following a ray
 
@@ -103,33 +103,11 @@ frames, so nothing smears or leaves a trail.
 Filters such as SMAA, FXAA, or CMAA2 look at the finished image and guess where an edge ran. Jord
 finds out from the voxels, so such a filter would only bend edges that are right already.
 
-## On the display
-
-The last step copies the image into one that Jord shares with the compositor, the program
-that draws the desktop. [presentation.rs](../src/presentation.rs) makes up to four of these: one
-on the display, one waiting behind it, and two being drawn. Jord and the compositor each say
-which arrangements of pixels in memory they can use, and the driver picks the best that both
-know. A full-screen image can then go to the display without another copy.
-
-Jord and the compositor take turns with each image through fences from the kernel, which tell
-when a graphics card has finished. The compositor waits for Jord's fence before it reads an
-image, and Jord's next frame waits for the compositor's fence before it writes to that image
-again. The processor waits for neither.
-
-[fences.rs](../src/fences.rs) hands the fences over in one of two ways:
-
-- With the protocol `linux-drm-syncobj-v1`, each frame names two points on a timeline of its
-  image: one for Jord's fence and one for the compositor's.
-- Without it, the kernel keeps the fences with the image's memory. The driver may tell the kernel
-  not to act on them by itself, as the one for AMD cards does, so the compositor has to look for
-  them. A compositor that does not, such as Cage, may show an unfinished frame.
-
-Every refresh of the display shows one new image. Jord starts a frame only when the one before
-the last has reached the display, so finished images do not pile up and your input shows soon.
-
 ## Colours
 
 Light is added up in linear units, which is how light behaves. Each step stores its colours as
 sRGB, the display's own scale, with 8 bits for each of red, green, and blue. Smoothing turns them
 back into linear units before it averages them. There is no fog, and distance changes no colour.
 The sky is black.
+
+The finished image then goes [to the window](window.md#sharing-images-with-the-compositor).
