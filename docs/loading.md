@@ -171,5 +171,5 @@ size that fitted. Each time memory runs out, the wait before the next attempt do
 about 5 minutes. It is 5 seconds again once every cube has its full size.
 
 Cubes follow you as usual meanwhile. One that does not fit at its next place becomes smaller
-there. Only when even 20 sectors do not fit does it stay behind until the next attempt, or until
-you leave it and it starts over with 12 sectors.
+there. If even 20 sectors do not fit, the cube stays behind until the next attempt, or until you
+leave it. It then starts over with 12 sectors, and follows you at that size until more fit.

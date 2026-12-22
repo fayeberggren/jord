@@ -293,6 +293,10 @@ impl Level {
             if visible.span <= limit && span <= visible.span && span * 4 > visible.span * 3 {
                 span = visible.span;
             }
+            // Nothing wider fits, but a box of the same size may.
+            if (self.too_wide).is_some_and(|failed| visible.span < failed && failed <= span) {
+                span = visible.span;
+            }
             if span == visible.span && visible.is_near(camera, SLACK) {
                 return Vec::new();
             }

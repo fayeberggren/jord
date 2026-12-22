@@ -817,6 +817,27 @@ mod tests {
     }
 
     #[test]
+    fn a_first_box_follows_the_camera_while_no_wider_one_fits() {
+        let mut fixture = Fixture::new(World::default(), 16);
+        let mut camera = [0.0, ground(0, 0), 0.0];
+        for span in [SPAN, *SPANS.start()] {
+            fixture.wait(camera, 0.0, |fixture| {
+                let next = fixture.streamer.levels[0].next();
+                next.is_some_and(|next| next.span == span)
+            });
+            fixture.refuse(0);
+        }
+        for _ in 0..12 {
+            camera[0] += 1.5 * SECTOR_EDGE as f64;
+            fixture.settle(camera, 0.0);
+            let visible = fixture.streamer.visible(0).unwrap();
+            assert!(visible.is_near(camera.map(|axis| axis / 256.0), SLACK));
+            assert_eq!(visible.span, FIRST_SPAN);
+        }
+        fixture.assert_matches_world(camera);
+    }
+
+    #[test]
     fn the_smallest_box_waits_for_memory_when_it_cannot_move() {
         let mut fixture = Fixture::new(World::default(), 1);
         let mut camera = [0.0, ground(0, 0), 0.0];
