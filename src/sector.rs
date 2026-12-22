@@ -409,6 +409,20 @@ fn node_words(masks: [u64; 2], children: usize, slab: &Slab, centre: i32) -> [u6
     ]
 }
 
+/// Steps in which the table holds the slabs of roots, for each voxel.
+const TABLE_SLAB_SCALE: f32 = 128.0;
+
+/// The slab of a tree's root in one word: the cone, then both planes rounded outwards.
+/// O(1).
+///
+/// The planes lose nothing by staying within 256 voxels: as the normal's components add
+/// up to one, no point of a sector is further than 128 from its middle along it.
+pub fn root_slab(words: &[u64]) -> u64 {
+    let bound = |shift: u32| f32::from_bits((words[3] >> shift) as u32) * TABLE_SLAB_SCALE;
+    let [air, solid] = [bound(0).floor(), bound(32).ceil()].map(|bound| bound as i16 as u16);
+    words[2] >> 32 | u64::from(air) << 32 | u64::from(solid) << 48
+}
+
 vectorised! {
 /// Fits a slab around the surface over every square of `edge` columns.
 /// O(SECTOR_EDGE^2).
@@ -934,6 +948,14 @@ mod tests {
         }
     }
 
+    /// A node with the slab that the table holds for a tree.
+    fn table_node(words: &[u64]) -> [u64; NODE_WORDS] {
+        let slab = root_slab(words);
+        let [air, solid] = [slab >> 32, slab >> 48]
+            .map(|bound| u64::from((f32::from(bound as i16) / TABLE_SLAB_SCALE).to_bits()));
+        [0, 0, slab << 32, air | solid << 32]
+    }
+
     #[test]
     fn slabs_enclose_the_surface_of_every_node() {
         let mut world = World::default();
@@ -962,6 +984,7 @@ mod tests {
                     let is_solid = tree_voxel(words, voxel);
                     let plane = stored_plane(words, voxel);
                     let mut node = 0;
+                    let table = table_node(words);
                     for scale in [6, 4, 2] {
                         let edge = 4usize << scale;
                         for corner in 0..8usize {
@@ -970,6 +993,12 @@ mod tests {
                                 inside as f64 - edge as f64 / 2.0
                             });
                             checked += 1;
+                            if scale == 6
+                                && let Some(promise) = slab_says(&table, point)
+                            {
+                                assert_eq!(promise, is_solid, "{level} {voxel:?} in the table");
+                                assert_eq!(slab_says(words, point), Some(is_solid));
+                            }
                             if let Some(promise) = slab_says(&words[node..], point) {
                                 promised += 1;
                                 assert_eq!(promise, is_solid, "{level} {voxel:?} {scale}");

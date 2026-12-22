@@ -7,7 +7,7 @@ use crate::{
     gpu::{Access, Buffer, COLOUR, Gpu, Image, Result, STORAGE_IMAGES, Use, image_barrier},
     openness::{self, CUBE_EDGE, Job, Openness},
     pass::{Bindings, Kind, Pipeline, Sampler, shader},
-    streaming::{FrameProgress, LEVELS, SectorTable, Streamer, Update},
+    streaming::{FrameProgress, LEVELS, SectorTable, Streamer, TableEntry, Update},
 };
 use ash::vk;
 use std::sync::Arc;
@@ -214,7 +214,7 @@ impl Renderer {
                 .collect::<Result<_>>()?;
             let table = Arc::new(Buffer::new(
                 &gpu,
-                (SectorTable::ENTRIES * size_of::<u64>()) as u64,
+                (SectorTable::ENTRIES * size_of::<TableEntry>()) as u64,
                 Access::Upload,
             )?);
             Ok(Self {
@@ -445,8 +445,10 @@ impl Renderer {
                 device.cmd_update_buffer(
                     commands,
                     self.table.handle,
-                    u64::from(*index) * 8,
-                    &entry.to_ne_bytes(),
+                    u64::from(*index) * size_of::<TableEntry>() as u64,
+                    [entry.tree, entry.slab]
+                        .map(u64::to_ne_bytes)
+                        .as_flattened(),
                 );
             }
             let empty = [0u32, 1, 1, 0, 0].map(u32::to_ne_bytes);

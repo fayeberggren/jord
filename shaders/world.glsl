@@ -53,6 +53,13 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Nod
     // above `slab.y`.
     vec2 slab;
 };
+// What rays need to know about a mixed sector before they look inside.
+struct Sector {
+    uint64_t tree;
+    uint cone;               // Both as in the root of the tree.
+    uint slab;               // In steps of 1/128, as signed numbers of 16 bits.
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Table { Sector at[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Frame {
     vec3 right;              // Scaled so that the image spans -1 to 1.
     float planet_radius;
@@ -63,7 +70,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Fra
     vec2 image;
     float range;             // No ray gets further inside the largest box, in metres.
     uint unused;
-    Words table;
+    Table table;
     Level levels[level_count];
     Scale scales[scale_count];
     Contents groups[level_count * groups * groups * groups];
@@ -120,11 +127,15 @@ ivec3 world_voxel(int level, ivec3 cell)
     ivec3 origin = unpack_slot(frame.levels[level].origin_slot) << 8;
     return cell + origin << level & cell_limit - 1;
 }
-// Where the tree of the mixed sector that contains a cell is.
-uint64_t read_sector(int level, uint origin_slot, ivec3 cell)
+// The mixed sector that contains a cell.
+Sector read_sector(int level, uint origin_slot, ivec3 cell)
 {
     ivec3 slot = (cell >> 8) + unpack_slot(origin_slot) & slots - 1;
-    return packUint2x32(frame.table.at[((level * slots + slot.z) * slots + slot.x) * slots + slot.y]);
+    return frame.table.at[((level * slots + slot.z) * slots + slot.x) * slots + slot.y];
+}
+vec2 unpacked_slab(uint slab)
+{
+    return vec2(ivec2(uvec2(slab) << uvec2(16u, 0u)) >> 16) / 128.0;
 }
 // Word offset of a mixed child, whose own children are 2^shift cells wide.
 uint child_offset(uvec2 mixed, uint children, uint child, int shift)
@@ -146,7 +157,7 @@ uvec2 read_leaf(int level, uint origin_slot, ivec3 cell)
         }
         uint offset = 0u;
         if (shift == 6) {
-            sector = read_sector(level, origin_slot, cell);
+            sector = read_sector(level, origin_slot, cell).tree;
         } else {
             offset = child_offset(contents.mixed, children, child, shift);
         }

@@ -26,7 +26,9 @@ air costs little. Three things shorten the way further.
 
 **Slabs.** Every node of the tree stores two parallel planes that enclose its part of the
 ground. The ray jumps straight to where it passes between them. If it never does, it skips
-the node. This more than halves the number of steps. The idea comes from the contours in
+the node. This more than halves the number of steps. The table that says where each sector's
+tree is also holds the planes around the whole sector, so a ray skips a sector without
+reading its tree. The idea comes from the contours in
 [Efficient Sparse Voxel Octrees](https://research.nvidia.com/publication/2010-02_efficient-sparse-voxel-octrees)
 by Laine and Karras.
 

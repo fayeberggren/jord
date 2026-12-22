@@ -43,7 +43,7 @@ float cube_share(int level, uint origin_slot, ivec3 cell, int size)
         }
         uint offset = 0u;
         if (shift == 6) {
-            sector = read_sector(level, origin_slot, cell);
+            sector = read_sector(level, origin_slot, cell).tree;
         } else {
             offset = child_offset(contents.mixed, children, child, shift);
         }

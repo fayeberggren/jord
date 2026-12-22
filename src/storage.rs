@@ -1,7 +1,7 @@
 //! Storage for built sectors in memory the GPU reads.
 //!
-//! Workers write finished sectors straight into mapped blocks. The table entry of a
-//! sector is its address on the GPU.
+//! Workers write finished sectors straight into mapped blocks. A sector's address on
+//! the GPU goes into the table.
 
 use std::sync::Mutex;
 
@@ -32,7 +32,8 @@ pub struct Allocation {
     class: u8,
 }
 impl Allocation {
-    pub fn entry(&self) -> u64 {
+    /// On the GPU.
+    pub fn address(&self) -> u64 {
         self.place.address
     }
 }
@@ -67,7 +68,7 @@ impl SectorStorage {
         let (place, class) = self.reserve(class)?;
         // SAFETY: the reserved place is mapped, at least as long as `words`, and
         // belongs to this call alone until it is freed. The fence makes
-        // write-combined stores visible before the entry is handed on.
+        // write-combined stores visible before the address is handed on.
         unsafe {
             std::ptr::copy_nonoverlapping(words.as_ptr(), place.words, words.len());
             #[cfg(target_arch = "x86_64")]
@@ -203,7 +204,7 @@ pub(crate) mod tests {
         for i in 0..2000u64 {
             let words: Vec<u64> = sector(i, 1 + (i * 7919 % 4001) as usize);
             let allocation = storage.store(&words).unwrap();
-            assert_ne!(allocation.entry(), 0);
+            assert_ne!(allocation.address(), 0);
             live.push((allocation, words));
             if i % 3 == 0 {
                 let (allocation, _) = live.swap_remove((i as usize * 31) % live.len());
@@ -211,7 +212,7 @@ pub(crate) mod tests {
             }
         }
         for (allocation, words) in &live {
-            assert_eq!(&read(allocation.entry(), words.len()), words);
+            assert_eq!(&read(allocation.address(), words.len()), words);
         }
     }
 
@@ -236,12 +237,12 @@ pub(crate) mod tests {
         assert!(storage.store(&[7; 100]).is_none());
         let is_large = |allocation: &Allocation| class_units(allocation.class as usize) > 10_000;
         let large = live.iter().position(is_large).unwrap();
-        let entry = live[large].entry();
+        let entry = live[large].address();
         storage.free(live.swap_remove(large));
         let small = storage.store(&[7; 100]).unwrap();
-        assert_eq!(small.entry(), entry);
+        assert_eq!(small.address(), entry);
         // It is a large place again afterwards.
         storage.free(small);
-        assert_eq!(storage.store(&[7; 40_000]).unwrap().entry(), entry);
+        assert_eq!(storage.store(&[7; 40_000]).unwrap().address(), entry);
     }
 }

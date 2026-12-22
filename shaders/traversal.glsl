@@ -126,8 +126,8 @@ bool advance(const bool is_beam, vec2 width, int level, uint origin_slot, Chord 
     bool found = false;
     uint step_index = 0u;
     [[dont_unroll]] for (; step_index < step_limit; ++step_index) {
-        // Nothing is wanted before this point of the chord.
-        float clear = reached;
+        uint cone;
+        vec2 slab;
         if (is_new && shift == 8) {
             Contents contents = read_group(level, mirrored(chord, cell));
             mixed = contents.mixed;
@@ -143,16 +143,32 @@ bool advance(const bool is_beam, vec2 width, int level, uint origin_slot, Chord 
             mixed = contents.mixed;
             wanted = !is_inside ? contents.occupied
                 : ~contents.occupied | (shift == 2 ? uvec2(0u) : mixed);
-            vec3 normal = cone_normal(node.cone);
-            normal = mix(normal, -normal, chord.is_mirrored);
-            clear = clear_until(normal, node.slab, chord, cell, shift, reached, is_inside,
-                is_beam ? beam_spread * width : vec2(0.0));
-            is_facing_away = is_beam && starts_inside && dot(normal, chord.speed)
-                > cone_spread(node.cone) * length(chord.speed) + beam_spread * width.y;
+            cone = node.cone;
+            slab = node.slab;
         }
         uint child = child_index(cell, shift) ^ child_flip;
+        // The table tells whether a sector is worth entering.
+        bool is_entering = shift == 8 && has_bit(wanted & mixed, child);
+        if (is_entering) {
+            Sector entry = read_sector(level, origin_slot, mirrored(chord, cell));
+            sector = entry.tree;
+            cone = entry.cone;
+            slab = unpacked_slab(entry.slab);
+        }
+        // Nothing is wanted before this point of the chord.
+        float clear = reached;
+        if (is_entering || is_new && shift > 0 && shift < 8) {
+            vec3 normal = cone_normal(cone);
+            normal = mix(normal, -normal, chord.is_mirrored);
+            clear = clear_until(normal, slab, chord, cell, min(shift, 6), reached, is_inside,
+                is_beam ? beam_spread * width : vec2(0.0));
+            is_facing_away = is_beam && starts_inside && dot(normal, chord.speed)
+                > cone_spread(cone) * length(chord.speed) + beam_spread * width.y;
+        }
         bool is_clear = clear > reached;
-        if (is_beam && starts_inside && !is_clear && is_facing_away && shift > 0 && shift < 8) {
+        bool is_turning = is_beam && starts_inside && !is_clear && is_facing_away
+            && (is_entering || shift > 0 && shift < 8);
+        if (is_turning) {
             // Beyond it, rays may be in the air.
             is_inside = false;
             is_clear = true;
@@ -178,12 +194,7 @@ bool advance(const bool is_beam, vec2 width, int level, uint origin_slot, Chord 
                 is_inside = !is_inside;
                 continue;
             }
-            uint offset = 0u;
-            if (shift == 8) {
-                sector = read_sector(level, origin_slot, mirrored(chord, cell));
-            } else {
-                offset = child_offset(mixed, children, child, shift - 2);
-            }
+            uint offset = shift == 8 ? 0u : child_offset(mixed, children, child, shift - 2);
             shift -= 2;
             chunk = shift == 4 ? offset : chunk;
             brick = shift == 2 ? offset : brick;
@@ -192,7 +203,8 @@ bool advance(const bool is_beam, vec2 width, int level, uint origin_slot, Chord 
             // Cross the child, or all of the 2x2x2 or 4x4x4 around it if none is wanted.
             uint corner = child & 42u;
             uint around = (corner < 32u ? wanted.x : wanted.y) >> (corner & 31u) & 0x00330033u;
-            int size = shift + (is_clear || wanted == uvec2(0u) ? 2 : around == 0u ? 1 : 0);
+            int size = shift + (is_entering ? 0
+                : is_clear || wanted == uvec2(0u) ? 2 : around == 0u ? 1 : 0);
             ivec3 last = cell | ((1 << size) - 1);
             vec3 sides = fma(vec3(last - chord.base), chord.slowness, first_side);
             float t = min(sides.x, min(sides.y, sides.z));
@@ -207,8 +219,12 @@ bool advance(const bool is_beam, vec2 width, int level, uint origin_slot, Chord 
             next = is_crossed ? mix(next, last + 1, equal(sides, vec3(t))) : next;
             int highest = findMSB(uint((cell.x ^ next.x) | (cell.y ^ next.y) | (cell.z ^ next.z)));
             cell = next;
-            is_new = highest >= shift + 2;
+            is_new = is_turning || highest >= shift + 2;
             shift = is_new ? min(highest & ~1, 8) : shift;
+            if (is_entering && highest < 8) {
+                is_new = true;
+                shift = 6;
+            }
         }
     }
     walk.cell = cell;
@@ -245,7 +261,7 @@ Plane hit_plane(Hit hit)
     if (hit.plane == 0u) {
         return Plane(vec3(0.0), 0.0);
     }
-    uint64_t sector = read_sector(hit.level, frame.levels[hit.level].origin_slot, hit.cell);
+    uint64_t sector = read_sector(hit.level, frame.levels[hit.level].origin_slot, hit.cell).tree;
     return read_plane(Words(sector), hit.plane);
 }
 

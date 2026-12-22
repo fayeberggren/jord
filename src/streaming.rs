@@ -11,7 +11,8 @@
 
 use crate::{
     sector::{
-        ColumnSource, SECTOR_EDGE, SectorBuilder, SectorColumn, SectorContent, vertical_extent,
+        ColumnSource, SECTOR_EDGE, SectorBuilder, SectorColumn, SectorContent, root_slab,
+        vertical_extent,
     },
     storage::{Allocation, SectorStorage},
     world::{MAXIMUM_EDIT_LEVEL, Voxel, VoxelCoordinate, World, low_bits},
@@ -114,7 +115,17 @@ pub struct Group {
 pub type Groups = [Group; GROUPS * GROUPS * GROUPS];
 
 /// New values, by index, of table entries that frames in flight may be reading.
-pub type Patches = BTreeMap<u32, u64>;
+pub type Patches = BTreeMap<u32, TableEntry>;
+
+/// What rays need to know about a mixed sector before they look inside.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TableEntry {
+    /// Address on the GPU.
+    pub tree: u64,
+    /// The slab of the tree's root, as [`root_slab`] packs it.
+    pub slab: u64,
+}
 
 /// Frames are counted from one; `completed` never exceeds `submitted`.
 #[derive(Clone, Copy, Debug)]
@@ -152,9 +163,9 @@ impl Update {
     }
 }
 
-/// The mapped sector table: [`LEVEL_SLOTS`] addresses of trees for each level.
+/// The mapped sector table: [`LEVEL_SLOTS`] entries for each level.
 pub struct SectorTable {
-    entries: NonNull<u64>,
+    entries: NonNull<TableEntry>,
     _owner: Arc<dyn Any + Send + Sync>,
 }
 // SAFETY: mapped memory has no thread affinity and is only written through
@@ -163,15 +174,15 @@ unsafe impl Send for SectorTable {}
 impl SectorTable {
     pub const ENTRIES: usize = LEVELS * LEVEL_SLOTS;
     /// # Safety
-    /// `entries` points to [`Self::ENTRIES`] words that stay mapped while `owner`
+    /// `entries` points to [`Self::ENTRIES`] entries that stay mapped while `owner`
     /// lives.
-    pub unsafe fn new(entries: NonNull<u64>, owner: Arc<dyn Any + Send + Sync>) -> Self {
+    pub unsafe fn new(entries: NonNull<TableEntry>, owner: Arc<dyn Any + Send + Sync>) -> Self {
         Self {
             entries,
             _owner: owner,
         }
     }
-    fn write(&mut self, index: usize, entry: u64) {
+    fn write(&mut self, index: usize, entry: TableEntry) {
         assert!(index < Self::ENTRIES);
         // SAFETY: in bounds, and no frame in flight reads this slot.
         unsafe { self.entries.add(index).write_volatile(entry) };
@@ -207,6 +218,7 @@ struct Tree {
     /// Row in the column's torus.
     row: u32,
     allocation: Allocation,
+    slab: u64,
     /// Voxel rows of the sector that hold everything solid.
     occupied: [u32; 2],
 }
@@ -653,7 +665,10 @@ impl Streamer {
             }
             mixed |= 1 << row;
             let slot = index * LEVEL_SLOTS + column_index(x, z) * SLOTS as usize + row as usize;
-            let entry = tree.allocation.entry();
+            let entry = TableEntry {
+                tree: tree.allocation.address(),
+                slab: tree.slab,
+            };
             if is_shared || visible >> row & 1 == 1 {
                 update.patches.insert(slot as u32, entry);
                 // The next frame's patch must not overtake a later write.
@@ -895,6 +910,7 @@ fn work(
                     Some(allocation) => built.trees.push(Tree {
                         row,
                         allocation,
+                        slab: root_slab(words),
                         occupied: vertical_extent(words),
                     }),
                     None => built.failed |= 1 << row,
@@ -949,7 +965,7 @@ mod tests {
         column_index(x, z) * SLOTS as usize + torus(y)
     }
 
-    struct HostTable(Vec<u64>);
+    struct HostTable(Vec<TableEntry>);
     struct Fixture {
         streamer: Streamer,
         table: Arc<HostTable>,
@@ -958,7 +974,7 @@ mod tests {
     }
     impl Fixture {
         fn new(world: World, blocks: usize) -> Self {
-            let table = Arc::new(HostTable(vec![0; SectorTable::ENTRIES]));
+            let table = Arc::new(HostTable(vec![TableEntry::default(); SectorTable::ENTRIES]));
             let entries = NonNull::new(table.0.as_ptr().cast_mut()).unwrap();
             // SAFETY: the vector never moves and lives as long as its owner. Tests
             // only read it through volatile reads after the writes they expect.
@@ -1023,7 +1039,7 @@ mod tests {
                 let slot = level * LEVEL_SLOTS + slot_index(sector);
                 // SAFETY: in-bounds read of the live table.
                 let entry = unsafe { self.table.0.as_ptr().add(slot).read_volatile() };
-                let words = read(entry, 60_000);
+                let words = read(entry.tree, 60_000);
                 tree_voxel(&words, voxel.map(|axis| (axis & 255) as usize))
             } else {
                 is_occupied
@@ -1091,8 +1107,8 @@ mod tests {
         let mut fixture = Fixture::new(World::default(), 16);
         let mut camera = [0.0, ground(0, 0), 0.0];
         fixture.settle(camera, 0.0);
-        let mut in_flight: VecDeque<Option<(LevelBox, Vec<u64>)>> = VecDeque::new();
-        let snapshot = |fixture: &Fixture, visible: LevelBox| -> Vec<u64> {
+        let mut in_flight: VecDeque<Option<(LevelBox, Vec<TableEntry>)>> = VecDeque::new();
+        let snapshot = |fixture: &Fixture, visible: LevelBox| -> Vec<TableEntry> {
             let mut entries = Vec::new();
             for z in 0..visible.span {
                 for x in 0..visible.span {
