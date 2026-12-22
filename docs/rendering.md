@@ -50,7 +50,9 @@ than an eighth of a voxel of the level they cross.
 ## Inside the ground
 
 While the camera is inside solid ground, a ray ignores solid voxels until it has reached
-air. You therefore see out of the ground, and passing a surface never fills the screen.
+air. You therefore see out of the ground, and passing a surface never fills the screen. A ray
+that goes down and is still in the ground at its lowest point shows nothing. It would come
+out only because the planet is round, hundreds of kilometres away.
 
 Such a ray meets many surfaces from behind before it meets one from the front. Each node
 also stores how far the directions of its surfaces differ. If all of them face away from a

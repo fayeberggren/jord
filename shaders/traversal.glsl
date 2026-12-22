@@ -372,6 +372,11 @@ Hit trace_ray(const bool is_beam, float node_width, vec3 direction, float start,
             }
             vec3 from = ray_path(direction, t);
             vec3 velocity = (ray_path(direction, t + level.chord) - from) * (scale / level.chord);
+            // A ray that is still in the ground at its lowest point would only come out where
+            // the planet curves away from it, up to hundreds of kilometres away.
+            if (!is_beam && is_inside && direction.y < 0.0 && velocity.y > 0.0) {
+                return hit;
+            }
             // Seen from here on, no solid or no air can follow. Rays only ever bend upwards.
             // A beam also stops beside them, up to its width away.
             float around = is_beam ? node_width * t : 0.0;
