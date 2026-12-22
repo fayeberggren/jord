@@ -14,8 +14,6 @@ layout(local_size_x = 8, local_size_y = 8) in;
 
 const float least_contrast = 0.06;       // Of encoded colours.
 const float least_gap = 0.02;            // Relative to the distance.
-const uint group_size = 16u;             // Pixels per group of `trace_edges.comp`.
-const uint greatest_group_count = 65535u;
 
 // Where the face of a hit lies along its axis, with the level and the axis.
 uvec3 face_plane(uvec4 hit)
@@ -66,9 +64,9 @@ void main()
     }
     if (is_edge) {
         uint index = atomicAdd(results.edge_count, 1u);
-        if (index < greatest_group_count * group_size) {
+        if (index < greatest_group_count * edges_per_group) {
             results.edge_pixels[index] = uint(pixel.x) | uint(pixel.y) << 16;
-            if (index % group_size == 0u) {
+            if (index % edges_per_group == 0u) {
                 atomicAdd(results.edge_groups.x, 1u);
             }
         }

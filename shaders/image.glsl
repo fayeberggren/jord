@@ -59,3 +59,7 @@ vec3 decoded(vec3 value)
     return mix(pow((value + 0.055) / 1.055, vec3(2.4)), value / 12.92,
         lessThanEqual(value, vec3(0.04045)));
 }
+
+// How `trace_edges.comp` goes through the list of pixels on edges. Matches src/renderer.rs.
+const uint edges_per_group = 64u;
+const uint greatest_group_count = 65535u;

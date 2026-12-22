@@ -162,7 +162,7 @@ const WEIGHTS_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
 /// Pixels per side of a group of the passes that cover the image, and pixels per group
 /// of the one that covers a list. Match the shaders.
 const TILE: u32 = 8;
-const EDGES_PER_GROUP: u32 = 16;
+const EDGES_PER_GROUP: u32 = 64;
 /// Bytes of the results before the list of pixels.
 const RESULTS_HEADER: u64 = 20;
 /// Groups in one dispatch that every device allows.
