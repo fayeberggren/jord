@@ -83,15 +83,9 @@ impl Headless {
         let gpu = Gpu::new(Instance::new()?, None)?;
         let usage = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC;
         let target = Image::new(&gpu, extent.into(), COLOUR_FORMAT, usage)?;
-        let renderer = Renderer::new(gpu.clone(), settings.mode())?;
+        let (renderer, table) = Renderer::new(gpu.clone(), settings.mode())?;
         let storage = SectorStorage::new(Box::new(GpuBlocks::new(gpu.clone())));
-        let streamer = Streamer::new(
-            World::default(),
-            storage,
-            renderer.sector_table(),
-            WORKERS,
-            || {},
-        )?;
+        let streamer = Streamer::new(World::default(), storage, table, WORKERS, || {})?;
         Ok(Self {
             streamer,
             renderer,

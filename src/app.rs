@@ -183,13 +183,13 @@ pub fn run() -> Result<()> {
     }
     let gpu = Gpu::new(Instance::new()?, Some(window.device()))?;
     let mut presenter = Presenter::new(gpu.clone(), &window)?;
-    let mut renderer = Renderer::new(gpu.clone(), Mode::Normal)?;
+    let (mut renderer, table) = Renderer::new(gpu.clone(), Mode::Normal)?;
     let world = World::default();
     let mut camera = first_camera(&world);
     let mut streamer = Streamer::new(
         world,
         SectorStorage::new(Box::new(GpuBlocks::new(gpu))),
-        renderer.sector_table(),
+        table,
         worker_count(),
         {
             let waker = window.waker();

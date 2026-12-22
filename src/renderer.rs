@@ -153,7 +153,8 @@ const LIST_HEADER: u64 = 16;
 const RESULTS_HEADER: u64 = 2 * LIST_HEADER + 4;
 
 impl Renderer {
-    pub fn new(gpu: Arc<Gpu>, mode: Mode) -> Result<Self> {
+    /// Also returns the table that the shaders read, for the streamer that fills it.
+    pub fn new(gpu: Arc<Gpu>, mode: Mode) -> Result<(Self, SectorTable)> {
         let sampler = Sampler::new(&gpu)?;
         let bindings = Bindings::new(
             &gpu,
@@ -179,8 +180,9 @@ impl Renderer {
             inspect: compute(shader!("inspect.comp"))?,
             bindings,
         };
-        // SAFETY: all handles are live, and create infos outlive their calls. On an
-        // error the process ends, which releases what was created before it.
+        // SAFETY: all handles are live, and create infos outlive their calls. The table is
+        // zeroed, large enough, and kept alive by its owner. On an error the process ends,
+        // which releases what was created before it.
         unsafe {
             let device = &gpu.device;
             let pool = device.create_command_pool(
@@ -220,7 +222,8 @@ impl Renderer {
                 (SectorTable::ENTRIES * size_of::<TableEntry>()) as u64,
                 Access::Upload,
             )?);
-            Ok(Self {
+            let entries = SectorTable::new(table.mapped.cast(), table.clone());
+            let renderer = Self {
                 mode,
                 compute,
                 _sampler: sampler,
@@ -236,14 +239,9 @@ impl Renderer {
                 submitted: 0,
                 written: Default::default(),
                 gpu,
-            })
+            };
+            Ok((renderer, entries))
         }
-    }
-
-    /// The table the shaders read, for the one streamer that fills it.
-    pub fn sector_table(&self) -> SectorTable {
-        // SAFETY: the buffer is zeroed, large enough, and kept alive by the owner.
-        unsafe { SectorTable::new(self.table.mapped.cast(), self.table.clone()) }
     }
 
     pub fn progress(&self) -> Result<FrameProgress> {
