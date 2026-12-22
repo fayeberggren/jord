@@ -36,28 +36,23 @@ pub enum SectorContent<'a> {
 pub struct ColumnSource {
     column: SectorColumn,
     terrain: Terrain,
-    edits: Vec<(ChunkPosition, EditSnapshot)>,
+    /// The edited chunks inside each column of chunks, ordered z, x.
+    edits: [Vec<(ChunkPosition, EditSnapshot)>; CHUNKS * CHUNKS],
 }
 impl ColumnSource {
     /// Captures the vertical sector range `sectors_y`.
-    /// O(log edited chunks + edited chunks with the column's x, whatever their y and z).
+    /// O(log edited chunks + edited chunks in the column, whatever their y).
     pub fn capture(world: &World, column: SectorColumn, sectors_y: Range<i64>) -> Self {
-        let mut edits = Vec::new();
-        if column.level <= MAXIMUM_EDIT_LEVEL {
-            let chunks = (CHUNKS as i64) << column.level;
-            let bounds = |x, y, z| ChunkPosition {
-                x: x * chunks,
-                y: y * chunks,
-                z: z * chunks,
-            };
-            edits.extend(
-                world
-                    .edited_chunks(
-                        bounds(column.x, sectors_y.start, column.z),
-                        bounds(column.x + 1, sectors_y.end, column.z + 1),
-                    )
-                    .map(|(position, snapshot)| (position, snapshot.clone())),
-            );
+        let mut edits: [Vec<_>; _] = Default::default();
+        let level = column.level;
+        if level <= MAXIMUM_EDIT_LEVEL {
+            let heights = [sectors_y.start, sectors_y.end].map(|y| (y * CHUNKS as i64) << level);
+            let shift = level + CHUNKS.trailing_zeros();
+            let chunks = world.edited_chunks([column.x, column.z], shift, heights[0]..heights[1]);
+            for (position, snapshot) in chunks {
+                let [x, z] = [position.x, position.z].map(|axis| (axis >> level) as usize % CHUNKS);
+                edits[z * CHUNKS + x].push((position, snapshot.clone()));
+            }
         }
         Self {
             column,
@@ -67,19 +62,15 @@ impl ColumnSource {
     }
 
     /// Edited chunks inside one chunk of the column's level: the one at an offset from
-    /// the chunk row `base`. O(edited chunks near the column).
+    /// the chunk row `base`. O(edited chunks above and below it).
     fn edits_inside(
         &self,
         [cx, cy, cz]: [usize; 3],
         base: i64,
     ) -> impl Iterator<Item = &(ChunkPosition, EditSnapshot)> {
         let level = self.column.level;
-        let x = self.column.x * CHUNKS as i64 + cx as i64;
         let y = base + cy as i64;
-        let z = self.column.z * CHUNKS as i64 + cz as i64;
-        self.edits
-            .iter()
-            .filter(move |(p, _)| p.y >> level == y && p.x >> level == x && p.z >> level == z)
+        (self.edits[cz * CHUNKS + cx].iter()).filter(move |(p, _)| p.y >> level == y)
     }
 }
 
@@ -155,7 +146,7 @@ pub struct ColumnBuilder<'a> {
     memory: &'a mut SectorBuilder,
 }
 impl ColumnBuilder<'_> {
-    /// Builds the sector at height `y`. O(edited chunks near the column) for each of its
+    /// Builds the sector at height `y`. O(edited chunks above and below) for each of its
     /// chunks, and the cost of [`Self::fill`] for each that the surface crosses or that
     /// has edits.
     pub fn build(&mut self, y: i64) -> SectorContent<'_> {
@@ -218,7 +209,7 @@ impl ColumnBuilder<'_> {
     }
 
     /// What a chunk holds, or `Mixed` if that takes a closer look.
-    /// O(edited chunks near the column).
+    /// O(edited chunks above and below it).
     fn classify(&self, offset: [usize; 3], base: i64) -> Uniform {
         if self.source.edits_inside(offset, base).next().is_some() {
             return Uniform::Mixed;
@@ -236,7 +227,7 @@ impl ColumnBuilder<'_> {
 
     /// Writes one chunk's voxels into the dense buffer and returns whether it has
     /// edits. Every kind of content enters the world here.
-    /// O(CHUNK_EDGE^2 + edited chunks near the column), and O((CHUNK_EDGE >> level)^2) for
+    /// O(CHUNK_EDGE^2 + edited chunks above and below it), and O((CHUNK_EDGE >> level)^2) for
     /// each edited chunk inside.
     fn fill(&mut self, offset: [usize; 3], base: i64) -> bool {
         let level = self.source.column.level;

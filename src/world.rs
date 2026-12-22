@@ -5,7 +5,9 @@ use crate::{
     terrain::{ColumnGrid, DEFAULT_SEED, Terrain, solid_top, solid_tops},
 };
 use std::{
+    cmp::Ordering,
     collections::BTreeMap,
+    ops::Range,
     sync::{Arc, OnceLock},
 };
 
@@ -44,11 +46,30 @@ impl VoxelCoordinate {
         }
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+/// Ordered by the bits of x and z in turns, and then by y. Every square of 2^n by 2^n columns
+/// of chunks that lies at a multiple of its edge is therefore contiguous.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChunkPosition {
     pub x: i64,
     pub y: i64,
     pub z: i64,
+}
+impl Ord for ChunkPosition {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // The axis with the highest bit that differs decides.
+        let [x, z] = [self.x ^ other.x, self.z ^ other.z].map(i64::leading_zeros);
+        let columns = if x <= z {
+            self.x.cmp(&other.x)
+        } else {
+            self.z.cmp(&other.z)
+        };
+        columns.then(self.y.cmp(&other.y))
+    }
+}
+impl PartialOrd for ChunkPosition {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 /// Occupancy of 64x64x64 voxels: one word per column, `z * 64 + x`, bits along y.
@@ -191,24 +212,25 @@ impl World {
         }
         true
     }
-    /// Edited chunks inside `minimum..maximum`, in chunk coordinates.
-    /// O(log n + edited chunks sharing the x range).
+    /// Edited chunks at heights `y` in a square of 2^`shift` chunks along x and z, whose
+    /// position counts such squares.
+    /// O(log edited chunks + edited chunks in the square, whatever their y).
     pub fn edited_chunks(
         &self,
-        minimum: ChunkPosition,
-        maximum: ChunkPosition,
+        square: [i64; 2],
+        shift: u32,
+        y: Range<i64>,
     ) -> impl Iterator<Item = (ChunkPosition, &EditSnapshot)> {
-        let first = ChunkPosition {
-            x: minimum.x,
-            y: i64::MIN,
-            z: i64::MIN,
+        let [x, z] = square.map(|axis| axis << shift);
+        let last = (1 << shift) - 1;
+        let first = ChunkPosition { x, y: i64::MIN, z };
+        let last = ChunkPosition {
+            x: x + last,
+            y: i64::MAX,
+            z: z + last,
         };
-        self.edits
-            .range(first..)
-            .take_while(move |(p, _)| p.x < maximum.x)
-            .filter(move |(p, _)| {
-                (minimum.y..maximum.y).contains(&p.y) && (minimum.z..maximum.z).contains(&p.z)
-            })
+        (self.edits.range(first..=last))
+            .filter(move |(p, _)| y.contains(&p.y))
             .map(|(p, chunk)| (*p, chunk))
     }
 }
@@ -248,9 +270,9 @@ mod tests {
     }
     /// The edited chunk whose lowest voxel is at x 0, y [`SKY`], z 0.
     fn snapshot_at_sky(world: &World) -> EditSnapshot {
-        let start = at(0, SKY, 0).chunk();
-        let end = at(64, SKY + 64, 64).chunk();
-        world.edited_chunks(start, end).next().unwrap().1.clone()
+        let y = at(0, SKY, 0).chunk().y;
+        let mut chunks = world.edited_chunks([0, 0], 0, y..y + 1);
+        chunks.next().unwrap().1.clone()
     }
 
     #[test]
@@ -301,20 +323,29 @@ mod tests {
     }
 
     #[test]
-    fn edited_chunk_queries_respect_all_axes() {
+    fn edited_chunks_are_found_in_squares_of_every_size() {
         let mut world = World::default();
-        for (x, y, z) in [(0, 0, 0), (64, 0, 0), (0, -1, 0), (0, 0, 200)] {
-            world.set_voxel(at(x, SKY + y, z), Voxel::Solid);
+        let sky = at(0, SKY, 0).chunk().y;
+        let chunks: Vec<_> = (0..200)
+            .map(|i| ChunkPosition {
+                x: i * 37 % 41 - 20,
+                y: sky + i % 3,
+                z: i * 53 % 43 - 20,
+            })
+            .collect();
+        for p in &chunks {
+            world.set_voxel(at(p.x * 64, p.y * 64, p.z * 64), Voxel::Solid);
         }
-        let start = at(0, SKY, 0).chunk();
-        let y = start.y + 1;
-        let count = |x, z| {
-            world
-                .edited_chunks(start, ChunkPosition { x, y, z })
-                .count()
-        };
-        assert_eq!(count(1, 1), 1);
-        assert_eq!(count(2, 1), 2);
-        assert_eq!(count(2, 4), 3);
+        for shift in 0..6 {
+            let square = |p: &ChunkPosition| [p.x >> shift, p.z >> shift];
+            for of in &chunks {
+                let mut expected: Vec<_> = (chunks.iter().copied())
+                    .filter(|p| square(p) == square(of) && p.y > sky)
+                    .collect();
+                expected.sort();
+                let found = world.edited_chunks(square(of), shift, sky + 1..sky + 9);
+                assert_eq!(found.map(|(p, _)| p).collect::<Vec<_>>(), expected);
+            }
+        }
     }
 }
