@@ -81,7 +81,8 @@ impl Presenter {
     }
 
     /// Prepares for images of a window of `size`. Returns the images' size and whether the
-    /// next one is of a new kind.
+    /// next one is of a new kind. O(offers · supported layouts + images · buffers in use)
+    /// when the size or the offers have changed.
     pub fn resize(&mut self, window: &mut Window, size: Size) -> Result<(vk::Extent2D, bool)> {
         let most = self.gpu.largest_image;
         let [width, height] = size.pixels.map(|axis| axis.min(most));
@@ -89,6 +90,15 @@ impl Presenter {
         if extent == self.extent && *window.offers() == self.offers {
             return Ok((extent, false));
         }
+        self.offers.clone_from(window.offers());
+        let layouts = preferred(&self.offers, &supported_layouts(&self.gpu, extent)?);
+        if layouts.is_empty() {
+            return Err("The compositor cannot show images from this graphics card".into());
+        }
+        if extent == self.extent && layouts == self.layouts {
+            return Ok((extent, false));
+        }
+        (self.extent, self.layouts) = (extent, layouts);
         // SAFETY: the handle is live.
         unsafe { self.gpu.device.device_wait_idle()? };
         for image in self.images.drain(..) {
@@ -97,12 +107,6 @@ impl Presenter {
             // uses it.
             unsafe { release(&self.gpu, &image) };
         }
-        self.layouts = preferred(window.offers(), &supported_layouts(&self.gpu, extent)?);
-        if self.layouts.is_empty() {
-            return Err("The compositor cannot show images from this graphics card".into());
-        }
-        self.offers.clone_from(window.offers());
-        self.extent = extent;
         Ok((extent, true))
     }
 
