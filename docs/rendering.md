@@ -3,7 +3,16 @@
 Jord draws no triangles. For each pixel it follows a line of sight, called a ray, through
 the voxels until it meets one. The graphics card does all of it in compute shaders.
 
+Once everything has loaded, an image depends only on the world, the camera, and the window's
+size. A still camera therefore gives a still image.
+
 ## The steps of a frame
+
+```mermaid
+flowchart LR
+    O[Openness] --> S
+    B[Beams] --> R[Rays] --> S[Shading] --> F[Finding edges] --> M[Smoothing edges] --> T[Tracing edges] --> C[Copy to the window]
+```
 
 | Step | Shader | What it does |
 | --- | --- | --- |
@@ -23,7 +32,10 @@ materials can become steps of their own.
 
 `trace` in [trace.glsl](../shaders/trace.glsl) walks a ray through the trees of the
 loaded sectors. Where a part of the tree is empty, the ray crosses it in one step, so open
-air costs little. Three things shorten the way further.
+air costs little. Above the trees, one step crosses up to 64 empty
+[sectors](loading.md#how-a-sector-is-found). Three things shorten the way further.
+
+The cost of a ray is O(cubes of any size crossed), from 1.024 voxels wide down to single ones.
 
 **Slabs.** Every node of the tree stores two parallel planes that enclose its part of the
 ground. The ray jumps straight to where it passes between them. If it never does, it skips
@@ -35,8 +47,10 @@ by Laine and Karras.
 
 **Beams.** Neighbouring rays take almost the same way. One beam for each corner of every
 8×8-pixel tile looks for the first place where any ray around it could meet something, and
-for the last one. The rays of the tile search only between the two. A tile with nothing
-in between is sky.
+for the last one. A beam stops at any cube of the tree that is not empty and appears less than
+about 50 pixels wide, so it takes far fewer steps than a ray. The rays of the tile search only
+between the nearest and the furthest place that the 4×4 beams around it have found. A tile with
+nothing in between is sky.
 
 **Summit and bedrock.** The game knows the highest solid voxel that is loaded, and the depth
 below which nothing loaded holds air. A ray that is above the first and does not descend is sky.
@@ -48,18 +62,21 @@ Both end at once.
 Voxels lie in a flat grid, and the planet's curve is in the rays. `ray_path` in
 [rays.glsl](../shaders/rays.glsl) returns where a ray is after a given distance.
 The search covers the curve with short straight lines that never stray from it by more
-than an eighth of a voxel of the level they cross.
+than an eighth of a voxel of the level they cross. They are 631 metres long on level 0 and
+29 kilometres on level 11, so a cube takes only a few of them.
 
 ## Inside the ground
 
 While the camera is inside solid ground, a ray ignores solid voxels until it has reached
-air. You therefore see out of the ground, and passing a surface never fills the screen. A ray
-that goes down and is still in the ground at its lowest point shows nothing. It would come
-out only because the planet is round, hundreds of kilometres away.
+air, at least a whole leaf of 4×4×4 voxels. You therefore see out of the ground, and passing a
+surface never fills the screen. A ray that goes down and is still in the ground at its lowest
+point shows nothing. It would come out only because the planet is round, hundreds of kilometres
+away.
 
 Such a ray meets many surfaces from behind before it meets one from the front. Each node
 also stores how far the directions of its surfaces differ. If all of them face away from a
-beam, the beam passes the node without looking inside.
+beam, the beam passes the node without looking inside. A ray that meets a single voxel asks its
+leaf's plane instead, and goes on through the ground if that faces away.
 
 ## Edges
 
@@ -99,6 +116,9 @@ them twice would blur them in a visible ring around you.
 
 This is all the anti-aliasing there is. Each frame stands alone: nothing is taken from earlier
 frames, so nothing smears or leaves a trail.
+
+Finding edges costs O(pixels · 4 neighbours). Smoothing one pixel costs O(16 places ·
+4 neighbours), and tracing one O(4 rays · steps), at most 48 for each.
 
 Filters such as SMAA, FXAA, or CMAA2 look at the finished image and guess where an edge ran. Jord
 finds out from the voxels, so such a filter would only bend edges that are right already.
