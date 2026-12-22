@@ -312,14 +312,14 @@ impl Renderer {
         Ok(())
     }
 
-    /// Submits one frame of the current output size. `update` must hold everything the
-    /// streamer returned since the last submitted frame. The output is written after
-    /// `acquired` and is ready when `finished` is signalled.
+    /// Submits one frame of the current output size. `update` holds everything that the
+    /// streamer returned since the last submitted frame, and is empty afterwards. The output
+    /// is written after `acquired` and is ready when `finished` is signalled.
     pub fn render(
         &mut self,
         camera: &Camera,
         streamer: &Streamer,
-        update: &Update,
+        update: &mut Update,
         output: Output,
         acquired: Option<vk::Semaphore>,
         finished: Option<vk::Semaphore>,
@@ -395,6 +395,7 @@ impl Renderer {
             device.queue_submit2(self.gpu.queue, &[submit], vk::Fence::null())?;
         }
         self.submitted += 1;
+        *update = Update::default();
         Ok(())
     }
 

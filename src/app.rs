@@ -257,12 +257,11 @@ pub fn run() -> Result<()> {
         renderer.render(
             &camera,
             &streamer,
-            &update,
+            &mut update,
             image.output,
             Some(image.acquired),
             Some(image.finished),
         )?;
-        update = Update::default();
         let work = work.elapsed();
         presenter.present(&mut window, &image, size, frame)?;
         drawn = Some((camera, size));

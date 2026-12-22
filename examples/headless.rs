@@ -123,8 +123,7 @@ impl Headless {
             next_owner: self.gpu.queue_family,
         };
         self.renderer
-            .render(camera, &self.streamer, &self.update, output, None, None)?;
-        self.update = Update::default();
+            .render(camera, &self.streamer, &mut self.update, output, None, None)?;
         Ok(())
     }
 
