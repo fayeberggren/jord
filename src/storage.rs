@@ -61,10 +61,10 @@ impl SectorStorage {
     }
 
     /// Copies a sector into GPU memory; `None` when memory is exhausted.
-    /// O(words).
+    /// O(words + size classes).
     pub fn store(&self, words: &[u64]) -> Option<Allocation> {
         let class = size_class(words.len().div_ceil(UNIT_WORDS) as u32);
-        let place = self.reserve(class)?;
+        let (place, class) = self.reserve(class)?;
         // SAFETY: the reserved place is mapped, at least as long as `words`, and
         // belongs to this call alone until it is freed. The fence makes
         // write-combined stores visible before the entry is handed on.
@@ -84,7 +84,9 @@ impl SectorStorage {
         self.free.lock().unwrap()[allocation.class as usize].push(allocation.place);
     }
 
-    fn reserve(&self, class: usize) -> Option<Place> {
+    /// A place for a sector of a class, and the class of that place: a larger one when
+    /// no more memory is to be had. O(size classes).
+    fn reserve(&self, class: usize) -> Option<(Place, usize)> {
         let units = class_units(class);
         assert!(units < BLOCK_UNITS, "a sector never fills a block");
         {
@@ -93,24 +95,31 @@ impl SectorStorage {
                 free.resize_with(class + 1, Vec::new);
             }
             if let Some(place) = free[class].pop() {
-                return Some(place);
+                return Some((place, class));
             }
         }
         let mut newest = self.newest.lock().unwrap();
         if (newest.as_ref()).is_none_or(|block| block.next_unit + units > BLOCK_UNITS) {
+            let Some(place) = self.memory.allocate_block() else {
+                drop(newest);
+                let mut free = self.free.lock().unwrap();
+                return (free.iter_mut().enumerate().skip(class))
+                    .find_map(|(class, places)| Some((places.pop()?, class)));
+            };
             *newest = Some(NewestBlock {
-                place: self.memory.allocate_block()?,
+                place,
                 next_unit: 0,
             });
         }
         let block = newest.as_mut()?;
         let word = block.next_unit as usize * UNIT_WORDS;
         block.next_unit += units;
-        Some(Place {
+        let place = Place {
             // SAFETY: `next_unit` stays within the block.
             words: unsafe { block.place.words.add(word) },
             address: block.place.address + word as u64 * 8,
-        })
+        };
+        Some((place, class))
     }
 }
 
@@ -218,5 +227,21 @@ pub(crate) mod tests {
         storage.free(live.pop().unwrap());
         assert!(storage.store(&words).is_some());
         assert!(storage.store(&words).is_none());
+    }
+
+    #[test]
+    fn small_sectors_use_large_places_when_there_is_no_other_memory() {
+        let storage = host_storage(1);
+        let mut live = exhaust(&storage);
+        assert!(storage.store(&[7; 100]).is_none());
+        let is_large = |allocation: &Allocation| class_units(allocation.class as usize) > 10_000;
+        let large = live.iter().position(is_large).unwrap();
+        let entry = live[large].entry();
+        storage.free(live.swap_remove(large));
+        let small = storage.store(&[7; 100]).unwrap();
+        assert_eq!(small.entry(), entry);
+        // It is a large place again afterwards.
+        storage.free(small);
+        assert_eq!(storage.store(&[7; 40_000]).unwrap().entry(), entry);
     }
 }
