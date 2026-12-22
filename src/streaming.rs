@@ -424,23 +424,24 @@ impl Streamer {
                 0
             };
             let span = wanted.max(least).clamp(*SPANS.start(), *SPANS.end());
-            // A level is needed when the finer boxes end before the horizon as they are now.
-            let span = (!is_covered).then_some(span);
             let camera = view.camera.map(|axis| axis / scale);
-            self.advance(index, camera, span, frames, &mut update);
+            self.finish_boxes(index, camera, frames, &mut update);
+            // A level is needed when the finer boxes end before the horizon as they are now.
+            if !is_covered {
+                self.start_box(index, camera, span, frames);
+            }
             let span = (self.levels[index].visible).map_or(FIRST_SPAN, |visible| visible.span);
             is_covered |= (span as f64 / 2.0 - SLACK) * scale >= view.reach;
         }
         update
     }
 
-    /// Publishes, abandons, or starts a level's next box. `span` is `None` when the
-    /// level is not needed. O(1), and O(SLOTS^2) when one of these happens.
-    fn advance(
+    /// Drops a level's boxes that the camera has left, and publishes its next one once
+    /// that is complete. O(1), and O(SLOTS^2) when one of these happens.
+    fn finish_boxes(
         &mut self,
         index: usize,
         camera: [f64; 3],
-        span: Option<i64>,
         frames: FrameProgress,
         update: &mut Update,
     ) {
@@ -479,12 +480,17 @@ impl Streamer {
             level.freed_after = frames.submitted;
             update.changed = true;
         }
-        let Some(mut span) = span else { return };
-        if level.visible.is_none() {
-            span = span.min(FIRST_SPAN);
-        }
+    }
+
+    /// Starts loading a level's next box, of about `span` sectors along each edge, if the
+    /// camera or the span calls for one and there is room. O(1), and O(SLOTS^2) if so.
+    fn start_box(&mut self, index: usize, camera: [f64; 3], mut span: i64, frames: FrameProgress) {
+        let level = &mut self.levels[index];
         if level.target.is_some() {
             return;
+        }
+        if level.visible.is_none() {
+            span = span.min(FIRST_SPAN);
         }
         let mut allowed = [[i64::MIN, i64::MAX]; 3];
         if let Some(visible) = level.visible {
