@@ -55,6 +55,7 @@ pub fn low_bits(count: i32) -> u64 {
     }
 }
 
+#[derive(Clone)]
 struct EditedChunk {
     /// Final occupancy, terrain included.
     occupancy: Box<DenseChunk>,
@@ -64,6 +65,7 @@ struct EditedChunk {
 }
 
 /// Majority-reduced copies of an edited chunk for voxel levels 1 to 6.
+#[derive(Clone)]
 struct CoarseChunk {
     levels: [Vec<u64>; MAXIMUM_EDIT_LEVEL as usize],
 }
@@ -178,15 +180,8 @@ impl World {
                 coarse: OnceLock::new(),
             }))
         });
-        if Arc::get_mut(&mut snapshot.0).is_none() {
-            // A worker still reads the previous version.
-            *snapshot = EditSnapshot(Arc::new(EditedChunk {
-                occupancy: snapshot.0.occupancy.clone(),
-                changed: snapshot.0.changed.clone(),
-                coarse: OnceLock::new(),
-            }));
-        }
-        let chunk = Arc::get_mut(&mut snapshot.0).expect("the chunk was just made unique");
+        // Copies the chunk if a worker still reads the previous version.
+        let chunk = Arc::make_mut(&mut snapshot.0);
         let (column, bit) = local(p);
         chunk.occupancy[column] ^= 1 << bit;
         chunk.changed[column] ^= 1 << bit;
