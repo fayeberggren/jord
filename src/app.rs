@@ -116,13 +116,12 @@ pub fn run() -> Result<()> {
     }
     let gpu = Gpu::new(Instance::new()?, Some(window.device()))?;
     let mut presenter = Presenter::new(gpu.clone(), &mut window)?;
-    let (mut renderer, table) = Renderer::new(gpu.clone(), Mode::Normal)?;
+    let mut renderer = Renderer::new(gpu.clone(), Mode::Normal)?;
     let world = World::default();
     let mut camera = first_camera(&world);
     let mut streamer = Streamer::new(
         world,
         SectorStorage::new(Box::new(GpuBlocks::new(gpu))),
-        table,
         worker_count(),
         {
             let waker = window.waker();
@@ -171,7 +170,7 @@ pub fn run() -> Result<()> {
             drawn = None;
         }
         update.merge(streamer.update(View::new(&camera, extent.height), renderer.progress()?));
-        let is_changed = update.changed || !update.patches.is_empty() || renderer.is_unfinished();
+        let is_changed = update.changed || renderer.is_unfinished();
         if !is_changed && drawn == Some((camera, size)) {
             settled = Some((movement, size));
             continue;

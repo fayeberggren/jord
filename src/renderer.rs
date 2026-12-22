@@ -7,7 +7,7 @@ use crate::{
     gpu::{Buffer, COLOUR, Gpu, Image, Reader, Result, STORAGE_IMAGES},
     openness::{self, CUBE_EDGE, FillJob, Openness},
     pass::{Bindings, Kind, Pipeline, Sampler, shader},
-    streaming::{FrameProgress, LEVELS, Patches, SectorTable, Streamer, TableEntry, Update},
+    streaming::{FrameProgress, LEVELS, Patches, Streamer, TABLE_ENTRIES, TableEntry, Update},
 };
 use ash::vk;
 use std::sync::Arc;
@@ -125,7 +125,8 @@ pub struct Renderer {
     openness: Openness,
     targets: Option<Targets>,
     slots: Vec<Slot>,
-    table: Arc<Buffer>,
+    /// A [`TableEntry`] for each slot of every level.
+    table: Buffer,
     pool: vk::CommandPool,
     queries: vk::QueryPool,
     /// Counts finished frames.
@@ -177,8 +178,7 @@ fn beams(image: vk::Extent2D) -> [u32; 2] {
 }
 
 impl Renderer {
-    /// Also returns the table that the shaders read, for the streamer that fills it.
-    pub fn new(gpu: Arc<Gpu>, mode: Mode) -> Result<(Self, SectorTable)> {
+    pub fn new(gpu: Arc<Gpu>, mode: Mode) -> Result<Self> {
         let sampler = Sampler::new(&gpu)?;
         let bindings = Bindings::new(
             &gpu,
@@ -208,9 +208,8 @@ impl Renderer {
             },
             bindings,
         };
-        // SAFETY: all handles are live, and create infos outlive their calls. The table is
-        // zeroed, large enough, and kept alive by its owner. On an error the process ends,
-        // which releases what was created before it.
+        // SAFETY: all handles are live, and create infos outlive their calls. On an
+        // error the process ends, which releases what was created before it.
         unsafe {
             let device = &gpu.device;
             let pool = device.create_command_pool(
@@ -251,10 +250,9 @@ impl Renderer {
                     })
                 })
                 .collect::<Result<_>>()?;
-            let bytes = SectorTable::ENTRIES * size_of::<TableEntry>();
-            let table = Arc::new(Buffer::zeroed(&gpu, bytes as u64)?);
-            let entries = SectorTable::new(table.mapped.cast(), table.clone());
-            let renderer = Self {
+            let bytes = TABLE_ENTRIES * size_of::<TableEntry>();
+            let table = Buffer::zeroed(&gpu, bytes as u64)?;
+            Ok(Self {
                 compute,
                 _sampler: sampler,
                 _cubes: cubes,
@@ -267,8 +265,7 @@ impl Renderer {
                 timeline,
                 submitted: 0,
                 gpu,
-            };
-            Ok((renderer, entries))
+            })
         }
     }
 

@@ -144,8 +144,8 @@ hold some 15.600 of them.
 
 Each level has a table with 64×64×64 places. A sector's place is its position modulo 64, so its
 entry stays where it is while the cube moves, and only what comes in is written. A cube has at
-most 60 sectors along an edge, which leaves room for the sectors of its next position. No frame
-that is being drawn reads those places, so they can be filled meanwhile.
+most 60 sectors along an edge, which leaves room for the sectors of its next position. The
+graphics card writes new entries itself, between two frames, so no frame sees one change.
 
 An entry has 16 bytes: where the tree is, and the slab around the whole sector. Two bits for each
 sector stand apart from the table and tell whether it is not air and whether it has a tree. They

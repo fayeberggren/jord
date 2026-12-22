@@ -2,12 +2,12 @@
 //!
 //! Level `n` is a cube of sectors whose voxels have an edge of 2^n base voxels.
 //! [`workers`](crate::workers) build sectors; [`Streamer::update`] only moves and resizes
-//! boxes, writes table entries, and publishes a new box once every sector in it is
-//! ready, so a visible box never has holes.
+//! boxes, and publishes a new box once every sector in it is ready, so a visible box
+//! never has holes.
 //!
-//! Each level's sector table is a torus of [`SLOTS`]^3 entries. The slots
-//! outside the visible box are never read by the GPU, which makes them safe to
-//! fill for the box's next position while frames are in flight.
+//! Each level's sector table is a torus of [`SLOTS`]^3 entries. It changes only as part of a
+//! frame, by [`Update::patches`], so frames in flight never see a change. The memory of a
+//! dropped sector is free once they have finished.
 
 use crate::{
     bits::{low_bits, set_bits},
@@ -20,9 +20,7 @@ use crate::{
     world::{MAXIMUM_EDIT_LEVEL, PLANET_RADIUS, VOXEL_EDGE, Voxel, VoxelCoordinate, World},
 };
 use std::{
-    any::Any,
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
-    ptr::NonNull,
     sync::{
         Arc, RwLock,
         mpsc::{self, Receiver},
@@ -32,7 +30,9 @@ use std::{
 };
 
 pub const LEVELS: usize = 12;
-pub const LEVEL_SLOTS: usize = (SLOTS * SLOTS * SLOTS) as usize;
+const LEVEL_SLOTS: usize = (SLOTS * SLOTS * SLOTS) as usize;
+/// Entries in the sector tables of all levels.
+pub const TABLE_ENTRIES: usize = LEVELS * LEVEL_SLOTS;
 /// Sectors along each edge of the smallest and largest visible boxes. The largest
 /// leaves room in the torus for the sectors that enter when it moves.
 pub const SPANS: std::ops::RangeInclusive<i64> = 20..=SLOTS - 4;
@@ -126,7 +126,7 @@ impl Default for Contents {
     }
 }
 
-/// New values, by index, of table entries that frames in flight may be reading.
+/// New entries of the sector table, by index.
 pub type Patches = BTreeMap<u32, TableEntry>;
 
 /// What rays need to know about a mixed sector before they look inside.
@@ -183,11 +183,11 @@ fn reach(height: f64) -> f64 {
 
 #[derive(Default)]
 pub struct Update {
-    /// Apply before the next frame reads the table.
+    /// To be written after the last frame has read the table and before the next one does.
     pub patches: Patches,
     /// Levels and positions of visible sectors that hold something else now.
     pub replaced: Vec<(usize, SectorPosition)>,
-    /// Something visible changed.
+    /// Something visible changed, so that the last image is no longer right.
     pub changed: bool,
 }
 impl Update {
@@ -196,32 +196,6 @@ impl Update {
         self.patches.extend(later.patches);
         self.replaced.extend(later.replaced);
         self.changed |= later.changed;
-    }
-}
-
-/// The mapped sector table: [`LEVEL_SLOTS`] entries for each level.
-pub struct SectorTable {
-    entries: NonNull<TableEntry>,
-    _owner: Arc<dyn Any + Send + Sync>,
-}
-// SAFETY: mapped memory has no thread affinity and is only written through
-// `&mut Streamer`.
-unsafe impl Send for SectorTable {}
-impl SectorTable {
-    pub const ENTRIES: usize = LEVELS * LEVEL_SLOTS;
-    /// # Safety
-    /// `entries` points to [`Self::ENTRIES`] entries that stay mapped while `owner`
-    /// lives.
-    pub unsafe fn new(entries: NonNull<TableEntry>, owner: Arc<dyn Any + Send + Sync>) -> Self {
-        Self {
-            entries,
-            _owner: owner,
-        }
-    }
-    fn write(&mut self, index: usize, entry: TableEntry) {
-        assert!(index < Self::ENTRIES);
-        // SAFETY: in bounds, and no frame in flight reads this slot.
-        unsafe { self.entries.add(index).write_volatile(entry) };
     }
 }
 
@@ -271,8 +245,6 @@ struct Level {
     contents: Contents,
     /// A visible sector changed since `contents` was computed.
     is_stale: bool,
-    /// Slots outside `visible` may be written once this many frames completed.
-    exclusive_after: u64,
     /// The memory of dropped sectors is free once this many frames completed.
     freed_after: u64,
     target: Option<Target>,
@@ -284,7 +256,6 @@ struct Level {
 pub struct Streamer {
     world: Arc<RwLock<Edited>>,
     storage: Arc<SectorStorage>,
-    table: SectorTable,
     levels: Vec<Level>,
     queue: Arc<Queue>,
     results: Receiver<BuiltColumn>,
@@ -321,7 +292,6 @@ impl Streamer {
     pub fn new(
         world: World,
         storage: SectorStorage,
-        table: SectorTable,
         workers: usize,
         notify: impl Fn() + Send + Sync + 'static,
     ) -> std::io::Result<Self> {
@@ -329,14 +299,12 @@ impl Streamer {
         let mut streamer = Self {
             world: Arc::new(RwLock::new(Edited { world, edits: 0 })),
             storage: Arc::new(storage),
-            table,
             levels: (0..LEVELS)
                 .map(|_| Level {
                     columns: (0..SLOTS * SLOTS).map(|_| Column::default()).collect(),
                     visible: None,
                     contents: Contents::default(),
                     is_stale: false,
-                    exclusive_after: 0,
                     freed_after: 0,
                     target: None,
                     too_wide: None,
@@ -433,7 +401,7 @@ impl Streamer {
             self.storage.free(allocation);
         }
         while let Ok(built) = self.results.try_recv() {
-            self.accept(built, frames, &mut update);
+            self.accept(built, frames.submitted, &mut update);
         }
         for level in self.levels.iter_mut().filter(|level| level.is_stale) {
             level.summarise();
@@ -516,7 +484,6 @@ impl Streamer {
         if is_smaller {
             level.evict(frames.submitted, &mut self.retired);
             level.summarise();
-            level.exclusive_after = level.exclusive_after.max(frames.submitted);
             level.freed_after = frames.submitted;
             update.changed = true;
         }
@@ -583,9 +550,9 @@ impl Streamer {
 
     /// Stores the sectors of a finished job that are still wanted. O(sectors), and
     /// O(pending jobs) when memory has run out.
-    fn accept(&mut self, built: BuiltColumn, frames: FrameProgress, update: &mut Update) {
+    fn accept(&mut self, built: BuiltColumn, submitted: u64, update: &mut Update) {
         self.jobs -= 1;
-        let (job, submitted) = (built.job, frames.submitted);
+        let job = built.job;
         let SectorColumn { level: index, x, z } = job.column;
         let index = index as usize;
         let level = &mut self.levels[index];
@@ -615,8 +582,6 @@ impl Streamer {
         let column = &mut level.columns[column_index(x, z)];
         let replaced = column.take_trees(accepted);
         (self.retired).extend(replaced.map(|allocation| (submitted, allocation)));
-        // Frames in flight may read any slot of an older visible box.
-        let is_shared = frames.completed < level.exclusive_after;
         for tree in built.trees {
             let row = tree.row;
             if accepted >> row & 1 == 0 {
@@ -628,13 +593,7 @@ impl Streamer {
                 tree: tree.allocation.address(),
                 slab: tree.slab,
             };
-            if is_shared || visible >> row & 1 == 1 {
-                update.patches.insert(slot as u32, entry);
-                // The next frame's patch must not overtake a later write.
-                level.exclusive_after = submitted + 1;
-            } else {
-                self.table.write(slot, entry);
-            }
+            update.patches.insert(slot as u32, entry);
             column.trees.push(tree);
         }
         column.loaded |= accepted;
@@ -855,7 +814,6 @@ mod tests {
         column_index(x, z) * SLOTS as usize + slot(y)
     }
 
-    struct HostTable(Vec<TableEntry>);
     /// A frame that the graphics card has yet to draw. It may get to it at any time until the
     /// frame counts as completed.
     struct Frame {
@@ -865,7 +823,7 @@ mod tests {
     }
     struct Fixture {
         streamer: Streamer,
-        table: Arc<HostTable>,
+        table: Vec<TableEntry>,
         /// What has changed since the last frame.
         update: Update,
         in_flight: VecDeque<Frame>,
@@ -874,15 +832,9 @@ mod tests {
     }
     impl Fixture {
         fn new(world: World, blocks: usize) -> Self {
-            let table = Arc::new(HostTable(vec![TableEntry::default(); SectorTable::ENTRIES]));
-            let entries = NonNull::new(table.0.as_ptr().cast_mut()).unwrap();
-            // SAFETY: the vector never moves and lives as long as its owner. Tests
-            // only read it through volatile reads after the writes they expect.
-            let shared = unsafe { SectorTable::new(entries, table.clone()) };
-            let streamer = Streamer::new(world, host_storage(blocks), shared, 4, || {}).unwrap();
             Self {
-                streamer,
-                table,
+                streamer: Streamer::new(world, host_storage(blocks), 4, || {}).unwrap(),
+                table: vec![TableEntry::default(); TABLE_ENTRIES],
                 update: Update::default(),
                 in_flight: VecDeque::new(),
                 frames: FrameProgress {
@@ -914,22 +866,13 @@ mod tests {
         fn complete_frame(&mut self) {
             let frame = self.in_flight.pop_front().unwrap();
             for (index, entry) in &frame.patches {
-                // SAFETY: single-threaded access to an entry of the live table.
-                unsafe {
-                    (self.table.0.as_ptr().cast_mut())
-                        .add(*index as usize)
-                        .write_volatile(*entry);
-                }
+                self.table[*index as usize] = *entry;
             }
             for (index, entry, root) in &frame.trees {
-                assert_eq!(self.table_entry(*index), *entry, "entry {index}");
+                assert_eq!(self.table[*index], *entry, "entry {index}");
                 assert_eq!(read(entry.tree, 4), root, "tree {index}");
             }
             self.frames.completed += 1;
-        }
-        fn table_entry(&self, index: usize) -> TableEntry {
-            // SAFETY: a read of the live table, inside its bounds.
-            unsafe { (&raw const self.table.0[index]).read_volatile() }
         }
         /// The trees in all visible boxes, each of which has to be complete.
         fn visible_trees(&self) -> Vec<(usize, TableEntry, [u64; 4])> {
@@ -991,7 +934,7 @@ mod tests {
                 job,
             };
             self.streamer.jobs += 1;
-            (self.streamer).accept(built, self.frames, &mut self.update);
+            (self.streamer).accept(built, self.frames.submitted, &mut self.update);
         }
         /// Submits frames until something has happened.
         fn wait(&mut self, camera: [f64; 3], reach: f64, is_done: impl Fn(&Self) -> bool) {
@@ -1031,7 +974,7 @@ mod tests {
                 let entry = (patches
                     .find_map(|patches| patches.get(&(index as u32)))
                     .copied())
-                .unwrap_or_else(|| self.table_entry(index));
+                .unwrap_or(self.table[index]);
                 let words = read(entry.tree, 60_000);
                 tree_voxel(words, voxel.map(|axis| (axis & 255) as usize))
             } else {
