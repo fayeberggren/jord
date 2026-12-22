@@ -4,13 +4,15 @@
 //! words that hold no absolute addresses, so the words can live anywhere.
 //!
 //! ```text
-//! node  = [occupied, mixed, child words offset and slab]   children of 64, 16, 4 voxels
-//! leaf  = occupancy of 4x4x4 voxels                        children of the 4-voxel nodes
-//! child = y + 4x + 16z                                     bit index in every mask
+//! node  = [occupied, mixed, children and cone, planes]   children of 64, 16, 4 voxels
+//! leaf  = occupancy of 4x4x4 voxels                      children of the 4-voxel nodes
+//! child = y + 4x + 16z                                   bit index in every mask
 //! ```
 //!
-//! A node's [`Slab`] lies between two parallel planes: on one side of it the node is
-//! solid, on the other side air, so rays only have to look inside it.
+//! `children` is the word offset of the first mixed child, in the lower half of its word.
+//! The cone, a direction with a spread, and the two planes at right angles to it are the
+//! node's [`Slab`]: on one side of it the node is solid, on the other side air, so rays
+//! only have to look inside it.
 //!
 //! An occupied child that is not mixed is solid throughout and stores nothing.
 //! Mixed children are contiguous, in bit order. A node's leaves are followed by one
