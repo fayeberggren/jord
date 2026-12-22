@@ -18,9 +18,18 @@ The grid itself is flat and has no edge. It is bent when it is drawn: a view ray
 straight in space, becomes a curve through the flat grid. The curve is that of a planet with
 Earth's mean radius, 6371 kilometres, so land sinks behind the horizon as it does on Earth.
 
-From standing height the curve hardly shows. At 1440 lines and an 85° field of view, the
-middle of the horizon stands about 8 pixels above its ends from 600 metres up, 20 from
-3 kilometres, 40 from 12, and 90 from 55.
+From standing height the curve hardly shows. In an image of 2560×1440 pixels with an 85° field
+of view, the middle of a bare horizon stands above its ends by:
+
+| Height of the camera | Pixels |
+| --- | --- |
+| 1,7 m | 0,5 |
+| 600 m | 10 |
+| 3 km | 22 |
+| 12 km | 44 |
+| 55 km | 94 |
+
+Hills on the horizon hide a little of it.
 
 The planet has no other side: you can go straight on forever without coming back.
 [Plans](plans.md) describes real round planets.
