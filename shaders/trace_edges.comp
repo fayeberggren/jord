@@ -3,18 +3,11 @@
 // Smooths listed pixels with several rays spread over each. Every invocation traces one
 // ray, so that long ones do not add up.
 
-#include "world.glsl"
-#include "rays.glsl"
-#include "search.glsl"
-#include "hit.glsl"
-#include "trace.glsl"
 #include "beams.glsl"
-#include "material.glsl"
-#include "openness.glsl"
-#include "lighting.glsl"
-#include "shading.glsl"
-#include "image.glsl"
 #include "edges.glsl"
+#include "image.glsl"
+#include "shading.glsl"
+#include "trace.glsl"
 
 // Together with the pixel's centre, they divide its width and its height evenly.
 const uint sample_count = 4u;

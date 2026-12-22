@@ -1,5 +1,7 @@
 // The list of pixels on edges, which `find_edges.comp` fills and `trace_edges.comp` goes
 // through. Matches src/renderer.rs.
+#ifndef EDGES_GLSL
+#define EDGES_GLSL
 
 const uint edges_per_group = 64u;
 const uint greatest_group_count = 65535u;
@@ -17,3 +19,4 @@ bool edge_has_gap(uint edge)
 {
     return edge >> 31 != 0u;
 }
+#endif

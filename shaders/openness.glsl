@@ -4,6 +4,9 @@
 // solid. In hollows it is more, on ridges less. That is looked up at every scale, from a
 // quarter of a metre to kilometres, in blurred copies of the voxels. What one scale adds
 // averages out over a landscape, so nothing shows where the finer ones end.
+#ifndef OPENNESS_GLSL
+#define OPENNESS_GLSL
+#include "world.glsl"
 
 const float openness_strength = 0.45;
 const float least_openness = 0.25;       // Keeps deep caves from turning black.
@@ -32,3 +35,4 @@ float openness_at(vec3 position)
     }
     return clamp(exp(-openness_strength * excess), least_openness, greatest_openness);
 }
+#endif

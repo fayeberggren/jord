@@ -1,4 +1,7 @@
 // The image being drawn.
+#ifndef IMAGE_GLSL
+#define IMAGE_GLSL
+#include "world.glsl"
 
 // Its colours, sRGB-encoded, and how much more rays through the pixel would improve each, from
 // 0 to 1.
@@ -20,3 +23,4 @@ vec3 decoded(vec3 value)
     return mix(pow((value + 0.055) / 1.055, vec3(2.4)), value / 12.92,
         lessThanEqual(value, vec3(0.04045)));
 }
+#endif

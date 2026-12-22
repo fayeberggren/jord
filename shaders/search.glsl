@@ -1,4 +1,8 @@
 // Searches a straight line through one level for the first voxel, or the first air.
+#ifndef SEARCH_GLSL
+#define SEARCH_GLSL
+#include "rays.glsl"
+#include "world.glsl"
 
 // A straight line through one level, in cells.
 struct Line {
@@ -290,3 +294,4 @@ bool search(const bool is_beam, vec2 width, int index, Level level, Line line, f
     walk.is_inside = walk.is_inside && (chord.is_mirrored.y || finish >= end);
     return false;
 }
+#endif

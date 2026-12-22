@@ -2,6 +2,12 @@
 //
 // The ray's curve is followed as straight lines short enough to stay within an eighth of a
 // voxel of it. Each level is searched from where the ray leaves the next finer one.
+#ifndef TRACE_GLSL
+#define TRACE_GLSL
+#include "hit.glsl"
+#include "rays.glsl"
+#include "search.glsl"
+#include "world.glsl"
 
 // No ray needs more lines than this to cross a level.
 const int line_limit = 128;
@@ -78,3 +84,4 @@ Hit trace(vec3 direction, float start, float limit, out uint steps)
     }
     return no_hit();
 }
+#endif

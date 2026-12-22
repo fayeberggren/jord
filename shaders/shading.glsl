@@ -1,4 +1,12 @@
 // The colour a pixel receives from the voxels it covers.
+#ifndef SHADING_GLSL
+#define SHADING_GLSL
+#include "hit.glsl"
+#include "lighting.glsl"
+#include "material.glsl"
+#include "openness.glsl"
+#include "rays.glsl"
+#include "world.glsl"
 
 // The axis that the largest faces of a plane's voxels look along.
 int tread_axis(vec3 normal)
@@ -358,3 +366,4 @@ vec3 surface_colour(Hit hit, vec3 direction, out float sharpness)
     }
     return light * base_colour();
 }
+#endif

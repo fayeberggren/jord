@@ -1,4 +1,7 @@
 // What voxels are made of: their colour before any light falls on them.
+#ifndef MATERIAL_GLSL
+#define MATERIAL_GLSL
+#include "world.glsl"
 
 // How much darker than its material a voxel can be.
 const float grain_strength = 0.15;
@@ -19,3 +22,4 @@ float grain(ivec3 voxel)
     hash = (hash ^ hash >> 12) * 0x297a2d39u;
     return 1.0 - grain_strength * float(hash >> 8) * (1.0 / 16777216.0);
 }
+#endif

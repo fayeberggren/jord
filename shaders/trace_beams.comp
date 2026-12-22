@@ -3,12 +3,8 @@
 // Measures between which distances rays might meet anything, at the corners of the tiles
 // that the image is divided into.
 
-#include "world.glsl"
-#include "rays.glsl"
-#include "search.glsl"
-#include "hit.glsl"
-#include "trace.glsl"
 #include "beams.glsl"
+#include "trace.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
 

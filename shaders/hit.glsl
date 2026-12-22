@@ -1,4 +1,8 @@
 // What a view ray hit first: the face of a voxel.
+#ifndef HIT_GLSL
+#define HIT_GLSL
+#include "rays.glsl"
+#include "world.glsl"
 
 struct Hit {
     bool is_found;
@@ -76,3 +80,4 @@ uvec3 face_plane(uvec4 stored)
     uint cell = axis == 0u ? stored.x : axis == 1u ? stored.x >> 14 : stored.y;
     return uvec3(stored.x >> 28, axis, cell & 0x3fffu);
 }
+#endif

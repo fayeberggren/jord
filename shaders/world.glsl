@@ -1,13 +1,14 @@
-#extension GL_EXT_buffer_reference2 : require
-#extension GL_EXT_scalar_block_layout : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
-#extension GL_EXT_control_flow_attributes : require
-
 // The loaded world as the GPU sees it, and lookups into it. The layouts match
 // src/frame.rs, src/openness.rs, src/renderer.rs, src/streaming.rs, and src/sector.rs.
 //
 // Positions inside a level are "cells": voxels of that level, counted from the
 // level box's origin, always in 0..cell_limit.
+#ifndef WORLD_GLSL
+#define WORLD_GLSL
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_control_flow_attributes : require
 
 const int level_count = 12;
 const int scale_count = 14;
@@ -240,3 +241,4 @@ float cone_spread(uint cone)
 {
     return sqrt(2.0) / cone_spread_scale * float(cone >> 24);
 }
+#endif

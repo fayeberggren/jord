@@ -2,13 +2,9 @@
 
 // Finds what the ray through each pixel's centre hits.
 
-#include "world.glsl"
-#include "rays.glsl"
-#include "search.glsl"
-#include "hit.glsl"
-#include "trace.glsl"
 #include "beams.glsl"
 #include "image.glsl"
+#include "trace.glsl"
 
 layout(local_size_x = tile, local_size_y = tile) in;
 

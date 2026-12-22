@@ -2,11 +2,10 @@
 
 // Lists the pixels with an edge between them and a neighbour, which one ray does not describe.
 
-#include "world.glsl"
-#include "rays.glsl"
+#include "edges.glsl"
 #include "hit.glsl"
 #include "image.glsl"
-#include "edges.glsl"
+#include "rays.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
 

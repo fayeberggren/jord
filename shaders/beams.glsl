@@ -1,4 +1,9 @@
 // Between which distances the rays through each part of the image might meet anything.
+#ifndef BEAMS_GLSL
+#define BEAMS_GLSL
+#include "image.glsl"
+#include "rays.glsl"
+#include "world.glsl"
 
 // Those of a beam through each corner of the image's tiles, beginning one tile before the
 // first pixel: metres, with nothing between them if the beam meets nothing.
@@ -39,3 +44,4 @@ vec2 tile_range(ivec2 pixel)
     }
     return safe_range(range);
 }
+#endif

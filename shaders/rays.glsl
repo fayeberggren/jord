@@ -2,6 +2,9 @@
 //
 // The world is flat in logical space and wrapped around the planet when drawn, so a straight
 // view ray is a curve in logical space.
+#ifndef RAYS_GLSL
+#define RAYS_GLSL
+#include "world.glsl"
 
 // Direction of the ray through a place in the image, in pixels.
 vec3 view_ray(vec2 pixel)
@@ -30,3 +33,4 @@ vec3 ray_velocity(vec3 direction, float t, float length)
 {
     return (ray_path(direction, t + length) - ray_path(direction, t)) / length;
 }
+#endif

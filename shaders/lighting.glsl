@@ -1,4 +1,7 @@
 // Light that arrives at voxel faces, in linear units from 0 to 1.
+#ifndef LIGHTING_GLSL
+#define LIGHTING_GLSL
+#include "world.glsl"
 
 // How much a face darkens when voxels stand all around it.
 const float contact_strength = 0.4;
@@ -64,3 +67,4 @@ vec3 mean_contact_light(vec3 normal)
         + min(sum / size, 1.0) + min(difference / size, 1.0);
     return 1.0 - contact_strength / 8.0 * count;
 }
+#endif
