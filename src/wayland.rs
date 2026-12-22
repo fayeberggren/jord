@@ -33,8 +33,9 @@ pub enum Argument<'a> {
     Text(&'a str),
 }
 
+/// What has become of an object's id.
 #[derive(Clone, Copy)]
-enum Slot<O> {
+enum State<O> {
     Free,
     Live(O),
     /// Destroyed by us, while events for it may still be on their way.
@@ -91,7 +92,7 @@ pub struct Connection<O> {
     /// Nothing more will arrive.
     is_closed: bool,
     /// Every object by its id, from [`FIRST_FREE_ID`] on.
-    objects: Vec<Slot<O>>,
+    objects: Vec<State<O>>,
     free: Vec<u32>,
 }
 impl<O: Copy + Debug> Connection<O> {
@@ -117,24 +118,24 @@ impl<O: Copy + Debug> Connection<O> {
     /// Reserves an id for an object that the next request creates. O(1).
     pub fn create(&mut self, object: O) -> u32 {
         if let Some(id) = self.free.pop() {
-            self.objects[(id - FIRST_FREE_ID) as usize] = Slot::Live(object);
+            self.objects[(id - FIRST_FREE_ID) as usize] = State::Live(object);
             return id;
         }
-        self.objects.push(Slot::Live(object));
+        self.objects.push(State::Live(object));
         FIRST_FREE_ID + self.objects.len() as u32 - 1
     }
 
     /// Sends a request that destroys its object. O(1).
     pub fn destroy(&mut self, id: u32, opcode: u16) {
         self.request(id, opcode, &[]);
-        if let Some(slot) = self.slot(id)
-            && let Slot::Live(object) = *slot
+        if let Some(state) = self.state(id)
+            && let State::Live(object) = *state
         {
-            *slot = Slot::Destroyed(object);
+            *state = State::Destroyed(object);
         }
     }
 
-    fn slot(&mut self, id: u32) -> Option<&mut Slot<O>> {
+    fn state(&mut self, id: u32) -> Option<&mut State<O>> {
         let index = id.checked_sub(FIRST_FREE_ID)?;
         self.objects.get_mut(index as usize)
     }
@@ -284,9 +285,9 @@ impl<O: Copy + Debug> Connection<O> {
                 self.handle_display(event)?;
                 continue;
             }
-            let (object, is_late) = match self.slot(event.id) {
-                Some(Slot::Live(object)) => (*object, false),
-                Some(Slot::Destroyed(object)) => (*object, true),
+            let (object, is_late) = match self.state(event.id) {
+                Some(State::Live(object)) => (*object, false),
+                Some(State::Destroyed(object)) => (*object, true),
                 _ => return Err("The compositor sent an event for an unknown object".into()),
             };
             return Ok(Some(Event {
@@ -304,17 +305,17 @@ impl<O: Copy + Debug> Connection<O> {
         match event.opcode {
             DISPLAY_ERROR => {
                 let (id, code, text) = (event.uint()?, event.uint()?, event.text()?);
-                let object = match self.slot(id) {
-                    Some(Slot::Live(object) | Slot::Destroyed(object)) => format!("{object:?}"),
+                let object = match self.state(id) {
+                    Some(State::Live(object) | State::Destroyed(object)) => format!("{object:?}"),
                     _ => format!("object {id}"),
                 };
                 Err(format!("The compositor reports error {code} of {object}: {text}").into())
             }
             DISPLAY_DELETE_ID => {
                 let id = event.uint()?;
-                match self.slot(id) {
-                    Some(slot @ (Slot::Live(_) | Slot::Destroyed(_))) => {
-                        *slot = Slot::Free;
+                match self.state(id) {
+                    Some(state @ (State::Live(_) | State::Destroyed(_))) => {
+                        *state = State::Free;
                         self.free.push(id);
                         Ok(())
                     }
@@ -387,7 +388,7 @@ pub(crate) mod tests {
     /// The id that an object has or had last. O(ids).
     pub fn id_of<O: Copy + PartialEq>(connection: &Connection<O>, object: O) -> u32 {
         let index = (connection.objects.iter()).rposition(
-            |slot| matches!(slot, Slot::Live(known) | Slot::Destroyed(known) if *known == object),
+            |state| matches!(state, State::Live(known) | State::Destroyed(known) if *known == object),
         );
         FIRST_FREE_ID + index.unwrap() as u32
     }
