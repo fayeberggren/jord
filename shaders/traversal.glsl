@@ -36,6 +36,7 @@ vec3 ray_path(vec3 direction, float t)
 // decreases a coordinate.
 struct Chord {
     bvec3 is_mirrored;
+    ivec3 mirror;            // Bits that differ in a mirrored cell of the level.
     ivec3 base;              // Cell at the start.
     vec3 start;              // Position inside it.
     vec3 speed;              // Cells per metre.
@@ -45,16 +46,18 @@ Chord make_chord(ivec3 cell, vec3 fraction, vec3 velocity)
 {
     Chord chord;
     chord.is_mirrored = lessThan(velocity, vec3(0.0));
+    chord.mirror = mix(ivec3(0), ivec3(cell_limit - 1), chord.is_mirrored);
+    // Not by its bits, as a chord may start outside the level.
     chord.base = mix(cell, cell_limit - 1 - cell, chord.is_mirrored);
     chord.start = mix(fraction, 1.0 - fraction, chord.is_mirrored);
     chord.speed = abs(velocity);
     chord.slowness = 1.0 / chord.speed;
     return chord;
 }
-// Turns mirrored cells into real ones and back.
+// Turns mirrored cells of the level into real ones and back.
 ivec3 mirrored(Chord chord, ivec3 cell)
 {
-    return mix(cell, cell_limit - 1 - cell, chord.is_mirrored);
+    return cell ^ chord.mirror;
 }
 
 // Word offset of the plane of the leaf around a cell. The planes follow the leaves of the
@@ -109,7 +112,7 @@ bool advance(const bool is_beam, vec2 width, int level, uint origin_slot, Chord 
     float begin, float end, bool starts_inside, inout bool is_inside, inout Walk walk,
     inout uint steps)
 {
-    uint child_flip = child_index(mix(ivec3(0), ivec3(3), chord.is_mirrored), 0);
+    uint child_flip = child_index(chord.mirror, 0);
     vec3 first_side = (1.0 - chord.start) * chord.slowness;
     ivec3 cell = walk.cell;
     int shift = 8;

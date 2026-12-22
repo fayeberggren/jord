@@ -108,8 +108,8 @@ uint rank(uvec2 mask, uint bit)
 // Index of the child that contains a cell, for children of 2^shift cells.
 uint child_index(ivec3 cell, int shift)
 {
-    ivec3 local = cell >> shift & 3;
-    return uint(local.y | local.x << 2 | local.z << 4);
+    uvec3 local = bitfieldExtract(uvec3(cell), shift, 2);
+    return local.y | local.x << 2 | local.z << 4;
 }
 
 Contents read_group(int level, ivec3 cell)
