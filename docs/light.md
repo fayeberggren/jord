@@ -100,18 +100,18 @@ faces it covers.
 The voxels themselves are always stored one by one. In addition, each leaf stores the plane
 that its voxels round off. That is enough to work out how full-size voxels would form steps
 along it, which sides of them you see, and how much of the pixel each side fills.
-[shading.glsl](../shaders/shading.glsl) does it in three ways:
+[shading.glsl](../shaders/shading.glsl) does it in four ways:
 
 | Voxel width on screen | Function | Method |
 | --- | --- | --- |
 | over 3,5 pixels | `face_light` | The face itself |
 | 1,1 to 2,5 pixels | `stepped_light` | Eight short rays through the steps along the plane |
 | under 0,8 pixels | `plane_light` | A formula for the average of all steps |
+| under 0,8 pixels, on [rough](#ground-rougher-than-its-voxels-show) planes | `rough_light` | The average of 16 slopes |
 
 Between these widths, two methods are mixed. On ground seen at a very flat angle, the formula
-also takes the place of the short rays. The width is always that of a full-size voxel, and no
-method but the first knows which level a ray ended in. Voxels of 128 metres are therefore lit as
-the full-size voxels they stand for.
+also takes the place of the short rays. The width is always that of a full-size voxel. Voxels of
+128 metres are therefore lit as the full-size voxels they stand for.
 
 The grain is averaged over the pixel as well. Four voxels stand for all that the pixel covers, and
 their difference from the mean shrinks as more voxels share the pixel. Beyond 256 voxels only the
@@ -122,7 +122,34 @@ mean remains.
 | `face_light` | O(1), with at most 4 leaves to read |
 | `stepped_light` | O(8 rays · voxels between the highest and the lowest step), at most 32 |
 | `plane_light` | O(steps under the pixel), at most 6 |
+| `rough_light` | O(slopes), which are 16 |
 
 The edge of a hill is thinner than any pixel far away, but the coarse voxels there are not. A
 ray that meets such a voxel on the slope behind the edge gets the light of a slope that rises
 towards you just as steeply. Without this, distant ridges would be lined with bright dots.
+
+## Ground rougher than its voxels show
+
+Where voxels are many metres wide, the ground has hills that they cannot show. On steeper ground
+more of what you see are the sides of full-size voxels, which get other light than their tops. The
+average light of hills is therefore not that of the plane through them, and without its hills the
+ground would change its brightness wherever one level ends and the next begins.
+
+The plane of a leaf therefore also stores how *rough* the ground is: how far its slopes are spread
+around the plane's. The [terrain](world.md#terrain) knows this from which layers a level leaves out.
+`relief_light` in [relief.glsl](../shaders/relief.glsl) averages the light of 16 slopes that are
+spread as far, four along x times four along z. Each counts as much as you see of it, so slopes that
+face you count more, and those hidden behind a hill count nothing. The 16 have the same mean, the
+same mean size, and the same mean square as all slopes of such ground. Their average is mostly within
+0,5 % of that of all where you look down by 45° or more, and within 1 % at 20°.
+
+Planes on levels 0 to 5 have no roughness.
+
+A pixel far away may also cover several hills that its voxels do show, while its ray meets only one
+of them. `rough_light` moves the slope towards the mean of all hills by the share of them that the
+pixel covers, and adds what the slope loses to the roughness. This keeps the image calm without
+changing its mean.
+
+[Openness](#openness) sees only hills that the voxels show. Its cubes end 131 kilometres away, and
+far away only the wide ones reach the ground. They measure over kilometres, where hills that a
+level leaves out are too small to matter, so nothing counts twice.

@@ -6,6 +6,7 @@
 #include "material.glsl"
 #include "openness.glsl"
 #include "rays.glsl"
+#include "relief.glsl"
 #include "sky.glsl"
 #include "world.glsl"
 
@@ -59,6 +60,20 @@ Footprint make_footprint(vec3 normal, ivec3 origin, vec3 centre, vec3 view, vec3
     up -= view * (dot(normal, up) / slant);
     return Footprint(normal, origin, view, centre, right, up,
         towards_faces(hit.ground, frame.sun));
+}
+
+// Of the variance of what changes with waves of some width along the ground, the share that is left
+// between pixels that each show its mean under their filter. It is what remains of single waves in
+// all directions, but falls more slowly, as noise has wider ones too.
+float variance_between(Footprint footprint, float waves)
+{
+    vec2 right = footprint.right.xz / waves;
+    vec2 up = footprint.up.xz / waves;
+    float across = right.x * up.y - right.y * up.x;
+    // The factor fits the noise of the terrain.
+    const float factor = 2.2;
+    return inversesqrt(1.0 + factor * (dot(right, right) + dot(up, up))
+        + factor * factor * across * across);
 }
 
 // Light on the face a ray hit, times the grain of its voxel. O(1).
@@ -201,6 +216,16 @@ vec2 riser_and_joint_share(vec3 outward, vec3 view)
     return vec2(risers / max(risers + visible.x, 1e-6), visible.z / max(risers, 1e-6));
 }
 
+// The axes of a plane's treads, and of the more and the less of its risers.
+ivec3 step_axes(vec3 normal)
+{
+    int tread = tread_axis(normal);
+    int run = face_axes(tread).x;
+    int joint = face_axes(tread).y;
+    return abs(normal[joint]) > abs(normal[run]) ? ivec3(tread, joint, run)
+        : ivec3(tread, run, joint);
+}
+
 // Mean light on the voxels that approximate a footprint's plane, times their grain.
 //
 // Such voxels form steps: treads facing the plane's main axis, and one voxel apart
@@ -211,11 +236,7 @@ vec2 riser_and_joint_share(vec3 outward, vec3 view)
 // O(risers under the pixel), at most six.
 float plane_light(Footprint footprint, float openness)
 {
-    vec3 size = abs(footprint.normal);
-    int tread = tread_axis(footprint.normal);
-    int run = face_axes(tread).x;
-    int joint = face_axes(tread).y;
-    ivec3 axes = size[joint] > size[run] ? ivec3(tread, joint, run) : ivec3(tread, run, joint);
+    ivec3 axes = step_axes(footprint.normal);
     // From here on x is the tread, y the run, and z the joint axis.
     vec3 outward = along(footprint.normal, axes);
     vec3 view = along(footprint.view, axes);
@@ -257,6 +278,31 @@ float plane_light(Footprint footprint, float openness)
 
     return footprint_grain(footprint, axes)
         * (joints * light.z + max(riser - joints, 0.0) * light.y + (1.0 - riser) * light.x);
+}
+
+// Mean light on the voxels of ground that is rougher than its plane, times their grain. Single
+// steps cannot be told apart there, and the more waves of the ground the pixel covers, the less it
+// shows of the slope that its ray met. O(1).
+float rough_light(Footprint footprint, Hit hit, float roughness, float openness)
+{
+    float slopes = variance_between(footprint, frame.levels[hit.level].waves);
+    float heights = variance_between(footprint, frame.broadest_waves);
+    vec2 slope = slope_of(footprint.normal);
+    // The slope is one of many that are spread like this along each axis, and all others count as
+    // roughness. How rough the ground is depends on its height, which changes over the widest
+    // waves: beyond them, a pixel shows the ground as rough as all of the planet.
+    float variance = 0.5 * dot(slope, slope);
+    vec2 rough = steepness(hit.ground) * vec2(frame.roughness, roughness);
+    float whole = mix(rough.x * rough.x, rough.y * rough.y + variance, heights);
+    // Rays meet slopes that face the view more often than others, on average by `variance` for each
+    // unit that the view goes along the ground on its way down, less where hills hide others.
+    vec2 along = footprint.view.xz;
+    vec2 preferred = variance * along
+        / sqrt(footprint.view.y * footprint.view.y + 0.64 * whole * dot(along, along));
+    float kept = sqrt(slopes);
+    return footprint_grain(footprint, step_axes(footprint.normal))
+        * relief_light(kept * (slope - preferred) + slopes * preferred,
+            sqrt(max(whole - slopes * variance, 0.0)), footprint.view, footprint.to_sun, openness);
 }
 
 // Offsets of a pixel's samples in units of `filter_radius`, spread so that each has
@@ -383,7 +429,9 @@ vec3 surface_colour(Hit hit, vec3 direction, out float sharpness)
             light += (1.0 - single_face) * stepped * stepped_light(footprint, openness);
         }
         if (stepped < 1.0) {
-            light += (1.0 - single_face) * (1.0 - stepped) * plane_light(footprint, openness);
+            light += (1.0 - single_face) * (1.0 - stepped) * (plane.roughness > 0.0
+                ? rough_light(footprint, hit, plane.roughness, openness)
+                : plane_light(footprint, openness));
         }
     }
     return light * base_colour();

@@ -73,7 +73,8 @@ With 28 sectors, the levels are:
 | 13 | 512 m | 3.670 km | 918 km away |
 
 Coarse voxels are lit as the full-size voxels they stand
-for, which hides where one level ends. [Light](light.md#voxels-smaller-than-a-pixel) explains how.
+for, with the hills that they are too wide to show, which hides where one level ends.
+[Light](light.md#voxels-smaller-than-a-pixel) explains how.
 
 ### Which levels are loaded
 

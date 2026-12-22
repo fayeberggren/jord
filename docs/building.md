@@ -81,7 +81,8 @@ cargo run --release --example headless -- image view.ppm above=30 pitch=-20
 The two other modes help to judge the normal one:
 
 - `reference` follows 64 rays through each pixel and averages what they meet. The normal mode
-  has to look the same in a small part of the time.
+  has to look the same in a small part of the time. Hills that a level leaves out are not there to
+  be met, so both modes compute [their light](light.md#ground-rougher-than-its-voxels-show).
 - `steps` shows where the work goes. A pixel's red value, from 0 to 255, is the number of steps
   that its ray took, or 255 if there were more. Its green value is one more than the level that
   the ray ended in, and 0 for the sky. The image is therefore mostly red.

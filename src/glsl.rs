@@ -10,6 +10,7 @@ const SOURCES: &[&str] = &[
     include_str!("../shaders/openness.glsl"),
     include_str!("../shaders/lighting.glsl"),
     include_str!("../shaders/material.glsl"),
+    include_str!("../shaders/relief.glsl"),
     include_str!("../shaders/inspect.comp"),
 ];
 
@@ -23,11 +24,19 @@ pub fn assert_constants(expected: &[(&str, f64)]) {
 
 /// The values of a constant array of numbers.
 pub fn constant_array(name: &str) -> Vec<f64> {
-    let start = format!("\nconst float {name}[");
+    constant_list(&format!("\nconst float {name}["), "](")
+}
+
+/// The components of a constant `vec4`.
+pub fn constant_vector(name: &str) -> Vec<f64> {
+    constant_list(&format!("\nconst vec4 {name} = "), "vec4(")
+}
+
+fn constant_list(start: &str, opening: &str) -> Vec<f64> {
     let (_, after) = (SOURCES.iter())
-        .find_map(|source| source.split_once(&start))
-        .unwrap_or_else(|| panic!("no constant array is called {name}"));
-    let (_, values) = after.split_once("](").expect("a list of values");
+        .find_map(|source| source.split_once(start))
+        .unwrap_or_else(|| panic!("no constant list starts with {start}"));
+    let (_, values) = after.split_once(opening).expect("a list of values");
     let (values, _) = values.split_once(");").expect("the end of the list");
     values.split(',').map(evaluate).collect()
 }

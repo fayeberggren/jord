@@ -37,6 +37,7 @@
 | `shaders/hit.glsl`, `shaders/beams.glsl`, `shaders/edges.glsl`, `shaders/image.glsl` | What the steps of a frame leave for each other |
 | `shaders/borders.glsl` | What lies between the faces behind two neighbouring pixels |
 | `shaders/material.glsl`, `shaders/lighting.glsl`, `shaders/openness.glsl` | Colour of voxels, light on their faces |
+| `shaders/relief.glsl` | Light on ground whose hills are smaller than its voxels |
 | `shaders/shading.glsl` | What a pixel sees of them |
 | `shaders/sky.glsl` | What a pixel sees beyond all voxels |
 | `examples/headless.rs` | Images and benchmarks without a window |
@@ -48,6 +49,7 @@
 flowchart LR
     globe --> terrain --> world --> sector --> workers --> level --> streaming
     terrain --> surface --> tree --> sector
+    terrain --> frame
     tree --> storage
     storage --> workers
     streaming --> frame --> renderer
@@ -92,7 +94,7 @@ edits can go on meanwhile.
 | Sectors | Voxel by voxel against the world, with edits. The planes in the trees must never call air solid or solid air |
 | Loading | A camera flies through the world while every visible box has to be complete and correct. Memory runs out on purpose. Every frame is drawn as late as possible, and still has to find all that it was made for |
 | Openness cubes | Every block that claims to be measured has to hold the right place |
-| Shaders | Their source is read, and each structure and number that Rust shares with them is compared |
+| Shaders | Their source is read, and each structure and number that Rust shares with them is compared. Their 16 slopes for hidden hills against 641.601 |
 | Window and input | The test plays the compositor over a pair of sockets |
 | Fences | With the kernel's own. These tests are skipped where no graphics card offers them |
 

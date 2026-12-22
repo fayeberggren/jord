@@ -41,6 +41,7 @@ pub struct LevelUniform {
     buried: i32,
     bedrock: f32,
     loaded: u32,
+    waves: f32,
 }
 
 /// A [`globe::Corner`], and what lies behind another one.
@@ -96,6 +97,8 @@ pub struct FrameUniform {
     image: [f32; 2],
     range: f32,
     top: f32,
+    roughness: f32,
+    broadest_waves: f32,
     first_level: u32,
     end_level: u32,
     corner_count: u32,
@@ -181,6 +184,7 @@ impl FrameUniform {
                 *level = LevelUniform {
                     summit,
                     bedrock,
+                    waves: terrain.waves(index as u32),
                     ..uniform
                 };
             }
@@ -196,6 +200,8 @@ impl FrameUniform {
             image: image.map(|axis| axis as f32),
             range: sight.range as f32,
             top: globe.distance(streamer.camera()[1] + f64::from(summit)) as f32,
+            roughness: terrain.whole_roughness(),
+            broadest_waves: terrain.waves(terrain.levels() - 1),
             first_level: first_level as u32,
             end_level: end_level as u32,
             corner_count: corner_count as u32,
@@ -277,6 +283,7 @@ fn level_uniform(
             f32::NEG_INFINITY
         },
         loaded: 1,
+        waves: 0.0,
     }
 }
 
@@ -289,13 +296,13 @@ mod tests {
     fn the_uniform_matches_the_shaders() {
         let level = fields!(
             LevelUniform: camera_cell, voxel, camera_fraction, chord, minimum, summit, maximum,
-            origin_slot, lowest, highest, buried, bedrock, loaded
+            origin_slot, lowest, highest, buried, bedrock, loaded, waves
         );
         assert_eq!(glsl::layout("Level"), (level, size_of::<LevelUniform>()));
         let mut frame = fields!(
             FrameUniform: right, radius, up, distance, forward, pixel, sun, image, range,
-            top, first_level, end_level, corner_count, ball_count, table, chart, corners, cap,
-            cap_angle, from_corner, balls, levels, scales
+            top, roughness, broadest_waves, first_level, end_level, corner_count, ball_count, table,
+            chart, corners, cap, cap_angle, from_corner, balls, levels, scales
         );
         for (name, offset) in [("groups", GROUPS_OFFSET), ("jobs", JOBS_OFFSET)] {
             frame.push(Field {
@@ -342,6 +349,7 @@ mod tests {
             buried: 768 + 64,
             bedrock: (64.0 - 1300.0 - 10.5 - 0.25) * 2.0,
             loaded: 1,
+            waves: 0.0,
         };
         // Voxels of an eighth of a metre on a small planet.
         let bend = 1250.0;

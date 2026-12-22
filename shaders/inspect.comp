@@ -23,8 +23,18 @@ vec3 point_sample(vec2 pixel)
     if (!hit.is_found) {
         return colour_beyond(hit, direction);
     }
+    Plane plane = hit_plane(hit);
+    float openness = openness_at(light_position(hit, plane));
+    if (plane.roughness > 0.0) {
+        vec3 view = normalize(hit.velocity);
+        vec3 normal = dot(plane.normal, view) < 0.0 ? plane.normal
+            : slope_in_front(plane.normal, view);
+        return base_colour() * mean_grain * relief_light(slope_of(normal),
+            steepness(hit.ground) * plane.roughness, view, towards_faces(hit.ground, frame.sun),
+            openness);
+    }
     float shade = hit.level == 0 ? grain(world_voxel(0, hit.cell)) : mean_grain;
-    return base_colour() * face_light(hit, shade, openness_at(light_position(hit, hit_plane(hit))));
+    return base_colour() * face_light(hit, shade, openness);
 }
 
 void main()

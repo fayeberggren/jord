@@ -19,7 +19,7 @@ Milliseconds on the reference card, with everything loaded and a camera that sta
 | Standing, looking 15° down | 1,67 | 0,47 | 0,61 | 0,04 | 2,79 |
 | Standing, looking 30° down | 1,85 | 0,57 | 0,60 | 0,04 | 3,06 |
 | 150 m up, looking 15° down | 1,96 | 0,34 | 0,39 | 0,04 | 2,73 |
-| 100 km up, looking 60° down | 2,41 | 0,35 | 0,19 | 0,04 | 2,99 |
+| 100 km up, looking 60° down | 2,41 | 0,57 | 0,19 | 0,04 | 3,21 |
 | 10 m underground, looking level | 2,10 | 0,12 | 0,70 | 0,04 | 2,96 |
 | Standing at a corner of the grid, looking level | 3,34 | 0,63 | 1,61 | 0,04 | 5,62 |
 | 10 m underground at a corner, looking level | 9,22 | 0,10 | 0,91 | 0,04 | 10,27 |
@@ -100,6 +100,7 @@ On the graphics card, for each frame:
 | Light on a large voxel | O(1) | `face_light` in [shading.glsl](../shaders/shading.glsl) |
 | Light on voxels of about a pixel | O(8 short rays · voxels between the steps) | `stepped_light` in [shading.glsl](../shaders/shading.glsl) |
 | Light on smaller voxels | O(steps under the pixel), at most 6 | `plane_light` in [shading.glsl](../shaders/shading.glsl) |
+| Light on ground with hidden hills | O(16 slopes) | `relief_light` in [relief.glsl](../shaders/relief.glsl) |
 | Openness of a point | O(openness cubes), 14 | `openness_at` in [openness.glsl](../shaders/openness.glsl) |
 | Measuring openness | O(measurements that changed · 64 leaves) | [openness.comp](../shaders/openness.comp) |
 | Finding edges | O(pixels · 4 neighbours) | [find_edges.comp](../shaders/find_edges.comp) |

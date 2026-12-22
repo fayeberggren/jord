@@ -294,4 +294,65 @@ mod tests {
             }
         }
     }
+
+    /// Light that a view gets from the voxels on a slope, and how much it sees of them, both for
+    /// the same area as seen from above.
+    fn seen(rise: [f64; 2], view: [f64; 3]) -> [f64; 2] {
+        let lights = [0.35, 0.9, 0.6];
+        let ways = [rise[0] * view[0], rise[1] * view[2]];
+        let area = (ways[0] + ways[1] - view[1]).max(0.0);
+        // Only tops are hidden.
+        let sides = ways.map(|way| way.max(0.0));
+        let light = sides[0] * lights[0] + sides[1] * lights[2];
+        let top = area - sides[0] - sides[1];
+        [light + top * lights[1], area]
+    }
+
+    #[test]
+    fn shaders_need_few_slopes_for_the_light_of_all() {
+        let few: Vec<_> = (glsl::constant_vector("slope_spread").iter())
+            .map(|spread| (*spread, 1.0))
+            .collect();
+        let many: Vec<_> = (-400..=400)
+            .map(|i| f64::from(i) / 100.0)
+            .map(|spread| (spread, (-0.5 * spread * spread).exp()))
+            .collect();
+        let mean = |slopes: &[(f64, f64)], slope: [f64; 2], roughness: f64, view: [f64; 3]| {
+            let mut sum = [0.0; 2];
+            for (x, share_x) in slopes {
+                for (z, share_z) in slopes {
+                    let rise = [slope[0] + roughness * x, slope[1] + roughness * z];
+                    let seen = seen(rise, view);
+                    sum[0] += share_x * share_z * seen[0];
+                    sum[1] += share_x * share_z * seen[1];
+                }
+            }
+            sum[0] / sum[1]
+        };
+        let mut errors = Vec::new();
+        for (pitch, heading) in [
+            (89.0, 0.0),
+            (60.0, 0.4),
+            (45.0, 0.8),
+            (45.0, 4.0),
+            (30.0, 0.3),
+            (30.0, 4.0),
+        ] {
+            let (up, along) = f64::to_radians(pitch).sin_cos();
+            let view = [along * f64::cos(heading), -up, along * f64::sin(heading)];
+            for slope in [[0.0, 0.0], [0.2, 0.1], [-0.3, 0.2]] {
+                for roughness in [0.1, 0.27, 0.4] {
+                    let [few, all] =
+                        [&few, &many].map(|slopes| mean(slopes, slope, roughness, view));
+                    errors.push(few / all - 1.0);
+                }
+            }
+        }
+        let count = errors.len() as f64;
+        let mean = errors.iter().sum::<f64>() / count;
+        let square = errors.iter().map(|error| error * error).sum::<f64>() / count;
+        assert!(mean.abs() < 0.004, "{mean}");
+        assert!(square.sqrt() < 0.007, "{errors:?}");
+        assert!(errors.iter().all(|error| error.abs() < 0.025), "{errors:?}");
+    }
 }

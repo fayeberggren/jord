@@ -34,6 +34,13 @@ struct Wave {
     /// a tenth of a full-size voxel. They get eight times as far from them with half the points.
     precision: u32,
 }
+impl Wave {
+    /// Whether voxels of a level are so large that they would only show the noise at random
+    /// places, so that it is left out.
+    const fn is_flat(self, level: u32) -> bool {
+        self.length < level + FEWEST_VOXELS_SHIFT
+    }
+}
 const WARP_WAVE: Wave = Wave {
     length: 15,
     precision: 19,
@@ -174,6 +181,16 @@ impl Terrain {
         f64::from(self.shrunk(FLAT_HEIGHT))
     }
 
+    /// How long the shortest waves are that a level with hills shows, in full-size voxels.
+    pub fn waves(self, level: u32) -> f32 {
+        let is_shown = |wave: &Wave| !wave.is_flat(level + self.shrink);
+        let shortest = [DETAIL_WAVE, RIDGE_WAVE, BROAD_WAVES[1]]
+            .into_iter()
+            .find(is_shown)
+            .unwrap_or(BROAD_WAVES[0]);
+        self.shrunk((1u32 << shortest.length) as f32)
+    }
+
     /// How rough the ground is that a level leaves out.
     pub fn roughness(self, level: u32) -> Roughness {
         let steps = match (level + self.shrink).checked_sub(FIRST_ROUGH_LEVEL) {
@@ -184,6 +201,11 @@ impl Terrain {
             steps,
             per_voxel: (1u32 << self.shrink) as f32 / ROUGHNESS_STEP,
         }
+    }
+
+    /// That of all of the planet, as seen from where no level shows any hills.
+    pub fn whole_roughness(self) -> f32 {
+        self.roughness(self.levels()).at(self.middle() as f32)
     }
 
     /// Writes the surface heights of a block in voxels, row by row along x, each for the middle
@@ -636,8 +658,7 @@ pub const FLAT_LEVEL: u32 = BROAD_WAVES[0].length - FEWEST_VOXELS_SHIFT + 1;
 /// A gradient noise over a square of points. Its rows have to be asked for in order.
 struct Noise<const N: usize> {
     lattice: Lattice,
-    /// The voxels are so large that they would only show it at random places, so that it is
-    /// left out.
+    /// As [`Wave::is_flat`].
     is_flat: bool,
     /// Where its values are wanted.
     wanted: Points,
@@ -661,7 +682,7 @@ impl<const N: usize> Noise<N> {
     fn new(seed: u32, wave: Wave, patch: &Patch, wanted: Points, level: u32) -> Self {
         let mut noise = Self {
             lattice: Lattice::around(patch.centre, wave.length, seed),
-            is_flat: wave.length < level + FEWEST_VOXELS_SHIFT,
+            is_flat: wave.is_flat(level),
             wanted,
             points: wanted,
             curves: None,
@@ -1116,6 +1137,20 @@ mod tests {
                 let expected = large.roughness(enlarged).at(height);
                 assert_eq!(small.roughness(level).at(height / scale), expected);
             }
+            assert_eq!(small.waves(level) * scale, large.waves(enlarged));
+        }
+    }
+
+    #[test]
+    fn levels_show_waves_of_a_few_voxels_and_more() {
+        let terrain = terrain();
+        for level in 0..=terrain.levels() {
+            let waves = terrain.waves(level);
+            assert!(waves >= terrain.waves(level.saturating_sub(1)));
+            let is_shortest_of_all = waves == terrain.waves(0);
+            assert!(
+                is_shortest_of_all || level == terrain.levels() || waves >= (4u32 << level) as f32
+            );
         }
     }
 

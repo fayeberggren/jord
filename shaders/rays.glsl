@@ -303,6 +303,13 @@ float crowding(Ground ground)
 {
     return max(crowding(ground.slope), ground.rise);
 }
+// How many voxels upwards a rise of one metre for each along the ground is for each voxel along it:
+// the mean of all ways in the caps around corners, where voxels are longer one way.
+float steepness(Ground ground)
+{
+    Slope slope = ground.slope;
+    return ground.rise / (length(slope.turn) * sqrt(1.0 + dot(slope.stretch, slope.stretch)));
+}
 
 // About the most voxels that a radian along the ground can lead across, at an angle from the
 // closest corner of the cube.

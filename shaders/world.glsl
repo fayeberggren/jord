@@ -40,6 +40,7 @@ struct Level {
     int buried;              // Rows below this one hold no air.
     float bedrock;           // Lowest air of this and all coarser levels.
     uint loaded;
+    float waves;             // The shortest of the ground that it shows, in full-size voxels.
 };
 
 // A cube of texels that hold the share of space around the camera that is solid. Those of
@@ -114,6 +115,8 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Fra
     vec2 image;
     float range;             // No ray meets terrain further away, in metres,
     float top;               // or further than this from the planet's centre.
+    float roughness;         // As in `Plane`, for all of the planet's hills.
+    float broadest_waves;    // Of the ground, in full-size voxels.
     // Only these levels are loaded, up to but without the last one.
     uint first_level;
     uint end_level;
