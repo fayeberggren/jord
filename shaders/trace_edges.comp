@@ -1,28 +1,26 @@
 #version 460
-#extension GL_GOOGLE_include_directive : require
-#extension GL_EXT_buffer_reference2 : require
-#extension GL_EXT_scalar_block_layout : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
-#extension GL_EXT_control_flow_attributes : require
 
 // Smooths listed pixels with several rays spread over each. Every invocation traces one
 // ray, so that long ones do not add up.
 
-layout(local_size_x = 256) in;
-
 #include "world.glsl"
-#include "traversal.glsl"
+#include "rays.glsl"
+#include "search.glsl"
+#include "hit.glsl"
+#include "trace.glsl"
+#include "beams.glsl"
 #include "material.glsl"
 #include "openness.glsl"
 #include "lighting.glsl"
 #include "shading.glsl"
 #include "image.glsl"
-#include "pixel.glsl"
+#include "edges.glsl"
 
 // Together with the pixel's centre, they divide its width and its height evenly.
 const uint sample_count = 4u;
 const vec2 offsets[sample_count] = vec2[](
     vec2(0.2, 0.4), vec2(0.4, -0.2), vec2(-0.2, -0.4), vec2(-0.4, 0.2));
+layout(local_size_x = sample_count * edges_per_group) in;
 shared vec3 lights[sample_count * edges_per_group];
 
 void main()
@@ -33,8 +31,9 @@ void main()
     uint edge = is_listed ? results.edge_pixels[index] : 0u;
     ivec2 pixel = edge_pixel(edge);
     if (is_listed) {
-        // Nothing lies closer than what the rays around this pixel have met.
-        float nearest = sky_depth;
+        // Assume that nothing lies closer than what the rays around this pixel have met, apart
+        // from what a slope or a step changes between two pixels.
+        float nearest = sky_distance;
         for (int i = 0; i < 9; ++i) {
             ivec2 beside = pixel + ivec2(i % 3, i / 3) - 1;
             beside = clamp(beside, ivec2(0), ivec2(frame.image) - 1);
@@ -43,8 +42,10 @@ void main()
         float start = max(nearest * 0.98 - 0.5, 0.0);
         vec2 place = vec2(pixel) + 0.5 + offsets[invocation % sample_count];
         vec3 direction = view_ray(place);
-        Hit hit = trace(direction, start, tile_range(pixel).y);
-        lights[invocation] = sample_of(hit, direction).colour;
+        uint steps;
+        float sharpness;
+        Hit hit = trace(direction, start, tile_range(pixel).y, steps);
+        lights[invocation] = surface_colour(hit, direction, sharpness);
     }
     barrier();
     if (is_listed && invocation % sample_count == 0u) {

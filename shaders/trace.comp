@@ -1,17 +1,16 @@
 #version 460
-#extension GL_GOOGLE_include_directive : require
-#extension GL_EXT_buffer_reference2 : require
-#extension GL_EXT_scalar_block_layout : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
-#extension GL_EXT_control_flow_attributes : require
 
 // Finds what the ray through each pixel's centre hits.
 
-layout(local_size_x = 8, local_size_y = 8) in;
-
 #include "world.glsl"
-#include "traversal.glsl"
+#include "rays.glsl"
+#include "search.glsl"
+#include "hit.glsl"
+#include "trace.glsl"
+#include "beams.glsl"
 #include "image.glsl"
+
+layout(local_size_x = tile, local_size_y = tile) in;
 
 shared vec2 beams_around[beams_per_tile * beams_per_tile];
 
@@ -19,29 +18,28 @@ shared vec2 beams_around[beams_per_tile * beams_per_tile];
 vec2 group_range()
 {
     int invocation = int(gl_LocalInvocationIndex);
-    if (invocation < beams_per_tile * beams_per_tile) {
-        ivec2 beam = ivec2(gl_WorkGroupID.xy)
-            + ivec2(invocation % beams_per_tile, invocation / beams_per_tile);
-        beams_around[invocation] = imageLoad(beams, beam).rg;
+    if (invocation < beams_around.length()) {
+        beams_around[invocation] = beam_around(ivec2(gl_WorkGroupID.xy), invocation);
     }
     barrier();
-    vec2 around = vec2(sky_depth, 0.0);
-    for (int i = 0; i < beams_per_tile * beams_per_tile; ++i) {
-        around = vec2(min(around.x, beams_around[i].x), max(around.y, beams_around[i].y));
+    vec2 range = empty_range;
+    for (int i = 0; i < beams_around.length(); ++i) {
+        range = widened(range, beams_around[i]);
     }
-    return safe_range(around);
+    return safe_range(range);
 }
 
 void main()
 {
     vec2 range = group_range();
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
-    if (any(greaterThanEqual(pixel, ivec2(frame.image)))) {
+    if (!is_in_image(pixel)) {
         return;
     }
-    uvec4 hit = uvec4(0u);
+    Hit hit = no_hit();
     if (range.x < range.y) {
-        hit = packed_hit(trace(view_ray(vec2(pixel) + 0.5), range.x, range.y));
+        uint steps;
+        hit = trace(view_ray(vec2(pixel) + 0.5), range.x, range.y, steps);
     }
-    imageStore(hits, pixel, hit);
+    imageStore(hits, pixel, packed_hit(hit));
 }

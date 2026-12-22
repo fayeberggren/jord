@@ -1,9 +1,9 @@
 // The colour a pixel receives from the voxels it covers.
 
 // The axis that the largest faces of a plane's voxels look along.
-int tread_axis(Plane plane)
+int tread_axis(vec3 normal)
 {
-    vec3 size = abs(plane.normal);
+    vec3 size = abs(normal);
     return size.y >= max(size.x, size.z) ? 1 : size.x >= size.z ? 0 : 2;
 }
 
@@ -18,7 +18,7 @@ vec3 light_position(Hit hit, Plane plane)
         inside[hit.axis] = hit.position[hit.axis];
     }
     if (plane.normal != vec3(0.0)) {
-        int axis = tread_axis(plane);
+        int axis = tread_axis(plane.normal);
         vec3 from_middle = vec3(hit.cell & 3) + inside - 2.0;
         inside[axis] += (plane.distance - dot(plane.normal, from_middle)) / plane.normal[axis];
     }
@@ -26,53 +26,50 @@ vec3 light_position(Hit hit, Plane plane)
     return (vec3(hit.cell - level.camera_cell) + inside - level.camera_fraction) * level.voxel;
 }
 
-// Grain of the voxel a ray hit.
-float point_grain(Hit hit)
-{
-    return hit.level == 0 ? grain(world_voxel(0, hit.cell)) : mean_grain;
-}
-
-// Colour of the exact point a ray hit, for a voxel of this grain: every voxel face has a
-// single one.
-vec3 point_colour(Hit hit, float shade, float openness)
-{
-    bool is_positive = hit.velocity[hit.axis] < 0.0;
-    return base_colour() * (shade * face_lights(bvec3(is_positive), openness)[hit.axis]
-        * contact_light(hit.level, hit.cell, hit.axis, is_positive ? 1 : -1));
-}
-
 // The pixel filter is a tent this many pixels wide on either side: narrow enough to
 // keep detail, wide enough to leave no moire.
 const float filter_radius = 0.8;
 
-// How far a pixel's filter reaches to the right and upwards on the plane its ray meets
-// after `t` metres, in full-size voxels.
+// The part of a plane that a pixel covers, in full-size voxels.
 struct Footprint {
-    vec3 right;
-    vec3 up;
+    vec3 normal;
+    ivec3 origin;            // The world voxel that positions count from.
+    vec3 view;               // Direction of the pixel's ray.
+    vec3 centre;             // Where the ray meets the plane.
+    vec3 right;              // How far the pixel's filter reaches from there, to the right
+    vec3 up;                 // and upwards.
 };
-Footprint footprint_on(vec3 normal, vec3 view, vec3 direction, float t)
+// For a plane through `centre` that faces the ray, `t` metres along it.
+Footprint make_footprint(vec3 normal, ivec3 origin, vec3 centre, vec3 view, vec3 direction, float t)
 {
     float reach = dot(direction, frame.forward) * t * filter_radius * 2.0 / voxel_edge;
     float slant = min(dot(normal, view), -1e-6);
-    Footprint footprint;
-    footprint.right = frame.right * (reach / frame.image.x);
-    footprint.up = frame.up * (reach / frame.image.y);
-    footprint.right -= view * (dot(normal, footprint.right) / slant);
-    footprint.up -= view * (dot(normal, footprint.up) / slant);
-    return footprint;
+    vec3 right = frame.right * (reach / frame.image.x);
+    vec3 up = frame.up * (reach / frame.image.y);
+    right -= view * (dot(normal, right) / slant);
+    up -= view * (dot(normal, up) / slant);
+    return Footprint(normal, origin, view, centre, right, up);
+}
+
+// Light on the face a ray hit, times the grain of its voxel. O(1).
+float face_light(Hit hit, float shade, float openness)
+{
+    bvec3 is_positive = lessThan(hit.velocity, vec3(0.0));
+    return shade * face_lights(is_positive, openness)[hit.axis]
+        * contact_light(hit.level, hit.cell, hit.axis, is_positive[hit.axis] ? 1 : -1);
 }
 
 // Mean grain over a pixel on the face a ray hit. Beyond the face's sides, the grain of the
 // voxels next to it counts, as if they lay in the same plane. O(1).
-float face_grain(Hit hit, vec3 direction)
+float face_grain(Hit hit, vec3 view, vec3 direction)
 {
     if (hit.level > 0) {
         return mean_grain;
     }
     vec3 normal = vec3(0.0);
-    normal[hit.axis] = -sign(hit.velocity[hit.axis]);
-    Footprint footprint = footprint_on(normal, normalize(hit.velocity), direction, hit.t);
+    normal[hit.axis] = -sign(view[hit.axis]);
+    ivec3 voxel = world_voxel(0, hit.cell);
+    Footprint footprint = make_footprint(normal, voxel, hit.position, view, direction, hit.t);
     vec3 width = max(abs(footprint.right) + abs(footprint.up), vec3(1e-6));
     bvec3 is_upper = greaterThan(hit.position, vec3(0.5));
     vec3 to_side = mix(hit.position, 1.0 - hit.position, is_upper);
@@ -83,7 +80,6 @@ float face_grain(Hit hit, vec3 direction)
     ivec3 beside_v = ivec3(0);
     beside_u[u] = is_upper[u] ? 1 : -1;
     beside_v[v] = is_upper[v] ? 1 : -1;
-    ivec3 voxel = world_voxel(0, hit.cell);
     return mix(mix(grain(voxel), grain(voxel + beside_u), beyond[u]),
         mix(grain(voxel + beside_v), grain(voxel + beside_u + beside_v), beyond[u]), beyond[v]);
 }
@@ -117,23 +113,34 @@ float stripes(float position, float radius, float width)
     return clamp(sum / (radius * radius), 0.0, 1.0);
 }
 
-// The slope in front of a hill's edge, for a plane behind it that faces away: it shows as much
-// of itself to the `view` as the plane hides, and passes through the same `position`.
-Plane slope_in_front(Plane behind, vec3 view, vec3 position)
+// The normal of the slope in front of a hill's edge, for one behind it that faces away. It shows
+// as much of itself to the `view` as the slope behind hides.
+vec3 slope_in_front(vec3 normal, vec3 view)
 {
-    vec3 normal = behind.normal - 2.0 * dot(behind.normal, view) * view;
-    normal /= dot(abs(normal), vec3(1.0));
-    return Plane(normal, dot(normal, position));
+    normal -= 2.0 * dot(normal, view) * view;
+    return normal / dot(abs(normal), vec3(1.0));
 }
 
-// Mean grain over a pixel of the full-size voxels that approximate a plane. The pixel's
-// filter reaches `right` and `up` around `point`, given in the plane's three `axes`, of
-// which the first is its tread axis. Four voxels stand for all under the filter, and deviate
-// from the mean as little as the average of all would. O(1).
-float plane_grain(vec3 outward, vec3 point, vec2 right, vec2 up, ivec3 axes, ivec3 middle)
+// The components of a vector along these axes.
+vec3 along(vec3 vector, ivec3 axes)
 {
-    float count = 2.25 * abs(right.x * up.y - right.y * up.x);
-    float strength = min(1.0, 2.0 * inversesqrt(max(count, 1.0)))
+    return vec3(vector[axes.x], vector[axes.y], vector[axes.z]);
+}
+
+// Mean grain of the voxels that approximate a footprint's plane. The first of the `axes` is the
+// plane's tread axis. Four voxels stand for all under the filter, and deviate from the mean as
+// little as the average of all would. O(1).
+float footprint_grain(Footprint footprint, ivec3 axes)
+{
+    vec3 outward = along(footprint.normal, axes);
+    vec3 centre = along(footprint.centre, axes);
+    vec2 right = along(footprint.right, axes).yz;
+    vec2 up = along(footprint.up, axes).yz;
+    // The voxels under the filter: a tent averages like a box half as wide again as one of its
+    // sides.
+    float count = 1.5 * 1.5 * abs(right.x * up.y - right.y * up.x);
+    // The mean of more than 256 voxels differs too little from that of all to be seen.
+    float strength = min(1.0, sqrt(4.0) * inversesqrt(max(count, 1.0)))
         * (1.0 - smoothstep(64.0, 256.0, count));
     if (strength == 0.0) {
         return mean_grain;
@@ -142,50 +149,25 @@ float plane_grain(vec3 outward, vec3 point, vec2 right, vec2 up, ivec3 axes, ive
         vec2(-0.15, 0.35));
     float sum = 0.0;
     for (int i = 0; i < 4; ++i) {
-        vec2 beside = floor(point.yz + right * offsets[i].x + up * offsets[i].y);
-        float height = point.x - dot(outward.yz, beside + 0.5 - point.yz) / outward.x;
+        vec2 beside = floor(centre.yz + right * offsets[i].x + up * offsets[i].y);
+        float height = centre.x - dot(outward.yz, beside + 0.5 - centre.yz) / outward.x;
         ivec3 voxel;
         voxel[axes.x] = int(outward.x > 0.0 ? floor(height - 0.5) : ceil(height - 0.5));
         voxel[axes.y] = int(beside.x);
         voxel[axes.z] = int(beside.y);
-        sum += grain(middle + voxel);
+        sum += grain(footprint.origin + voxel);
     }
     return mix(mean_grain, sum / 4.0, strength);
 }
 
-// Light of the full-size voxels that approximate a plane facing the camera, averaged
-// over the pixel.
-//
-// Such voxels form steps: treads facing the plane's main axis, and one voxel apart
-// along it risers facing the other two. Risers form the same pattern again: long
-// runs facing one axis, joined by single voxels facing the other. Both are stripes
-// in some direction on the plane, whose average over a pixel has a closed form. It
-// does not depend on the level a ray ended in, so levels cannot be told apart.
-//
-// `position` is relative to the plane's origin, in cells `scale` voxels wide. `middle` is
-// the world voxel at that origin. O(risers under the pixel), at most six.
-float plane_light(Plane plane, vec3 position, vec3 velocity, vec3 direction, float t, float scale,
-    ivec3 middle, float openness)
+// The share of risers in what a `view` sees of the voxels on a plane, and the share of joints
+// in those risers. The view and the plane's `outward` normal are given along its tread, run,
+// and joint axes.
+vec2 riser_and_joint_share(vec3 outward, vec3 view)
 {
-    vec3 normal = plane.normal;
-    vec3 size = abs(normal);
-    int tread = tread_axis(plane);
-    int run = tread == 0 ? 1 : 0;
-    int joint = tread == 2 ? 1 : 2;
-    if (size[joint] > size[run]) {
-        int swapped = run;
-        run = joint;
-        joint = swapped;
-    }
-    // From here on x is the tread, y the run, and z the joint axis.
-    vec3 outward = vec3(normal[tread], normal[run], normal[joint]);
     vec3 share = abs(outward);
-    vec3 view = normalize(velocity);
-    view = vec3(view[tread], view[run], view[joint]);
     vec3 facing = -view * sign(outward);     // Positive where the faces are visible.
     vec3 area = share * abs(view);
-    vec3 light = face_lights(greaterThan(normal, vec3(0.0)), openness) * mean_contact_light(normal);
-    light = vec3(light[tread], light[run], light[joint]);
 
     // Projected areas that remain visible: faces turned away from the viewer hide an
     // equal area of those behind them.
@@ -206,20 +188,38 @@ float plane_light(Plane plane, vec3 position, vec3 velocity, vec3 direction, flo
         visible.x = max(visible.x - (hidden - of_side), 0.0);
     }
     float risers = visible.y + visible.z;
-    float riser_share = risers / max(risers + visible.x, 1e-6);
-    float joint_share = visible.z / max(risers, 1e-6);
+    return vec2(risers / max(risers + visible.x, 1e-6), visible.z / max(risers, 1e-6));
+}
 
-    // Where the view ray meets the plane, and where the next pixels' rays do, in
-    // full-size voxels.
-    float slant = min(dot(outward, view), -1e-6);
-    vec3 start = vec3(position[tread], position[run], position[joint]);
-    vec3 point = (start + view * ((plane.distance - dot(outward, start)) / slant)) * scale;
-    Footprint footprint = footprint_on(normal, normalize(velocity), direction, t);
-    vec3 right = vec3(footprint.right[tread], footprint.right[run], footprint.right[joint]);
-    vec3 up = vec3(footprint.up[tread], footprint.up[run], footprint.up[joint]);
+// Mean light on the voxels that approximate a footprint's plane, times their grain.
+//
+// Such voxels form steps: treads facing the plane's main axis, and one voxel apart
+// along it risers facing the other two. Risers form the same pattern again: long
+// runs facing one axis, joined by single voxels facing the other. Both are stripes
+// in some direction on the plane, whose average over a pixel has a closed form. It
+// does not depend on the level a ray ended in, so levels cannot be told apart.
+// O(risers under the pixel), at most six.
+float plane_light(Footprint footprint, float openness)
+{
+    vec3 size = abs(footprint.normal);
+    int tread = tread_axis(footprint.normal);
+    int run = tread == 0 ? 1 : 0;
+    int joint = tread == 2 ? 1 : 2;
+    ivec3 axes = size[joint] > size[run] ? ivec3(tread, joint, run) : ivec3(tread, run, joint);
+    // From here on x is the tread, y the run, and z the joint axis.
+    vec3 outward = along(footprint.normal, axes);
+    vec3 view = along(footprint.view, axes);
+    vec3 centre = along(footprint.centre, axes);
+    vec3 right = along(footprint.right, axes);
+    vec3 up = along(footprint.up, axes);
+    vec3 light = along(face_lights(greaterThan(footprint.normal, vec3(0.0)), openness)
+        * mean_contact_light(footprint.normal), axes);
+    vec2 shares = riser_and_joint_share(outward, view);
+    float riser_share = shares.x;
+    float joint_share = shares.y;
 
     float upwards = sign(outward.x);
-    float height = point.x * upwards;
+    float height = centre.x * upwards;
     float radius = max(length(vec2(right.x, up.x)), 1e-3);
     float riser = stripes(height, radius, riser_share);
 
@@ -227,7 +227,7 @@ float plane_light(Plane plane, vec3 position, vec3 velocity, vec3 direction, flo
     float joints = riser * joint_share;
     float detail = clamp(3.0 - 1.5 * radius, 0.0, 1.0);
     if (detail > 0.0 && joint_share > 0.0 && joint_share < 1.0) {
-        vec2 slope = -outward.yz / share.x;
+        vec2 slope = -outward.yz / abs(outward.x);
         float climb = dot(slope, view.yz);
         climb = climb < 0.0 ? min(climb, -1e-6) : max(climb, 1e-6);
         float across = view.y / climb;
@@ -239,14 +239,13 @@ float plane_light(Plane plane, vec3 position, vec3 velocity, vec3 direction, flo
         [[dont_unroll]] for (int i = 0; i < 6 && level - half_share < height + radius; ++i, level += 1.0) {
             float covered = tent_below(level + half_share - height, radius)
                 - tent_below(level - half_share - height, radius);
-            float along = point.y - across * (height - level);
-            sum += covered * stripes(along, joint_radius, joint_share);
+            float place = centre.y - across * (height - level);
+            sum += covered * stripes(place, joint_radius, joint_share);
         }
         joints = mix(joints, sum, detail);
     }
 
-    float shade = plane_grain(outward, point, right.yz, up.yz, ivec3(tread, run, joint), middle);
-    return shade
+    return footprint_grain(footprint, axes)
         * (joints * light.z + max(riser - joints, 0.0) * light.y + (1.0 - riser) * light.x);
 }
 
@@ -256,39 +255,37 @@ const vec2 sample_offsets[8] = vec2[](
     vec2(-0.646, -0.134), vec2(-0.388, 0.646), vec2(-0.209, -0.388), vec2(-0.065, 0.209),
     vec2(0.065, -0.646), vec2(0.209, 0.388), vec2(0.388, -0.065), vec2(0.646, 0.065));
 
+// The most voxels that a ray passes between the plane's highest and lowest steps. At the
+// flattest angles in use, a few rays would pass more.
+const int step_limit_of_samples = 32;
+
 // As `plane_light`, but looks at the single voxels: it walks eight rays through the
 // voxels that approximate the plane, which needs no memory reads.
 // O(samples * voxels between the plane's highest and lowest steps).
-float stepped_light(Plane plane, vec3 position, vec3 velocity, vec3 direction, float t, float scale,
-    ivec3 middle, float openness)
+float stepped_light(Footprint footprint, float openness)
 {
-    vec3 view = normalize(velocity);
-    float slant = dot(plane.normal, view);
-    vec3 centre = (position
-        + view * ((plane.distance - dot(plane.normal, position)) / slant)) * scale;
-    Footprint footprint = footprint_on(plane.normal, view, direction, t);
-
     // Mirror the axes so that rays never decrease a coordinate.
-    bvec3 is_mirrored = lessThan(view, vec3(0.0));
+    bvec3 is_mirrored = lessThan(footprint.view, vec3(0.0));
     vec3 flip = mix(vec3(1.0), vec3(-1.0), is_mirrored);
-    vec3 normal = plane.normal * flip;
-    vec3 speed = max(view * flip, vec3(1e-6));
+    vec3 normal = footprint.normal * flip;
+    vec3 speed = max(footprint.view * flip, vec3(1e-6));
     vec3 slowness = 1.0 / speed;
     vec3 light = face_lights(is_mirrored, openness);
     // Voxels are solid when their centre is not above the plane, so nothing solid
     // reaches further than half the sum of the normal's components.
-    centre = centre * flip + speed * (0.5 / slant);
+    vec3 centre = footprint.centre * flip + speed * (0.5 / dot(footprint.normal, footprint.view));
     vec3 right = footprint.right * flip;
     vec3 up = footprint.up * flip;
+    float distance = dot(footprint.normal, footprint.centre);
 
     float sum = 0.0;
     [[dont_unroll]] for (int i = 0; i < 8; ++i) {
         vec3 start = centre + right * sample_offsets[i].x + up * sample_offsets[i].y;
         vec3 cell = floor(start);
         vec3 sides = (cell + 1.0 - start) * slowness;
-        float above = dot(normal, cell + 0.5) - plane.distance * scale;
+        float above = dot(normal, cell + 0.5) - distance;
         vec3 crossed = vec3(0.0, 1.0, 0.0);
-        [[dont_unroll]] for (int step_index = 0; step_index < 32 && above > 0.0; ++step_index) {
+        [[dont_unroll]] for (int step_index = 0; step_index < step_limit_of_samples && above > 0.0; ++step_index) {
             float side = min(sides.x, min(sides.y, sides.z));
             crossed = sides.x == side ? vec3(1.0, 0.0, 0.0)
                 : sides.y == side ? vec3(0.0, 1.0, 0.0) : vec3(0.0, 0.0, 1.0);
@@ -303,7 +300,7 @@ float stepped_light(Plane plane, vec3 position, vec3 velocity, vec3 direction, f
         float difference = 2.0 * max(rises.x, max(rises.y, rises.z)) - both;
         float count = dot(vec3(greaterThanEqual(rises, vec3(front))), vec3(1.0))
             + float(both >= front) + float(difference >= front);
-        ivec3 voxel = middle + ivec3(mix(cell, -1.0 - cell, is_mirrored));
+        ivec3 voxel = footprint.origin + ivec3(mix(cell, -1.0 - cell, is_mirrored));
         sum += dot(crossed, light) * grain(voxel) * (1.0 - contact_strength / 8.0 * count);
     }
     return sum / 8.0;
@@ -314,6 +311,10 @@ float stepped_light(Plane plane, vec3 position, vec3 velocity, vec3 direction, f
 // more rays through the pixel would improve the colour: not where a plane fills it.
 vec3 surface_colour(Hit hit, vec3 direction, out float sharpness)
 {
+    sharpness = 0.0;
+    if (!hit.is_found) {
+        return vec3(0.0);
+    }
     float pixels = voxel_edge / (hit.t * dot(direction, frame.forward) * frame.pixel);
     // Voxels narrower than this cannot be told apart.
     float distinct = smoothstep(0.8, 1.1, pixels);
@@ -329,32 +330,31 @@ vec3 surface_colour(Hit hit, vec3 direction, out float sharpness)
     // Planes seen from their side fill a pixel only if the ground is perfectly flat.
     sharpness = max(single_face, smoothstep(-0.05, 0.0, slant));
     float openness = openness_at(light_position(hit, plane));
-    vec3 colour = vec3(0.0);
+    float light = 0.0;
     if (single_face > 0.0) {
-        colour = single_face * point_colour(hit, face_grain(hit, direction), openness);
+        light = single_face * face_light(hit, face_grain(hit, view, direction), openness);
     }
     if (single_face < 1.0) {
         vec3 position = vec3(hit.cell & 3) + hit.position - 2.0;
-        if (slant >= 0.0) {
+        vec3 normal = plane.normal;
+        if (slant < 0.0) {
+            position += view * ((plane.distance - dot(normal, position)) / slant);
+        } else {
             // The voxel stands out of the edge of a hill. Of what is that thin, the slope in
             // front can be seen, not the one behind.
-            plane = slope_in_front(plane, view, position);
-            slant = -slant;
+            normal = slope_in_front(normal, view);
         }
-        float scale = float(1 << hit.level);
-        ivec3 middle = world_voxel(hit.level, (hit.cell & ~3) + 2);
-        float light = 0.0;
+        ivec3 origin = world_voxel(hit.level, (hit.cell & ~3) + 2);
+        Footprint footprint = make_footprint(normal, origin, position * float(1 << hit.level), view,
+            direction, hit.t);
         // At flat angles a ray passes too many voxels to walk through them.
-        float stepped = distinct * smoothstep(0.03, 0.05, -slant);
+        float stepped = distinct * smoothstep(0.03, 0.05, abs(slant));
         if (stepped > 0.0) {
-            light = stepped * stepped_light(plane, position, hit.velocity, direction, hit.t, scale,
-                middle, openness);
+            light += (1.0 - single_face) * stepped * stepped_light(footprint, openness);
         }
         if (stepped < 1.0) {
-            light += (1.0 - stepped)
-                * plane_light(plane, position, hit.velocity, direction, hit.t, scale, middle, openness);
+            light += (1.0 - single_face) * (1.0 - stepped) * plane_light(footprint, openness);
         }
-        colour += (1.0 - single_face) * light * base_colour();
     }
-    return colour;
+    return light * base_colour();
 }

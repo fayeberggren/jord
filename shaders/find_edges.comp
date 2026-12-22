@@ -1,27 +1,17 @@
 #version 460
-#extension GL_GOOGLE_include_directive : require
-#extension GL_EXT_buffer_reference2 : require
-#extension GL_EXT_scalar_block_layout : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 
-// Lists the pixels that one ray does not describe: those between which and a neighbour an
-// edge runs.
+// Lists the pixels with an edge between them and a neighbour, which one ray does not describe.
+
+#include "world.glsl"
+#include "rays.glsl"
+#include "hit.glsl"
+#include "image.glsl"
+#include "edges.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
-#include "world.glsl"
-#include "image.glsl"
-
 const float least_contrast = 0.06;       // Of encoded colours.
 const float least_gap = 0.02;            // Relative to the distance.
-
-// Where the face of a hit lies along its axis, with the level and the axis.
-uvec3 face_plane(uvec4 hit)
-{
-    uint axis = hit.y >> 14 & 3u;
-    uint cell = axis == 0u ? hit.x : axis == 1u ? hit.x >> 14 : hit.y;
-    return uvec3(hit.x >> 28, axis, cell & 0x3fffu);
-}
 
 // Two faces that look along the same axis at different heights are joined by a wall at the
 // edge of the higher one. Whether it can be seen, from what the rays to both faces cross.
@@ -36,24 +26,26 @@ bool is_wall_visible(vec3 higher_ray, float higher_distance, vec3 lower_ray, uin
 void main()
 {
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
-    if (any(greaterThanEqual(pixel, ivec2(frame.image)))) {
+    if (!is_in_image(pixel)) {
         return;
     }
     vec4 colour = imageLoad(colours, pixel);
     uvec4 hit = imageLoad(hits, pixel);
     float distance = hit_distance(hit);
-    vec3 ray = view_ray(vec2(pixel) + 0.5);
     uvec3 plane = face_plane(hit);
+    vec3 ray = view_ray(vec2(pixel) + 0.5);
     bool is_edge = false;
     bool has_gap = false;
     for (int axis = 0; axis < 2; ++axis) {
         ivec2 places[2];
+        uvec4 other_hits[2];
         float distances[2];
         for (int i = 0; i < 2; ++i) {
             ivec2 step = ivec2(0);
             step[axis] = 2 * i - 1;
             places[i] = clamp(pixel + step, ivec2(0), ivec2(frame.image) - 1);
-            distances[i] = hit_distance(imageLoad(hits, places[i]));
+            other_hits[i] = imageLoad(hits, places[i]);
+            distances[i] = hit_distance(other_hits[i]);
         }
         // On a flat surface, the inverse of the distance changes evenly.
         float bend = 1.0 / distances[0] + 1.0 / distances[1] - 2.0 / distance;
@@ -66,7 +58,7 @@ void main()
                 has_gap = has_gap || is_apart;
             }
             // A wall between two similar faces can be too thin to have been hit.
-            uvec3 other_plane = face_plane(imageLoad(hits, places[i]));
+            uvec3 other_plane = face_plane(other_hits[i]);
             if (colour.a > 0.0 && other_colour.a > 0.0 && plane.xy == other_plane.xy
                 && plane.z != other_plane.z) {
                 vec3 other_ray = view_ray(vec2(places[i]) + 0.5);

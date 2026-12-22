@@ -20,7 +20,7 @@ can become steps of their own.
 
 ## Following a ray
 
-`trace` in [traversal.glsl](../shaders/traversal.glsl) walks a ray through the trees of the
+`trace` in [trace.glsl](../shaders/trace.glsl) walks a ray through the trees of the
 loaded sectors. Where a part of the tree is empty, the ray crosses it in one step, so open
 air costs little. Three things shorten the way further.
 
@@ -43,7 +43,7 @@ ends at once.
 ## Curved rays
 
 Voxels lie in a flat grid, and the planet's curve is in the rays. `ray_path` in
-[traversal.glsl](../shaders/traversal.glsl) returns where a ray is after a given distance.
+[rays.glsl](../shaders/rays.glsl) returns where a ray is after a given distance.
 The search covers the curve with short straight lines that never stray from it by more
 than an eighth of a voxel of the level they cross.
 

@@ -37,8 +37,8 @@ of graphics memory, of which most holds sectors.
 
 | Algorithm | Cost | Where |
 | --- | --- | --- |
-| Following a ray | O(tree children crossed) | `advance` in [traversal.glsl](../shaders/traversal.glsl) |
-| Jumping to a slab | O(1) for each node | `clear_until` in [traversal.glsl](../shaders/traversal.glsl) |
+| Following a ray | O(tree children crossed) | `advance` in [search.glsl](../shaders/search.glsl) |
+| Jumping to a slab | O(1) for each node | `clear_until` in [search.glsl](../shaders/search.glsl) |
 | Light on a pixel of small voxels | O(steps under the pixel), at most 6 | `plane_light` in [shading.glsl](../shaders/shading.glsl) |
 | Openness of a point | O(openness cubes), 14 | `openness_at` in [openness.glsl](../shaders/openness.glsl) |
 | Heights of a sector column | O(256²) | [terrain.rs](../src/terrain.rs) |

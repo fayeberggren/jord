@@ -30,8 +30,9 @@ loading, rendering, light, movement, performance, and what is planned.
 | `src/openness.rs` | Which parts of the openness cubes to measure |
 | `src/renderer.rs`, `src/pass.rs` | The steps of a frame, their pipelines and bindings |
 | `src/presentation.rs`, `src/gpu.rs` | Swapchain, device, memory |
-| `shaders/world.glsl`, `shaders/traversal.glsl` | Looking up voxels, following rays |
-| `shaders/image.glsl` | The image, its rays, and what they have found |
+| `shaders/world.glsl` | Looking up voxels |
+| `shaders/rays.glsl`, `shaders/search.glsl`, `shaders/trace.glsl` | The way of a ray, searching a line for voxels, following a ray |
+| `shaders/hit.glsl`, `shaders/beams.glsl`, `shaders/edges.glsl`, `shaders/image.glsl` | What the steps of a frame leave for each other |
 | `shaders/material.glsl`, `shaders/lighting.glsl`, `shaders/openness.glsl` | Colour of voxels, light on their faces |
 | `shaders/shading.glsl` | What a pixel sees of them |
 

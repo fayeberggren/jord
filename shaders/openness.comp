@@ -1,15 +1,12 @@
 #version 460
-#extension GL_GOOGLE_include_directive : require
-#extension GL_EXT_buffer_reference2 : require
-#extension GL_EXT_scalar_block_layout : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 
 // Fills a block of 8x8x8 texels with the share of space around each that is solid.
 // O(texels), with at most 64 leaves for each.
 
-layout(local_size_x = 8, local_size_y = 8, local_size_z = 8) in;
-
 #include "world.glsl"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 8) in;
+const uint texels = gl_WorkGroupSize.x * gl_WorkGroupSize.y * gl_WorkGroupSize.z;
 
 layout(set = 0, binding = 3, r8) uniform writeonly image3D solid_shares[scale_count];
 
@@ -33,59 +30,36 @@ float leaf_share(Words sector, uint leaf, uint leaves)
 // adds up at most 64 leaves.
 float cube_share(int level, uint origin_slot, ivec3 cell, int size)
 {
-    Contents contents = read_group(level, cell);
-    uint child = child_index(cell, 8);
-    uint64_t sector = 0ul;
-    uint children = 0u;
-    for (int shift = 6;; shift -= 2) {
-        if (!has_bit(contents.mixed, child)) {
-            return has_bit(contents.occupied, child) ? 1.0 : 0.0;
-        }
-        uint offset = 0u;
-        if (shift == 6) {
-            sector = read_sector(level, origin_slot, cell).tree;
-        } else {
-            offset = child_offset(contents.mixed, children, child, shift);
-        }
-        if (shift == 0) {
-            return leaf_share(Words(sector), offset, count_bits(contents.mixed));
-        }
-        Node node = Node(sector + uint64_t(offset) * 8ul);
-        contents = node.contents;
-        children = node.children;
-        child = child_index(cell, shift);
-        if (shift == 2 && size > 2) {
-            break;
-        }
+    Place place = find_place(level, origin_slot, cell);
+    uvec2 mixed = place.contents.mixed;
+    uint child = child_index(cell, place.shift);
+    if (place.shift > 2) {
+        return has_bit(place.contents.occupied, child) ? 1.0 : 0.0;
     }
-    // The cube is made of all 4x4x4 leaves of this node, or of 2x2x2 of them.
-    uvec2 wanted = uvec2(~0u);
-    float count = 64.0;
-    if (size == 3) {
-        uint corner = child & 42u;
-        uint leaves = 0x00330033u << (corner & 31u);
-        wanted = corner < 32u ? uvec2(leaves, 0u) : uvec2(0u, leaves);
-        count = 8.0;
-    }
-    float sum = float(count_bits(contents.occupied & ~contents.mixed & wanted));
-    uint leaves = count_bits(contents.mixed);
+    // The cube is made of all 4x4x4 leaves of this node, of 2x2x2 of them, or of one.
+    uint first = size == 3 ? child & 42u : child;
+    uint leaves = size == 3 ? 0x00330033u : 1u;
+    uvec2 wanted = size == 4 ? uvec2(~0u)
+        : first < 32u ? uvec2(leaves << first, 0u) : uvec2(0u, leaves << (first & 31u));
+    float sum = float(count_bits(place.contents.occupied & ~mixed & wanted));
     for (uint half_index = 0u; half_index < 2u; ++half_index) {
-        for (uint left = contents.mixed[half_index] & wanted[half_index]; left != 0u; left &= left - 1u) {
+        for (uint left = mixed[half_index] & wanted[half_index]; left != 0u; left &= left - 1u) {
             uint leaf = uint(findLSB(left)) + 32u * half_index;
-            sum += leaf_share(Words(sector), children + rank(contents.mixed, leaf), leaves);
+            sum += leaf_share(Words(place.sector), place.children + rank(mixed, leaf), count_bits(mixed));
         }
     }
-    return sum / count;
+    return sum / float(1 << 3 * (size - 2));
 }
 
 void main()
 {
     OpennessJob job = frame.jobs[first_job + gl_WorkGroupID.x];
-    // A texel is 16 voxels of its level wide, or fewer where there is no finer level.
+    // A texel is 16 voxels of its level wide, or fewer where there is no finer level. As
+    // `Scale::new` in src/openness.rs.
     int level = max(int(scale_index) - 2, 0);
     int size = 2 + min(int(scale_index), 2);
     uint origin_slot = frame.levels[level].origin_slot;
-    for (uint i = gl_LocalInvocationIndex; i < shares.length(); i += 512u) {
+    for (uint i = gl_LocalInvocationIndex; i < shares.length(); i += texels) {
         ivec3 texel = ivec3(i % edge, i / edge % edge, i / (edge * edge)) - 1;
         shares[i] = cube_share(level, origin_slot, job.cell + (texel << size), size);
     }

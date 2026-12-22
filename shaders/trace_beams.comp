@@ -1,18 +1,130 @@
 #version 460
-#extension GL_GOOGLE_include_directive : require
-#extension GL_EXT_buffer_reference2 : require
-#extension GL_EXT_scalar_block_layout : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
-#extension GL_EXT_control_flow_attributes : require
 
 // Measures between which distances rays might meet anything, at the corners of the tiles
 // that the image is divided into.
 
+#include "world.glsl"
+#include "rays.glsl"
+#include "search.glsl"
+#include "hit.glsl"
+#include "trace.glsl"
+#include "beams.glsl"
+
 layout(local_size_x = 8, local_size_y = 8) in;
 
-#include "world.glsl"
-#include "traversal.glsl"
-#include "image.glsl"
+// Beams this many cells wide have no children large enough to stop at.
+const float greatest_width = 1024.0;
+
+// The next loaded level that is finer than `index`, or -1.
+int finer_level(int index)
+{
+    do {
+        --index;
+    } while (index >= 0 && frame.levels[index].loaded == 0u);
+    return index;
+}
+
+// How far the rays around a beam can go without seeing anything, in metres. Ends at the first
+// child not empty that is up to `node_width` wide, relative to its distance. O(children of any
+// size crossed).
+float first_contact(vec3 direction, bool starts_inside)
+{
+    Walk walk;
+    walk.is_inside = starts_inside;
+    walk.steps = 0u;
+    float t = 0.0;
+    // How deep the beam is when it leaves the largest box.
+    float last_height = starts_inside ? ray_path(direction, frame.range).y : 0.0;
+    for (int index = 0; index < level_count; ++index) {
+        if (frame.levels[index].loaded == 0u) {
+            continue;
+        }
+        Level level = frame.levels[index];
+        [[dont_unroll]] for (int i = 0; i < line_limit; ++i) {
+            if (t >= frame.range) {
+                return sky_distance;
+            }
+            vec3 from = ray_path(direction, t);
+            vec3 velocity = ray_velocity(direction, t, level.chord) / level.voxel;
+            // Seen from here on, no ray around the beam can meet anything.
+            float around = node_width * t;
+            bool is_over = walk.is_inside ? max(from.y, last_height) + around < level.bedrock
+                : from.y - around > level.summit && velocity.y >= node_width / level.voxel;
+            if (is_over) {
+                return sky_distance;
+            }
+            Line line = make_line(level, from, velocity);
+            float leave = box_crossing(line, level.minimum, level.maximum).y;
+            if (leave <= 0.0) {
+                break;
+            }
+            float end = min(leave, level.chord);
+            vec2 width = node_width / level.voxel * vec2(t, 1.0);
+            if (width.x + width.y * end >= greatest_width) {
+                return t;
+            }
+            if (search(true, width, index, level, line, 0.0, end, starts_inside, walk)) {
+                return t + walk.entry;
+            }
+            t += end;
+            if (end == leave) {
+                break;
+            }
+        }
+    }
+    return sky_distance;
+}
+
+// Where the rays around a beam last meet a surface, if that is further away than
+// `nearest`: follows the beam back from where it leaves the largest box. O(children of any
+// size crossed).
+float last_contact(vec3 direction, float nearest)
+{
+    int index = finer_level(level_count);
+    float t = frame.range;
+    Walk walk;
+    walk.is_inside = ray_path(direction, t).y < frame.levels[index].bedrock;
+    walk.steps = 0u;
+    while (index >= 0) {
+        Level level = frame.levels[index];
+        int finer = finer_level(index);
+        [[dont_unroll]] for (int i = 0; i < line_limit; ++i) {
+            if (t <= nearest) {
+                return nearest;
+            }
+            float end = min(level.chord, t);
+            vec3 from = ray_path(direction, t);
+            vec3 velocity = -ray_velocity(direction, t - end, end) / level.voxel;
+            Line line = make_line(level, from, velocity);
+            float first = max(box_crossing(line, level.minimum, level.maximum).x, 0.0);
+            bool is_last = false;
+            if (finer >= 0) {
+                Level next = frame.levels[finer];
+                vec2 crossing = box_crossing(make_line(next, from, velocity * (level.voxel / next.voxel)),
+                    next.minimum, next.maximum);
+                is_last = crossing.x < min(end, crossing.y);
+                end = is_last ? max(crossing.x, 0.0) : end;
+            }
+            vec2 width = node_width / level.voxel * vec2(t, -1.0);
+            if (width.x >= greatest_width) {
+                return t;
+            }
+            bool was_inside = walk.is_inside;
+            if (search(true, width, index, level, line, first, end, false, walk)) {
+                return t - walk.entry;
+            }
+            if (walk.is_inside != was_inside) {
+                return t;
+            }
+            t -= end;
+            if (is_last) {
+                break;
+            }
+        }
+        index = finer;
+    }
+    return nearest;
+}
 
 void main()
 {
@@ -20,17 +132,17 @@ void main()
     if (any(greaterThanEqual(beam, imageSize(beams)))) {
         return;
     }
-    vec3 direction = view_ray(vec2(beam - 1) * float(tile));
     bool is_inside = is_solid_at(vec3(0.0));
     if (beam == ivec2(0)) {
         results.is_camera_inside = is_inside ? 1u : 0u;
     }
-    Hit hit = trace_ray(true, node_width, direction, 0.0, frame.range, is_inside, is_inside);
-    vec2 range = vec2(sky_depth, 0.0);
-    if (hit.found) {
+    vec3 direction = view_ray(vec2(beam - 1) * float(tile));
+    vec2 range = empty_range;
+    float nearest = first_contact(direction, is_inside);
+    if (nearest < sky_distance) {
         // Rays from the air end where they meet the ground, so nothing behind it matters.
         bool is_final = !is_inside && ray_path(direction, frame.range).y < 0.0;
-        range = vec2(hit.t, is_final ? frame.range : last_contact(node_width, direction, hit.t));
+        range = vec2(nearest, is_final ? frame.range : last_contact(direction, nearest));
     }
     imageStore(beams, beam, vec4(range, 0.0, 0.0));
 }

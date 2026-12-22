@@ -1,3 +1,8 @@
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+
 // The loaded world as the GPU sees it, and lookups into it. The layouts match
 // src/frame.rs, src/openness.rs, src/renderer.rs, src/streaming.rs, and src/sector.rs.
 //
@@ -56,8 +61,8 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Nod
 // What rays need to know about a mixed sector before they look inside.
 struct Sector {
     uint64_t tree;
-    uint cone;               // Both as in the root of the tree.
-    uint slab;               // In steps of 1/128, as signed numbers of 16 bits.
+    uint cone;               // As in the root of the tree.
+    uint slab;               // The root's, in steps of 1/128, as signed numbers of 16 bits.
 };
 layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Table { Sector at[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Frame {
@@ -105,6 +110,12 @@ uint rank(uvec2 mask, uint bit)
     uint below = (1u << (bit & 31u)) - 1u;
     return bit < 32u ? bitCount(mask.x & below) : bitCount(mask.x) + bitCount(mask.y & below);
 }
+// Two signed numbers of `width` bits each, the first in the lowest bits.
+vec2 low_and_high(uint packed, int width)
+{
+    int both = int(packed);
+    return vec2(bitfieldExtract(both, 0, width), bitfieldExtract(both, width, width));
+}
 // Index of the child that contains a cell, for children of 2^shift cells.
 uint child_index(ivec3 cell, int shift)
 {
@@ -134,9 +145,10 @@ Sector read_sector(int level, uint origin_slot, ivec3 cell)
     ivec3 slot = (cell >> 8) + unpack_slot(origin_slot) & slots - 1;
     return frame.table.at[((level * slots + slot.z) * slots + slot.x) * slots + slot.y];
 }
+const float table_slab_scale = 128.0;
 vec2 unpacked_slab(uint slab)
 {
-    return vec2(ivec2(uvec2(slab) << uvec2(16u, 0u)) >> 16) / 128.0;
+    return low_and_high(slab, 16) / table_slab_scale;
 }
 // Word offset of a mixed child, whose own children are 2^shift cells wide.
 uint child_offset(uvec2 mixed, uint children, uint child, int shift)
@@ -145,32 +157,49 @@ uint child_offset(uvec2 mixed, uint children, uint child, int shift)
     return children + (shift == 0 ? index : index * 4u);
 }
 
+Node node_at(uint64_t sector, uint offset)
+{
+    return Node(sector + uint64_t(offset) * 8ul);
+}
+
+// The smallest stored node around a cell, or the group if it lies in no mixed sector.
+struct Place {
+    uint64_t sector;
+    Contents contents;
+    uint children;
+    int shift;               // Its children are 2^shift cells wide.
+};
+// O(1).
+Place find_place(int level, uint origin_slot, ivec3 cell)
+{
+    Place place;
+    place.contents = read_group(level, cell);
+    place.shift = 8;
+    uint child = child_index(cell, 8);
+    while (place.shift > 2 && has_bit(place.contents.mixed, child)) {
+        uint offset = 0u;
+        if (place.shift == 8) {
+            place.sector = read_sector(level, origin_slot, cell).tree;
+        } else {
+            offset = child_offset(place.contents.mixed, place.children, child, place.shift - 2);
+        }
+        Node node = node_at(place.sector, offset);
+        place.contents = node.contents;
+        place.children = node.children;
+        place.shift -= 2;
+        child = child_index(cell, place.shift);
+    }
+    return place;
+}
 // Occupancy of the 4x4x4 cells around a cell. O(1).
 uvec2 read_leaf(int level, uint origin_slot, ivec3 cell)
 {
-    Contents contents = read_group(level, cell);
-    uint child = child_index(cell, 8);
-    uint64_t sector = 0ul;
-    uint children = 0u;
-    for (int shift = 6; shift >= 0; shift -= 2) {
-        if (!has_bit(contents.mixed, child)) {
-            return uvec2(has_bit(contents.occupied, child) ? ~0u : 0u);
-        }
-        uint offset = 0u;
-        if (shift == 6) {
-            sector = read_sector(level, origin_slot, cell).tree;
-        } else {
-            offset = child_offset(contents.mixed, children, child, shift);
-        }
-        if (shift == 0) {
-            return Words(sector).at[offset];
-        }
-        Node node = Node(sector + uint64_t(offset) * 8ul);
-        contents = node.contents;
-        children = node.children;
-        child = child_index(cell, shift);
+    Place place = find_place(level, origin_slot, cell);
+    uint child = child_index(cell, place.shift);
+    if (!has_bit(place.contents.mixed, child)) {
+        return uvec2(has_bit(place.contents.occupied, child) ? ~0u : 0u);
     }
-    return uvec2(0u);
+    return Words(place.sector).at[place.children + rank(place.contents.mixed, child)];
 }
 
 // The flat surface whose voxels a leaf holds: points p from the leaf's centre, in
@@ -181,6 +210,7 @@ struct Plane {
     float distance;
 };
 const uint no_plane = 0x80008000u;
+const float plane_normal_scale = 32767.0;
 Plane read_plane(Words sector, uint offset)
 {
     uvec2 stored = sector.at[offset];
@@ -188,7 +218,7 @@ Plane read_plane(Words sector, uint offset)
         return Plane(vec3(0.0), 0.0);
     }
     // The normal is folded onto an octahedron, whose lower half lies outside its upper one.
-    vec2 folded = vec2(ivec2(uvec2(stored.x) << uvec2(16u, 0u)) >> 16) / 32767.0;
+    vec2 folded = low_and_high(stored.x, 16) / plane_normal_scale;
     float y = 1.0 - abs(folded.x) - abs(folded.y);
     if (y < 0.0) {
         folded = (1.0 - abs(folded.yx)) * mix(vec2(-1.0), vec2(1.0), greaterThanEqual(folded, vec2(0.0)));
@@ -196,15 +226,17 @@ Plane read_plane(Words sector, uint offset)
     return Plane(vec3(folded.x, y, folded.y), uintBitsToFloat(stored.y));
 }
 
+const float slab_normal_scale = 2047.0;
+const float cone_spread_scale = 254.0;
 // Slabs always face up.
 vec3 cone_normal(uint cone)
 {
-    vec2 side = vec2(ivec2(uvec2(cone) << uvec2(20u, 8u)) >> 20) / 2047.0;
+    vec2 side = low_and_high(cone, 12) / slab_normal_scale;
     return vec3(side.x, 1.0 - abs(side.x) - abs(side.y), side.y);
 }
 // How much dot(normal, direction) can differ between the cone's normal and those of the
 // planes in its node. More than one if nothing is known.
 float cone_spread(uint cone)
 {
-    return sqrt(2.0) / 254.0 * float(cone >> 24);
+    return sqrt(2.0) / cone_spread_scale * float(cone >> 24);
 }
