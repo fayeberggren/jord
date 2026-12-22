@@ -20,8 +20,8 @@ vec3 face_lights(bvec3 is_positive, float openness)
 // O(1).
 float contact_light(int level, ivec3 cell, int axis, int facing)
 {
-    int u = axis == 0 ? 1 : 0;
-    int v = axis == 2 ? 1 : 2;
+    int u = face_axes(axis).x;
+    int v = face_axes(axis).y;
     ivec3 front = cell;
     front[axis] += facing;
     uint origin_slot = frame.levels[level].origin_slot;

@@ -139,6 +139,16 @@ void enter_child(Children children, uint child, inout Spot spot)
     spot.leaf = offset;
 }
 
+// Binary logarithm of how many cells wide the cube around a child is that holds nothing wanted
+// and can be crossed at once: the child, or all of the 2x2x2 or 4x4x4 around it. O(1).
+int empty_cube(Children children, uint child, int shift)
+{
+    uint corner = child & 42u;
+    uint around = (corner < 32u ? children.wanted.x : children.wanted.y)
+        >> (corner & 31u) & 0x00330033u;
+    return shift + (children.wanted == uvec2(0u) ? 2 : around == 0u ? 1 : 0);
+}
+
 // Moves a cell along a chord to where that leaves the aligned cube of 2^size cells around it,
 // or to `limit` metres along the chord if that comes first. Returns how far along that is.
 float cross_cube(Chord chord, int size, float limit, inout ivec3 cell)
@@ -239,12 +249,8 @@ bool advance(const bool is_beam, Beam beam, int level, uint origin_slot, Chord c
         }
         bool is_stopping = !is_clear && has_bit(children.wanted, child);
         if (!is_stopping) {
-            // Cross the child, or all of the 2x2x2 or 4x4x4 around it if none is wanted.
-            uint corner = child & 42u;
-            uint around = (corner < 32u ? children.wanted.x : children.wanted.y)
-                >> (corner & 31u) & 0x00330033u;
-            int size = spot.shift + (is_entering ? 0
-                : is_clear || children.wanted == uvec2(0u) ? 2 : around == 0u ? 1 : 0);
+            int size = is_entering ? spot.shift : is_clear ? spot.shift + 2
+                : empty_cube(children, child, spot.shift);
             ivec3 cell = spot.cell;
             float t = cross_cube(chord, size, is_clear ? clear : endless, cell);
             if (t >= end) {

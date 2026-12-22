@@ -129,6 +129,12 @@ uint child_index(ivec3 cell, int shift)
     return local.y | local.x << 2 | local.z << 4;
 }
 
+// The two axes that a face is wide along.
+ivec2 face_axes(int axis)
+{
+    return ivec2(axis == 0 ? 1 : 0, axis == 2 ? 1 : 2);
+}
+
 Contents read_group(int level, ivec3 cell)
 {
     ivec3 group = cell >> 10;

@@ -82,8 +82,8 @@ float face_grain(Hit hit, vec3 view, vec3 direction)
     bvec3 is_upper = greaterThan(hit.position, vec3(0.5));
     vec3 to_side = mix(hit.position, 1.0 - hit.position, is_upper);
     vec3 beyond = max(0.5 - to_side / width, vec3(0.0));
-    int u = hit.axis == 0 ? 1 : 0;
-    int v = hit.axis == 2 ? 1 : 2;
+    int u = face_axes(hit.axis).x;
+    int v = face_axes(hit.axis).y;
     ivec3 beside_u = ivec3(0);
     ivec3 beside_v = ivec3(0);
     beside_u[u] = is_upper[u] ? 1 : -1;
@@ -211,8 +211,8 @@ float plane_light(Footprint footprint, float openness)
 {
     vec3 size = abs(footprint.normal);
     int tread = tread_axis(footprint.normal);
-    int run = tread == 0 ? 1 : 0;
-    int joint = tread == 2 ? 1 : 2;
+    int run = face_axes(tread).x;
+    int joint = face_axes(tread).y;
     ivec3 axes = size[joint] > size[run] ? ivec3(tread, joint, run) : ivec3(tread, run, joint);
     // From here on x is the tread, y the run, and z the joint axis.
     vec3 outward = along(footprint.normal, axes);
@@ -314,6 +314,21 @@ float stepped_light(Footprint footprint, float openness)
     return sum / 8.0;
 }
 
+// Which method draws a voxel. Where two limits stand together, one method fades into the next
+// between them.
+//
+// By its width in pixels: below, single voxels cannot be told apart, and above, a pixel shows
+// little more than one face.
+const vec2 distinct_width = vec2(0.8, 1.1);
+const vec2 single_face_width = vec2(2.5, 3.5);
+// By how flat the view of its plane is, as the cosine to the plane's normal. At flatter angles
+// a ray passes too many voxels to walk through them.
+const vec2 stepped_slant = vec2(0.03, 0.05);
+// Planes seen even flatter than these do not fill a pixel, or do not describe what can be seen
+// of their voxels.
+const float full_slant = 0.05;
+const float visible_slant = 0.03;
+
 // What a pixel sees around the point its centre ray hit. Voxels a few pixels wide are
 // looked up, smaller ones follow from the plane they approximate. `sharpness` is how much
 // more rays through the pixel would improve the colour: not where a plane fills it.
@@ -324,19 +339,19 @@ vec3 surface_colour(Hit hit, vec3 direction, out float sharpness)
         return vec3(0.0);
     }
     float pixels = voxel_edge / (hit.t * dot(direction, frame.forward) * frame.pixel);
-    // Voxels narrower than this cannot be told apart.
-    float distinct = smoothstep(0.8, 1.1, pixels);
+    float distinct = smoothstep(distinct_width.x, distinct_width.y, pixels);
     Plane plane = hit_plane(hit);
     vec3 view = normalize(hit.velocity);
     float slant = dot(plane.normal, view);
-    float single_face = hit.level > 0 ? 0.0 : smoothstep(2.5, 3.5, pixels);
+    float single_face = hit.level > 0 ? 0.0
+        : smoothstep(single_face_width.x, single_face_width.y, pixels);
     // Where a plane faces away, it does not describe what can be seen of its voxels.
-    single_face = max(single_face, distinct * smoothstep(-0.03, 0.0, slant));
+    single_face = max(single_face, distinct * smoothstep(-visible_slant, 0.0, slant));
     if (plane.normal == vec3(0.0)) {
         single_face = 1.0;
     }
     // Planes seen from their side fill a pixel only if the ground is perfectly flat.
-    sharpness = max(single_face, smoothstep(-0.05, 0.0, slant));
+    sharpness = max(single_face, smoothstep(-full_slant, 0.0, slant));
     float openness = openness_at(light_position(hit, plane));
     float light = 0.0;
     if (single_face > 0.0) {
@@ -355,8 +370,7 @@ vec3 surface_colour(Hit hit, vec3 direction, out float sharpness)
         ivec3 origin = world_voxel(hit.level, (hit.cell & ~3) + 2);
         Footprint footprint = make_footprint(normal, origin, position * float(1 << hit.level), view,
             direction, hit.t);
-        // At flat angles a ray passes too many voxels to walk through them.
-        float stepped = distinct * smoothstep(0.03, 0.05, abs(slant));
+        float stepped = distinct * smoothstep(stepped_slant.x, stepped_slant.y, abs(slant));
         if (stepped > 0.0) {
             light += (1.0 - single_face) * stepped * stepped_light(footprint, openness);
         }
