@@ -208,9 +208,8 @@ pub fn run() -> Result<()> {
     loop {
         // Let earlier frames go first, so that this one answers to the latest input.
         renderer.wait_until_unfinished(FRAMES_IN_FLIGHT - 1)?;
-        let frame = renderer.progress()?.submitted;
         if settled.is_none()
-            && let Some(earlier) = frame.checked_sub(FRAMES_IN_FLIGHT)
+            && let Some(earlier) = renderer.progress()?.submitted.checked_sub(FRAMES_IN_FLIGHT)
         {
             window.wait_until_shown(earlier)?;
         }
@@ -246,7 +245,7 @@ pub fn run() -> Result<()> {
             continue;
         }
         renderer.resize(extent)?;
-        let Some(image) = presenter.acquire(&mut window, frame)? else {
+        let Some(image) = presenter.acquire(&mut window, &renderer)? else {
             drawn = None;
             continue;
         };
@@ -254,16 +253,21 @@ pub fn run() -> Result<()> {
         window.receive(Some(Duration::ZERO))?;
         let [right, up] = window.input.take_look();
         camera.look(right, up);
-        renderer.render(
-            &camera,
-            &streamer,
-            &mut update,
-            image.output,
-            Some(image.acquired),
-            Some(image.finished),
-        )?;
+        // SAFETY: the presenter made the image and its semaphores, and waits for the graphics
+        // card before it releases them.
+        unsafe {
+            renderer.render(
+                &camera,
+                &streamer,
+                &mut update,
+                image.output,
+                Some(image.acquired),
+                Some(image.finished),
+            )?;
+        }
         let work = work.elapsed();
-        presenter.present(&mut window, &image, size, frame)?;
+        // SAFETY: the renderer has just submitted this frame.
+        unsafe { presenter.present(&mut window, image, size)? };
         drawn = Some((camera, size));
         if let Some(timing) = &mut timing {
             let gpu = renderer.gpu_time(FRAMES_IN_FLIGHT - 1)?;

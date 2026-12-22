@@ -332,7 +332,11 @@ impl Renderer {
     /// Submits one frame of the current output size. `update` holds everything that the
     /// streamer returned since the last submitted frame, and is empty afterwards. The output
     /// is written after `acquired` and is ready when `finished` is signalled.
-    pub fn render(
+    ///
+    /// # Safety
+    /// The output's image and the semaphores belong to the renderer's device and live until
+    /// the frame has finished. Something signals `acquired`, and `finished` is not signalled.
+    pub unsafe fn render(
         &mut self,
         camera: &Camera,
         streamer: &Streamer,
@@ -370,8 +374,9 @@ impl Renderer {
             slot.frame.write(JOBS_OFFSET, &list);
         }
         let (commands, frame) = (slot.commands, slot.frame.address);
-        // SAFETY: the slot's command buffer and timestamps are idle, all handles are live
-        // until this frame has finished, and only this thread uses the queue.
+        // SAFETY: the slot's command buffer and timestamps are idle, the renderer's handles are
+        // live until this frame has finished, and only this thread uses the queue. The caller
+        // guarantees the rest.
         unsafe {
             let device = &self.gpu.device;
             device.begin_command_buffer(

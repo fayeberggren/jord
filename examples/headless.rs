@@ -122,9 +122,10 @@ impl Headless {
             layout: vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
             next_owner: self.gpu.queue_family,
         };
-        self.renderer
-            .render(camera, &self.streamer, &mut self.update, output, None, None)?;
-        Ok(())
+        // SAFETY: the target is dropped after the renderer, which waits for its frames.
+        unsafe {
+            (self.renderer).render(camera, &self.streamer, &mut self.update, output, None, None)
+        }
     }
 
     /// Writes the last frame as a binary PPM file.

@@ -3,7 +3,7 @@
 use crate::{
     gpu::{Gpu, Result},
     offers::Offers,
-    renderer::{COLOUR_FORMAT, FRAMES_IN_FLIGHT, Output},
+    renderer::{COLOUR_FORMAT, FRAMES_IN_FLIGHT, Output, Renderer},
     window::{PATIENCE, SharedImage, Size, Window, WindowBuffer},
 };
 use ash::vk;
@@ -38,6 +38,7 @@ struct WindowImage {
 /// An image to draw the next frame into.
 pub struct Acquired {
     index: usize,
+    frame: u64,
     pub output: Output,
     pub acquired: vk::Semaphore,
     pub finished: vk::Semaphore,
@@ -114,10 +115,15 @@ impl Presenter {
         Ok((extent, true))
     }
 
-    /// The image for frame number `frame`, or `None` when the compositor still uses all of
-    /// them. All but the last `FRAMES_IN_FLIGHT - 1` frames must have finished.
-    /// O(images · buffers in use) for each event that it waits for.
-    pub fn acquire(&mut self, window: &mut Window, frame: u64) -> Result<Option<Acquired>> {
+    /// The image for the renderer's next frame, or `None` when the compositor still uses all
+    /// of them. O(images · buffers in use) for each event that it waits for.
+    pub fn acquire(
+        &mut self,
+        window: &mut Window,
+        renderer: &Renderer,
+    ) -> Result<Option<Acquired>> {
+        renderer.wait_until_unfinished(FRAMES_IN_FLIGHT - 1)?;
+        let frame = renderer.progress()?.submitted;
         let free = |images: &[WindowImage], window: &Window| {
             (images.iter().enumerate())
                 .filter(|(_, image)| window.is_free(&image.buffer))
@@ -147,10 +153,11 @@ impl Presenter {
             .flags(vk::SemaphoreImportFlags::TEMPORARY)
             .handle_type(SYNC_FILE)
             .fd(fence.map_or(ALREADY_SIGNALLED, IntoRawFd::into_raw_fd));
-        // SAFETY: the frame that last waited for this semaphore has finished.
+        // SAFETY: the wait above means that the last frame with this semaphore has finished.
         unsafe { self.semaphore_files.import_semaphore_fd(&info)? };
         Ok(Some(Acquired {
             index,
+            frame,
             output: Output {
                 image: image.handle,
                 layout: vk::ImageLayout::GENERAL,
@@ -161,24 +168,26 @@ impl Presenter {
         }))
     }
 
-    /// Shows the submitted frame number `frame`, drawn for `size`.
-    pub fn present(
+    /// Shows an image that was drawn for `size`.
+    ///
+    /// # Safety
+    /// The renderer has submitted the image's frame, which signals its semaphore `finished`.
+    pub unsafe fn present(
         &mut self,
         window: &mut Window,
-        acquired: &Acquired,
+        image: Acquired,
         size: Size,
-        frame: u64,
     ) -> Result<()> {
         let info = vk::SemaphoreGetFdInfoKHR::default()
-            .semaphore(acquired.finished)
+            .semaphore(image.finished)
             .handle_type(SYNC_FILE);
-        // SAFETY: a submitted frame signals the semaphore, and nobody else owns the
-        // resulting file.
+        // SAFETY: guaranteed by the caller, and nobody else owns the resulting file.
         let drawn = unsafe {
             let descriptor = self.semaphore_files.get_semaphore_fd(&info)?;
             (descriptor != ALREADY_SIGNALLED).then(|| OwnedFd::from_raw_fd(descriptor))
         };
-        window.show(&mut self.images[acquired.index].buffer, size, frame, drawn)
+        let buffer = &mut self.images[image.index].buffer;
+        window.show(buffer, size, image.frame, drawn)
     }
 
     /// Makes an image in the layout that the driver likes best. O(layouts + planes).
