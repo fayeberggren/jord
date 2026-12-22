@@ -157,8 +157,6 @@ impl ColumnBuilder<'_> {
     /// Builds the sector at height `y`. O(CHUNK_EDGE^2) for each chunk that the surface
     /// crosses and each edited one, and O(edited chunks near the column) for each chunk.
     pub fn build(&mut self, y: i64) -> SectorContent<'_> {
-        self.memory.words.clear();
-        self.memory.words.resize(NODE_WORDS, 0);
         let base = y * CHUNKS as i64;
         let expected: [Uniform; CHUNKS * CHUNKS * CHUNKS] =
             std::array::from_fn(|child| self.classify(chunk_offset(child), base));
@@ -166,13 +164,7 @@ impl ColumnBuilder<'_> {
             .iter()
             .filter(|uniform| **uniform == Uniform::Mixed)
             .count();
-        if mixed == 0 && expected.iter().all(|uniform| *uniform == expected[0]) {
-            return if expected[0] == Uniform::Solid {
-                SectorContent::Solid
-            } else {
-                SectorContent::Air
-            };
-        }
+        self.memory.words.clear();
         self.memory.words.resize(NODE_WORDS * (1 + mixed), 0);
         let (mut occupied_mask, mut mixed_mask) = (0u64, 0u64);
         let mut next_node = NODE_WORDS;
