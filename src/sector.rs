@@ -38,7 +38,6 @@ pub struct Scene {
 }
 
 /// An edited chunk, as the sectors of a column show it.
-#[derive(Clone)]
 struct Edit {
     /// In chunks above sea level.
     y: i64,
@@ -66,6 +65,7 @@ impl ColumnSource {
         if level <= MAXIMUM_EDIT_LEVEL {
             let heights = [sectors_y.start, sectors_y.end].map(|y| (y * CHUNKS as i64) << level);
             let shift = level + CHUNKS.trailing_zeros();
+            let chunk_edge = CHUNK_EDGE as i64;
             for Piece {
                 block, placement, ..
             } in &pieces
@@ -73,26 +73,19 @@ impl ColumnSource {
                 let chunks =
                     world.edited_chunks(block.face, block.position, shift, heights[0]..heights[1]);
                 for (position, snapshot) in chunks {
-                    let edge = (CHUNK_EDGE >> level) as i64;
+                    let edge = chunk_edge >> level;
                     let inside =
                         [position.x, position.z].map(|axis| axis.rem_euclid(1 << shift) * edge);
-                    let edit = Edit {
-                        y: position.y,
-                        snapshot: snapshot.clone(),
-                        placement: placement.part(inside),
-                    };
-                    // It covers more than one column of chunks only on planets so small that
-                    // their faces are no whole number of chunks.
-                    let corners = [[0, 0], [edge - 1, 0], [0, edge - 1], [edge - 1, edge - 1]];
-                    let mut chunks = corners.map(|corner| {
-                        let [x, z] = (edit.placement.column(corner)).map(|axis| {
-                            axis.clamp(0, SECTOR_EDGE as i64 - 1) as usize / CHUNK_EDGE
+                    let placement = placement.part(inside);
+                    // Faces are a whole number of chunks wide, so all of it lies in one column
+                    // of chunks. Another sector can show that.
+                    let chunk = (placement.column([0, 0])).map(|axis| axis.div_euclid(chunk_edge));
+                    if let [Ok(x @ 0..CHUNKS), Ok(z @ 0..CHUNKS)] = chunk.map(usize::try_from) {
+                        edits[z * CHUNKS + x].push(Edit {
+                            y: position.y,
+                            snapshot: snapshot.clone(),
+                            placement,
                         });
-                        z * CHUNKS + x
-                    });
-                    chunks.sort();
-                    for chunk in chunks.chunk_by(|a, b| a == b) {
-                        edits[chunk[0]].push(edit.clone());
                     }
                 }
             }
@@ -300,19 +293,15 @@ impl ColumnBuilder<'_> {
             return false;
         }
         self.memory.generated.copy_from_slice(&**dense);
-        let corner = [offset[0], offset[2]].map(|axis| axis * CHUNK_EDGE);
         for edit in edits {
             let edge = CHUNK_EDGE >> level;
             let y = (edit.y & ((1 << level) - 1)) as usize * edge;
             let mask = low_bits(edge as u32) << y;
             for (index, bits) in edit.snapshot.columns(level).iter().enumerate() {
                 let column = [index % edge, index / edge].map(|axis| axis as i64);
-                let [x, z] = edit.placement.column(column).map(|axis| axis as usize);
-                let [x, z] = [x.wrapping_sub(corner[0]), z.wrapping_sub(corner[1])];
-                if x < CHUNK_EDGE && z < CHUNK_EDGE {
-                    let target = &mut dense[z * CHUNK_EDGE + x];
-                    *target = *target & !mask | bits << y;
-                }
+                let [x, z] = (edit.placement.column(column)).map(|axis| axis as usize % CHUNK_EDGE);
+                let target = &mut dense[z * CHUNK_EDGE + x];
+                *target = *target & !mask | bits << y;
             }
         }
         true

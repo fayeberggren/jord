@@ -14,13 +14,16 @@ use crate::{
         Complex, Vector, conjugate, divide, dot, multiply, power, scaled, series, square_length,
         sum, turned, unit,
     },
-    world::VOXEL_EDGE,
+    world::{CHUNK_EDGE, VOXEL_EDGE},
 };
 use std::f64::consts::{FRAC_1_SQRT_2, PI, SQRT_2};
 
 /// Metres along a cube's edge for each metre of the planet's radius. Half of all cells are
 /// wider than they are high then, and most others are nearly as wide.
 const EDGE_SHARE: f64 = 1.501;
+/// Into how many equal parts of 2^n voxels an edge can be divided at least, unless coarse voxels
+/// call for larger ones. With as few, voxels are up to a hundredth wider or narrower.
+const FEWEST_STEPS: f64 = 64.0;
 
 // Seen from the middle of a face, a direction is the point z = tan(angle / 2) in the plane,
 // turned by where it lies. On the grid it is w, with dw = (1 + 14 z^4 + z^8)^(-1/4) dz. Seen
@@ -296,10 +299,14 @@ pub struct Globe {
     pub edge: i64,
 }
 impl Globe {
-    /// A planet whose faces the voxels of every level up to the `coarsest` fill without a rest.
+    /// A planet whose faces are a whole number of chunks wide, and of voxels of every level up
+    /// to the `coarsest`.
     pub fn new(radius: f64, coarsest: u32) -> Self {
         let ideal = EDGE_SHARE * radius / VOXEL_EDGE;
-        let step = f64::from(1u32 << coarsest);
+        // On large planets, faces are a whole number of sectors wide too, so that most of these
+        // show a single block of the terrain.
+        let step = (ideal / FEWEST_STEPS).log2().floor().exp2();
+        let step = step.max(f64::from(1u32 << coarsest)).max(CHUNK_EDGE as f64);
         Self {
             radius,
             edge: ((ideal / step).round().max(1.0) * step) as i64,
@@ -792,6 +799,7 @@ mod tests {
     #[test]
     fn places_on_faces_and_directions_lead_to_each_other() {
         let globe = Globe::new(6_371_000.0, 13);
+        assert_eq!(globe.edge, 73 << 21);
         let half = globe.edge as f64 / 2.0;
         for direction in directions(20_000) {
             let tile = Face::of(direction).tile();
