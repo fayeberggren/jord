@@ -233,14 +233,14 @@ impl Renderer {
             let slots = (commands.into_iter())
                 .map(|commands| {
                     Ok(Slot {
-                        frame: Buffer::new(&gpu, FRAME_BYTES as u64, Reader::Gpu)?,
+                        frame: Buffer::zeroed(&gpu, FRAME_BYTES as u64)?,
                         written: Default::default(),
                         commands,
                     })
                 })
                 .collect::<Result<_>>()?;
             let bytes = SectorTable::ENTRIES * size_of::<TableEntry>();
-            let table = Arc::new(Buffer::new(&gpu, bytes as u64, Reader::Gpu)?);
+            let table = Arc::new(Buffer::zeroed(&gpu, bytes as u64)?);
             let entries = SectorTable::new(table.mapped.cast(), table.clone());
             let renderer = Self {
                 mode,

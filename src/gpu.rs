@@ -368,7 +368,7 @@ const MAPPED: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::from_raw(
 );
 
 impl Buffer {
-    /// Creates a buffer that holds zeros. O(size).
+    /// Creates a buffer. What it holds at first is not defined.
     pub fn new(gpu: &Arc<Gpu>, size: u64, reader: Reader) -> Result<Self> {
         let near = match reader {
             Reader::Gpu => vk::MemoryPropertyFlags::DEVICE_LOCAL,
@@ -377,7 +377,12 @@ impl Buffer {
         let buffer = Self::in_first_of(gpu, size, |needs| {
             [MAPPED | near, MAPPED].map(|wanted| gpu.memory_type(needs.memory_type_bits, wanted))
         });
-        let buffer = buffer?.ok_or("Out of graphics memory")?;
+        Ok(buffer?.ok_or("Out of graphics memory")?)
+    }
+
+    /// Creates a buffer for the GPU that holds zeros. O(size).
+    pub fn zeroed(gpu: &Arc<Gpu>, size: u64) -> Result<Self> {
+        let buffer = Self::new(gpu, size, Reader::Gpu)?;
         // SAFETY: the mapping covers `size` bytes and nothing else uses it yet.
         unsafe { buffer.mapped.write_bytes(0, size as usize) };
         Ok(buffer)
