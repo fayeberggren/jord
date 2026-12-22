@@ -1019,20 +1019,21 @@ mod tests {
     }
 
     #[test]
-    fn a_teleport_recovers_and_full_memory_keeps_what_is_loaded() {
+    fn a_teleport_loads_the_new_place() {
         let mut fixture = Fixture::new(World::default(), 16);
         fixture.settle([0.0, ground(0, 0), 0.0], 0.0);
         let far = [9.0e9, 4000.0, -3.0e9];
         fixture.settle(far, 0.0);
         fixture.assert_matches_world(far);
+    }
 
-        let mut small = Fixture::new(World::default(), 0);
-        for _ in 0..200 {
-            small.frame([0.0, ground(0, 0), 0.0], 0.0);
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        assert!(small.streamer.visible(0).is_none());
-        assert!(small.streamer.memory_retry.is_some());
+    #[test]
+    fn a_box_that_never_fitted_in_memory_stays_invisible() {
+        let mut fixture = Fixture::new(World::default(), 0);
+        let camera = [0.0, ground(0, 0), 0.0];
+        fixture.settle(camera, 0.0);
+        assert!(fixture.streamer.visible(0).is_none());
+        assert!(fixture.streamer.memory_retry.is_some());
     }
 
     #[test]
