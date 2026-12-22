@@ -828,6 +828,7 @@ impl Drop for Streamer {
 mod tests {
     use super::*;
     use crate::{
+        glsl::{self, fields},
         sector::tree_voxel,
         storage::tests::{exhaust, host_storage, read},
     };
@@ -964,6 +965,24 @@ mod tests {
 
     fn ground(x: i64, z: i64) -> f64 {
         f64::from(World::default().terrain().height(x, z))
+    }
+
+    #[test]
+    fn the_table_and_groups_match_the_shaders() {
+        glsl::assert_constants(&[
+            ("level_count", LEVELS as f64),
+            ("slots", SLOTS as f64),
+            ("groups", GROUPS as f64),
+        ]);
+        let group = fields!(Group: occupied, mixed);
+        assert_eq!(glsl::layout("Contents"), (group, size_of::<Group>()));
+        let entry = fields!(TableEntry: tree, slab);
+        let (mut fields, size) = glsl::layout("Sector");
+        // Shaders read the slab's word in two halves, of which the lower one is the cone.
+        fields.remove(2);
+        fields[1].name = "slab".to_owned();
+        fields[1].element = "u64";
+        assert_eq!((fields, size), (entry, size_of::<TableEntry>()));
     }
 
     #[test]

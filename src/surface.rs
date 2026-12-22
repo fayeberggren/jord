@@ -17,6 +17,7 @@ pub struct Plane {
     pub normal: [f32; 3],
     pub distance: f32,
 }
+const PLANE_NORMAL_SCALE: f32 = 32767.0;
 impl Plane {
     /// The stored form of voxels that approximate no plane.
     pub const NONE: u64 = 0x8000_8000;
@@ -25,14 +26,15 @@ impl Plane {
     /// distance as a 32-bit float.
     #[inline(always)]
     pub fn packed(self) -> u64 {
-        let [x, z] = octahedral(self.normal, 32767.0).map(|axis| axis as u32 & 0xffff);
+        let [x, z] = octahedral(self.normal, PLANE_NORMAL_SCALE).map(|axis| axis as u32 & 0xffff);
         u64::from(x | z << 16) | u64::from(self.distance.to_bits()) << 32
     }
 
     /// The plane whose [`Self::packed`] form is `stored`.
     #[cfg(test)]
     pub fn unpacked(stored: u64) -> Self {
-        let [u, v] = [stored as i16, (stored >> 16) as i16].map(|axis| f32::from(axis) / 32767.0);
+        let [u, v] =
+            [stored as i16, (stored >> 16) as i16].map(|axis| f32::from(axis) / PLANE_NORMAL_SCALE);
         let y = 1.0 - u.abs() - v.abs();
         let fold = |a: f32, b: f32| (1.0 - b.abs()).copysign(a);
         Self {
@@ -232,6 +234,17 @@ pub fn fit_slabs(tiles: &[Tile], tops: &[i32], edge: usize, slabs: &mut [Slab]) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::glsl;
+
+    #[test]
+    fn stored_planes_match_the_shaders() {
+        glsl::assert_constants(&[
+            ("no_plane", Plane::NONE as f64),
+            ("plane_normal_scale", PLANE_NORMAL_SCALE.into()),
+            ("slab_normal_scale", SLAB_NORMAL_SCALE.into()),
+            ("cone_spread_scale", SPREAD_SCALE.into()),
+        ]);
+    }
 
     #[test]
     fn planes_survive_packing_in_every_direction() {

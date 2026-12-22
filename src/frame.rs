@@ -156,10 +156,7 @@ fn level_uniform(streamer: &Streamer, index: usize, camera: [f64; 3]) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        glsl::{self, fields},
-        torus::SLOTS,
-    };
+    use crate::glsl::{self, Field, fields};
 
     #[test]
     fn the_uniform_matches_the_shaders() {
@@ -172,12 +169,14 @@ mod tests {
             FrameUniform: right, planet_radius, up, camera_height, forward, pixel, image, range,
             unused, table, levels, scales
         );
-        frame.push(("groups".to_owned(), GROUPS_OFFSET));
-        frame.push(("jobs".to_owned(), JOBS_OFFSET));
+        for (name, offset) in [("groups", GROUPS_OFFSET), ("jobs", JOBS_OFFSET)] {
+            frame.push(Field {
+                name: name.to_owned(),
+                offset,
+                element: "struct",
+            });
+        }
         assert_eq!(glsl::layout("Frame"), (frame, JOBS_OFFSET));
-        assert_eq!(glsl::constant("level_count"), LEVELS as f64);
-        assert_eq!(glsl::constant("scale_count"), SCALES as f64);
-        assert_eq!(glsl::constant("slots"), SLOTS as f64);
-        assert_eq!(glsl::constant("voxel_edge"), VOXEL_EDGE);
+        glsl::assert_constants(&[("voxel_edge", VOXEL_EDGE)]);
     }
 }

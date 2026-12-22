@@ -558,9 +558,15 @@ fn child_index([x, y, z]: [usize; 3], scale: u32) -> u32 {
 mod tests {
     use super::*;
     use crate::{
+        glsl,
         surface::SPREAD_SCALE,
         world::{SKY, Voxel, VoxelCoordinate},
     };
+
+    #[test]
+    fn the_steps_of_slabs_match_the_shaders() {
+        glsl::assert_constants(&[("table_slab_scale", TABLE_SLAB_SCALE.into())]);
+    }
 
     fn solid(content: SectorContent, voxel: [usize; 3]) -> bool {
         match content {

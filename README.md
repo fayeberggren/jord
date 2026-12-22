@@ -31,6 +31,7 @@ loading, rendering, light, movement, performance, and what is planned.
 | `src/openness.rs` | Which parts of the openness cubes to measure |
 | `src/renderer.rs`, `src/pass.rs` | The steps of a frame, their pipelines and bindings |
 | `src/presentation.rs`, `src/gpu.rs` | Swapchain, device, memory |
+| `src/glsl.rs` | Comparing the shaders with Rust in tests |
 | `shaders/world.glsl` | Looking up voxels |
 | `shaders/rays.glsl`, `shaders/search.glsl`, `shaders/trace.glsl` | The way of a ray, searching a line for voxels, following a ray |
 | `shaders/hit.glsl`, `shaders/beams.glsl`, `shaders/edges.glsl`, `shaders/image.glsl` | What the steps of a frame leave for each other |

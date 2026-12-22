@@ -296,7 +296,21 @@ fn set(mask: &mut Mask, block: [i64; 3], value: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::glsl::{self, fields};
     use std::collections::HashMap;
+
+    #[test]
+    fn cubes_and_jobs_match_the_shaders() {
+        glsl::assert_constants(&[
+            ("scale_count", SCALES as f64),
+            ("cube_edge", CUBE_EDGE.into()),
+            ("smallest_texel", SMALLEST_TEXEL as f64),
+        ]);
+        let scale = fields!(ScaleUniform: camera, reach);
+        assert_eq!(glsl::layout("Scale"), (scale, size_of::<ScaleUniform>()));
+        let job = fields!(Job: cell, texel);
+        assert_eq!(glsl::layout("OpennessJob"), (job, size_of::<Job>()));
+    }
 
     /// A visible box of 20 sectors around a position in metres.
     fn around(camera: [f64; 3], level: usize) -> LevelBox {
