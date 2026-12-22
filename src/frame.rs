@@ -1,7 +1,7 @@
 //! What the shaders need to know about one frame.
 //!
 //! The layouts match `shaders/world.glsl`. Everything is relative to the camera or
-//! to a level's box, so 32-bit floats stay exact at any distance from the origin.
+//! to a level's box, so 32-bit floats lose nothing far from the origin.
 
 use crate::{
     camera::Camera,

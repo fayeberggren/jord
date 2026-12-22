@@ -1,5 +1,5 @@
-//! Draws the loaded world: compute passes trace a ray for every pixel, colour what it
-//! hit, and trace more rays where one is not enough. The result is copied to the output.
+//! Draws the loaded world: compute passes trace a ray for every pixel, colour what it hit, and
+//! smooth the edges. The result is copied to the output.
 
 use crate::{
     camera::Camera,
@@ -45,7 +45,7 @@ pub struct GpuTime {
     /// Finding what every pixel's ray hits.
     pub trace: f64,
     pub shading: f64,
-    /// Finding edges and tracing more rays there.
+    /// Finding and smoothing edges, with more rays where the faces do not explain them.
     pub edges: f64,
     /// Copying the image to the output.
     pub copy: f64,

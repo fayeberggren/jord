@@ -471,7 +471,7 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
 #[inline(always)]
 pub fn solid_top(height: f32, level: u32) -> i32 {
     let voxels = height * (1.0 / (1u32 << level) as f32) + 0.5;
-    // SAFETY: the terrain envelope bounds every height to a few thousand voxels.
+    // SAFETY: the terrain envelope keeps every height within [`MAXIMUM_HEIGHT`] voxels of zero.
     unsafe { voxels.floor().to_int_unchecked() }
 }
 
