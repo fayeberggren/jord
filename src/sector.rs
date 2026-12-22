@@ -85,7 +85,6 @@ impl ColumnSource {
 
 /// Reusable working memory for building sectors.
 pub struct SectorBuilder {
-    source: ColumnSource,
     /// Surface height of every column, in base voxels.
     heights: Vec<f32>,
     /// Solid voxel count of every column, measured from voxel coordinate zero.
@@ -104,15 +103,6 @@ pub struct SectorBuilder {
 impl Default for SectorBuilder {
     fn default() -> Self {
         Self {
-            source: ColumnSource {
-                column: SectorColumn {
-                    level: 0,
-                    x: 0,
-                    z: 0,
-                },
-                terrain: None,
-                edits: Vec::new(),
-            },
             heights: vec![0.0; SECTOR_COLUMNS],
             tops: vec![0; SECTOR_COLUMNS],
             tiles: vec![Tile::default(); SECTOR_LEAVES * SECTOR_LEAVES],
@@ -126,10 +116,9 @@ impl Default for SectorBuilder {
 }
 impl SectorBuilder {
     /// Evaluates the surface of a column. O(SECTOR_EDGE^2).
-    pub fn begin(&mut self, source: ColumnSource) {
-        self.source = source;
-        let column = self.source.column;
-        if let Some(terrain) = self.source.terrain {
+    pub fn begin(&mut self, source: ColumnSource) -> ColumnBuilder<'_> {
+        let column = source.column;
+        if let Some(terrain) = source.terrain {
             let edge = (SECTOR_EDGE as i64) << column.level;
             // Coarse columns sample the middle of the voxels they stand for.
             let centre = (1i64 << column.level) >> 1;
@@ -154,14 +143,24 @@ impl SectorBuilder {
                 *range = [range[0].min(tile.rows[0]), range[1].max(tile.rows[1])];
             }
         }
+        ColumnBuilder {
+            source,
+            memory: self,
+        }
     }
+}
 
-    /// Builds the sector at height `y` of the column given to [`Self::begin`].
-    /// O(CHUNK_EDGE^2) for each chunk that the surface crosses and each edited one, and
-    /// O(edited chunks near the column) for each chunk.
+/// Builds the sectors of one column, whose surface `memory` holds.
+pub struct ColumnBuilder<'a> {
+    source: ColumnSource,
+    memory: &'a mut SectorBuilder,
+}
+impl ColumnBuilder<'_> {
+    /// Builds the sector at height `y`. O(CHUNK_EDGE^2) for each chunk that the surface
+    /// crosses and each edited one, and O(edited chunks near the column) for each chunk.
     pub fn build(&mut self, y: i64) -> SectorContent<'_> {
-        self.words.clear();
-        self.words.resize(NODE_WORDS, 0);
+        self.memory.words.clear();
+        self.memory.words.resize(NODE_WORDS, 0);
         let base = y * CHUNKS as i64;
         let expected: [Uniform; CHUNKS * CHUNKS * CHUNKS] =
             std::array::from_fn(|child| self.classify(chunk_offset(child), base));
@@ -176,7 +175,7 @@ impl SectorBuilder {
                 SectorContent::Air
             };
         }
-        self.words.resize(NODE_WORDS * (1 + mixed), 0);
+        self.memory.words.resize(NODE_WORDS * (1 + mixed), 0);
         let (mut occupied_mask, mut mixed_mask) = (0u64, 0u64);
         let mut next_node = NODE_WORDS;
         let mut is_edited = false;
@@ -185,18 +184,22 @@ impl SectorBuilder {
                 let offset = chunk_offset(child);
                 let edited = self.fill(offset, base);
                 is_edited |= edited;
-                let [bricks, chunks, _] = &self.slabs;
+                let [bricks, chunks, _] = &self.memory.slabs;
                 let surface = self.source.terrain.map(|_| Surface {
-                    tiles: &self.tiles[(offset[2] * SECTOR_LEAVES + offset[0]) * LEAVES..],
+                    tiles: &self.memory.tiles[(offset[2] * SECTOR_LEAVES + offset[0]) * LEAVES..],
                     bricks: &bricks[(offset[2] * SECTOR_BRICKS + offset[0]) * BRICKS..],
                     chunk: &chunks[offset[2] * CHUNKS + offset[0]],
                     bottom: ((base + offset[1] as i64) * CHUNK_EDGE as i64) as i32,
-                    unedited: if edited { &self.generated } else { &self.dense },
+                    unedited: if edited {
+                        &self.memory.generated
+                    } else {
+                        &self.memory.dense
+                    },
                     is_edited: edited,
                 });
-                match compress(&self.dense, surface.as_ref(), &mut self.words) {
+                match compress(&self.memory.dense, surface.as_ref(), &mut self.memory.words) {
                     Compressed::Node(node) => {
-                        self.words[next_node..next_node + NODE_WORDS].copy_from_slice(&node);
+                        self.memory.words[next_node..next_node + NODE_WORDS].copy_from_slice(&node);
                         next_node += NODE_WORDS;
                         Uniform::Mixed
                     }
@@ -216,16 +219,16 @@ impl SectorBuilder {
                 let slab = if is_edited || self.source.terrain.is_none() {
                     &Slab::NONE
                 } else {
-                    &self.slabs[2][0]
+                    &self.memory.slabs[2][0]
                 };
                 let centre = (y * SECTOR_EDGE as i64) as i32 + SECTOR_EDGE as i32 / 2;
-                self.words[..NODE_WORDS].copy_from_slice(&node_words(
+                self.memory.words[..NODE_WORDS].copy_from_slice(&node_words(
                     [occupied_mask, mixed_mask],
                     NODE_WORDS,
                     slab,
                     centre,
                 ));
-                SectorContent::Tree(&self.words)
+                SectorContent::Tree(&self.memory.words)
             }
         }
     }
@@ -240,7 +243,7 @@ impl SectorBuilder {
         if self.source.terrain.is_none() {
             return Uniform::Air;
         }
-        let [low, high] = self.ranges[cz * CHUNKS + cx];
+        let [low, high] = self.memory.ranges[cz * CHUNKS + cx];
         let bottom = y * CHUNK_EDGE as i64;
         if i64::from(high) <= bottom {
             Uniform::Air
@@ -275,16 +278,20 @@ impl SectorBuilder {
         if self.source.terrain.is_some() {
             let bottom = (base + offset[1] as i64) * CHUNK_EDGE as i64;
             let first = offset[2] * CHUNK_EDGE * SECTOR_EDGE + offset[0] * CHUNK_EDGE;
-            fill_below(&self.tops[first..], bottom as i32, &mut self.dense);
+            fill_below(
+                &self.memory.tops[first..],
+                bottom as i32,
+                &mut self.memory.dense,
+            );
         } else {
-            self.dense.fill(0);
+            self.memory.dense.fill(0);
         }
         if self.edits_inside(offset, base).next().is_none() {
             return false;
         }
-        self.generated.copy_from_slice(&*self.dense);
+        self.memory.generated.copy_from_slice(&*self.memory.dense);
         // Take the buffer so the edit list can stay borrowed.
-        let mut dense = std::mem::replace(&mut self.dense, Box::new([0; 4096]));
+        let mut dense = std::mem::replace(&mut self.memory.dense, Box::new([0; 4096]));
         for (position, snapshot) in self.edits_inside(offset, base) {
             if level == 0 {
                 dense.copy_from_slice(snapshot.occupancy());
@@ -301,7 +308,7 @@ impl SectorBuilder {
                 }
             }
         }
-        self.dense = dense;
+        self.memory.dense = dense;
         true
     }
 }
@@ -791,9 +798,9 @@ mod tests {
     /// Compares every voxel of full-resolution sectors with the world.
     fn assert_exact(world: &World, column: SectorColumn, heights: std::ops::Range<i64>) {
         let mut builder = SectorBuilder::default();
-        builder.begin(ColumnSource::capture(world, column, heights.clone()));
+        let mut sectors = builder.begin(ColumnSource::capture(world, column, heights.clone()));
         for y in heights {
-            let content = builder.build(y);
+            let content = sectors.build(y);
             for z in 0..SECTOR_EDGE {
                 for x in 0..SECTOR_EDGE {
                     // The generated part of a column is known from two samples.
@@ -847,10 +854,10 @@ mod tests {
         for level in [1, 4, 9] {
             let column = SectorColumn { level, x: -2, z: 1 };
             let range = -20..34;
-            builder.begin(ColumnSource::capture(&world, column, range.clone()));
+            let mut sectors = builder.begin(ColumnSource::capture(&world, column, range.clone()));
             let mut tops = vec![i64::MIN; SECTOR_COLUMNS];
             for y in range {
-                let content = builder.build(y);
+                let content = sectors.build(y);
                 for (i, top) in tops.iter_mut().enumerate().step_by(37) {
                     for local_y in 0..SECTOR_EDGE {
                         if solid(content, [i % SECTOR_EDGE, local_y, i / SECTOR_EDGE]) {
@@ -976,8 +983,8 @@ mod tests {
             let column = SectorColumn { level, x: 3, z: -2 };
             let y = (edited.y >> level).div_euclid(256);
             for y in y - 1..=y + 1 {
-                builder.begin(ColumnSource::capture(&world, column, y..y + 1));
-                let SectorContent::Tree(words) = builder.build(y) else {
+                let mut sectors = builder.begin(ColumnSource::capture(&world, column, y..y + 1));
+                let SectorContent::Tree(words) = sectors.build(y) else {
                     continue;
                 };
                 for i in 0..100_000usize {
@@ -1047,10 +1054,10 @@ mod tests {
             points.sort();
             let sector = |top: i64| (top - 1).div_euclid(256);
             let rows = sector(points[0].0)..sector(points[899].0) + 1;
-            builder.begin(ColumnSource::capture(&world, column, rows));
+            let mut sectors = builder.begin(ColumnSource::capture(&world, column, rows));
             for points in points.chunk_by(|a, b| sector(a.0) == sector(b.0)) {
                 let y = sector(points[0].0);
-                let SectorContent::Tree(words) = builder.build(y) else {
+                let SectorContent::Tree(words) = sectors.build(y) else {
                     panic!("the surface crosses this sector");
                 };
                 for (top, x, z) in points.iter().copied() {
@@ -1092,8 +1099,8 @@ mod tests {
         };
         let mut builder = SectorBuilder::default();
         let y = (height + 9).div_euclid(256);
-        builder.begin(ColumnSource::capture(&world, column, y..y + 1));
-        let SectorContent::Tree(words) = builder.build(y) else {
+        let mut sectors = builder.begin(ColumnSource::capture(&world, column, y..y + 1));
+        let SectorContent::Tree(words) = sectors.build(y) else {
             panic!("the edit is in this sector");
         };
         let voxel = [20, (height + 9 - y * 256) as usize, 40];
@@ -1112,8 +1119,8 @@ mod tests {
             z: 0,
         };
         let mut builder = SectorBuilder::default();
-        builder.begin(ColumnSource::capture(&world, column, 0..1));
-        let SectorContent::Tree(words) = builder.build(0) else {
+        let mut sectors = builder.begin(ColumnSource::capture(&world, column, 0..1));
+        let SectorContent::Tree(words) = sectors.build(0) else {
             panic!("the sector has four voxels");
         };
         assert_eq!(vertical_extent(words), [70, 202]);
@@ -1130,8 +1137,8 @@ mod tests {
         for level in 0..=5 {
             let edge = 32usize >> level;
             let column = SectorColumn { level, x: -1, z: 0 };
-            builder.begin(ColumnSource::capture(&world, column, 0..1));
-            let content = builder.build(0);
+            let mut sectors = builder.begin(ColumnSource::capture(&world, column, 0..1));
+            let content = sectors.build(0);
             assert!(solid(content, [256 - edge, 0, 0]));
             assert!(solid(content, [255, edge - 1, edge - 1]));
             assert!(!solid(content, [255, edge, 0]));
@@ -1142,7 +1149,7 @@ mod tests {
             x: 0,
             z: 0,
         };
-        builder.begin(ColumnSource::capture(&world, column, 0..1));
-        assert_eq!(builder.build(0), SectorContent::Air);
+        let mut sectors = builder.begin(ColumnSource::capture(&world, column, 0..1));
+        assert_eq!(sectors.build(0), SectorContent::Air);
     }
 }

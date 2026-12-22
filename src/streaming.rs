@@ -894,7 +894,7 @@ fn work(
             let source = ColumnSource::capture(&edited.world, job.column, rows);
             (source, edited.edits)
         };
-        builder.begin(source);
+        let mut sectors = builder.begin(source);
         let mut built = BuiltColumn {
             edits,
             occupied: 0,
@@ -903,7 +903,7 @@ fn work(
             job,
         };
         for row in bits(built.job.rows) {
-            match builder.build(built.job.bottom + i64::from(row)) {
+            match sectors.build(built.job.bottom + i64::from(row)) {
                 SectorContent::Air => continue,
                 SectorContent::Solid => {}
                 SectorContent::Tree(words) => match storage.store(words) {
