@@ -11,8 +11,8 @@
 
 use crate::{
     vector::{
-        Complex, Vector, conjugate, divide, dot, multiply, power, scaled, series, square_length,
-        sum, turned, unit,
+        Complex, Vector, conjugate, cross, divide, dot, length, multiply, power, scaled, series,
+        square_length, sum, turned, unit,
     },
     world::{CHUNK_EDGE, VOXEL_EDGE},
 };
@@ -179,7 +179,7 @@ impl Face {
         let sizes = direction.map(f64::abs);
         let axis = (0..3)
             .max_by(|a, b| sizes[*a].total_cmp(&sizes[*b]))
-            .unwrap_or(0);
+            .expect("there are three axes");
         Self((2 * axis + usize::from(direction[axis] < 0.0)) as u8)
     }
     /// The face in the way that its voxels are counted: from its lowest corner along x and z.
@@ -289,6 +289,22 @@ const CLOSEST: f64 = 1e-11;
 fn corners() -> [Vector; 8] {
     let axis = 3.0f64.sqrt().recip();
     std::array::from_fn(|i| [0, 1, 2].map(|bit| if i >> bit & 1 == 0 { axis } else { -axis }))
+}
+
+/// The same direction, unless it leads right to a corner: then one just beside that. An eye
+/// cannot tell the two apart.
+pub fn beside_corner(direction: Vector) -> Vector {
+    let is_right_there =
+        |corner: &Vector| length(sum([(1.0, *corner), (-1.0, direction)])) < CLOSEST;
+    corners()
+        .into_iter()
+        .find(is_right_there)
+        .map_or(direction, |corner| {
+            unit(sum([
+                (1.0, corner),
+                (CLOSEST, cross(corner, [1.0, 0.0, 0.0])),
+            ]))
+        })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -435,7 +451,7 @@ impl Chart {
     fn scale(&self) -> f64 {
         2.0 * self.radius / self.width
     }
-    /// How far the closest corner is, in voxels.
+    /// How far the first term alone would lead to the closest corner, in voxels.
     pub fn reach(&self) -> f64 {
         let closest = (self.corners.iter().copied().map(square_length)).fold(0.0, f64::max);
         self.scale() / closest.sqrt()
@@ -610,17 +626,13 @@ fn added(a: Complex, b: Complex) -> Complex {
     [a[0] + b[0], a[1] + b[1]]
 }
 impl Chart {
-    /// A direction as a point, which is never quite the place nor quite opposite of it.
+    /// A direction as a point, which is never endlessly far away.
     fn point(&self, direction: Vector) -> Complex {
         let [x, up, z] = self.axes.map(|axis| dot(axis, direction));
-        let point = scaled([x, z], (1.0 + up).max(CLOSEST).recip());
-        if square_length(point) < CLOSEST * CLOSEST {
-            return [CLOSEST, 0.0];
-        }
-        point
+        scaled([x, z], (1.0 + up).max(CLOSEST).recip())
     }
     /// The corners of the cube, closest first, for a place on the tile of the chart, in voxels
-    /// from its middle. O(TERMS).
+    /// from its middle. The place must not be right [at one](beside_corner). O(TERMS).
     pub fn corners(&self, place: [f64; 2]) -> [Corner; 8] {
         let mut directions = corners();
         directions.sort_by(|a, b| dot(*b, self.axes[1]).total_cmp(&dot(*a, self.axes[1])));
@@ -636,7 +648,7 @@ impl Chart {
                 })
                 .into_iter()
                 .max_by(|a, b| dot(*a, self.axes[1]).total_cmp(&dot(*b, self.axes[1])))
-                .unwrap_or_default();
+                .expect("three faces lie around it");
             let angle = |other: &Corner| divide(other.point, point);
             let mut corner = Corner {
                 point,
@@ -706,7 +718,7 @@ pub struct Map {
 }
 impl Map {
     pub fn new(globe: Globe, direction: Vector) -> Self {
-        let tile = Face::of(direction).tile();
+        let tile = Face::of(beside_corner(direction)).tile();
         let mut map = Self {
             square: [0; 2],
             tile,
@@ -718,6 +730,7 @@ impl Map {
     /// Goes along with the camera, and returns its place on the map in voxels. The place never
     /// jumps unless the camera does so by a quarter of the planet. O(TERMS).
     pub fn follow(&mut self, globe: Globe, direction: Vector) -> [f64; 2] {
+        let direction = beside_corner(direction);
         let up = Face::of(direction).tile().up;
         if up != self.tile.up {
             let step = STEPS
@@ -742,7 +755,8 @@ impl Map {
         let edge = globe.edge;
         std::array::from_fn(|i| (self.square[i] * edge + edge / 2) as f64 + place[i])
     }
-    /// What a square shows, or `None` if the camera could not see it from any height. O(1).
+    /// What a square shows, or `None` if the camera could not see it from any height. Where
+    /// hills are high for the planet's size, someone low might see their tops there. O(1).
     pub fn tile(&self, square: [i64; 2]) -> Option<Tile> {
         let [x, z] = [square[0] - self.square[0], square[1] - self.square[1]];
         let [side_x, side_z] = self.side;
@@ -778,10 +792,7 @@ const STEPS: [[i64; 2]; 4] = [[1, 0], [-1, 0], [0, 1], [0, -1]];
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        glsl,
-        vector::{cross, length},
-    };
+    use crate::glsl;
 
     /// Directions spread evenly over the sphere.
     fn directions(count: usize) -> impl Iterator<Item = Vector> {
@@ -874,6 +885,37 @@ mod tests {
         (terms.iter().rev()).fold([0.0; 2], |sum, term| {
             multiply([sum[0] + term[0], sum[1] + term[1]], a)
         })
+    }
+
+    #[test]
+    fn a_place_right_at_a_corner_is_like_one_beside_it() {
+        let globe = Globe::new(6_371_000.0, 13);
+        let corner = unit([1.0, -1.0, 1.0]);
+        for apart in [0.0, 1e-16, 1e-14, 1e-12, 1e-9, 1e-7] {
+            for direction in [corner, corner.map(|axis| -axis)] {
+                let direction = unit(sum([(1.0, direction), (apart, [0.3, 0.9, 0.1])]));
+                let map = Map::new(globe, direction);
+                let direction = beside_corner(direction);
+                assert_eq!(map, Map::new(globe, direction));
+                let tile = Face::of(direction).tile();
+                let chart = globe.chart(tile, direction);
+                let corners = chart.corners(globe.locate(tile, direction));
+                for corner in &corners {
+                    let way = corner.way(scaled(corner.point, 0.9));
+                    let parts = [corner.point, corner.scale, corner.cube, corner.place, way];
+                    let is_finite = |part: &f64| (*part as f32).is_finite();
+                    assert!(
+                        parts.as_flattened().iter().all(is_finite),
+                        "{apart} {corner:?}"
+                    );
+                    let square = square_length(corner.point) as f32;
+                    assert!(square > 0.0 && square < 1e30);
+                }
+                // A metre away, where voxels are narrow.
+                let way = square_length(corners[0].way([0.5 / globe.radius, 0.0])).sqrt();
+                assert!((30.0..40.0).contains(&way), "{apart} {way}");
+            }
+        }
     }
 
     #[test]

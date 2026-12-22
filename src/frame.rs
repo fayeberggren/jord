@@ -129,7 +129,8 @@ impl FrameUniform {
         let distance = length(camera.position);
         let terrain = streamer.terrain();
         let globe = terrain.globe();
-        let chart = globe.chart(streamer.map().tile, camera.up());
+        let place = globe::beside_corner(camera.up());
+        let chart = globe.chart(streamer.map().tile, place);
         // The camera's directions along the axes of the map.
         let on_map = |way: Vector| chart.axes.map(|axis| dot(way, axis) as f32);
         let ahead = on_map(camera.heading);
@@ -139,7 +140,7 @@ impl FrameUniform {
 
         let sight = Sight::from(globe, streamer.range(), distance);
         let corner_count = chart.corners_within(sight.angle, PATH_REACH);
-        let corners = chart.corners(globe.locate(streamer.map().tile, camera.up()));
+        let corners = chart.corners(globe.locate(streamer.map().tile, place));
         let mut power = [1.0, 0.0];
         let chart_terms = chart.outward().map(|term| {
             power = multiply(power, corners[0].point);

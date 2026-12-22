@@ -42,12 +42,12 @@ impl Camera {
     /// Faces north at a `distance` in metres from the planet's centre in the direction `up`,
     /// which has length one.
     pub fn new(up: Vector, distance: f64, pitch: f32) -> Self {
-        // North of the poles, any direction is as good as another.
+        // At the poles, any direction is as good as another.
         let north = [[0.0, 1.0, 0.0], [1.0, 0.0, 0.0]]
             .map(|north| sum([(1.0, north), (-dot(north, up), up)]))
             .into_iter()
             .find(|north| length(*north) > 1e-6)
-            .unwrap_or([0.0, 0.0, 1.0]);
+            .expect("no direction is parallel to both");
         Self {
             position: up.map(|axis| axis * distance),
             heading: unit(north),
