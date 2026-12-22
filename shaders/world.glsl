@@ -170,9 +170,10 @@ ivec2 face_axes(int axis)
     return ivec2(axis == 0 ? 1 : 0, axis == 2 ? 1 : 2);
 }
 
+// Safe for any cell: those outside the level wrap around, as they do in `read_sector`.
 Contents read_group(int level, ivec3 cell)
 {
-    ivec3 group = cell >> 10;
+    ivec3 group = cell >> 10 & groups - 1;
     return frame.groups[((level * groups + group.z) * groups + group.x) * groups + group.y];
 }
 ivec3 unpack_slot(uint slot)
