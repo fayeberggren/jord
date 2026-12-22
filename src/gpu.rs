@@ -481,6 +481,7 @@ pub struct Image {
     gpu: Arc<Gpu>,
     pub handle: vk::Image,
     memory: vk::DeviceMemory,
+    /// For shaders: null for an image that is only copied.
     pub view: vk::ImageView,
 }
 impl Image {
@@ -530,14 +531,16 @@ impl Image {
                 None,
             )?;
             gpu.device.bind_image_memory(handle, image.memory, 0)?;
-            image.view = gpu.device.create_image_view(
-                &vk::ImageViewCreateInfo::default()
-                    .image(handle)
-                    .view_type(view_type)
-                    .format(format)
-                    .subresource_range(COLOUR),
-                None,
-            )?;
+            if usage.intersects(vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED) {
+                image.view = gpu.device.create_image_view(
+                    &vk::ImageViewCreateInfo::default()
+                        .image(handle)
+                        .view_type(view_type)
+                        .format(format)
+                        .subresource_range(COLOUR),
+                    None,
+                )?;
+            }
             Ok(image)
         }
     }
