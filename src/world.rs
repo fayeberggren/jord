@@ -298,7 +298,12 @@ fn generate_chunk(terrain: Terrain, position: ChunkPosition) -> Box<DenseChunk> 
     solid_tops(&heights, 0, &mut tops);
     let [x, z] = [position.x, position.z].map(|axis| axis.rem_euclid(chunks) as usize * CHUNK_EDGE);
     let mut occupancy = Box::new([0; CHUNK_COLUMNS]);
-    for (row, columns) in occupancy.chunks_exact_mut(CHUNK_EDGE).enumerate() {
+    for (row, columns) in occupancy
+        .as_chunks_mut::<CHUNK_EDGE>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
         let tops = &tops[(z + row) * BLOCK_EDGE + x..];
         for (column, top) in columns.iter_mut().zip(tops) {
             let bottom = position.y * CHUNK_EDGE as i64;

@@ -184,7 +184,7 @@ impl Face {
     /// The face in the way that its voxels are counted: from its lowest corner along x and z.
     pub fn tile(self) -> Tile {
         let axis = usize::from(self.0 / 2);
-        let sign = if self.0 % 2 == 0 { 1 } else { -1 };
+        let sign = if self.0.is_multiple_of(2) { 1 } else { -1 };
         let unit = |axis: usize, sign| {
             let mut unit = [0; 3];
             unit[axis % 3] = sign;
@@ -752,7 +752,7 @@ impl Map {
             (0..count.abs()).fold(tile, |tile, _| tile.next(step))
         };
         // Straight ways lead across the closest edge first if they lead that way at all.
-        let first = along.min(1).max(0);
+        let first = along.clamp(0, 1);
         let tile = steps(self.tile, first, self.side);
         let tile = steps(tile, across, [-side_z, side_x]);
         Some(steps(tile, along - first, self.side))

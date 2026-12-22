@@ -223,7 +223,18 @@ fn level_uniform(
     let camera = camera.map(|axis| axis / scale);
     let camera_cell: [i32; 3] =
         std::array::from_fn(|axis| (camera[axis].floor() as i64 - origin[axis] * edge) as i32);
-    let far = (visible.span * edge) as i32;
+    let far: [i32; 3] = {
+        let size = visible.size();
+        std::array::from_fn(|axis| corner[axis] + (size[axis] * edge) as i32)
+    };
+    let (mut minimum, mut maximum) = (
+        corner.map(|axis| axis + BORDER),
+        far.map(|axis| axis - BORDER),
+    );
+    // Boxes are higher than they are wide, but coarser voxels are good enough that far away.
+    let reach = (visible.span * edge / 2) as i32;
+    minimum[1] = minimum[1].max(camera_cell[1] - reach);
+    maximum[1] = maximum[1].min(camera_cell[1] + reach);
     let highest = corner[1] + contents.occupied[1] as i32;
     let origin_slot = origin.map(|axis| slot(axis) as u32);
     let buried = corner[1] + contents.buried as i32;
@@ -235,13 +246,13 @@ fn level_uniform(
         camera_fraction: camera.map(|axis| (axis - axis.floor()) as f32),
         // An arc of radius r rises above a chord of length c by c^2 / 8r: here an eighth voxel.
         chord: (VOXEL_EDGE * scale / bend).sqrt() as f32,
-        minimum: corner.map(|axis| axis + BORDER),
+        minimum,
         // A quarter voxel covers what chords and rounding may add.
         summit: ((above_camera(highest) + 0.25) * scale) as f32,
-        maximum: corner.map(|axis| axis + far - BORDER),
+        maximum,
         origin_slot: origin_slot[1] | origin_slot[0] << 8 | origin_slot[2] << 16,
         lowest: corner[1] + (contents.occupied[0] as i32).max(BORDER),
-        highest: highest.min(corner[1] + far - BORDER),
+        highest: highest.min(far[1] - BORDER),
         buried,
         bedrock: if contents.buried > 0 {
             ((above_camera(buried) - 0.25) * scale) as f32
@@ -306,7 +317,8 @@ mod tests {
             chord: 1000.0,
             minimum: [512 + 4, 768 + 4, 256 + 4],
             summit: (-10.5 + 0.25) * 2.0,
-            maximum: [512, 768, 256].map(|corner| corner + 20 * 256 - 4),
+            // Rays get as far upwards as half the width.
+            maximum: [512 + 5120 - 4, 768 + 1310 + 2560, 256 + 5120 - 4],
             origin_slot: 52 << 8 | 4 << 16,
             lowest: 768 + 100,
             highest: 768 + 1300,
@@ -319,9 +331,11 @@ mod tests {
         assert_eq!(level_uniform(1, visible, &contents, camera, bend), expected);
 
         // Rays stay off the box's border, and nothing below them is known to be solid.
-        (contents.occupied, contents.buried) = ([0, 20 * 256], 0);
+        let height = visible.size()[1] as u32 * 256;
+        (contents.occupied, contents.buried) = ([0, height], 0);
         let uniform = level_uniform(1, visible, &contents, camera, bend);
-        assert_eq!([uniform.lowest, uniform.highest], [768 + 4, 768 + 5120 - 4]);
+        let highest = 768 + height as i32 - 4;
+        assert_eq!([uniform.lowest, uniform.highest], [768 + 4, highest]);
         assert_eq!(uniform.bedrock, f32::NEG_INFINITY);
     }
 }

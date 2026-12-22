@@ -31,6 +31,9 @@ use std::{
 /// there is still none.
 const MEMORY_RETRY: Duration = Duration::from_secs(5);
 const LONGEST_MEMORY_RETRY: Duration = Duration::from_secs(320);
+/// How much further than the furthest visible ground boxes reach, so that they are wide enough
+/// for a while when the camera rises.
+const SPARE_REACH: f64 = 1.1;
 /// How often to look after a box that is loading.
 const LOADING_CHECK: Duration = Duration::from_millis(10);
 
@@ -301,13 +304,14 @@ impl Streamer {
         let coarsest = self.globe.coarsest_level().min(LEVELS as u32 - 1);
         for (index, level) in (0..=coarsest).zip(&mut self.levels) {
             let scale = SECTOR_EDGE as f64 * f64::from(1u32 << index);
-            // The coarsest level has to end behind the horizon.
-            let least = if index == coarsest {
-                2 * (view.reach / scale + SLACK).ceil() as i64
+            // Up to behind the horizon. The coarsest level has to end there.
+            let furthest = 2 * (SPARE_REACH * view.reach / scale + SLACK).ceil() as i64;
+            let wanted = if index == coarsest {
+                furthest
             } else {
-                0
+                furthest.min(view.span).min(limit)
             };
-            let wanted = (view.span.min(limit).max(least)).clamp(*SPANS.start(), *SPANS.end());
+            let wanted = wanted.clamp(FIRST_SPAN, *SPANS.end());
             let camera = in_sectors(index);
             update.changed |= level.finish_boxes(camera, &mut self.retired);
             // A level is needed when it reaches the ground, and the finer boxes end before the
@@ -371,6 +375,8 @@ mod tests {
     fn middle(world: &World) -> i64 {
         world.globe().edge / 2
     }
+    /// So far, in full-size voxels, that level 0 is as wide as it may be. Others lie behind it.
+    const FAR: f64 = 30.0 * SECTOR_EDGE as f64;
     /// After which something waits for what never comes, however busy the computer is.
     const PATIENCE: Duration = Duration::from_secs(120);
 
@@ -666,7 +672,7 @@ mod tests {
     fn an_edited_sector_stays_right_while_it_goes_from_one_box_to_the_next() {
         let mut fixture = Fixture::new(World::default(), 16);
         let mut camera = [0.0, ground(0, 0), 0.0];
-        fixture.settle(camera, 0.0);
+        fixture.settle(camera, FAR);
         let trees = fixture.streamer.levels[0].visible_trees();
         let below = fixture.middle >> 8;
         let is_below = |([x, _, z], _): &&(SectorPosition, _)| [*x, *z] == [below; 2];
@@ -679,23 +685,23 @@ mod tests {
 
         // The next box lacks nothing but one job that does not end.
         camera[0] += 3.0 * SECTOR_EDGE as f64;
-        fixture.frame(camera, 0.0);
+        fixture.frame(camera, FAR);
         let endless = fixture.streamer.levels[0].next_job().unwrap();
-        fixture.wait(camera, 0.0, |_| endless.weak_count() == 1);
+        fixture.wait(camera, FAR, |_| endless.weak_count() == 1);
         for _ in 0..3 {
             edit(&mut fixture);
-            fixture.frame(camera, 0.0);
+            fixture.frame(camera, FAR);
         }
         // The camera leaves the visible box, but not the next one.
         camera[0] += 12.5 * SECTOR_EDGE as f64;
         for _ in 0..3 {
             edit(&mut fixture);
-            fixture.frame(camera, 0.0);
+            fixture.frame(camera, FAR);
             assert_eq!(fixture.streamer.visible(0), None);
         }
         drop(endless);
         for _ in 0..5 {
-            fixture.frame(camera, 0.0);
+            fixture.frame(camera, FAR);
             assert!(fixture.streamer.visible(0).is_some());
         }
     }
@@ -781,7 +787,8 @@ mod tests {
         camera[0] += 3.0 * SECTOR_EDGE as f64;
         fixture.frame(camera, 0.0);
         let next = fixture.streamer.levels[0].next().unwrap();
-        let sector = next.minimum.map(|axis| axis + next.span - 1);
+        let size = next.size();
+        let sector = std::array::from_fn(|i| next.minimum[i] + size[i] - 1);
         let job = fixture.streamer.levels[0].next_job();
         // A job from before the edit finishes after the one that the edit has caused.
         fixture.finish(sector, None, SectorContent::Solid);
@@ -855,19 +862,19 @@ mod tests {
         let camera = [0.0, ground(0, 0), 0.0];
         let span = |fixture: &Fixture| fixture.streamer.visible(0).unwrap().span;
         let trees = |fixture: &Fixture| fixture.streamer.levels[0].tree_count();
-        fixture.settle(camera, 0.0);
+        fixture.settle(camera, FAR);
         let before = trees(&fixture);
         fixture.span = 44;
-        fixture.settle(camera, 0.0);
+        fixture.settle(camera, FAR);
         assert_eq!(span(&fixture), 44);
         assert!(trees(&fixture) > before);
         fixture.assert_matches_world(camera);
         // A slightly smaller span changes nothing, a much smaller one frees memory.
         fixture.span = 40;
-        fixture.settle(camera, 0.0);
+        fixture.settle(camera, FAR);
         assert_eq!(span(&fixture), 44);
         fixture.span = SPAN;
-        fixture.settle(camera, 0.0);
+        fixture.settle(camera, FAR);
         assert_eq!(span(&fixture), SPAN);
         assert_eq!(trees(&fixture), before);
         fixture.assert_matches_world(camera);
@@ -912,13 +919,13 @@ mod tests {
 
     #[test]
     fn full_memory_costs_detail_instead_of_terrain() {
-        let mut fixture = Fixture::new(World::default(), 2);
+        let mut fixture = Fixture::new(World::default(), 4);
         let camera = [0.0, ground(0, 0), 0.0];
-        fixture.settle(camera, 0.0);
-        // Two blocks hold boxes of 28 sectors, but not of 60.
+        fixture.settle(camera, FAR);
+        // Four blocks hold boxes of 28 sectors, but not of 60.
         assert!(fixture.streamer.memory.retry.is_none());
         fixture.span = 60;
-        fixture.wait(camera, 0.0, |fixture| {
+        fixture.wait(camera, FAR, |fixture| {
             fixture.streamer.memory.retry.is_some()
         });
         assert_eq!(fixture.streamer.memory.span, SPAN);
@@ -934,7 +941,7 @@ mod tests {
                 fixture.streamer.memory.retry = Some(Instant::now());
             }
             assert!(start.elapsed() < PATIENCE, "never settled");
-            fixture.frame(camera, 0.0);
+            fixture.frame(camera, FAR);
             std::thread::sleep(Duration::from_millis(1));
         }
         let span = fixture.streamer.visible(0).unwrap().span;
@@ -979,16 +986,16 @@ mod tests {
     fn boxes_follow_the_camera_while_memory_is_full() {
         let mut fixture = Fixture::new(World::default(), 2);
         let mut camera = [0.0, ground(0, 0), 0.0];
-        fixture.settle(camera, 0.0);
+        fixture.settle(camera, FAR);
         fixture.streamer.memory.delay = LONGEST_MEMORY_RETRY;
         // More than fits in two blocks.
         fixture.span = 60;
-        fixture.settle(camera, 0.0);
+        fixture.settle(camera, FAR);
         for _ in 0..12 {
             camera[0] += 1.5 * SECTOR_EDGE as f64;
-            fixture.settle(camera, 0.0);
+            fixture.settle(camera, FAR);
             let visible = fixture.streamer.visible(0).unwrap();
-            assert!(visible.is_near(fixture.in_sectors(camera), SLACK));
+            assert!(visible.is_centred(fixture.in_sectors(camera)));
             assert!(visible.span >= *SPANS.start());
         }
         assert!(fixture.streamer.memory.retry.is_some());
@@ -1000,7 +1007,7 @@ mod tests {
         let mut fixture = Fixture::new(World::default(), 16);
         let mut camera = [0.0, ground(0, 0), 0.0];
         for span in [SPAN, *SPANS.start()] {
-            fixture.wait(camera, 0.0, |fixture| {
+            fixture.wait(camera, FAR, |fixture| {
                 let next = fixture.streamer.levels[0].next();
                 next.is_some_and(|next| next.span == span)
             });
@@ -1008,9 +1015,9 @@ mod tests {
         }
         for _ in 0..12 {
             camera[0] += 1.5 * SECTOR_EDGE as f64;
-            fixture.settle(camera, 0.0);
+            fixture.settle(camera, FAR);
             let visible = fixture.streamer.visible(0).unwrap();
-            assert!(visible.is_near(fixture.in_sectors(camera), SLACK));
+            assert!(visible.is_centred(fixture.in_sectors(camera)));
             assert_eq!(visible.span, FIRST_SPAN);
         }
         fixture.assert_matches_world(camera);
@@ -1021,18 +1028,20 @@ mod tests {
         let mut fixture = Fixture::new(World::default(), 1);
         let mut camera = [0.0, ground(0, 0), 0.0];
         fixture.span = *SPANS.start();
-        fixture.settle(camera, 0.0);
+        // Level 0 needs that span to reach this far.
+        let reach = 2000.0;
+        fixture.settle(camera, reach);
         let before = fixture.streamer.visible(0);
         let _hoard = exhaust(&fixture.streamer.storage);
         fixture.streamer.memory.delay = LONGEST_MEMORY_RETRY;
         camera[0] += 3.0 * SECTOR_EDGE as f64;
-        fixture.settle(camera, 0.0);
+        fixture.settle(camera, reach);
         assert_eq!(fixture.streamer.visible(0), before);
         assert!(fixture.streamer.next_update().unwrap() > LOADING_CHECK);
 
         // Once the camera has left the box, the next one gets its memory.
         camera[0] += 30.0 * SECTOR_EDGE as f64;
-        fixture.settle(camera, 0.0);
+        fixture.settle(camera, reach);
         assert_ne!(fixture.streamer.visible(0).unwrap(), before.unwrap());
         fixture.assert_matches_world(camera);
     }

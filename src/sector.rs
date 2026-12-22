@@ -127,9 +127,16 @@ impl ColumnSource {
             let [xs, zs] = piece.columns.clone();
             for z in zs {
                 let row = &block[z as usize * BLOCK_EDGE..];
-                for x in xs.clone() {
-                    let [to_x, to_z] = piece.placement.column([x, z]);
-                    heights[to_z as usize * SECTOR_EDGE + to_x as usize] = row[x as usize];
+                let row = &row[xs.start as usize..xs.end as usize];
+                // One after the other along x or z of the map, onwards or back.
+                let [first, second] = [0, 1].map(|step| {
+                    let [x, z] = piece.placement.column([xs.start + step, z]);
+                    z * SECTOR_EDGE as i64 + x
+                });
+                let mut to = first;
+                for height in row {
+                    heights[to as usize] = *height;
+                    to += second - first;
                 }
             }
         }

@@ -159,11 +159,12 @@ impl Scale {
     /// Whether a block lies inside the visible box, with a texel to spare around it.
     fn can_fill(&self, block: [i64; 3]) -> bool {
         self.visible.is_some_and(|visible| {
-            let [first, end] = [0, visible.span]
-                .map(|sectors| (visible.minimum).map(|axis| (axis + sectors) * SECTOR_EDGE as i64));
+            let size = visible.size();
             (0..3).all(|i| {
+                let [first, end] =
+                    [0, size[i]].map(|sectors| (visible.minimum[i] + sectors) * SECTOR_EDGE as i64);
                 let start = block[i] * BLOCK * self.cells;
-                start - self.cells >= first[i] && start + (BLOCK + 1) * self.cells <= end[i]
+                start - self.cells >= first && start + (BLOCK + 1) * self.cells <= end
             })
         })
     }

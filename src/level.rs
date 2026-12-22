@@ -19,13 +19,18 @@ pub const LEVELS: usize = 24;
 const LEVEL_SLOTS: usize = (SLOTS * SLOTS * SLOTS) as usize;
 /// Entries in the sector tables of all levels.
 pub const TABLE_ENTRIES: usize = LEVELS * LEVEL_SLOTS;
-/// Sectors along each edge of the smallest and largest visible boxes. The largest
-/// leaves room in the torus for the sectors that enter when it moves.
+/// Sectors along x and z of the smallest and largest boxes that keep voxels small on the
+/// screen. The largest leaves room in the torus for the sectors that enter when it moves.
 pub const SPANS: std::ops::RangeInclusive<i64> = 20..=SLOTS - 4;
-/// Sectors along each edge of the box a level starts with, which shows something of every
+/// Sectors along x and z of the box a level starts with, which shows something of every
 /// level early on.
 pub const FIRST_SPAN: i64 = 12;
-/// Sectors the camera may drift from a box's centre before the box follows.
+/// Sectors along y of all boxes that are not wider. A whole column costs little more than one
+/// of its sectors, as its surface is worked out once. So boxes are as high from the start as
+/// they will be, and higher than rays need, so that they seldom have to follow upwards or
+/// downwards, where the whole box would change.
+const HEIGHT: i64 = 52;
+/// Sectors the camera may drift along x or z from a box's centre before the box follows.
 pub const SLACK: f64 = 1.0;
 /// Sectors along each edge of a [`Group`].
 pub const GROUP: i64 = 4;
@@ -39,21 +44,29 @@ pub type SectorPosition = [i64; 3];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LevelBox {
     pub minimum: SectorPosition,
-    /// Sectors along each edge.
+    /// Sectors along x and z.
     pub span: i64,
 }
 impl LevelBox {
+    /// Sectors along each edge.
+    pub fn size(&self) -> [i64; 3] {
+        Self::size_with(self.span)
+    }
+    fn size_with(span: i64) -> [i64; 3] {
+        [span, HEIGHT.max(span), span]
+    }
     /// Lowest sector of the group that contains the box's lowest sector.
     pub fn origin(&self) -> SectorPosition {
         self.minimum.map(|axis| axis & !(GROUP - 1))
     }
     pub fn contains(&self, position: SectorPosition) -> bool {
-        (0..3).all(|i| (0..self.span).contains(&(position[i] - self.minimum[i])))
+        let size = self.size();
+        (0..3).all(|i| (0..size[i]).contains(&(position[i] - self.minimum[i])))
     }
     /// The rows of a column that are inside, as a mask of its torus.
     fn rows(&self, x: i64, z: i64) -> u64 {
         if self.contains([x, self.minimum[1], z]) {
-            low_bits(self.span as u32).rotate_left(slot(self.minimum[1]) as u32)
+            low_bits(self.size()[1] as u32).rotate_left(slot(self.minimum[1]) as u32)
         } else {
             0
         }
@@ -63,11 +76,24 @@ impl LevelBox {
         let [x0, _, z0] = self.minimum;
         (z0..z0 + self.span).flat_map(move |z| (x0..x0 + self.span).map(move |x| [x, z]))
     }
-    /// Whether the camera, in sectors, is at most `distance` from the centre.
-    pub fn is_near(&self, camera: [f64; 3], distance: f64) -> bool {
-        (0..3).all(|i| {
-            (camera[i] - self.minimum[i] as f64 - self.span as f64 / 2.0).abs() <= distance
-        })
+    /// Sectors from the centre to the camera, along each axis.
+    fn drift(&self, camera: [f64; 3]) -> [f64; 3] {
+        let size = self.size();
+        std::array::from_fn(|i| (camera[i] - self.minimum[i] as f64 - size[i] as f64 / 2.0).abs())
+    }
+    /// Whether the camera, in sectors, is so close to the centre that the box can stay. A box
+    /// that has to follow upwards or downwards then finds room in the torus.
+    pub fn is_centred(&self, camera: [f64; 3]) -> bool {
+        let [_, height, _] = self.size();
+        let slack = ((height - self.span) as f64 / 2.0 + SLACK).min((SLOTS - height) as f64);
+        let [x, y, z] = self.drift(camera);
+        x.max(z) <= SLACK && y <= slack
+    }
+    /// Whether the camera, in sectors, is still well inside.
+    fn is_useful(&self, camera: [f64; 3]) -> bool {
+        let size = self.size();
+        let drift = self.drift(camera);
+        (0..3).all(|i| drift[i] <= size[i] as f64 / 2.0 - 1.0)
     }
 }
 
@@ -261,26 +287,25 @@ impl Level {
     /// complete. Returns whether it did either.
     /// O(1), and O(SLOTS^2 * GROUPS) when something visible has changed.
     pub fn finish_boxes(&mut self, camera: [f64; 3], retired: &mut Retired) -> bool {
-        // Whether the camera is still well inside a box.
-        let is_useful = |bounds: &LevelBox| bounds.is_near(camera, bounds.span as f64 / 2.0 - 1.0);
         let mut is_changed = false;
         self.is_blocked = false;
         // The box is useless once the camera has left it, and its slots are
         // needed elsewhere.
         if self
             .visible
-            .take_if(|visible| !is_useful(visible))
+            .take_if(|visible| !visible.is_useful(camera))
             .is_some()
         {
             is_changed = true;
             // What it held is enough for the next box.
             self.too_wide = None;
         }
-        let is_over =
-            |target: &mut Target| !is_useful(&target.bounds) || Arc::weak_count(&target.jobs) == 0;
+        let is_over = |target: &mut Target| {
+            !target.bounds.is_useful(camera) || Arc::weak_count(&target.jobs) == 0
+        };
         if let Some(target) = self.target.take_if(is_over) {
             is_changed = true;
-            if is_useful(&target.bounds) {
+            if target.bounds.is_useful(camera) {
                 self.visible = Some(target.bounds);
             }
         }
@@ -294,7 +319,7 @@ impl Level {
         is_changed
     }
 
-    /// Starts loading the next box, of about `span` sectors along each edge, if the camera or
+    /// Starts loading the next box, of about `span` sectors along x and z, if the camera or
     /// the span calls for one and there is room, and returns the jobs for that. A visible box
     /// wider than `limit` takes too much memory.
     /// O(1), and O(SLOTS^2) if a box starts.
@@ -321,15 +346,18 @@ impl Level {
             if (self.too_wide).is_some_and(|failed| visible.span < failed && failed <= span) {
                 span = visible.span;
             }
-            if span == visible.span && visible.is_near(camera, SLACK) {
+            if span == visible.span && visible.is_centred(camera) {
                 return Vec::new();
             }
             // Old and new position must share the torus.
-            allowed = (visible.minimum)
-                .map(|minimum| [minimum + visible.span - SLOTS, minimum + SLOTS - span]);
+            let (before, after) = (visible.size(), LevelBox::size_with(span));
+            allowed = std::array::from_fn(|i| {
+                [before[i] - SLOTS, SLOTS - after[i]].map(|way| visible.minimum[i] + way)
+            });
         }
+        let size = LevelBox::size_with(span);
         let minimum = std::array::from_fn(|i| {
-            let centred = (camera[i] - span as f64 / 2.0).round() as i64;
+            let centred = (camera[i] - size[i] as f64 / 2.0).round() as i64;
             centred.clamp(allowed[i][0], allowed[i][1])
         });
         if self.too_wide.is_some_and(|failed| failed <= span) {
@@ -457,7 +485,7 @@ impl Level {
         let origin = visible.origin();
         let y0 = visible.minimum[1];
         let turn = slot(y0) as u32;
-        let (mut lowest, mut highest, mut buried) = (u32::MAX, 0, visible.span as u32);
+        let (mut lowest, mut highest, mut buried) = (u32::MAX, 0, visible.size()[1] as u32);
         for [x, z] in visible.columns() {
             let column = &self.columns[column_index(x, z)];
             let rows = visible.rows(x, z);
