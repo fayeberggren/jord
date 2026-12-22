@@ -330,9 +330,9 @@ impl Level {
         let span = self.target.take_if(|target| target.has(job))?.bounds.span;
         self.too_wide = Some(span);
         self.evict(retired);
-        // As wide as the box that fitted, or a quarter narrower.
+        // As wide as the box that fitted, or a quarter narrower. Spans are even.
         let fitting = (self.visible.map(|visible| visible.span)).filter(|visible| *visible < span);
-        Some(fitting.unwrap_or(span * 3 / 8 * 2))
+        Some(fitting.unwrap_or((span * 3 / 4) & !1))
     }
 
     /// Stores the sectors of a finished job that are still wanted. O(sectors * log patches).

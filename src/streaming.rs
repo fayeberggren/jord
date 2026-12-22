@@ -225,15 +225,15 @@ impl Streamer {
             } else {
                 0
             };
-            let span = (view.span.min(limit).max(least)).clamp(*SPANS.start(), *SPANS.end());
+            let wanted = (view.span.min(limit).max(least)).clamp(*SPANS.start(), *SPANS.end());
             let camera = view.camera.map(|axis| axis / scale);
             update.changed |= level.finish_boxes(camera, &mut self.retired);
             // A level is needed when the finer boxes end before the horizon as they are now.
             if !is_covered {
-                (self.workers).submit(level.start_box(camera, span, limit, frames.completed));
+                (self.workers).submit(level.start_box(camera, wanted, limit, frames.completed));
             }
-            let span = level.visible().map_or(FIRST_SPAN, |visible| visible.span);
-            is_covered |= (span as f64 / 2.0 - SLACK) * scale >= view.reach;
+            let shown = level.visible().map_or(FIRST_SPAN, |visible| visible.span);
+            is_covered |= (shown as f64 / 2.0 - SLACK) * scale >= view.reach;
         }
         if self.memory.retry.is_none() && !self.is_loading() {
             self.memory.delay = MEMORY_RETRY;
