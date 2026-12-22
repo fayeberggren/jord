@@ -228,82 +228,56 @@ impl Window {
     /// Opens a window without borders and waits until the compositor has given it a size.
     /// Nothing shows until the first image. Call it before starting threads.
     pub fn open(title: &str, app_id: &str) -> Result<Self> {
-        let mut connection = Connection::open()?;
+        let mut window = Self::on(Connection::open()?, title, app_id)?;
+        while window.serial.is_none() || window.offers.is_empty() {
+            window.receive(None)?;
+        }
+        Ok(window)
+    }
+
+    /// Asks the compositor on a connection for a window.
+    fn on(mut connection: Connection<Object>, title: &str, app_id: &str) -> Result<Self> {
         let waker = Waker::new()?;
-        let registry = connection.create(Object::Registry);
-        connection.request(DISPLAY, DISPLAY_GET_REGISTRY, &[Uint(registry)]);
-        let globals = globals(&mut connection, &waker)?;
-        let mut bind = |interface, [least, most]: [u32; 2]| {
-            let (name, _, version) = (globals.iter())
-                .find(|(_, name, version)| name == interface && *version >= least)?;
-            let id = connection.create(match interface {
-                "xdg_wm_base" => Object::Shell,
-                "wl_seat" => Object::Seat,
-                _ => Object::Silent(interface),
-            });
-            let version = Uint((*version).min(most));
-            let arguments = [Uint(*name), Text(interface), version, Uint(id)];
-            connection.request(registry, REGISTRY_BIND, &arguments);
-            Some(id)
+        let globals = Globals::of(&mut connection, &waker)?;
+        let mut need = |interface, version| {
+            (globals.bind(&mut connection, interface, [version; 2]))
+                .ok_or_else(|| format!("The compositor does not support {interface} {version}"))
         };
-        let missing = |interface| format!("The compositor does not support {interface}");
-        let compositor = bind("wl_compositor", [4, 4]).ok_or_else(|| missing("wl_compositor 4"))?;
-        let shell = bind("xdg_wm_base", [1, 6]).ok_or_else(|| missing("xdg_wm_base"))?;
-        let dma_bufs =
-            bind("zwp_linux_dmabuf_v1", [4, 4]).ok_or_else(|| missing("zwp_linux_dmabuf_v1 4"))?;
-        let decorations = bind("zxdg_decoration_manager_v1", [1, 1]);
-        let viewports = bind("wp_viewporter", [1, 1]);
-        let scales = bind("wp_fractional_scale_manager_v1", [1, 1]);
-        let presentation = bind("wp_presentation", [1, 1]);
-        let fifos = bind("wp_fifo_manager_v1", [1, 1]);
-        let seat = bind("wl_seat", [3, 5]);
-        let relative_pointers = bind("zwp_relative_pointer_manager_v1", [1, 1]);
-        let constraints = bind("zwp_pointer_constraints_v1", [1, 1]);
-        let cursor_shapes = bind("wp_cursor_shape_manager_v1", [1, 1]);
+        let compositor = need("wl_compositor", 4)?;
+        let dma_bufs = need("zwp_linux_dmabuf_v1", 4)?;
+        let shell = globals
+            .bind(&mut connection, "xdg_wm_base", [1, 6])
+            .ok_or("The compositor does not support xdg_wm_base")?;
+        let presentation = globals.bind(&mut connection, "wp_presentation", [1, 1]);
+        let seat = globals.bind(&mut connection, "wl_seat", [3, 5]);
+        let mut bind = |interface| globals.bind(&mut connection, interface, [1, 1]);
+        let relative_pointers = bind("zwp_relative_pointer_manager_v1");
+        let constraints = bind("zwp_pointer_constraints_v1");
+        let cursor_shapes = bind("wp_cursor_shape_manager_v1");
 
-        // Requests that make an object name the object it belongs to, if any, last.
-        let mut create = |factory, opcode, object, owner: &[u32]| {
-            let id = connection.create(object);
-            let arguments: Vec<_> = [id].iter().chain(owner).copied().map(Uint).collect();
-            connection.request(factory, opcode, &arguments);
-            id
-        };
         let object = Object::Silent("wl_surface");
-        let surface = create(compositor, COMPOSITOR_CREATE_SURFACE, object, &[]);
+        let surface = connection.make(compositor, COMPOSITOR_CREATE_SURFACE, object, &[]);
         let object = Object::ShellSurface;
-        let shell_surface = create(shell, SHELL_GET_XDG_SURFACE, object, &[surface]);
-        let object = Object::Toplevel;
-        let toplevel = create(shell_surface, SHELL_SURFACE_GET_TOPLEVEL, object, &[]);
+        let shell_surface = connection.make(shell, SHELL_GET_XDG_SURFACE, object, &[surface]);
         let object = Object::Formats;
-        create(dma_bufs, DMA_BUF_GET_SURFACE_FEEDBACK, object, &[surface]);
-        let decoration = decorations.map(|decorations| {
-            let object = Object::Silent("zxdg_toplevel_decoration_v1");
-            let opcode = DECORATION_GET_TOPLEVEL_DECORATION;
-            create(decorations, opcode, object, &[toplevel])
-        });
-        let viewport = viewports.map(|viewports| {
-            let object = Object::Silent("wp_viewport");
-            create(viewports, VIEWPORT_GET_VIEWPORT, object, &[surface])
-        });
+        connection.make(dma_bufs, DMA_BUF_GET_SURFACE_FEEDBACK, object, &[surface]);
+        let mut extend = |interface, opcode, object| {
+            let factory = globals.bind(&mut connection, interface, [1, 1])?;
+            Some(connection.make(factory, opcode, object, &[surface]))
+        };
+        let object = Object::Silent("wp_viewport");
+        let viewport = extend("wp_viewporter", VIEWPORT_GET_VIEWPORT, object);
         // Only a viewport can show an image at another size than its own.
-        if let Some(scales) = scales.filter(|_| viewport.is_some()) {
-            let object = Object::Scale;
-            create(scales, SCALE_GET_FRACTIONAL_SCALE, object, &[surface]);
+        if viewport.is_some() {
+            let interface = "wp_fractional_scale_manager_v1";
+            extend(interface, SCALE_GET_FRACTIONAL_SCALE, Object::Scale);
         }
-        let fifo = fifos.map(|fifos| {
-            let object = Object::Silent("wp_fifo_v1");
-            create(fifos, FIFO_GET_FIFO, object, &[surface])
-        });
-
-        connection.request(toplevel, TOPLEVEL_SET_TITLE, &[Text(title)]);
-        connection.request(toplevel, TOPLEVEL_SET_APP_ID, &[Text(app_id)]);
-        if let Some(decoration) = decoration {
-            let mode = [Uint(DECORATION_CLIENT_SIDE)];
-            connection.request(decoration, DECORATION_SET_MODE, &mode);
-        }
+        let object = Object::Silent("wp_fifo_v1");
+        let fifo = extend("wp_fifo_manager_v1", FIFO_GET_FIFO, object);
+        describe(&mut connection, &globals, shell_surface, title, app_id);
         connection.request(surface, SURFACE_COMMIT, &[]);
 
-        let mut window = Self {
+        Ok(Self {
             connection,
             waker,
             is_woken: false,
@@ -338,11 +312,7 @@ impl Window {
             is_captured: true,
             keys: Vec::new(),
             look: [0.0; 2],
-        };
-        while window.serial.is_none() || window.offers.is_empty() {
-            window.receive(None)?;
-        }
-        Ok(window)
+        })
     }
 
     /// Wakes the window's thread from others.
@@ -424,10 +394,8 @@ impl Window {
 
     /// Makes an image known to the compositor. O(planes).
     pub fn add_buffer(&mut self, image: &SharedImage) -> Result<BufferId> {
-        let planes = self
-            .connection
-            .create(Object::Silent("zwp_linux_buffer_params_v1"));
-        (self.connection).request(self.dma_bufs, DMA_BUF_CREATE_PARAMS, &[Uint(planes)]);
+        let object = Object::Silent("zwp_linux_buffer_params_v1");
+        let planes = (self.connection).make(self.dma_bufs, DMA_BUF_CREATE_PARAMS, object, &[]);
         for (index, [offset, pitch]) in image.planes.iter().enumerate() {
             self.connection.attach(image.dma_buf.try_clone_to_owned()?);
             let arguments = [
@@ -474,8 +442,7 @@ impl Window {
             connection.request(fifo, FIFO_SET_BARRIER, &[]);
             connection.request(fifo, FIFO_WAIT_BARRIER, &[]);
         } else {
-            let turn = connection.create(Object::Turn);
-            connection.request(surface, SURFACE_FRAME, &[Uint(turn)]);
+            connection.make(surface, SURFACE_FRAME, Object::Turn, &[]);
             self.is_waiting = true;
         }
         if let Some(presentation) = self.presentation {
@@ -772,23 +739,73 @@ impl Window {
     }
 }
 
-/// The compositor's interfaces, each with its number and version.
-fn globals(connection: &mut Connection<Object>, waker: &Waker) -> Result<Vec<(u32, String, u32)>> {
-    let sync = connection.create(Object::Sync);
-    connection.request(DISPLAY, DISPLAY_SYNC, &[Uint(sync)]);
-    let mut globals = Vec::new();
-    loop {
-        connection.wait(waker.as_fd(), None)?;
-        connection.read()?;
-        while let Some(mut event) = connection.next_event()? {
-            match (event.object, event.opcode) {
-                (Object::Registry, REGISTRY_ON_GLOBAL) => {
-                    globals.push((event.uint()?, event.text()?, event.uint()?));
+/// Makes a surface a window with a title and without borders.
+fn describe(
+    connection: &mut Connection<Object>,
+    globals: &Globals,
+    shell_surface: u32,
+    title: &str,
+    app_id: &str,
+) {
+    let object = Object::Toplevel;
+    let toplevel = connection.make(shell_surface, SHELL_SURFACE_GET_TOPLEVEL, object, &[]);
+    connection.request(toplevel, TOPLEVEL_SET_TITLE, &[Text(title)]);
+    connection.request(toplevel, TOPLEVEL_SET_APP_ID, &[Text(app_id)]);
+    if let Some(decorations) = globals.bind(connection, "zxdg_decoration_manager_v1", [1, 1]) {
+        let object = Object::Silent("zxdg_toplevel_decoration_v1");
+        let opcode = DECORATION_GET_TOPLEVEL_DECORATION;
+        let decoration = connection.make(decorations, opcode, object, &[toplevel]);
+        let mode = [Uint(DECORATION_CLIENT_SIDE)];
+        connection.request(decoration, DECORATION_SET_MODE, &mode);
+    }
+}
+
+/// The compositor's interfaces.
+struct Globals {
+    registry: u32,
+    /// Each with its number and version.
+    offered: Vec<(u32, String, u32)>,
+}
+impl Globals {
+    /// Asks for all interfaces.
+    fn of(connection: &mut Connection<Object>, waker: &Waker) -> Result<Self> {
+        let registry = connection.make(DISPLAY, DISPLAY_GET_REGISTRY, Object::Registry, &[]);
+        connection.make(DISPLAY, DISPLAY_SYNC, Object::Sync, &[]);
+        let mut offered = Vec::new();
+        loop {
+            connection.wait(waker.as_fd(), None)?;
+            connection.read()?;
+            while let Some(mut event) = connection.next_event()? {
+                match (event.object, event.opcode) {
+                    (Object::Registry, REGISTRY_ON_GLOBAL) => {
+                        offered.push((event.uint()?, event.text()?, event.uint()?));
+                    }
+                    (Object::Sync, _) => return Ok(Self { registry, offered }),
+                    _ => {}
                 }
-                (Object::Sync, _) => return Ok(globals),
-                _ => {}
             }
         }
+    }
+
+    /// Makes an object for an interface, if the compositor has it in one of the versions
+    /// from `least` on. It uses none after `most`.
+    fn bind(
+        &self,
+        connection: &mut Connection<Object>,
+        interface: &'static str,
+        [least, most]: [u32; 2],
+    ) -> Option<u32> {
+        let (name, _, version) = (self.offered.iter())
+            .find(|(_, offered, version)| offered == interface && *version >= least)?;
+        let id = connection.create(match interface {
+            "xdg_wm_base" => Object::Shell,
+            "wl_seat" => Object::Seat,
+            _ => Object::Silent(interface),
+        });
+        let version = Uint((*version).min(most));
+        let arguments = [Uint(*name), Text(interface), version, Uint(id)];
+        connection.request(self.registry, REGISTRY_BIND, &arguments);
+        Some(id)
     }
 }
 

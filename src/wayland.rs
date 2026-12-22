@@ -163,6 +163,17 @@ impl<O: Copy + Debug> Connection<O> {
         self.outgoing[start + 4..start + HEADER].copy_from_slice(&header.to_ne_bytes());
     }
 
+    /// Queues a request that makes an object, whose id comes before the other arguments.
+    /// O(arguments).
+    pub fn make(&mut self, factory: u32, opcode: u16, object: O, arguments: &[u32]) -> u32 {
+        let id = self.create(object);
+        let arguments: Vec<_> = ([id].iter().chain(arguments))
+            .map(|argument| Argument::Uint(*argument))
+            .collect();
+        self.request(factory, opcode, &arguments);
+        id
+    }
+
     /// Queues the file descriptor of the request that follows. O(1).
     pub fn attach(&mut self, descriptor: OwnedFd) {
         self.outgoing_descriptors.push(descriptor);
