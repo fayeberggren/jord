@@ -19,10 +19,10 @@ layout(local_size_x = 256) in;
 #include "image.glsl"
 #include "pixel.glsl"
 
-// Together with the pixel's centre, no two share a row or column.
+// Together with the pixel's centre, they divide its width and its height evenly.
 const uint sample_count = 4u;
 const vec2 offsets[sample_count] = vec2[](
-    vec2(-0.125, -0.375), vec2(0.375, -0.125), vec2(0.125, 0.375), vec2(-0.375, 0.125));
+    vec2(0.2, 0.4), vec2(0.4, -0.2), vec2(-0.2, -0.4), vec2(-0.4, 0.2));
 shared vec3 lights[sample_count * edges_per_group];
 
 void main()
