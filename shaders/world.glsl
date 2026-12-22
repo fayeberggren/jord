@@ -103,6 +103,7 @@ struct Ball {
     float dot_light;         // and how bright the dot is.
     float is_lit;            // Zero for a ball that only hides what is behind it.
     float glow;              // One for a star.
+    float roughness;         // As in `Plane`, for all of its hills.
 };
 layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Frame {
     vec3 right;              // Scaled so that the image spans -1 to 1.
@@ -117,6 +118,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Fra
     float top;               // or further than this from the planet's centre.
     float roughness;         // As in `Plane`, for all of the planet's hills.
     float broadest_waves;    // Of the ground, in full-size voxels.
+    vec3 axes[3];            // Of the cube that the planet's grid comes from.
     // Only these levels are loaded, up to but without the last one.
     uint first_level;
     uint end_level;

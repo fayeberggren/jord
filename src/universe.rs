@@ -166,6 +166,7 @@ impl System {
                 radius: body.radius(),
                 sun: Some(sunlight(body.location)),
                 light: star.light(to_star),
+                roughness: body.terrain.whole_roughness(),
             }
         };
         let way = self.way(now, position, star.location);
@@ -174,6 +175,7 @@ impl System {
             radius: star.radius,
             sun: None,
             light: star.light(length(way)),
+            roughness: 0.0,
         };
         Sky {
             sun: sunlight(self.bodies[now].location),
@@ -193,6 +195,8 @@ pub struct Ball {
     pub sun: Option<Vector>,
     /// The light that a star gives to the camera, or that falls on a body: as [`Star::light`].
     pub light: f64,
+    /// That of all hills on it, as [`Terrain::whole_roughness`].
+    pub roughness: f32,
 }
 impl Ball {
     /// Metres from the camera to where a line of sight touches it, or `None` from the inside.
@@ -295,6 +299,7 @@ mod tests {
             radius: 1.0,
             sun: Some(sun),
             light: 1.0,
+            roughness: 0.0,
         };
         assert_eq!(ball([0.0, 0.0, -1.0]).phase(), 1.0);
         assert!((ball([1.0, 0.0, 0.0]).phase() - 1.0 / std::f64::consts::PI).abs() < 1e-12);

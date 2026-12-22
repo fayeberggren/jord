@@ -28,6 +28,7 @@ pub struct BallUniform {
     dot_light: f32,
     is_lit: f32,
     glow: f32,
+    roughness: f32,
 }
 
 /// The body whose voxels the camera sees, as the ball behind those.
@@ -83,6 +84,7 @@ pub fn balls(
                 dot_light: if is_lit { dot_light as f32 } else { 0.0 },
                 is_lit: f32::from(is_lit && ball.sun.is_some()),
                 glow: f32::from(ball.sun.is_none()),
+                roughness: ball.roughness,
             };
             Some((tangent, uniform))
         })
@@ -104,7 +106,9 @@ fn dot_light(ball: &Ball, distance: f64) -> f64 {
     // Of a ball that scatters light evenly, and faces the camera with the side that is lit, the
     // middle is 3/2 times as bright as the mean.
     let sunlight = SUNLIGHT * ball.phase() * 2.0 / 3.0;
-    let mean = (1.0 - 0.5 * GRAIN_STRENGTH) * (sunlight + SKYLIGHT);
+    // Hills on it take this much of the mean of `relief_light` away.
+    let relief = 1.0 - 0.35 * f64::from(ball.roughness);
+    let mean = (1.0 - 0.5 * GRAIN_STRENGTH) * relief * (sunlight + SKYLIGHT);
     let share = ball.radius / distance;
     mean * (ball.light * share * share).min(1.0)
 }
@@ -139,6 +143,7 @@ mod tests {
             radius,
             sun: Some([0.0, 0.0, -1.0]),
             light,
+            roughness: 0.0,
         }
     }
     const GROUND: Ground = Ground {
@@ -149,7 +154,8 @@ mod tests {
     #[test]
     fn the_uniform_matches_the_shaders() {
         let ball = fields!(
-            BallUniform: way, radius, sun, tangent, pixel, size, dot_light, is_lit, glow
+            BallUniform: way, radius, sun, tangent, pixel, size, dot_light, is_lit, glow,
+            roughness
         );
         assert_eq!(glsl::layout("Ball"), (ball, size_of::<BallUniform>()));
         glsl::assert_constants(&[

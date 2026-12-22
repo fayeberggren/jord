@@ -143,7 +143,9 @@ face you count more, and those hidden behind a hill count nothing. The 16 have t
 same mean size, and the same mean square as all slopes of such ground. Their average is mostly within
 0,5 % of that of all where you look down by 45° or more, and within 1 % at 20°.
 
-Planes on levels 0 to 5 have no roughness.
+Planes on levels 0 to 5 have no roughness. The smooth ball beyond the last level has that of the
+whole planet, so it is as bright as the voxels next to it. Its slopes lie along the grid as well,
+which `grid_way` in [sky.glsl](../shaders/sky.glsl) finds for each place.
 
 A pixel far away may also cover several hills that its voxels do show, while its ray meets only one
 of them. `rough_light` moves the slope towards the mean of all hills by the share of them that the

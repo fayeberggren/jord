@@ -99,6 +99,7 @@ pub struct FrameUniform {
     top: f32,
     roughness: f32,
     broadest_waves: f32,
+    axes: [[f32; 3]; 3],
     first_level: u32,
     end_level: u32,
     corner_count: u32,
@@ -202,6 +203,7 @@ impl FrameUniform {
             top: globe.distance(streamer.camera()[1] + f64::from(summit)) as f32,
             roughness: terrain.whole_roughness(),
             broadest_waves: terrain.waves(terrain.levels() - 1),
+            axes: [0, 1, 2].map(|axis| chart.axes.map(|way| way[axis] as f32)),
             first_level: first_level as u32,
             end_level: end_level as u32,
             corner_count: corner_count as u32,
@@ -301,8 +303,8 @@ mod tests {
         assert_eq!(glsl::layout("Level"), (level, size_of::<LevelUniform>()));
         let mut frame = fields!(
             FrameUniform: right, radius, up, distance, forward, pixel, sun, image, range,
-            top, roughness, broadest_waves, first_level, end_level, corner_count, ball_count, table,
-            chart, corners, cap, cap_angle, from_corner, balls, levels, scales
+            top, roughness, broadest_waves, axes, first_level, end_level, corner_count, ball_count,
+            table, chart, corners, cap, cap_angle, from_corner, balls, levels, scales
         );
         for (name, offset) in [("groups", GROUPS_OFFSET), ("jobs", JOBS_OFFSET)] {
             frame.push(Field {

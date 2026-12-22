@@ -3,7 +3,30 @@
 #define SKY_GLSL
 #include "lighting.glsl"
 #include "material.glsl"
+#include "rays.glsl"
+#include "relief.glsl"
 #include "world.glsl"
+
+// The way along x of the grid at a place on the planet that lies `up` from its centre, or along
+// any other of the grid's four ways there.
+//
+// The grid covers the sphere without bending angles, and with the symmetry of the cube. Its ways
+// are therefore where the sum over the cube's axes of the fourth powers of a complex number is
+// real and positive: that of how far each leads along the ground, to one side and to the other.
+vec3 grid_way(vec3 up)
+{
+    vec3 along = normalize(abs(up.y) < 0.9 ? vec3(up.z, 0.0, -up.x) : vec3(0.0, -up.z, up.y));
+    vec3 across = cross(up, along);
+    vec2 sum = vec2(0.0);
+    for (int i = 0; i < 3; ++i) {
+        vec2 square = vec2(dot(frame.axes[i], along), dot(frame.axes[i], across));
+        square = product(square, square);
+        sum += product(square, square);
+    }
+    vec2 way = root(root(sum));
+    // At the corners of the cube, all ways are alike.
+    return normalize(way.x * along + way.y * across + 1e-9 * along);
+}
 
 // Balls with a radius of less than the first number of pixels are dots. From the second one on,
 // they are balls, and one turns into the other between them.
@@ -42,9 +65,12 @@ vec2 ball_light(Ball ball, vec3 direction, float depth)
         return vec2(0.0);
     }
     vec3 up = normalize(aside - sqrt(max(square, 0.0)) * direction);
-    // That is what a planet looks like from where voxels as wide as a pixel are too wide to show
-    // its hills.
-    float light = face_lights(bvec3(true), vec3(0.0, dot(up, ball.sun), 0.0), 1.0).y;
+    // Voxels as wide as a pixel are too wide to show its hills there, but these still have light
+    // and dark sides.
+    vec3 way = grid_way(up);
+    mat3 to_grid = transpose(mat3(way, up, cross(way, up)));
+    float light = ball.is_lit == 0.0 ? 0.0
+        : relief_light(vec2(0.0), ball.roughness, to_grid * direction, to_grid * ball.sun, 1.0);
     return coverage * vec2(max(ball.glow, ball.is_lit * mean_grain * light), 1.0);
 }
 
