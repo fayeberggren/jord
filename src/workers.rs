@@ -15,12 +15,6 @@ use std::{
     sync::{Condvar, Mutex, RwLock, mpsc::Sender},
 };
 
-/// The world and the number of edits made to it.
-pub struct Edited {
-    pub world: World,
-    pub edits: u64,
-}
-
 /// Jobs are done in ascending order.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Job {
@@ -38,8 +32,6 @@ pub struct Job {
 
 pub struct BuiltColumn {
     pub job: Job,
-    /// Number of edits the sectors include.
-    pub edits: u64,
     /// The rows of the job that are not air, as [`Job::rows`] has them.
     pub occupied: u64,
     pub trees: Vec<Tree>,
@@ -110,7 +102,7 @@ impl Queue {
 /// whenever a result has been sent.
 pub fn work(
     queue: &Queue,
-    world: &RwLock<Edited>,
+    world: &RwLock<World>,
     storage: &SectorStorage,
     results: &Sender<BuiltColumn>,
     notify: &(impl Fn() + ?Sized),
@@ -118,17 +110,12 @@ pub fn work(
     yield_to_other_programs();
     let mut builder = SectorBuilder::default();
     while let Some(job) = queue.next() {
-        let (source, edits) = {
-            let edited = world.read().unwrap();
-            // The same rows, but with the one of the sector at the bottom as bit 0.
-            let rows = job.rows.rotate_right(torus::slot(job.bottom) as u32);
-            let sectors_y = job.bottom..job.bottom + i64::from(rows.ilog2() + 1);
-            let source = ColumnSource::capture(&edited.world, job.column, sectors_y);
-            (source, edited.edits)
-        };
+        // The same rows, but with the one of the sector at the bottom as bit 0.
+        let rows = job.rows.rotate_right(torus::slot(job.bottom) as u32);
+        let sectors_y = job.bottom..job.bottom + i64::from(rows.ilog2() + 1);
+        let source = ColumnSource::capture(&world.read().unwrap(), job.column, sectors_y);
         let mut sectors = builder.begin(source);
         let mut built = BuiltColumn {
-            edits,
             occupied: 0,
             trees: Vec::new(),
             failed: 0,

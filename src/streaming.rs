@@ -15,11 +15,11 @@ use crate::{
     storage::{Allocation, SectorStorage},
     torus::{self, SLOTS, slot},
     view::View,
-    workers::{BuiltColumn, Edited, Job, Queue, Tree, work},
+    workers::{BuiltColumn, Job, Queue, Tree, work},
     world::{MAXIMUM_EDIT_LEVEL, Voxel, VoxelCoordinate, World},
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
         Arc, RwLock,
         mpsc::{self, Receiver},
@@ -213,7 +213,7 @@ struct Level {
 }
 
 pub struct Streamer {
-    world: Arc<RwLock<Edited>>,
+    world: Arc<RwLock<World>>,
     storage: Arc<SectorStorage>,
     levels: Vec<Level>,
     queue: Arc<Queue>,
@@ -229,9 +229,6 @@ pub struct Streamer {
     rebuilding: BTreeSet<(usize, SectorPosition)>,
     /// Those that did not fit in memory. They look as before until there is room.
     postponed: BTreeSet<(usize, SectorPosition)>,
-    /// Number of edits included in sectors that were rebuilt after edits, kept while
-    /// jobs from before those edits may still finish.
-    rebuilt: HashMap<(usize, SectorPosition), u64>,
     /// Allocations to free once the given number of frames has completed.
     retired: VecDeque<(u64, Allocation)>,
     /// Span asked for last, and the largest one to try in the memory there is.
@@ -256,7 +253,7 @@ impl Streamer {
     ) -> std::io::Result<Self> {
         let (sender, results) = mpsc::channel();
         let mut streamer = Self {
-            world: Arc::new(RwLock::new(Edited { world, edits: 0 })),
+            world: Arc::new(RwLock::new(world)),
             storage: Arc::new(storage),
             levels: (0..LEVELS)
                 .map(|_| Level {
@@ -277,7 +274,6 @@ impl Streamer {
             edited: BTreeSet::new(),
             rebuilding: BTreeSet::new(),
             postponed: BTreeSet::new(),
-            rebuilt: HashMap::new(),
             retired: VecDeque::new(),
             wanted_span: 0,
             span_limit: *SPANS.end(),
@@ -333,10 +329,8 @@ impl Streamer {
 
     /// Changes one voxel; the affected sectors are rebuilt in the background.
     pub fn set_voxel(&mut self, p: VoxelCoordinate, value: Voxel) -> bool {
-        let mut edited = self.world.write().unwrap();
-        let changed = edited.world.set_voxel(p, value);
+        let changed = self.world.write().unwrap().set_voxel(p, value);
         if changed {
-            edited.edits += 1;
             for level in 0..=MAXIMUM_EDIT_LEVEL {
                 let shift = level + SECTOR_EDGE.trailing_zeros();
                 self.edited
@@ -525,20 +519,13 @@ impl Streamer {
         } else {
             0
         };
-        let mut accepted = stored & (visible | target);
-        for row in set_bits(stored) {
-            let position = position(row);
-            if (self.rebuilt.get(&position)).is_some_and(|edits| *edits > built.edits) {
-                accepted &= !(1 << row);
-            } else if job.is_edit {
-                self.rebuilt.insert(position, built.edits);
-            }
-        }
-        if self.jobs == 0 {
-            self.rebuilt.clear();
-        }
-
         let column = &mut level.columns[column_index(x, z)];
+        let mut accepted = stored & (visible | target);
+        if !job.is_edit {
+            // What is loaded by now has been built again after an edit, which this job may
+            // have missed.
+            accepted &= !column.loaded;
+        }
         let replaced = column.take_trees(accepted);
         (self.retired).extend(replaced.map(|allocation| (submitted, allocation)));
         for tree in built.trees {
@@ -858,23 +845,22 @@ mod tests {
             }
             trees
         }
-        /// Hands in a finished job for one sector of level 0: one after an edit, or one for the
-        /// target with revision 1.
+        /// Hands in a finished job for one sector of level 0, after an edit or for the target with
+        /// a revision.
         fn finish(
             &mut self,
             [x, y, z]: SectorPosition,
-            is_edit: bool,
-            edits: u64,
+            target: Option<u64>,
             content: SectorContent,
         ) {
             let row = slot(y) as u32;
             let job = Job {
                 priority: Default::default(),
-                revision: if is_edit { 0 } else { 1 },
+                revision: target.unwrap_or(0),
                 column: SectorColumn { level: 0, x, z },
                 bottom: y,
                 rows: 1 << row,
-                is_edit,
+                is_edit: target.is_none(),
             };
             let tree = match content {
                 SectorContent::Tree(words) => Some(Tree {
@@ -889,7 +875,6 @@ mod tests {
                 occupied: u64::from(content != SectorContent::Air) << row,
                 trees: tree.into_iter().collect(),
                 failed: 0,
-                edits,
                 job,
             };
             self.streamer.jobs += 1;
@@ -944,7 +929,7 @@ mod tests {
             Some(solid)
         }
         fn assert_matches_world(&self, camera: [f64; 3]) {
-            let world = &self.streamer.world.read().unwrap().world;
+            let world = self.streamer.world.read().unwrap();
             for i in 0..400i64 {
                 let x = camera[0] as i64 + (i * 7919) % 6000 - 3000;
                 let z = camera[2] as i64 + (i * 104_729) % 6000 - 3000;
@@ -1039,7 +1024,7 @@ mod tests {
         let mut version = 0;
         let mut edit = |fixture: &mut Fixture| {
             version += 1;
-            fixture.finish(sector, true, version, SectorContent::Tree(&[version; 4]));
+            fixture.finish(sector, None, SectorContent::Tree(&[version; 4]));
         };
 
         // The next box lacks nothing but one job that never ends.
@@ -1133,7 +1118,7 @@ mod tests {
         assert_eq!(fixture.streamer.jobs, 1);
 
         let sector = fixture.streamer.rebuilding.first().unwrap().1;
-        fixture.finish(sector, true, 1, SectorContent::Solid);
+        fixture.finish(sector, None, SectorContent::Solid);
         fixture.streamer.jobs -= 1;
         assert_eq!(fixture.streamer.jobs, 0);
         fixture.frame(camera, 0.0);
@@ -1143,29 +1128,22 @@ mod tests {
     #[test]
     fn a_sector_never_goes_back_to_before_an_edit() {
         let mut fixture = Fixture::new(World::default(), 16);
-        let camera = [0.0, ground(0, 0), 0.0];
+        let mut camera = [0.0, ground(0, 0), 0.0];
         fixture.settle(camera, 0.0);
-        let bounds = fixture.streamer.visible(0).unwrap();
-        let [x, y, z] = bounds.minimum;
-        let is_solid = |fixture: &Fixture| {
-            let column = &fixture.streamer.levels[0].columns[column_index(x, z)];
-            column.occupied >> slot(y) & 1 == 1
-        };
-        assert!(is_solid(&fixture));
-        fixture.streamer.levels[0].target = Some(Target {
-            bounds,
-            revision: 1,
-            outstanding: 3,
-            failed: false,
-        });
-        // Another one is still to come.
-        fixture.streamer.jobs = 1;
-        fixture.finish(bounds.minimum, true, 2, SectorContent::Air);
-        assert!(!is_solid(&fixture));
-        fixture.finish(bounds.minimum, false, 1, SectorContent::Solid);
-        assert!(!is_solid(&fixture));
-        fixture.finish(bounds.minimum, false, 2, SectorContent::Solid);
-        assert!(is_solid(&fixture));
+        camera[0] += 3.0 * SECTOR_EDGE as f64;
+        fixture.frame(camera, 0.0);
+        let target = fixture.streamer.levels[0].target.as_ref().unwrap();
+        let sector = (target.bounds.minimum).map(|axis| axis + target.bounds.span - 1);
+        let revision = target.revision;
+        // A job from before the edit finishes after the one that the edit has caused.
+        fixture.finish(sector, None, SectorContent::Solid);
+        fixture.finish(sector, Some(revision), SectorContent::Air);
+        let target = fixture.streamer.levels[0].target.as_mut();
+        // The workers still build that sector, too.
+        target.unwrap().outstanding += 1;
+        fixture.settle(camera, 0.0);
+        let voxel = sector.map(|axis| axis * SECTOR_EDGE as i64);
+        assert_eq!(fixture.voxel(0, voxel), Some(true));
     }
 
     #[test]
