@@ -163,7 +163,7 @@ impl Part {
         Self {
             face: block.face,
             stride_shift: block.level,
-            origin: (block.position).map(|axis| axis * (BLOCK_EDGE as i64) << block.level),
+            origin: (block.position).map(|axis| (axis * BLOCK_EDGE as i64) << block.level),
             size: BLOCK_EDGE,
         }
     }
@@ -214,7 +214,7 @@ fn evaluate<const N: usize>(
         noise(DETAIL_SEED, DETAIL_WAVE),
     ];
     let mut places =
-        (noises.each_ref()).map(|noise| Places::new(seed, patch, noise.points, part.stride_shift));
+        (noises.each_ref()).map(|noise| Warped::new(seed, patch, noise.points, part.stride_shift));
     // Noises with the same points share their places: those of the first one.
     let owner = [0, 1, 2, 3].map(|i| {
         let is_same = |other: &Noise<N>| !other.is_flat && other.points == noises[i].points;
@@ -267,15 +267,19 @@ struct Patch {
     /// The middle, in voxels from the lowest corner of the face.
     middle: [f64; 2],
     cap: Cap,
-    /// From voxels to a point in the plane that touches the sphere in the middle, if voxels are
-    /// square everywhere.
-    terms: [Complex; PATCH_TERMS],
+    /// The most voxels from the middle to a point for curves.
+    extent: f64,
+    /// From shares of that to a point in the plane that touches the sphere in the middle, if
+    /// voxels are square everywhere.
+    terms: [[f32; 2]; PATCH_TERMS],
     /// How many of such voxels from the middle the terms are good for.
     reach: f64,
     /// Terms that make a difference to the places of a noise.
     count: usize,
-    /// Along x, up, and along z there, as long as the planet's radius in voxels.
-    axes: [[f64; 3]; 3],
+    /// In space, in voxels from the middle of the planet.
+    centre: [f64; 3],
+    /// Along x, up, and along z there, as long as the planet's diameter in voxels.
+    axes: [[f32; 3]; 3],
 }
 /// The cap around the corner of the cube that is closest to a patch.
 struct Cap {
@@ -330,22 +334,30 @@ impl Patch {
             is_near: false,
         };
         cap.stretch = cap.stretch(0.0);
-        let extent = PATCH_EXTENT * part.radius();
+        // Smaller parts than a column need no more either.
+        let extent = (PATCH_EXTENT * part.radius()).max(1.0);
         cap.is_near = cap.stretch(extent) > 1.0;
         // Each term adds this much less than the one before.
         let ratio = extent * cap.stretch(extent) / chart.reach();
         let count = (-24.0 / ratio.log2()).ceil() as usize + 1;
+        let mut share = 1.0;
+        let terms = chart.inward().map(|term: Complex| {
+            share *= extent;
+            term.map(|part| (part * share) as f32)
+        });
         Self {
             middle,
             cap,
+            extent,
             reach: PATCH_REACH * chart.reach(),
-            terms: chart.inward(),
+            terms,
             count: if ratio < 1.0 {
                 count.min(PATCH_TERMS)
             } else {
                 PATCH_TERMS
             },
-            axes: chart.axes.map(|axis| axis.map(|part| part * radius)),
+            centre: chart.axes[1].map(|part| part * radius),
+            axes: (chart.axes).map(|axis| axis.map(|part| (part * radius * 2.0) as f32)),
         }
     }
     /// Whether the terms are good for all columns of the part.
@@ -356,18 +368,29 @@ impl Patch {
     fn is_good_for(&self, radius: f64) -> bool {
         radius * self.cap.stretch(radius) <= self.reach
     }
-    /// Where a row of points is, in voxels from the middle of the planet. O(PATCH_TERMS * N).
+    /// Where a row of points is in space, in voxels from the centre. O(PATCH_TERMS * N).
     #[inline(always)]
-    fn places<const N: usize>(&self, points: Points, row: usize) -> [[f64; N]; 3] {
-        let stride = points.stride();
+    fn places<const N: usize>(&self, points: Points, row: usize) -> Places<N> {
         let first = points.first[0] - self.middle[0];
-        let mut xs = [0.0; N];
-        for (i, x) in xs.iter_mut().enumerate() {
-            *x = first + i as f64 * stride;
-        }
-        let mut zs = [points.first[1] + row as f64 * stride - self.middle[1]; N];
+        let stride = points.stride();
+        let z = points.first[1] + row as f64 * stride - self.middle[1];
+        let share = self.extent.recip();
+        let (mut xs, mut zs) = ([0.0; N], [(z * share) as f32; N]);
         if self.cap.is_near {
-            self.cap.remove(&mut xs, &mut zs);
+            let (mut wide_xs, mut wide_zs) = ([0.0; N], [z; N]);
+            for (i, x) in wide_xs.iter_mut().enumerate() {
+                *x = first + i as f64 * stride;
+            }
+            self.cap.remove(&mut wide_xs, &mut wide_zs);
+            for i in 0..N {
+                xs[i] = (wide_xs[i] * share) as f32;
+                zs[i] = (wide_zs[i] * share) as f32;
+            }
+        } else {
+            let (first, stride) = ((first * share) as f32, (stride * share) as f32);
+            for (i, x) in xs.iter_mut().enumerate() {
+                *x = first + i as f32 * stride;
+            }
         }
         // The point in the plane, one term after the other.
         let (mut real, mut imaginary) = ([0.0; N], [0.0; N]);
@@ -383,16 +406,18 @@ impl Patch {
         for i in 0..N {
             let square = real[i] * real[i] + imaginary[i] * imaginary[i];
             let share = 1.0 / (1.0 + square);
-            let along_x = 2.0 * real[i] * share;
-            let upwards = (1.0 - square) * share;
-            let along_z = 2.0 * imaginary[i] * share;
+            let along_x = real[i] * share;
+            let downwards = square * share;
+            let along_z = imaginary[i] * share;
             for axis in 0..3 {
-                places[axis][i] = along_x * x[axis] + upwards * up[axis] + along_z * z[axis];
+                places[axis][i] = along_x * x[axis] - downwards * up[axis] + along_z * z[axis];
             }
         }
         places
     }
 }
+/// Points in space along its three axes, in voxels from the centre of a patch.
+type Places<const N: usize> = [[f32; N]; 3];
 
 /// A square of places where a noise is evaluated: `first + index * 2^stride_shift` on both
 /// axes, in voxels from the lowest corner of the face.
@@ -451,8 +476,7 @@ const FEWEST_VOXELS_SHIFT: u32 = 2;
 
 /// A gradient noise over a square of points. Its rows have to be asked for in order.
 struct Noise<const N: usize> {
-    seed: u32,
-    wavelength_shift: u32,
+    lattice: Lattice,
     /// The voxels are so large that they would only show it at random places, so that it is
     /// left out.
     is_flat: bool,
@@ -477,8 +501,7 @@ impl<const N: usize> Noise<N> {
     #[inline(always)]
     fn new(seed: u32, wave: Wave, patch: &Patch, wanted: Points, level: u32) -> Self {
         let mut noise = Self {
-            seed,
-            wavelength_shift: wave.length,
+            lattice: Lattice::around(patch.centre, wave.length, seed),
             is_flat: wave.length < level + FEWEST_VOXELS_SHIFT,
             wanted,
             points: wanted,
@@ -539,12 +562,16 @@ impl<const N: usize> Noise<N> {
 
     /// Evaluates the next row of points, at places in space. O(N).
     #[inline(always)]
-    fn push(&mut self, places: &[[f64; N]; 3]) {
+    fn push(&mut self, places: &Places<N>) {
         let mut known = [0.0; N];
         for start in (0..self.points.size).step_by(LANES) {
             let lanes = start..start + LANES;
-            let places = (places.each_ref()).map(|axis| axis[lanes.clone()].try_into().unwrap());
-            let values = gradient_noise(places, self.wavelength_shift, self.seed);
+            let [xs, ys, zs] = (places.each_ref())
+                .map(|axis| <&[f32; LANES]>::try_from(&axis[lanes.clone()]).unwrap());
+            let mut values = [0.0; LANES];
+            for i in 0..LANES {
+                values[i] = self.lattice.noise(xs[i], ys[i], zs[i]);
+            }
             known[lanes].copy_from_slice(&values);
         }
         let row = &mut self.rows[self.count % 4];
@@ -590,15 +617,14 @@ fn curve_weights(t: f32) -> [f32; 4] {
 
 /// Where the points of a square are in space, each moved some way by three noises before
 /// others are looked up there. The rows have to be asked for in order.
-struct Places<'a, const N: usize> {
+struct Warped<'a, const N: usize> {
     patch: &'a Patch,
     points: Points,
     warps: [Noise<N>; 3],
     row: Option<usize>,
-    /// Along the three axes of space, in voxels.
-    places: [[f64; N]; 3],
+    places: Places<N>,
 }
-impl<'a, const N: usize> Places<'a, N> {
+impl<'a, const N: usize> Warped<'a, N> {
     /// O(N).
     #[inline(always)]
     fn new(seed: u32, patch: &'a Patch, points: Points, level: u32) -> Self {
@@ -614,7 +640,7 @@ impl<'a, const N: usize> Places<'a, N> {
 
     /// O(N).
     #[inline(always)]
-    fn row(&mut self, row: usize) -> &[[f64; N]; 3] {
+    fn row(&mut self, row: usize) -> &Places<N> {
         if self.row != Some(row) {
             assert!(self.row < Some(row), "the noises of older rows are gone");
             self.row = Some(row);
@@ -638,92 +664,120 @@ impl<'a, const N: usize> Places<'a, N> {
                 let mut moved = [0.0; N];
                 warp.row(row, &mut moved);
                 for (place, moved) in places.iter_mut().zip(moved) {
-                    *place += f64::from(moved * WARP_AMPLITUDE);
+                    *place += moved * WARP_AMPLITUDE;
                 }
             }
         }
         &self.places
     }
 }
-/// Places evaluated together: two registers on the widest CPUs.
-const LANES: usize = 32;
-type Lanes = [f32; LANES];
+/// Points evaluated together: a register on the widest CPUs.
+const LANES: usize = 16;
 
-/// The cells of a lattice that places are in, and how far they are on the way through them.
-#[inline(always)]
-fn split(places: [f64; LANES], scale: f64) -> ([i32; LANES], Lanes) {
-    let (mut cells, mut fractions) = ([0; LANES], [0.0; LANES]);
-    for i in 0..LANES {
-        let place = places[i] * scale;
-        let cell = place.floor();
-        // SAFETY: no planet is as large as 2^30 cells.
-        cells[i] = unsafe { cell.to_int_unchecked() };
-        fractions[i] = (place - cell) as f32;
-    }
-    (cells, fractions)
+/// A lattice in space for a noise.
+struct Lattice {
+    /// Cells for each voxel.
+    scale: f32,
+    /// The cell that the centre of a patch is in, along each axis multiplied with its factor.
+    cell: [u32; 3],
+    /// How far the centre is on the way through that cell.
+    start: [f32; 3],
+    seed: u32,
 }
+/// What the numbers of cells along each axis are multiplied with, so that they fill other bits.
+const FACTORS: [u32; 3] = [0x9e37_79b1, 0x85eb_ca77, 0xc2b2_ae3d];
+impl Lattice {
+    /// Cells of 2^`shift` voxels.
+    fn around(centre: [f64; 3], shift: u32, seed: u32) -> Self {
+        let scale = 1.0 / f64::from(1u32 << shift);
+        let places = centre.map(|axis| axis * scale);
+        let [x, y, z] = places.map(|place| place.floor() as i32 as u32);
+        Self {
+            scale: scale as f32,
+            cell: [
+                x.wrapping_mul(FACTORS[0]),
+                y.wrapping_mul(FACTORS[1]),
+                z.wrapping_mul(FACTORS[2]),
+            ],
+            start: places.map(|place| (place - place.floor()) as f32),
+            seed,
+        }
+    }
 
-/// Three-dimensional gradient noise on a lattice of 2^`shift` voxels, up to
-/// [`HIGHEST_NOISE`] and down to its opposite. O(LANES).
+    /// Three-dimensional gradient noise at a place in voxels from the centre, up to
+    /// [`HIGHEST_NOISE`] and down to its opposite. Without closures and loops, so that it
+    /// vectorises.
+    #[inline(always)]
+    fn noise(&self, x: f32, y: f32, z: f32) -> f32 {
+        let x = self.start[0] + x * self.scale;
+        let y = self.start[1] + y * self.scale;
+        let z = self.start[2] + z * self.scale;
+        let (cell_x, cell_y, cell_z) = (x.floor(), y.floor(), z.floor());
+        let (x0, y0, z0) = (x - cell_x, y - cell_y, z - cell_z);
+        let (x1, y1, z1) = (x0 - 1.0, y0 - 1.0, z0 - 1.0);
+        // Each corner's number is made of one part for each axis.
+        let (left, right) = ends(cell_x, self.cell[0], FACTORS[0]);
+        let (lower, upper) = ends(cell_y, self.cell[1], FACTORS[1]);
+        let (back, front) = ends(cell_z, self.cell[2], FACTORS[2]);
+        let (left, right) = (left ^ self.seed, right ^ self.seed);
+        let (u, v, w) = (quintic(x0), quintic(y0), quintic(z0));
+        let lower_back = lerp(
+            gradient_dot(avalanche(left ^ lower ^ back), x0, y0, z0),
+            gradient_dot(avalanche(right ^ lower ^ back), x1, y0, z0),
+            u,
+        );
+        let upper_back = lerp(
+            gradient_dot(avalanche(left ^ upper ^ back), x0, y1, z0),
+            gradient_dot(avalanche(right ^ upper ^ back), x1, y1, z0),
+            u,
+        );
+        let lower_front = lerp(
+            gradient_dot(avalanche(left ^ lower ^ front), x0, y0, z1),
+            gradient_dot(avalanche(right ^ lower ^ front), x1, y0, z1),
+            u,
+        );
+        let upper_front = lerp(
+            gradient_dot(avalanche(left ^ upper ^ front), x0, y1, z1),
+            gradient_dot(avalanche(right ^ upper ^ front), x1, y1, z1),
+            u,
+        );
+        let back = lerp(lower_back, upper_back, v);
+        let front = lerp(lower_front, upper_front, v);
+        NOISE_SCALE * lerp(back, front, w)
+    }
+}
+/// The numbers of both ends of a cell along an axis.
 #[inline(always)]
-fn gradient_noise([x, y, z]: [[f64; LANES]; 3], shift: u32, seed: u32) -> Lanes {
-    let scale = 1.0 / f64::from(1u32 << shift);
-    let (cells_x, x) = split(x, scale);
-    let (cells_y, y) = split(y, scale);
-    let (cells_z, z) = split(z, scale);
-    // What the gradients of the eight corners contribute: right, then up, then forward.
-    let mut parts = [[0.0f32; LANES]; 8];
-    for right in 0..2 {
-        let mut hashes = [0u32; LANES];
-        for i in 0..LANES {
-            hashes[i] = avalanche(seed ^ (cells_x[i] + right) as u32);
-        }
-        for up in 0..2 {
-            let mut hashes = hashes;
-            for i in 0..LANES {
-                hashes[i] = avalanche(hashes[i] ^ (cells_y[i] + up) as u32);
-            }
-            for forward in 0..2 {
-                let part = &mut parts[(right + 2 * up + 4 * forward) as usize];
-                for i in 0..LANES {
-                    let hash = avalanche(hashes[i] ^ (cells_z[i] + forward) as u32);
-                    let (x, y, z) = (x[i] - right as f32, y[i] - up as f32, z[i] - forward as f32);
-                    part[i] = NOISE_SCALE * gradient_dot(hash, x, y, z);
-                }
-            }
-        }
-    }
-    for (half, places) in [(4, z), (2, y), (1, x)] {
-        for k in 0..half {
-            for i in 0..LANES {
-                parts[k][i] = lerp(parts[k][i], parts[k + half][i], quintic(places[i]));
-            }
-        }
-    }
-    parts[0]
+fn ends(cell: f32, start: u32, factor: u32) -> (u32, u32) {
+    // SAFETY: no patch is as large as 2^30 cells.
+    let cell: i32 = unsafe { cell.to_int_unchecked() };
+    let low = start.wrapping_add((cell as u32).wrapping_mul(factor));
+    (low, low.wrapping_add(factor))
 }
 /// Most values lie within 0.3 of zero then, as the heights are made for.
 const NOISE_SCALE: f32 = 1.13;
 /// Without the factor above, the noise stays below 1.037.
 const HIGHEST_NOISE: f32 = 1.037 * NOISE_SCALE;
 
+/// Spreads every bit over all others.
 #[inline(always)]
-fn avalanche(mut value: u32) -> u32 {
-    value ^= value >> 16;
-    value = value.wrapping_mul(0x7feb_352d);
-    value ^= value >> 15;
-    value = value.wrapping_mul(0x846c_a68b);
-    value ^ (value >> 16)
+fn avalanche(value: u32) -> u32 {
+    let value = (value ^ (value >> 15)).wrapping_mul(0x27d4_eb2d);
+    value ^ (value >> 15)
 }
 /// Dot product with one of twelve gradients, from the middle of a cube to its edges.
 #[inline(always)]
 fn gradient_dot(hash: u32, x: f32, y: f32, z: f32) -> f32 {
-    let negate = |value: f32, bit: u32| f32::from_bits(value.to_bits() ^ (bit & 1) << 31);
     // Three bits choose the axis that is left out, two the signs of the others.
-    let axis = (hash >> 2 & 0xffff) * 3 >> 16;
+    let axis = ((hash >> 2 & 0xffff) * 3) >> 16;
     let a = if axis == 0 { y } else { x };
     let b = if axis == 2 { y } else { z };
-    negate(a, hash) + negate(b, hash >> 1)
+    negated(a, hash) + negated(b, hash >> 1)
+}
+/// The opposite if the lowest bit is set.
+#[inline(always)]
+fn negated(value: f32, bit: u32) -> f32 {
+    f32::from_bits(value.to_bits() ^ bit << 31)
 }
 #[inline(always)]
 fn quintic(v: f32) -> f32 {
@@ -769,18 +823,19 @@ mod tests {
             let place = place.map(|axis| axis / f64::from(1u32 << wave.length));
             let mut value = 0.0;
             for corner in 0..8 {
-                let mut hash = terrain.seed ^ salt;
+                let mut number = terrain.seed ^ salt;
                 let mut weight = 1.0;
                 let mut way = [0.0; 3];
                 for i in 0..3 {
                     let step = f64::from(corner >> i & 1);
                     let cell = place[i].floor() + step;
-                    hash = avalanche(hash ^ cell as i32 as u32);
+                    number ^= (cell as i32 as u32).wrapping_mul(FACTORS[i]);
                     way[i] = place[i] - cell;
                     let near = 1.0 - way[i].abs();
                     weight *= near * near * near * (near * (near * 6.0 - 15.0) + 10.0);
                 }
-                let axes = [[1, 2], [0, 2], [0, 1]][(((hash >> 2) & 0xffff) * 3 >> 16) as usize];
+                let hash = avalanche(number);
+                let axes = [[1, 2], [0, 2], [0, 1]][(((hash >> 2 & 0xffff) * 3) >> 16) as usize];
                 let sign = |bit: u32| if hash >> bit & 1 == 0 { 1.0 } else { -1.0 };
                 value += weight * (sign(0) * way[axes[0]] + sign(1) * way[axes[1]]);
             }
