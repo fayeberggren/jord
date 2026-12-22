@@ -178,37 +178,41 @@ impl<O: Copy + Debug> Connection<O> {
         self.outgoing_descriptors.push(descriptor);
     }
 
-    /// Sends what the socket takes now; the next call sends the rest. O(bytes).
+    /// Sends what the socket takes now; the next call sends the rest.
+    /// O(bytes + descriptors).
     pub fn flush(&mut self) -> Result<()> {
-        while !self.outgoing.is_empty() {
-            let count = self.outgoing_descriptors.len();
+        let (mut sent, mut passed) = (0, 0);
+        let result = loop {
+            let mut bytes = &self.outgoing[sent..];
+            let mut descriptors = &self.outgoing_descriptors[passed..];
+            if bytes.is_empty() {
+                break Ok(());
+            }
             // Descriptors must not arrive after the request that they belong to. Every
             // request is longer than a byte, so this keeps them ahead.
-            let bytes = if count > MAXIMUM_DESCRIPTORS {
-                &self.outgoing[..1]
-            } else {
-                &self.outgoing
-            };
-            let count = count.min(MAXIMUM_DESCRIPTORS);
-            let descriptors = &self.outgoing_descriptors[..count];
+            if descriptors.len() > MAXIMUM_DESCRIPTORS {
+                (bytes, descriptors) = (&bytes[..1], &descriptors[..MAXIMUM_DESCRIPTORS]);
+            }
             match system::send(self.socket.as_fd(), bytes, descriptors) {
-                Ok(sent) => {
-                    self.outgoing.drain(..sent);
-                    self.outgoing_descriptors.drain(..count);
+                Ok(count) => {
+                    sent += count;
+                    passed += descriptors.len();
                 }
                 Err(error) => match error.kind() {
                     ErrorKind::Interrupted => {}
-                    ErrorKind::WouldBlock => break,
+                    ErrorKind::WouldBlock => break Ok(()),
                     // The compositor's reason may still be waiting to be read.
                     ErrorKind::BrokenPipe | ErrorKind::ConnectionReset => {
-                        self.outgoing.clear();
-                        self.outgoing_descriptors.clear();
+                        sent = self.outgoing.len();
+                        passed = self.outgoing_descriptors.len();
                     }
-                    _ => return Err(error.into()),
+                    _ => break Err(error.into()),
                 },
             }
-        }
-        Ok(())
+        };
+        self.outgoing.drain(..sent);
+        self.outgoing_descriptors.drain(..passed);
+        result
     }
 
     /// Waits until the compositor has sent something or `other` is readable, and tells
