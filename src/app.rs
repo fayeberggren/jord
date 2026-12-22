@@ -178,6 +178,9 @@ fn worker_count() -> usize {
 /// Opens the window and plays until it is closed.
 pub fn run() -> Result<()> {
     let mut window = Window::open("Jord", "jord")?;
+    if window.is_closing {
+        return Ok(());
+    }
     let gpu = Gpu::new(Instance::new()?, Some(window.device()))?;
     let mut presenter = Presenter::new(gpu.clone())?;
     let mut renderer = Renderer::new(gpu.clone(), Mode::Normal)?;

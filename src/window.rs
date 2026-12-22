@@ -21,6 +21,8 @@ use std::{
 /// Longest wait for the compositor, so that a window that it does not show still closes
 /// promptly.
 pub const PATIENCE: Duration = Duration::from_millis(100);
+/// Longest wait for the compositor to answer a new window.
+const READY_LIMIT: Duration = Duration::from_secs(10);
 /// Size where the compositor leaves the choice to us.
 const PREFERRED_SIZE: [i32; 2] = [1280, 720];
 /// Format of every [`SharedImage`]: `DRM_FORMAT_XBGR8888`, the kernel's name for the
@@ -184,13 +186,11 @@ pub struct Window {
 }
 
 impl Window {
-    /// Opens a window without borders and waits until the compositor has given it a size.
-    /// Nothing shows until the first image. Call it before starting threads.
+    /// Opens a window without borders and waits until the compositor has given it a size, or
+    /// closes it. Nothing shows until the first image. Call it before starting threads.
     pub fn open(title: &str, app_id: &str) -> Result<Self> {
         let mut window = Self::on(Connection::open()?, title, app_id)?;
-        while window.serial.is_none() || window.offers.is_empty() {
-            window.receive(None)?;
-        }
+        window.wait_until_ready(READY_LIMIT)?;
         Ok(window)
     }
 
@@ -261,6 +261,23 @@ impl Window {
             shown: None,
             input,
         })
+    }
+
+    /// Waits for a size and for the images that the compositor takes, or for the end.
+    fn wait_until_ready(&mut self, limit: Duration) -> Result<()> {
+        let is_ready = |window: &Self| window.serial.is_some() && !window.offers.is_empty();
+        self.wait_while(Some(limit), |window| {
+            !(is_ready(window) || window.is_closing)
+        })?;
+        if is_ready(self) || self.is_closing {
+            return Ok(());
+        }
+        let missing = if self.serial.is_none() {
+            "a size"
+        } else {
+            "a choice of image formats"
+        };
+        Err(format!("The compositor has not given the window {missing}").into())
     }
 
     /// Wakes the window's thread from others.
@@ -515,6 +532,9 @@ impl Window {
             }
             FORMATS_ON_DONE => {
                 self.offers = std::mem::take(&mut self.formats.groups);
+                if self.offers.is_empty() {
+                    return Err("The compositor takes no images from the graphics card".into());
+                }
                 self.is_woken = true;
             }
             _ => {}
@@ -816,6 +836,24 @@ pub(crate) mod tests {
         scene.window.show(buffers[0], size, 2).unwrap();
         assert!(start.elapsed() >= PATIENCE);
         assert_eq!(scene.answers(), (vec![], [3, 3]));
+    }
+
+    #[test]
+    fn a_window_that_cannot_open_says_why() {
+        let mut scene = Scene::new(&[]);
+        let wait = |scene: &mut Scene| scene.window.wait_until_ready(Duration::from_millis(1));
+        let error = wait(&mut scene).unwrap_err().to_string();
+        assert!(error.contains("a size"), "{error}");
+        scene.configure(1, [0, 0], &[]);
+        let error = wait(&mut scene).unwrap_err().to_string();
+        assert!(error.contains("image formats"), "{error}");
+        let formats = scene.id(Object::Formats);
+        let error = scene.send(formats, FORMATS_ON_DONE, &[]).unwrap_err();
+        assert!(error.to_string().contains("takes no images"), "{error}");
+        // Closing is no error.
+        let toplevel = scene.id(Object::Toplevel);
+        scene.send(toplevel, TOPLEVEL_ON_CLOSE, &[]).unwrap();
+        wait(&mut scene).unwrap();
     }
 
     #[test]
