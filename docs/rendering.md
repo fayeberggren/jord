@@ -39,9 +39,9 @@ for the last one. The rays of the tile search only between the two. A tile with 
 in between is sky.
 
 **Summit and bedrock.** The game knows the highest solid voxel that is loaded, and the depth
-below which nothing loaded holds air. A ray that rises above the first is sky. A ray that is
-[inside the ground](#inside-the-ground) and stays below the second shows nothing. Both end at
-once.
+below which nothing loaded holds air. A ray that is above the first and does not descend is sky.
+A ray that is [inside the ground](#inside-the-ground) and stays below the second shows nothing.
+Both end at once.
 
 ## Curved rays
 

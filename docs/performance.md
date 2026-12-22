@@ -5,7 +5,8 @@
 - 99,5 % of all frames take less than 3,33 milliseconds on the graphics card, which is 300
   frames per second. The reference is 2560×1440 pixels at an 85° field of view on a Radeon RX
   9070 XT.
-- Being underground costs no more than being above ground.
+- Being underground costs no more than being above ground. This holds in a cave, but not inside
+  solid ground, where you see through it.
 - The rest of the computer stays responsive while terrain loads and while frames are drawn.
 
 ## Time per frame
@@ -22,7 +23,7 @@ Milliseconds on the reference card, with everything loaded and a camera that sta
 
 The card ran at 1,64 GHz during these measurements, well below the 2,4 GHz it can reach. At
 full speed the times shrink to about two thirds, which puts every view below 2,5 milliseconds.
-Underground is still the slowest place: there, rays pass close under the surface for
+Underground is the slowest place: there, rays pass close under the surface for
 kilometres before they come out of it.
 
 Rays take longest where they pass close to the ground without touching it, because empty
@@ -58,7 +59,7 @@ of graphics memory, of which most holds sectors.
 | Smoothing a pixel between near faces | O(places in the pixel · neighbours), 16 · 4 | [smooth_edges.comp](../shaders/smooth_edges.comp) |
 | Openness of a point | O(openness cubes), 14 | `openness_at` in [openness.glsl](../shaders/openness.glsl) |
 | Heights of a sector column | O(256²) | [terrain.rs](../src/terrain.rs) |
-| Building a sector | O(chunks the ground crosses · 64³ / 64) | [sector.rs](../src/sector.rs) |
+| Building a sector | O(chunks the ground crosses · 64² + leaves stored) | [sector.rs](../src/sector.rs) |
 | Storing or freeing a sector | O(words), O(1) | [storage.rs](../src/storage.rs) |
 | Moving a level's cube | O(64² sector columns · 16 groups + waiting jobs) | [streaming.rs](../src/streaming.rs) |
 | Looking up a voxel in the world | O(log edited chunks) | [world.rs](../src/world.rs) |
