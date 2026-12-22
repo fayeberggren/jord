@@ -313,7 +313,7 @@ bool search(const bool is_beam, vec2 width, int index, Level level, Line line, f
     int highest = level.highest;
     if (is_beam) {
         // It has to stop in children that reach beyond these rows.
-        float greatest_width = max(1.0, width.x + width.y * end);
+        float greatest_width = max(1.0, width.x + max(width.y, 0.0) * end);
         int stop_size = 1 << (findMSB(int(greatest_width)) & ~1);
         lowest &= -stop_size;
         highest = (highest + stop_size - 1) & -stop_size;
