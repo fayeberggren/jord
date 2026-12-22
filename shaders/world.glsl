@@ -180,28 +180,26 @@ struct Plane {
     float distance;
 };
 const uint no_plane = 0x80008000u;
-// The normal with the given octahedral coordinates.
-vec3 octahedral_normal(vec2 folded)
-{
-    float y = 1.0 - abs(folded.x) - abs(folded.y);
-    if (y < 0.0) {
-        folded = (1.0 - abs(folded.yx)) * mix(vec2(-1.0), vec2(1.0), greaterThanEqual(folded, vec2(0.0)));
-    }
-    return vec3(folded.x, y, folded.y);
-}
 Plane read_plane(Words sector, uint offset)
 {
     uvec2 stored = sector.at[offset];
     if (stored.x == no_plane) {
         return Plane(vec3(0.0), 0.0);
     }
+    // The normal is folded onto an octahedron, whose lower half lies outside its upper one.
     vec2 folded = vec2(ivec2(uvec2(stored.x) << uvec2(16u, 0u)) >> 16) / 32767.0;
-    return Plane(octahedral_normal(folded), uintBitsToFloat(stored.y));
+    float y = 1.0 - abs(folded.x) - abs(folded.y);
+    if (y < 0.0) {
+        folded = (1.0 - abs(folded.yx)) * mix(vec2(-1.0), vec2(1.0), greaterThanEqual(folded, vec2(0.0)));
+    }
+    return Plane(vec3(folded.x, y, folded.y), uintBitsToFloat(stored.y));
 }
 
+// Slabs always face up.
 vec3 cone_normal(uint cone)
 {
-    return octahedral_normal(vec2(ivec2(uvec2(cone) << uvec2(20u, 8u)) >> 20) / 2047.0);
+    vec2 side = vec2(ivec2(uvec2(cone) << uvec2(20u, 8u)) >> 20) / 2047.0;
+    return vec3(side.x, 1.0 - abs(side.x) - abs(side.y), side.y);
 }
 // How much dot(normal, direction) can differ between the cone's normal and those of the
 // planes in its node. More than one if nothing is known.
