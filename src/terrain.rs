@@ -10,7 +10,7 @@
 
 use crate::{
     globe::{Face, Globe, uncapping},
-    vector::Complex,
+    vector::{Complex, Vector},
     vectorised::vectorised,
     world::VOXEL_EDGE,
 };
@@ -223,6 +223,12 @@ impl Terrain {
             part = part.quarter([x / half, z / half]);
             (x, z) = (x % half, z % half);
         }
+    }
+    /// How far from the planet's centre the ground is, in metres, in a direction of length one.
+    /// O(BLOCK_EDGE).
+    pub fn ground(self, direction: Vector) -> f64 {
+        let (face, column) = self.globe.column(direction);
+        self.globe.distance(f64::from(self.height(face, column)))
     }
 }
 
@@ -892,7 +898,7 @@ pub fn solid_top(height: f32, level: u32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{vector::Vector, world::EARTH_RADIUS};
+    use crate::world::EARTH_RADIUS;
 
     fn terrain() -> Terrain {
         Terrain::new(DEFAULT_SEED, EARTH_RADIUS)

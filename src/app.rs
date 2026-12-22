@@ -1,7 +1,7 @@
 //! The loop that turns input into frames.
 
 use crate::{
-    camera::{Camera, Movement},
+    camera::{Camera, Movement, Surroundings},
     clock::FrameClock,
     gpu::{Gpu, GpuBlocks, Instance, Result},
     level::Update,
@@ -10,6 +10,7 @@ use crate::{
     storage::SectorStorage,
     streaming::Streamer,
     system::processor_time,
+    terrain::Terrain,
     view::View,
     window::Window,
     world::{START, World},
@@ -21,7 +22,9 @@ use std::{
 
 /// Positions of keys, by the kernel's numbers and named after the US layout.
 mod key {
+    pub const Q: u32 = 16;
     pub const W: u32 = 17;
+    pub const E: u32 = 18;
     pub const R: u32 = 19;
     pub const A: u32 = 30;
     pub const S: u32 = 31;
@@ -41,6 +44,7 @@ fn movement(window: &Window) -> Movement {
             is_down(key::LEFT_SHIFT) || is_down(key::RIGHT_SHIFT),
         ),
         forward: axis(is_down(key::W), is_down(key::S)),
+        roll: axis(is_down(key::E), is_down(key::Q)),
         sprinting: is_down(key::R),
     }
 }
@@ -95,9 +99,9 @@ impl Timing {
 }
 
 /// Above the ground there, looking slightly down.
-fn first_camera(world: &World) -> Camera {
-    let distance = world.ground(START) + 2.0;
-    Camera::new(START, distance, f32::to_radians(-15.0))
+fn first_camera(terrain: Terrain) -> Camera {
+    let distance = terrain.ground(START) + 2.0;
+    Camera::new(START, distance, f64::to_radians(-15.0))
 }
 
 /// Leaves most of the processor to other programs.
@@ -116,8 +120,7 @@ pub fn run() -> Result<()> {
     let mut renderer = Renderer::new(gpu.clone(), Mode::Normal)?;
     let world = World::default();
     let terrain = world.terrain();
-    let core = terrain.globe().core();
-    let mut camera = first_camera(&world);
+    let mut camera = first_camera(terrain);
     let mut streamer = Streamer::new(
         world,
         SectorStorage::new(Box::new(GpuBlocks::new(gpu))),
@@ -161,8 +164,9 @@ pub fn run() -> Result<()> {
             clock.resume();
         }
         let [right, up] = window.input.take_look();
-        camera.look(right, up);
-        camera.update(movement, clock.step() as f32, core);
+        let around = Surroundings::above(terrain, camera.position);
+        camera.look(right, up, &around);
+        camera.update(movement, clock.step() as f32, &around);
 
         let (extent, is_new) = presenter.resize(&mut window, size)?;
         if is_new {
@@ -185,7 +189,7 @@ pub fn run() -> Result<()> {
         // The mouse may have moved meanwhile.
         window.receive(Some(Duration::ZERO))?;
         let [right, up] = window.input.take_look();
-        camera.look(right, up);
+        camera.look(right, up, &around);
         // SAFETY: the presenter made the image and its semaphores, and waits for the graphics
         // card before it releases them.
         unsafe {

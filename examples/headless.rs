@@ -185,8 +185,8 @@ impl Headless {
 
 /// Moves a camera to a height above the ground, in metres.
 fn set_height(camera: &mut Camera, world: &World, above: f64) {
-    let distance = world.ground(camera.up()) + above;
-    camera.go([0.0, distance - length(camera.position), 0.0], 0.0);
+    let distance = world.terrain().ground(camera.up()) + above;
+    camera.walk([0.0, distance - length(camera.position), 0.0], 0.0);
 }
 
 /// Digs a cave as wide as it is high at a height above the ground, some metres along the way to
@@ -198,9 +198,9 @@ fn dig(streamer: &mut Streamer, mut camera: Camera, above: f64, length: f64) {
         // Wide and narrow places in turn.
         let radius = 3.0 + 1.5 * f64::from(step).sin();
         let axes = [
-            cross(camera.up(), camera.heading),
+            cross(camera.up(), camera.heading()),
             camera.up(),
-            camera.heading,
+            camera.heading(),
         ];
         // Half a voxel apart, as those are not all equally wide.
         let half = VOXEL_EDGE / 2.0;
@@ -216,11 +216,12 @@ fn dig(streamer: &mut Streamer, mut camera: Camera, above: f64, length: f64) {
                 streamer.set_voxel(world.voxel_around(place), Voxel::Air);
             }
         }
-        camera.go([1.0, 0.0, 0.0], 0.0);
+        camera.walk([1.0, 0.0, 0.0], 0.0);
     }
 }
 
-fn camera(settings: &Settings) -> Camera {
+/// The camera that the settings describe, with a view that leads up by `pitch` degrees.
+fn camera(settings: &Settings, pitch: f64) -> Camera {
     let [latitude, longitude] = [("latitude", 20.0), ("longitude", 90.0)]
         .map(|(name, default)| settings.number(name, default).to_radians());
     let up = [
@@ -229,12 +230,11 @@ fn camera(settings: &Settings) -> Camera {
         latitude.cos() * longitude.sin(),
     ];
     let world = World::default();
-    let pitch = settings.number("pitch", -15.0).to_radians() as f32;
-    let mut camera = Camera::new(up, world.globe().radius, pitch);
+    let mut camera = Camera::new(up, world.globe().radius, pitch.to_radians());
     let [east, north] = ["east", "north"].map(|name| settings.number(name, 0.0));
-    camera.go([east, 0.0, north], 0.0);
+    camera.walk([east, 0.0, north], 0.0);
     set_height(&mut camera, &world, settings.number("above", 2.0));
-    camera.turn(settings.number("yaw", 0.0).to_radians());
+    camera.turn_right(settings.number("yaw", 0.0).to_radians());
     camera.fov = settings.number("fov", 85.0) as f32;
     camera
 }
@@ -260,8 +260,7 @@ fn benchmark(settings: &Settings) -> Result<()> {
         ("in a cave", -10.0, 0.0, 0.6, 0.02, true),
     ];
     for (name, above, pitch, turn, speed, is_cave) in paths {
-        let mut view = camera(settings);
-        view.pitch = f32::to_radians(pitch);
+        let mut view = camera(settings, pitch);
         set_height(&mut view, &world, above);
         if is_cave {
             let length = f64::from(frames) * speed;
@@ -275,11 +274,11 @@ fn benchmark(settings: &Settings) -> Result<()> {
             headless.stream(&view)?;
             headless.render(&view, headless.extent)?;
             // On to the east, whichever way the view turns.
-            view.turn(-turned);
-            view.go([speed, 0.0, 0.0], 0.0);
+            view.turn_right(-turned);
+            view.walk([speed, 0.0, 0.0], 0.0);
             set_height(&mut view, &world, above);
             turned += f64::to_radians(turn);
-            view.turn(turned);
+            view.turn_right(turned);
             let time = headless.renderer.gpu_time(FRAMES_IN_FLIGHT - 1)?;
             if frame > 0 {
                 trace.push(time.trace);
@@ -309,7 +308,7 @@ fn main() -> Result<()> {
     match (command.as_str(), file) {
         ("image", Some(file)) => {
             let mut headless = Headless::new(&settings)?;
-            let camera = camera(&settings);
+            let camera = camera(&settings, settings.number("pitch", -15.0));
             headless.settle(&camera)?;
             let mut best = GpuTime::default();
             for frame in 0..settings.number("frames", 1.0) as u32 {

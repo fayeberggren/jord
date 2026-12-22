@@ -11,6 +11,7 @@ There is no gravity, digging, or building. [Limits](docs/limits.md) lists what t
 | Mouse | Look |
 | `W` `A` `S` `D` | Move |
 | `Space`, `Shift` | Rise, sink |
+| `Q`, `E` | Lean, in space |
 | `R` | Sprint |
 | `Escape` | Release or capture the mouse |
 

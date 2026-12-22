@@ -39,6 +39,15 @@ pub fn turned(a: Vector, from: Vector, to: Vector) -> Vector {
         (-along * share, from),
     ])
 }
+/// Turns `a` about an `axis` of length one. About a way up, that is to the right.
+pub fn about(a: Vector, axis: Vector, angle: f64) -> Vector {
+    let (sine, cosine) = angle.sin_cos();
+    sum([
+        (cosine, a),
+        (sine, cross(axis, a)),
+        (dot(axis, a) * (1.0 - cosine), axis),
+    ])
+}
 
 pub fn multiply(a: Complex, b: Complex) -> Complex {
     [a[0] * b[0] - a[1] * b[1], a[0] * b[1] + a[1] * b[0]]

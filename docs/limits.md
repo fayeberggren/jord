@@ -10,7 +10,7 @@ This page lists how far the present game goes. [Plans](plans.md) describes what 
 | Changing the world | No key digs or builds, although [edits](world.md#edits) work inside the game |
 | Ground | One material, and no caves, water, or plants |
 | Light | A sun that stands still and that you cannot see, no shadows, and a black sky |
-| Space | One planet, with nothing around it. At the speeds of the present game, you do not get far from it |
+| Space | One planet, with nothing around it |
 | Saving | Nothing is written to disk. Each start shows the same world from the same place |
 | Other players | None |
 | Sound, menus, settings, text on the screen | None |

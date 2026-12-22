@@ -185,12 +185,6 @@ impl World {
         let [lowest, highest] = self.terrain.range();
         [lowest, highest.max(self.highest_edit as f64)]
     }
-    /// How far from the planet's centre the ground is before any edit, in metres, in a
-    /// direction of length one. O(BLOCK_EDGE).
-    pub fn ground(&self, direction: Vector) -> f64 {
-        let (face, column) = self.globe().column(direction);
-        (self.globe()).distance(f64::from(self.terrain.height(face, column)))
-    }
     /// The voxel at a position in metres from the planet's centre, which must not be that.
     pub fn voxel_around(&self, position: Vector) -> VoxelCoordinate {
         let (face, [x, z]) = self.globe().column(unit(position));

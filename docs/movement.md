@@ -7,6 +7,7 @@
 | Mouse | Look |
 | `W` `A` `S` `D` | Move |
 | `Space`, `Shift` | Rise, sink |
+| `Q`, `E` | Lean to the left, to the right, in space |
 | `R` | Sprint |
 | `Escape` | Release or capture the mouse |
 
@@ -27,19 +28,45 @@ Minecraft at a sensitivity of 57 %.
 
 You fly. There is no gravity, and nothing stops you at a surface: you can pass through the
 ground and look out from inside it. Only the planet's [core](limits.md#how-far-things-reach) stops
-you. While you are inside solid ground, a line of sight shows
-nothing until it reaches air, so the way through a surface is clear.
+you. While you are inside solid ground, a line of sight shows nothing until it reaches air, so the
+way through a surface is clear.
 
-| Movement | Speed | Vertical field of view |
-| --- | --- | --- |
-| Normal | 2,5 m/s | 85° |
-| Sprint | 6 m/s | 90° |
+### Speed
 
-Moving in several directions at once is not faster. `W` moves you level, whichever way you look up
-or down, and `Space` moves you away from the planet's centre. Level means along the planet's
-surface: you keep your height and your direction, stay upright, and come back to the same place from
-behind after a whole turn. Speed changes at once, and the field of view follows within half a
-second. You can look up to 89° up or down.
+You get faster with the distance to the closest surface, so that a way through space takes seconds,
+and you slow down by yourself on arrival. In one second you cover this much:
+
+| Movement | At least | Share of the way to the closest surface | Vertical field of view |
+| --- | --- | --- | --- |
+| Normal | 2,5 m | 1/4 | 85° |
+| Sprint | 6 m | All of it | 90° |
+
+Close to the ground, the least speed counts: up to 10 m above it for normal movement, and up to 6 m
+for a sprint. It counts below the ground as well, so you do not get deep into it by accident. A
+sprint from the ground to a height of 6.000 km takes about 15 seconds. Moving in several directions
+at once is not faster. Speed changes at once, and the field of view follows within half a second.
+
+### Up and ahead
+
+Close to a planet, you stand upright on it: up is away from its centre, wherever you are. In open
+space, no direction is up, and you turn freely. Between the two, one turns into the other step by
+step:
+
+- `W`, `A`, `S`, and `D` move you level up to 8 m above the ground: you keep your height, whichever
+  way you look up or down. From 32 m on, they move you where you look, in a straight line.
+- The view stays upright, and at most 89° up or down, up to a tenth of the planet's radius above sea
+  level, which is 640 km for Earth. From twice that height on, it turns and leans every way.
+- `Space` moves you away from the planet's centre as long as the view stays upright. From where it
+  turns every way, `Space` moves you to what is up in the image.
+
+Level movement follows the planet's surface. If you go straight on, you come back to the same place
+from behind after a whole turn. If you arrive from space leaning to one side, or straight down, the
+planet turns the view upright on the way, by at most 60° per second. `Q` and `E` turn it as fast.
+
+To land, fly at the ground with `W`. You slow down and level out about 10 m above it, and `Shift`
+takes you the rest of the way. A slope that rises in front of you does not stop you.
+
+### The start
 
 You start 20° north of the planet's equator, 2 metres above the ground. You look north and 15° down,
 with the sun behind you.

@@ -10,7 +10,7 @@ use crate::{
     openness::{FillJob, JOBS, SCALES, ScaleUniform},
     streaming::Streamer,
     torus::slot,
-    vector::{Complex, Vector, cross, divide, dot, length, multiply, square_length},
+    vector::{Complex, Vector, divide, dot, length, multiply, square_length},
     view::Sight,
     world::{SECTOR_EDGE, SUN, VOXEL_EDGE},
 };
@@ -133,10 +133,7 @@ impl FrameUniform {
         let chart = globe.chart(streamer.map().tile, place);
         // The camera's directions along the axes of the map.
         let on_map = |way: Vector| chart.axes.map(|axis| dot(way, axis) as f32);
-        let ahead = on_map(camera.heading);
-        let [right, up] = [cross(camera.up(), camera.heading), camera.up()].map(on_map);
-        let (pitch_sine, pitch_cosine) = camera.pitch.sin_cos();
-        let mixed = |a: f32, b: f32| std::array::from_fn(|i| a * ahead[i] + b * up[i]);
+        let [right, above, ahead] = [camera.right(), camera.above, camera.ahead].map(on_map);
 
         let sight = Sight::from(globe, streamer.range(), distance);
         let corner_count = chart.corners_within(sight.angle, PATH_REACH);
@@ -187,9 +184,9 @@ impl FrameUniform {
         Self {
             right: right.map(|axis| axis * half_width),
             radius: (globe.radius / VOXEL_EDGE) as f32,
-            up: mixed(-pitch_sine * half_height, pitch_cosine * half_height),
+            up: above.map(|axis| axis * half_height),
             distance: distance as f32,
-            forward: mixed(pitch_cosine, pitch_sine),
+            forward: ahead,
             pixel: 2.0 * half_height / image[1] as f32,
             sun: on_map(SUN),
             image: image.map(|axis| axis as f32),
