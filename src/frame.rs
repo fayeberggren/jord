@@ -5,7 +5,7 @@
 
 use crate::{
     camera::Camera,
-    openness::{JOBS, Job, SCALES, ScaleUniform},
+    openness::{FillJob, JOBS, SCALES, ScaleUniform},
     sector::SECTOR_EDGE,
     streaming::{Groups, LEVELS, Streamer},
     torus::slot,
@@ -55,7 +55,7 @@ pub struct FrameUniform {
 /// buffer.
 pub const GROUPS_OFFSET: usize = size_of::<FrameUniform>();
 pub const JOBS_OFFSET: usize = GROUPS_OFFSET + LEVELS * size_of::<Groups>();
-pub const FRAME_BYTES: usize = JOBS_OFFSET + JOBS * size_of::<Job>();
+pub const FRAME_BYTES: usize = JOBS_OFFSET + JOBS * size_of::<FillJob>();
 
 impl FrameUniform {
     /// Describes the camera and the boxes that are visible now. O(LEVELS).

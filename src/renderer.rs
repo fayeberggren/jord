@@ -5,7 +5,7 @@ use crate::{
     camera::Camera,
     frame::{FRAME_BYTES, FrameUniform, GROUPS_OFFSET, JOBS_OFFSET},
     gpu::{Access, Buffer, COLOUR, Gpu, Image, Result, STORAGE_IMAGES, Use, image_barrier},
-    openness::{self, CUBE_EDGE, Job, Openness},
+    openness::{self, CUBE_EDGE, FillJob, Openness},
     pass::{Bindings, Kind, Pipeline, Sampler, shader},
     streaming::{FrameProgress, LEVELS, Patches, SectorTable, Streamer, TableEntry, Update},
 };
@@ -481,7 +481,7 @@ struct Recording<'a> {
 }
 impl Recording<'_> {
     /// O(patches + jobs).
-    fn record(&self, patches: &Patches, jobs: &[(usize, Job)], output: Output) {
+    fn record(&self, patches: &Patches, jobs: &[(usize, FillJob)], output: Output) {
         let Renderer {
             gpu,
             queries,
@@ -537,7 +537,7 @@ impl Recording<'_> {
     }
 
     /// The jobs are sorted by their scale.
-    fn fill_openness(&self, jobs: &[(usize, Job)]) {
+    fn fill_openness(&self, jobs: &[(usize, FillJob)]) {
         let mut first_job = 0;
         for jobs in jobs.chunk_by(|a, b| a.0 == b.0) {
             self.bind(&self.renderer.compute.fill_openness, jobs[0].0, first_job);

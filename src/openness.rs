@@ -33,7 +33,7 @@ const SMALLEST_TEXEL: i64 = 4;
 /// A block to fill: its first cell in the level's box, and its first texel.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Job {
+pub struct FillJob {
     cell: [i32; 3],
     texel: u32,
 }
@@ -97,7 +97,7 @@ impl Openness {
         camera: [f64; 3],
         visible: impl Fn(usize) -> Option<LevelBox>,
         replaced: &[(usize, SectorPosition)],
-    ) -> Vec<(usize, Job)> {
+    ) -> Vec<(usize, FillJob)> {
         for scale in &mut self.scales {
             scale.follow(scale.in_blocks(camera), visible(scale.level));
             for (level, sector) in replaced {
@@ -220,7 +220,7 @@ impl Scale {
         index: usize,
         is_outdated: bool,
         order: &[[i64; 3]],
-        jobs: &mut Vec<(usize, Job)>,
+        jobs: &mut Vec<(usize, FillJob)>,
     ) -> bool {
         // A copy, because jobs clear bits of the original. They never clear one that this
         // loop has yet to reach.
@@ -252,7 +252,7 @@ impl Scale {
             let texel = block.map(|axis| (axis.rem_euclid(BLOCKS) * BLOCK) as u32);
             jobs.push((
                 index,
-                Job {
+                FillJob {
                     cell: std::array::from_fn(first),
                     texel: texel[0] | texel[1] << 8 | texel[2] << 16,
                 },
@@ -318,8 +318,8 @@ mod tests {
         ]);
         let scale = fields!(ScaleUniform: camera, reach);
         assert_eq!(glsl::layout("Scale"), (scale, size_of::<ScaleUniform>()));
-        let job = fields!(Job: cell, texel);
-        assert_eq!(glsl::layout("OpennessJob"), (job, size_of::<Job>()));
+        let job = fields!(FillJob: cell, texel);
+        assert_eq!(glsl::layout("OpennessJob"), (job, size_of::<FillJob>()));
     }
 
     /// A visible box of 20 sectors around a position in metres.
@@ -335,7 +335,7 @@ mod tests {
     #[derive(Default)]
     struct Texture(HashMap<(usize, u32), [i64; 3]>);
     impl Texture {
-        fn fill(&mut self, jobs: &[(usize, Job)], visible: impl Fn(usize) -> Option<LevelBox>) {
+        fn fill(&mut self, jobs: &[(usize, FillJob)], visible: impl Fn(usize) -> Option<LevelBox>) {
             assert!(jobs.len() <= JOBS);
             for (index, job) in jobs {
                 let origin = visible(index.saturating_sub(2)).unwrap().origin();
