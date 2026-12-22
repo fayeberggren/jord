@@ -48,5 +48,5 @@ void main()
             colour = vec3(ample_steps - steps_left, hit.is_found ? hit.level + 1 : 0, 0.0) / 255.0;
         }
     }
-    imageStore(colours, pixel, vec4(colour, 1.0));
+    imageStore(smoothed, pixel, vec4(colour, 1.0));
 }

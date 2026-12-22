@@ -9,7 +9,6 @@
 
 layout(local_size_x = tile, local_size_y = tile) in;
 
-const float least_contrast = 0.06;       // Of encoded colours.
 const float least_gap = 0.02;            // Relative to the distance.
 
 void main()
@@ -19,44 +18,44 @@ void main()
         return;
     }
     vec4 colour = imageLoad(colours, pixel);
+    imageStore(smoothed, pixel, colour);
     uvec4 hit = imageLoad(hits, pixel);
     float distance = hit_distance(hit);
     bool is_edge = false;
     bool has_gap = false;
+    bool is_clear = true;
     for (int axis = 0; axis < 2; ++axis) {
-        ivec2 places[2];
-        uvec4 other_hits[2];
-        float distances[2];
+        ivec2 next[2];
+        uvec4 next_hits[2];
         for (int i = 0; i < 2; ++i) {
-            ivec2 step = ivec2(0);
-            step[axis] = 2 * i - 1;
-            places[i] = clamp(pixel + step, ivec2(0), ivec2(frame.image) - 1);
-            other_hits[i] = imageLoad(hits, places[i]);
-            distances[i] = hit_distance(other_hits[i]);
+            next[i] = next_pixel(pixel, axis * 2 + i);
+            next_hits[i] = imageLoad(hits, next[i]);
         }
         // On a flat surface, the inverse of the distance changes evenly.
-        float bend = 1.0 / distances[0] + 1.0 / distances[1] - 2.0 / distance;
+        float bend = 1.0 / hit_distance(next_hits[0]) + 1.0 / hit_distance(next_hits[1])
+            - 2.0 / distance;
         bool is_apart = abs(bend) > least_gap / distance;
         for (int i = 0; i < 2; ++i) {
-            vec4 other_colour = imageLoad(colours, places[i]);
-            vec3 difference = abs(colour.rgb - other_colour.rgb);
-            if (max(difference.r, max(difference.g, difference.b)) > least_contrast) {
-                is_edge = is_edge || colour.a > 0.0 || is_apart;
-                has_gap = has_gap || is_apart;
+            // What a surface shows of its smallest voxels is smooth already.
+            if (!is_apart && (colour.a == 0.0 || next_hits[i].xy == hit.xy)) {
+                continue;
             }
-            // A wall between two similar faces can be too thin for any ray to have met it.
-            is_edge = is_edge || colour.a > 0.0 && other_colour.a > 0.0
-                && is_face(hit) && is_face(other_hits[i])
-                && is_wall_visible(face_at(pixel, hit), face_at(places[i], other_hits[i]));
+            vec4 next_colour = imageLoad(colours, next[i]);
+            bool are_faces = is_face(hit) && is_face(next_hits[i]);
+            bool differs = is_different(colour, next_colour);
+            if (differs || are_faces && colour.a > 0.0 && next_colour.a > 0.0
+                && is_wall_visible(face_at(pixel, hit), face_at(next[i], next_hits[i]))) {
+                is_edge = true;
+                has_gap = has_gap || differs && is_apart;
+                is_clear = is_clear && are_faces;
+            }
         }
     }
-    if (is_edge) {
-        uint index = atomicAdd(results.edge_count, 1u);
-        if (index < greatest_group_count * edges_per_group) {
-            results.edge_pixels[index] = packed_edge(pixel, has_gap);
-            if (index % edges_per_group == 0u) {
-                atomicAdd(results.edge_groups.x, 1u);
-            }
-        }
+    // The driver lists pixels in the order of the image, which keeps their rays alike, only
+    // if it knows the list while it compiles.
+    if (is_edge && is_clear) {
+        list_edge(clear_edges, packed_edge(pixel, has_gap));
+    } else if (is_edge) {
+        list_edge(unclear_edges, packed_edge(pixel, has_gap));
     }
 }

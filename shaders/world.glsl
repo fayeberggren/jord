@@ -83,12 +83,16 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Fra
     Contents groups[level_count * groups * groups * groups];
     OpennessJob jobs[];
 };
+// The length of a list of pixels, and the dispatch that goes through it.
+struct PixelList {
+    uvec3 groups;
+    uint count;
+};
 // What passes leave for later ones of the same frame.
 layout(buffer_reference, scalar, buffer_reference_align = 8) buffer Results {
-    uvec3 edge_groups;       // The dispatch of `trace_edges.comp`.
-    uint edge_count;
+    PixelList lists[2];
     uint is_camera_inside;   // Solid ground.
-    uint edge_pixels[];      // As `packed_edge` stores them.
+    uint listed[];           // One list after the other, as `packed_edge` stores pixels.
 };
 
 layout(push_constant, scalar) uniform Push {

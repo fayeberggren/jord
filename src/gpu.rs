@@ -46,7 +46,7 @@ impl Drop for Instance {
 }
 
 /// Storage images that the compute passes use at once.
-pub const STORAGE_IMAGES: u32 = 17;
+pub const STORAGE_IMAGES: u32 = 18;
 
 /// What showing images in a window takes: sharing them and their fences as files.
 const WINDOW_EXTENSIONS: [&CStr; 5] = [

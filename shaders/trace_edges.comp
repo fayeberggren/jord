@@ -1,7 +1,7 @@
 #version 460
 
-// Smooths listed pixels with several rays spread over each. Every invocation traces one
-// ray, so that long ones do not add up.
+// Smooths the listed pixels that other passes cannot, with several rays spread over each. Every
+// invocation traces one ray, so that long ones do not add up.
 
 #include "edges.glsl"
 #include "image.glsl"
@@ -21,9 +21,8 @@ const uint sample_steps = 48u;
 void main()
 {
     uint invocation = gl_LocalInvocationIndex;
-    uint index = gl_WorkGroupID.x * edges_per_group + invocation / sample_count;
-    bool is_listed = index < results.edge_count;
-    uint edge = is_listed ? results.edge_pixels[index] : 0u;
+    uint edge;
+    bool is_listed = is_edge_listed(unclear_edges, invocation / sample_count, edge);
     ivec2 pixel = edge_pixel(edge);
     if (is_listed) {
         float nearest = endless;
@@ -60,6 +59,6 @@ void main()
         light /= float(sample_count + 1u);
         // What a surface shows of its smallest voxels is smooth already.
         light = mix(centre, light, edge_has_gap(edge) ? 1.0 : colour.a);
-        imageStore(colours, pixel, vec4(encoded(light), colour.a));
+        imageStore(smoothed, pixel, vec4(encoded(light), 1.0));
     }
 }

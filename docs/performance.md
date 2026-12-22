@@ -14,14 +14,14 @@ Milliseconds on the reference card, with everything loaded and a camera that sta
 
 | View | Rays | Shading | Edges | Copy | Total |
 | --- | --- | --- | --- | --- | --- |
-| Standing, looking level | 1,25 | 0,41 | 1,05 | 0,03 | 2,74 |
-| Standing, looking 15° down | 1,50 | 0,59 | 1,17 | 0,03 | 3,29 |
-| Standing, looking 30° down | 1,67 | 0,65 | 1,03 | 0,03 | 3,38 |
-| 150 m up, looking 15° down | 1,70 | 0,32 | 0,50 | 0,02 | 2,54 |
-| 10 m underground, looking level | 2,82 | 0,10 | 1,28 | 0,02 | 4,22 |
+| Standing, looking level | 1,26 | 0,41 | 0,61 | 0,02 | 2,30 |
+| Standing, looking 15° down | 1,51 | 0,58 | 0,56 | 0,03 | 2,68 |
+| Standing, looking 30° down | 1,67 | 0,64 | 0,62 | 0,03 | 2,96 |
+| 150 m up, looking 15° down | 1,70 | 0,31 | 0,34 | 0,02 | 2,37 |
+| 10 m underground, looking level | 2,74 | 0,09 | 0,73 | 0,03 | 3,59 |
 
 The card ran at 1,64 GHz during these measurements, well below the 2,4 GHz it can reach. At
-full speed the times shrink to about two thirds, which puts every view below 3 milliseconds.
+full speed the times shrink to about two thirds, which puts every view below 2,5 milliseconds.
 Underground is still the slowest place: there, rays pass close under the surface for
 kilometres before they come out of it.
 
@@ -41,6 +41,7 @@ of graphics memory, of which most holds sectors.
 | Following a ray | O(tree children crossed) | `advance` in [search.glsl](../shaders/search.glsl) |
 | Jumping to a slab | O(1) for each node | `clear_until` in [search.glsl](../shaders/search.glsl) |
 | Light on a pixel of small voxels | O(steps under the pixel), at most 6 | `plane_light` in [shading.glsl](../shaders/shading.glsl) |
+| Smoothing a pixel between near faces | O(places in the pixel · neighbours), 16 · 4 | [smooth_edges.comp](../shaders/smooth_edges.comp) |
 | Openness of a point | O(openness cubes), 14 | `openness_at` in [openness.glsl](../shaders/openness.glsl) |
 | Heights of a sector column | O(256²) | [terrain.rs](../src/terrain.rs) |
 | Building a sector | O(chunks the ground crosses · 64³ / 64) | [sector.rs](../src/sector.rs) |

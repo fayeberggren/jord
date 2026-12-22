@@ -74,6 +74,7 @@ struct Compute {
     trace: Pipeline,
     shade: Pipeline,
     find_edges: Pipeline,
+    smooth_edges: Pipeline,
     trace_edges: Pipeline,
     /// Replaces tracing and all that follows in the other modes.
     inspect: Pipeline,
@@ -84,16 +85,19 @@ const HITS_BINDING: u32 = 1;
 const SAMPLED_CUBES_BINDING: u32 = 2;
 const WRITTEN_CUBES_BINDING: u32 = 3;
 const BEAMS_BINDING: u32 = 4;
-const _: () = assert!(openness::SCALES as u32 + 3 == STORAGE_IMAGES);
+const SMOOTHED_BINDING: u32 = 5;
+const _: () = assert!(openness::SCALES as u32 + 4 == STORAGE_IMAGES);
 
 /// Images and buffers that depend on the output's size.
 struct Targets {
     extent: vk::Extent2D,
-    /// Holds sRGB-encoded values.
+    /// What the ray through each pixel's middle saw, and the finished image. Both hold
+    /// sRGB-encoded values.
     colour: Image,
+    smoothed: Image,
     hits: Image,
     beams: Image,
-    /// What passes leave for later ones, ending in the pixels that need more rays.
+    /// What passes leave for later ones, ending in lists of pixels on edges.
     results: Buffer,
 }
 
@@ -141,14 +145,12 @@ const COPY_READ: Use = (
 
 /// Matches `shaders/image.glsl`.
 pub const COLOUR_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
-/// Pixels per side of a group of the passes that cover the image, and pixels per group
-/// of the one that covers a list. Match the shaders.
+/// Pixels per side of a group of the passes that cover the image. Matches the shaders.
 const TILE: u32 = 8;
-const EDGES_PER_GROUP: u32 = 64;
-/// Bytes of the results before the list of pixels.
-const RESULTS_HEADER: u64 = 20;
-/// Groups in one dispatch that every device allows.
-const MAXIMUM_GROUPS: u32 = 65_535;
+/// Bytes that describe each of the two lists of pixels, and bytes of the results before the
+/// lists themselves.
+const LIST_HEADER: u64 = 16;
+const RESULTS_HEADER: u64 = 2 * LIST_HEADER + 4;
 
 impl Renderer {
     pub fn new(gpu: Arc<Gpu>, mode: Mode) -> Result<Self> {
@@ -161,6 +163,7 @@ impl Renderer {
                 (Kind::Sampled(sampler.handle), openness::SCALES as u32),
                 (Kind::Storage, openness::SCALES as u32),
                 (Kind::Storage, 1),
+                (Kind::Storage, 1),
             ],
             size_of::<Push>(),
         )?;
@@ -171,6 +174,7 @@ impl Renderer {
             trace: compute(shader!("trace.comp"))?,
             shade: compute(shader!("shade.comp"))?,
             find_edges: compute(shader!("find_edges.comp"))?,
+            smooth_edges: compute(shader!("smooth_edges.comp"))?,
             trace_edges: compute(shader!("trace_edges.comp"))?,
             inspect: compute(shader!("inspect.comp"))?,
             bindings,
@@ -281,16 +285,17 @@ impl Renderer {
             width: extent.width.div_ceil(TILE) + 3,
             height: extent.height.div_ceil(TILE) + 3,
         };
-        let pixels = (extent.width * extent.height).min(MAXIMUM_GROUPS * EDGES_PER_GROUP);
+        let pixels = u64::from(extent.width * extent.height);
         // In the formats that the shaders declare.
         let targets = Targets {
             extent,
-            colour: image(COLOUR_FORMAT, storage | vk::ImageUsageFlags::TRANSFER_SRC)?,
+            colour: image(COLOUR_FORMAT, storage)?,
+            smoothed: image(COLOUR_FORMAT, storage | vk::ImageUsageFlags::TRANSFER_SRC)?,
             hits: image(vk::Format::R32G32B32A32_UINT, storage)?,
             beams: Image::new(&self.gpu, beams.into(), vk::Format::R32G32_SFLOAT, storage)?,
             results: Buffer::new(
                 &self.gpu,
-                RESULTS_HEADER + u64::from(pixels) * size_of::<u32>() as u64,
+                RESULTS_HEADER + 2 * pixels * size_of::<u32>() as u64,
                 Access::Local,
             )?,
         };
@@ -298,6 +303,7 @@ impl Renderer {
             (COLOUR_BINDING, &targets.colour),
             (HITS_BINDING, &targets.hits),
             (BEAMS_BINDING, &targets.beams),
+            (SMOOTHED_BINDING, &targets.smoothed),
         ];
         for (binding, image) in bindings {
             // SAFETY: the wait above means that no frame uses the set, and the images
@@ -450,7 +456,7 @@ impl Renderer {
                         .as_flattened(),
                 );
             }
-            let empty = [0u32, 1, 1, 0, 0].map(u32::to_ne_bytes);
+            let empty = [0u32, 1, 1, 0, 0, 1, 1, 0, 0].map(u32::to_ne_bytes);
             device.cmd_update_buffer(commands, results.handle, 0, empty.as_flattened());
             memory(&[COPY_WRITE], &[COMPUTE_READ, COMPUTE_WRITE]);
 
@@ -479,11 +485,12 @@ impl Renderer {
             memory(&[COMPUTE_WRITE], &[COMPUTE_READ]);
             timestamp(vk::PipelineStageFlags2::COMPUTE_SHADER, 1);
 
-            let colour = targets.colour.handle;
+            let smoothed = targets.smoothed.handle;
             let discarded =
                 |image, before| image_barrier(image, [undefined, general], before, COMPUTE_WRITE);
             images(&[
-                discarded(colour, COPY_READ),
+                discarded(smoothed, COPY_READ),
+                discarded(targets.colour.handle, COMPUTE_READ),
                 discarded(targets.hits.handle, COMPUTE_READ),
                 discarded(targets.beams.handle, COMPUTE_READ),
             ]);
@@ -504,12 +511,16 @@ impl Renderer {
                 memory(&[COMPUTE_WRITE], &[COMPUTE_READ]);
                 bind(&self.compute.find_edges, 0, 0);
                 device.cmd_dispatch(commands, tiles[0], tiles[1], 1);
-                memory(
-                    &[COMPUTE_WRITE],
-                    &[COMPUTE_READ, COMPUTE_WRITE, DISPATCH_READ],
-                );
-                bind(&self.compute.trace_edges, 0, 0);
-                device.cmd_dispatch_indirect(commands, results.handle, 0);
+                let lists = [&self.compute.smooth_edges, &self.compute.trace_edges];
+                for (list, pass) in lists.into_iter().enumerate() {
+                    memory(
+                        &[COMPUTE_WRITE],
+                        &[COMPUTE_READ, COMPUTE_WRITE, DISPATCH_READ],
+                    );
+                    bind(pass, 0, 0);
+                    let dispatch = list as u64 * LIST_HEADER;
+                    device.cmd_dispatch_indirect(commands, results.handle, dispatch);
+                }
             } else {
                 bind(&self.compute.inspect, 0, 0);
                 device.cmd_dispatch(commands, tiles[0], tiles[1], 1);
@@ -536,7 +547,14 @@ impl Renderer {
                 .src_subresource(layers)
                 .dst_subresource(layers)
                 .extent(extent.into());
-            device.cmd_copy_image(commands, colour, general, output.image, written, &[region]);
+            device.cmd_copy_image(
+                commands,
+                smoothed,
+                general,
+                output.image,
+                written,
+                &[region],
+            );
             let after = (
                 vk::PipelineStageFlags2::ALL_COMMANDS,
                 vk::AccessFlags2::MEMORY_READ,

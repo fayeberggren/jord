@@ -12,7 +12,8 @@ the voxels until it meets one. The graphics card does all of it in compute shade
 | Rays | [trace.comp](../shaders/trace.comp) | Finds the voxel face behind each pixel |
 | Shading | [shade.comp](../shaders/shade.comp) | Turns that face into a colour |
 | Finding edges | [find_edges.comp](../shaders/find_edges.comp) | Lists the pixels that an edge crosses |
-| Tracing edges | [trace_edges.comp](../shaders/trace_edges.comp) | Follows four more rays for each listed pixel |
+| Smoothing edges | [smooth_edges.comp](../shaders/smooth_edges.comp) | Works out from the faces around such a pixel how much of it each one fills |
+| Tracing edges | [trace_edges.comp](../shaders/trace_edges.comp) | Follows four more rays for each pixel that the faces do not explain |
 
 The steps only meet in the images they hand on. The rays leave behind which voxel face each
 pixel shows, and nothing in that step knows about light. Shadows, reflections, or materials
@@ -61,28 +62,43 @@ beam, the beam passes the node without looking inside.
 ## Edges
 
 One ray through a pixel's middle sees one voxel, although an edge may cross the pixel. The
-steps along such an edge are what makes an image look jagged.
+steps along such an edge are what makes an image look jagged. Three steps smooth them.
 
 [find_edges.comp](../shaders/find_edges.comp) lists the pixels on an edge. An edge is a
 visible step in colour next to a single voxel face or to ground seen from its side, or
 together with a step in distance. It can also be a wall between two steps that is thinner than a
-pixel, so that no ray has met it. Smooth ground therefore costs nothing extra. Each listed pixel
-gets four more rays. Such a ray gives up after 48 steps and takes the colour of the furthest thing
-around the pixel, because a few long rays would hold up the whole image.
+pixel, so that no ray has met it. Smooth ground therefore costs nothing extra.
 
-Where something near ends in front of something far, the pixel's colour becomes the average of
-all five rays. On a connected surface, the average counts only as far as the pixel shows single
-voxels or ground seen from its side. Other
-[small voxels](light.md#voxels-smaller-than-a-pixel) are averaged already, and averaging them
-twice would blur them in a visible ring around you.
+[smooth_edges.comp](../shaders/smooth_edges.comp) works out most edges near you without looking
+at the world again. Voxels are cubes in a grid, so the faces behind two neighbouring pixels
+already tell where one ends and the other begins:
 
-The five rays divide the pixel's width and its height evenly, so an edge at any angle gets five
-shades. This is all the anti-aliasing there is. Each frame stands alone: nothing is taken from
-earlier frames, so nothing smears or leaves a trail.
+- Two faces that meet do so along the line where their planes cross.
+- A face in front of something else ends at the side of its own voxel.
+- Between two steps of a staircase stands a wall that is one voxel high, also where no ray
+  has met it.
 
-Filters such as SMAA, FXAA, or CMAA2 look at the finished image and guess where an edge ran. The
-rays measure it. Judged against 64 rays per pixel, a filter after them only does harm: SMAA
-raises the error by about a third on views near the ground.
+`border_between` in [borders.glsl](../shaders/borders.glsl) turns each case into a straight line
+through the pixel. Sixteen places in the pixel, no two in the same row or column, are then
+compared with the lines to all four neighbours. Each place takes the colour of the face it lies
+on, and the pixel becomes their average.
+
+[trace_edges.comp](../shaders/trace_edges.comp) takes the pixels that this leaves: small far
+voxels, the sky line, and places where something else lies between the two faces. Each gets four
+more rays. The five rays divide the pixel's width and its height evenly, so an edge at any angle
+gets five shades. A ray gives up after 48 steps and takes the colour of the furthest thing around
+the pixel, because a few long rays would hold up the whole image.
+
+Where something near ends in front of something far, the average counts in full. On a connected
+surface, it counts only as far as the pixel shows single voxels or ground seen from its side.
+Other [small voxels](light.md#voxels-smaller-than-a-pixel) are averaged already, and averaging
+them twice would blur them in a visible ring around you.
+
+This is all the anti-aliasing there is. Each frame stands alone: nothing is taken from earlier
+frames, so nothing smears or leaves a trail.
+
+Filters such as SMAA, FXAA, or CMAA2 look at the finished image and guess where an edge ran. Jord
+finds out from the voxels, so such a filter would only bend edges that are right already.
 
 ## On the display
 
