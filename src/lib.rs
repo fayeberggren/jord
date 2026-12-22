@@ -1,6 +1,8 @@
 pub mod app;
 pub mod camera;
 pub mod frame;
+#[cfg(test)]
+mod glsl;
 pub mod gpu;
 pub mod openness;
 mod pass;

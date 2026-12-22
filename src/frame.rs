@@ -29,7 +29,7 @@ pub struct LevelUniform {
     minimum: [i32; 3],
     summit: f32,
     maximum: [i32; 3],
-    slots: u32,
+    origin_slot: u32,
     lowest: i32,
     highest: i32,
     buried: i32,
@@ -48,6 +48,7 @@ pub struct FrameUniform {
     pixel: f32,
     image: [f32; 2],
     range: f32,
+    /// Keeps the addresses and masks behind it on multiples of eight.
     unused: u32,
     table: u64,
     levels: [LevelUniform; LEVELS],
@@ -127,7 +128,7 @@ fn level_uniform(streamer: &Streamer, index: usize, camera: [f64; 3]) -> Option<
         std::array::from_fn(|axis| (camera[axis].floor() as i64 - origin[axis] * edge) as i32);
     let far = (visible.span * edge) as i32;
     let highest = corner[1] + visible.occupied[1] as i32;
-    let slots = origin.map(|axis| axis.rem_euclid(SLOTS) as u32);
+    let slot = origin.map(|axis| axis.rem_euclid(SLOTS) as u32);
     let buried = corner[1] + visible.buried as i32;
     // In cells.
     let above_camera = |row: i32| f64::from(row - camera_cell[1]) - (camera[1] - camera[1].floor());
@@ -141,7 +142,7 @@ fn level_uniform(streamer: &Streamer, index: usize, camera: [f64; 3]) -> Option<
         // A quarter voxel covers what chords and rounding may add.
         summit: ((above_camera(highest) + 0.25) * voxel) as f32,
         maximum: corner.map(|axis| axis + far - BORDER),
-        slots: slots[1] | slots[0] << 8 | slots[2] << 16,
+        origin_slot: slot[1] | slot[0] << 8 | slot[2] << 16,
         lowest: corner[1] + (visible.occupied[0] as i32).max(BORDER),
         highest: highest.min(corner[1] + far - BORDER),
         buried,
@@ -185,6 +186,7 @@ fn reach(height: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::glsl::{self, fields};
 
     #[test]
     fn reach_grows_with_height_and_stays_finite_underground() {
@@ -198,8 +200,22 @@ mod tests {
     }
 
     #[test]
-    fn layouts_match_the_shader() {
-        assert_eq!(size_of::<LevelUniform>(), 84);
-        assert_eq!(GROUPS_OFFSET, 72 + 84 * LEVELS + 16 * SCALES);
+    fn the_uniform_matches_the_shaders() {
+        let level = fields!(
+            LevelUniform: camera_cell, voxel, camera_fraction, chord, minimum, summit, maximum,
+            origin_slot, lowest, highest, buried, bedrock, loaded
+        );
+        assert_eq!(glsl::layout("Level"), (level, size_of::<LevelUniform>()));
+        let mut frame = fields!(
+            FrameUniform: right, planet_radius, up, camera_height, forward, pixel, image, range,
+            unused, table, levels, scales
+        );
+        frame.push(("groups".to_owned(), GROUPS_OFFSET));
+        frame.push(("jobs".to_owned(), JOBS_OFFSET));
+        assert_eq!(glsl::layout("Frame"), (frame, JOBS_OFFSET));
+        assert_eq!(glsl::constant("level_count"), LEVELS as f64);
+        assert_eq!(glsl::constant("scale_count"), SCALES as f64);
+        assert_eq!(glsl::constant("slots"), SLOTS as f64);
+        assert_eq!(glsl::constant("voxel_edge"), VOXEL_EDGE);
     }
 }
