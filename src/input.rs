@@ -52,6 +52,26 @@ struct Pointer {
     position: Option<[f64; 2]>,
 }
 
+impl Pointer {
+    /// Whether the mouse turns the view while it is captured: as long as the compositor
+    /// keeps the cursor in its place, if it can.
+    fn is_turning(&self, is_captured: bool) -> bool {
+        is_captured && (self.is_locked || self.lock.is_none())
+    }
+
+    /// Hides the cursor exactly while the mouse turns the view.
+    fn set_cursor(&self, connection: &mut Connection<Object>, is_captured: bool) {
+        let Some(entered) = self.entered else { return };
+        if self.is_turning(is_captured) {
+            let no_image = [Uint(entered), Uint(0), Int(0), Int(0)];
+            connection.request(self.id, POINTER_SET_CURSOR, &no_image);
+        } else if let Some(shape) = self.shape {
+            let arguments = [Uint(entered), Uint(CURSOR_SHAPE_DEFAULT)];
+            connection.request(shape, CURSOR_SHAPE_SET_SHAPE, &arguments);
+        }
+    }
+}
+
 /// What the user does while the window has their attention.
 pub struct Input {
     surface: u32,
@@ -213,7 +233,7 @@ impl Input {
             (Object::Pointer, POINTER_ON_ENTER) => {
                 pointer.entered = Some(event.uint()?);
                 pointer.position = None;
-                self.apply_capture(connection);
+                pointer.set_cursor(connection, self.is_captured);
             }
             (Object::Pointer, POINTER_ON_MOTION) => {
                 let _time = event.uint()?;
@@ -221,7 +241,7 @@ impl Input {
                 // Without relative motion the cursor's own has to do.
                 if let Some(previous) = pointer.position.replace(position)
                     && pointer.motion.is_none()
-                    && self.is_captured
+                    && pointer.is_turning(self.is_captured)
                 {
                     self.look[0] += (position[0] - previous[0]) as f32;
                     self.look[1] -= (position[1] - previous[1]) as f32;
@@ -231,19 +251,21 @@ impl Input {
                 let _time = [event.uint()?, event.uint()?];
                 let _accelerated = [event.fixed()?, event.fixed()?];
                 let [right, down] = [event.fixed()?, event.fixed()?];
-                if self.is_captured && (pointer.is_locked || self.constraints.is_none()) {
+                if pointer.is_turning(self.is_captured) {
                     self.look[0] += right as f32;
                     self.look[1] -= down as f32;
                 }
             }
-            (Object::Lock, LOCK_ON_LOCKED) => pointer.is_locked = true,
-            (Object::Lock, LOCK_ON_UNLOCKED) => pointer.is_locked = false,
+            (Object::Lock, LOCK_ON_LOCKED | LOCK_ON_UNLOCKED) => {
+                pointer.is_locked = event.opcode == LOCK_ON_LOCKED;
+                pointer.set_cursor(connection, self.is_captured);
+            }
             _ => {}
         }
         Ok(())
     }
 
-    /// Locks and hides the cursor while the mouse is captured, and gives it back after.
+    /// Locks the cursor while the mouse is captured, and gives it back after.
     fn apply_capture(&mut self, connection: &mut Connection<Object>) {
         let Some(pointer) = &mut self.pointer else {
             return;
@@ -260,19 +282,100 @@ impl Input {
                     connection.make(constraints, LOCK_LOCK_POINTER, Object::Lock, &arguments);
                 pointer.lock = Some(lock);
             }
-            if let Some(entered) = pointer.entered {
-                let no_image = [Uint(entered), Uint(0), Int(0), Int(0)];
-                connection.request(pointer.id, POINTER_SET_CURSOR, &no_image);
-            }
-        } else {
-            if let Some(lock) = pointer.lock.take() {
-                connection.destroy(lock, LOCK_DESTROY);
-                pointer.is_locked = false;
-            }
-            if let (Some(shape), Some(entered)) = (pointer.shape, pointer.entered) {
-                let arguments = [Uint(entered), Uint(CURSOR_SHAPE_DEFAULT)];
-                connection.request(shape, CURSOR_SHAPE_SET_SHAPE, &arguments);
-            }
+        } else if let Some(lock) = pointer.lock.take() {
+            connection.destroy(lock, LOCK_DESTROY);
+            pointer.is_locked = false;
         }
+        pointer.set_cursor(connection, self.is_captured);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::window::tests::Scene;
+
+    const ENTRY: u32 = 5;
+
+    /// A window with a mouse that has entered it.
+    fn scene(interfaces: &[&str]) -> Scene {
+        let interfaces = [&["wl_seat", "wp_cursor_shape_manager_v1"], interfaces].concat();
+        let mut scene = Scene::new(&interfaces);
+        let seat = scene.id(Object::Seat);
+        let capabilities = [Uint(SEAT_KEYBOARD | SEAT_POINTER)];
+        (scene.send(seat, SEAT_ON_CAPABILITIES, &capabilities)).unwrap();
+        let pointer = scene.id(Object::Pointer);
+        let entry = [Uint(ENTRY), Uint(0), Int(0), Int(0)];
+        scene.send(pointer, POINTER_ON_ENTER, &entry).unwrap();
+        scene
+    }
+    /// Whether the last request about the cursor since the last call hid it.
+    fn hides_cursor(scene: &mut Scene) -> Option<bool> {
+        let pointer = scene.id(Object::Pointer);
+        let shape = scene.id(Object::Silent("wp_cursor_shape_device_v1"));
+        (scene.requests().iter())
+            .rev()
+            .find_map(|(id, opcode, arguments)| {
+                if (*id, *opcode) == (pointer, POINTER_SET_CURSOR) {
+                    assert_eq!(arguments[..], [ENTRY, 0, 0, 0]);
+                    return Some(true);
+                }
+                let is_shape = (*id, *opcode) == (shape, CURSOR_SHAPE_SET_SHAPE);
+                is_shape.then(|| assert_eq!(arguments[..], [ENTRY, CURSOR_SHAPE_DEFAULT]))?;
+                Some(false)
+            })
+    }
+    fn press_escape(scene: &mut Scene) -> Result<()> {
+        let keyboard = scene.id(Object::Keyboard);
+        let key = |state| [Uint(0), Uint(0), Uint(ESCAPE), Uint(state)];
+        scene.send(keyboard, KEYBOARD_ON_KEY, &key(1))?;
+        scene.send(keyboard, KEYBOARD_ON_KEY, &key(0))
+    }
+
+    #[test]
+    fn the_cursor_hides_only_while_the_mouse_turns_the_view() {
+        let mut scene = scene(&[
+            "zwp_relative_pointer_manager_v1",
+            "zwp_pointer_constraints_v1",
+        ]);
+        let turn = |scene: &mut Scene| {
+            let mouse = scene.id(Object::RelativePointer);
+            let step = [0, 0, 0, 0, 3 << 8, 2 << 8].map(Int);
+            (scene.send(mouse, RELATIVE_POINTER_ON_MOTION, &step)).unwrap();
+            scene.window.input.take_look()
+        };
+        assert_eq!(hides_cursor(&mut scene), Some(false));
+        assert_eq!(turn(&mut scene), [0.0; 2]);
+        let lock = scene.id(Object::Lock);
+        for _ in 0..2 {
+            scene.send(lock, LOCK_ON_LOCKED, &[]).unwrap();
+            assert_eq!(hides_cursor(&mut scene), Some(true));
+            assert_eq!(turn(&mut scene), [3.0, -2.0]);
+            // The compositor takes the mouse away, and may give it back.
+            scene.send(lock, LOCK_ON_UNLOCKED, &[]).unwrap();
+            assert_eq!(hides_cursor(&mut scene), Some(false));
+            assert_eq!(turn(&mut scene), [0.0; 2]);
+        }
+        scene.send(lock, LOCK_ON_LOCKED, &[]).unwrap();
+        press_escape(&mut scene).unwrap();
+        assert_eq!(hides_cursor(&mut scene), Some(false));
+        assert_eq!(turn(&mut scene), [0.0; 2]);
+        press_escape(&mut scene).unwrap();
+        assert_ne!(scene.id(Object::Lock), lock);
+        assert_eq!(hides_cursor(&mut scene), Some(false));
+    }
+
+    #[test]
+    fn without_a_lock_the_cursor_hides_at_once() {
+        let mut scene = scene(&[]);
+        assert_eq!(hides_cursor(&mut scene), Some(true));
+        let pointer = scene.id(Object::Pointer);
+        for x in [10, 14] {
+            let motion = [Uint(0), Int(x << 8), Int(0)];
+            scene.send(pointer, POINTER_ON_MOTION, &motion).unwrap();
+        }
+        assert_eq!(scene.window.input.take_look(), [4.0, 0.0]);
+        press_escape(&mut scene).unwrap();
+        assert_eq!(hides_cursor(&mut scene), Some(false));
     }
 }

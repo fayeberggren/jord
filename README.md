@@ -12,6 +12,10 @@ of Earth's size when drawn, without seams, poles, or edges.
 | `R` | Sprint |
 | `Escape` | Release or capture the mouse |
 
+The compositor may release the mouse as well, such as when you switch to another window. The
+cursor then shows. Some compositors, such as Fæheimr, capture the mouse again only when you
+click in the window.
+
 ## How it works
 
 Jord draws no triangles: for each pixel, the graphics card follows a ray through trees of
