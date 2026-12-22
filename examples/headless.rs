@@ -5,8 +5,9 @@
 //! headless benchmark [name=value]...
 //! ```
 //!
-//! Names: `width`, `height`, `mode` (normal, reference, steps), `x`, `z`, `above`
-//! (metres above the ground), `yaw`, `pitch` (degrees), `fov`, `frames`.
+//! Names: `width`, `height`, `mode` (normal, reference, steps), `latitude`, `longitude`
+//! (degrees), `north`, `east` (metres from there), `above` (metres above the ground), `yaw`
+//! (degrees to the right of north), `pitch`, `fov`, `frames`.
 
 use ash::vk;
 use jord::{
@@ -16,8 +17,9 @@ use jord::{
     renderer::{COLOUR_FORMAT, FRAMES_IN_FLIGHT, GpuTime, Mode, Output, Renderer},
     storage::SectorStorage,
     streaming::Streamer,
+    vector::{Vector, cross, length},
     view::View,
-    world::{VOXEL_EDGE, Voxel, VoxelCoordinate, World},
+    world::{VOXEL_EDGE, Voxel, World},
 };
 use std::{
     collections::HashMap,
@@ -26,8 +28,19 @@ use std::{
     time::{Duration, Instant},
 };
 
-const NAMES: [&str; 10] = [
-    "width", "height", "mode", "x", "z", "above", "yaw", "pitch", "fov", "frames",
+const NAMES: [&str; 12] = [
+    "width",
+    "height",
+    "mode",
+    "latitude",
+    "longitude",
+    "north",
+    "east",
+    "above",
+    "yaw",
+    "pitch",
+    "fov",
+    "frames",
 ];
 
 struct Settings(HashMap<String, String>);
@@ -98,7 +111,7 @@ impl Headless {
         })
     }
     fn stream(&mut self, camera: &Camera) -> Result<()> {
-        let view = View::new(camera, self.extent.height);
+        let view = View::new(camera, self.streamer.globe(), self.extent.height);
         let update = self.streamer.update(view, self.renderer.progress()?);
         self.update.merge(update);
         Ok(())
@@ -169,45 +182,58 @@ impl Headless {
     }
 }
 
-fn ground(x: f64, z: f64) -> f64 {
-    let terrain = World::default().terrain();
-    let voxel = |axis: f64| (axis / VOXEL_EDGE).floor() as i64;
-    f64::from(terrain.height(voxel(x), voxel(z))) * VOXEL_EDGE
+/// Moves a camera to a height above the ground, in metres.
+fn set_height(camera: &mut Camera, world: &World, above: f64) {
+    let distance = world.ground(camera.up()) + above;
+    camera.go([0.0, distance - length(camera.position), 0.0], 0.0);
 }
 
-/// Digs a cave as wide as it is high along the way to `x + length`, in metres.
-/// O(length * radius^3 edits).
-fn dig(streamer: &mut Streamer, [x, z]: [f64; 2], above: f64, length: f64) {
-    let voxel = |axis: f64| (axis / VOXEL_EDGE).floor() as i64;
+/// Digs a cave as wide as it is high at a height above the ground, some metres along the way to
+/// the right of a camera. O(length * radius^3 edits).
+fn dig(streamer: &mut Streamer, mut camera: Camera, above: f64, length: f64) {
+    let world = World::default();
     for step in 0..=length.ceil() as i32 {
-        let x = x + f64::from(step);
-        let middle = [x, ground(x, z) + above, z];
+        set_height(&mut camera, &world, above);
         // Wide and narrow places in turn.
         let radius = 3.0 + 1.5 * f64::from(step).sin();
-        let [columns, rows, layers] =
-            middle.map(|axis| voxel(axis - radius)..=voxel(axis + radius));
-        for x in columns {
-            for z in layers.clone() {
-                for y in rows.clone() {
-                    let place = [x, y, z].map(|axis| (axis as f64 + 0.5) * VOXEL_EDGE);
-                    let distance: f64 = (place.iter().zip(middle))
-                        .map(|(place, middle)| (place - middle).powi(2))
-                        .sum();
-                    if distance < radius * radius {
-                        streamer.set_voxel(VoxelCoordinate { x, y, z }, Voxel::Air);
-                    }
-                }
+        let axes = [
+            cross(camera.up(), camera.heading),
+            camera.up(),
+            camera.heading,
+        ];
+        // Half a voxel apart, as those are not all equally wide.
+        let half = VOXEL_EDGE / 2.0;
+        let steps = (radius / half) as i32;
+        for [x, y, z] in (-steps..=steps).flat_map(|x| {
+            (-steps..=steps).flat_map(move |y| (-steps..=steps).map(move |z| [x, y, z]))
+        }) {
+            let way = [x, y, z].map(|axis| f64::from(axis) * half);
+            if way.iter().map(|axis| axis * axis).sum::<f64>() < radius * radius {
+                let place: Vector = std::array::from_fn(|i| {
+                    camera.position[i] + (0..3).map(|j| way[j] * axes[j][i]).sum::<f64>()
+                });
+                streamer.set_voxel(world.voxel_around(place), Voxel::Air);
             }
         }
+        camera.go([1.0, 0.0, 0.0], 0.0);
     }
 }
 
 fn camera(settings: &Settings) -> Camera {
-    let (x, z) = (settings.number("x", 96.0), settings.number("z", -160.0));
-    let height = ground(x, z) + settings.number("above", 2.0);
-    let mut camera = Camera::new(height, settings.number("pitch", -15.0).to_radians() as f32);
-    camera.position = [x, height, z];
-    camera.yaw = settings.number("yaw", 0.0).to_radians() as f32;
+    let [latitude, longitude] = [("latitude", 0.0), ("longitude", 53.13)]
+        .map(|(name, default)| settings.number(name, default).to_radians());
+    let up = [
+        latitude.cos() * longitude.cos(),
+        latitude.sin(),
+        latitude.cos() * longitude.sin(),
+    ];
+    let world = World::default();
+    let pitch = settings.number("pitch", -15.0).to_radians() as f32;
+    let mut camera = Camera::new(up, world.globe().radius, pitch);
+    let [east, north] = ["east", "north"].map(|name| settings.number(name, 0.0));
+    camera.go([east, 0.0, north], 0.0);
+    set_height(&mut camera, &world, settings.number("above", 2.0));
+    camera.turn(settings.number("yaw", 0.0).to_radians());
     camera.fov = settings.number("fov", 85.0) as f32;
     camera
 }
@@ -218,6 +244,7 @@ fn percentile(sorted: &[f64], share: f64) -> f64 {
 
 fn benchmark(settings: &Settings) -> Result<()> {
     let mut headless = Headless::new(settings)?;
+    let world = World::default();
     let frames = settings.number("frames", 600.0) as u32;
     // Name, height above the ground, pitch, degrees turned per frame, metres
     // moved per frame, and whether the way is a cave.
@@ -234,21 +261,24 @@ fn benchmark(settings: &Settings) -> Result<()> {
     for (name, above, pitch, turn, speed, is_cave) in paths {
         let mut view = camera(settings);
         view.pitch = f32::to_radians(pitch);
-        let start = view.position;
-        view.position[1] = ground(start[0], start[2]) + above;
+        set_height(&mut view, &world, above);
         if is_cave {
             let length = f64::from(frames) * speed;
-            dig(&mut headless.streamer, [start[0], start[2]], above, length);
+            dig(&mut headless.streamer, view, above, length);
         }
         headless.settle(&view)?;
         let (mut trace, mut total) = (Vec::new(), Vec::new());
+        let mut turned = 0.0;
         // The first time read belongs to a thumbnail.
         for frame in 0..=frames {
-            view.yaw = f32::to_radians(frame as f32 * turn);
-            view.position[0] = start[0] + f64::from(frame) * speed;
-            view.position[1] = ground(view.position[0], view.position[2]) + above;
             headless.stream(&view)?;
             headless.render(&view, headless.extent)?;
+            // On to the east, whichever way the view turns.
+            view.turn(-turned);
+            view.go([speed, 0.0, 0.0], 0.0);
+            set_height(&mut view, &world, above);
+            turned += f64::to_radians(turn);
+            view.turn(turned);
             let time = headless.renderer.gpu_time(FRAMES_IN_FLIGHT - 1)?;
             if frame > 0 {
                 trace.push(time.trace);

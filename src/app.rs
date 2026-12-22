@@ -10,9 +10,10 @@ use crate::{
     storage::SectorStorage,
     streaming::Streamer,
     system::processor_time,
+    vector::Vector,
     view::View,
     window::Window,
-    world::{VOXEL_EDGE, World},
+    world::World,
 };
 use std::{
     thread,
@@ -94,15 +95,12 @@ impl Timing {
     }
 }
 
-/// Where the game starts: above the ground, looking slightly down.
+/// The direction from the planet's centre to where the game starts.
+const START: Vector = [0.6, 0.0, 0.8];
+/// Above the ground there, looking slightly down.
 fn first_camera(world: &World) -> Camera {
-    let mut camera = Camera::new(40.0, f32::to_radians(-15.0));
-    let [x, _, z] = camera
-        .position
-        .map(|axis| (axis / VOXEL_EDGE).floor() as i64);
-    let ground = f64::from(world.terrain().height(x, z)) * VOXEL_EDGE;
-    camera.position[1] = camera.position[1].max(ground + 2.0);
-    camera
+    let distance = world.ground(START) + 2.0;
+    Camera::new(START, distance, f32::to_radians(-15.0))
 }
 
 /// Leaves most of the processor to other programs.
@@ -120,6 +118,8 @@ pub fn run() -> Result<()> {
     let mut presenter = Presenter::new(gpu.clone(), &mut window)?;
     let mut renderer = Renderer::new(gpu.clone(), Mode::Normal)?;
     let world = World::default();
+    let globe = world.globe();
+    let core = globe.core();
     let mut camera = first_camera(&world);
     let mut streamer = Streamer::new(
         world,
@@ -165,13 +165,16 @@ pub fn run() -> Result<()> {
         }
         let [right, up] = window.input.take_look();
         camera.look(right, up);
-        camera.update(movement, clock.step() as f32);
+        camera.update(movement, clock.step() as f32, core);
 
         let (extent, is_new) = presenter.resize(&mut window, size)?;
         if is_new {
             drawn = None;
         }
-        update.merge(streamer.update(View::new(&camera, extent.height), renderer.progress()?));
+        update.merge(streamer.update(
+            View::new(&camera, globe, extent.height),
+            renderer.progress()?,
+        ));
         let is_changed = update.changed || renderer.is_unfinished();
         if !is_changed && drawn == Some((camera, size)) {
             settled = Some((movement, size));

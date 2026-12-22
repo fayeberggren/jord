@@ -2,6 +2,10 @@
 // src/frame.rs, src/openness.rs, src/renderer.rs, src/streaming.rs, src/sector.rs, and
 // src/surface.rs.
 //
+// The planet lies in memory as a flat map, on which full-size voxels are cubes of size one.
+// Positions there count from the camera, along x and z of the map and upwards along y. The
+// camera's own directions have the same axes, but lead through space, in metres.
+//
 // Positions inside a level are "cells": voxels of that level, counted from the
 // level box's origin, always in 0..cell_limit.
 #ifndef WORLD_GLSL
@@ -13,24 +17,26 @@
 
 const int level_count = 12;
 const int scale_count = 14;
-const float voxel_edge = 1.0 / 16.0; // Of a full-size voxel, in metres.
+const int path_terms = 7;
+const float path_reach = 0.25;
+const int corner_terms = 8;
 const int slots = 64;            // Sectors along each edge of a level.
 const int groups = slots / 4;
 const int cell_limit = slots * 256;
 
 struct Level {
     ivec3 camera_cell;
-    float voxel;             // Edge in metres.
+    float voxel;             // Edge in full-size voxels.
     vec3 camera_fraction;    // Camera position inside its cell.
     float chord;             // Longest stretch of a curved ray treated as straight, in metres.
     ivec3 minimum;           // Cells that are safe to read, with room for neighbours.
-    float summit;            // Highest solid of this and all coarser levels above the camera, in metres.
+    float summit;            // Highest solid of this and all coarser levels.
     ivec3 maximum;
     uint origin_slot;        // Table slot of the origin: y, x, z in one byte each.
     int lowest;              // Rows that hold everything solid.
     int highest;
     int buried;              // Rows below this one hold no air.
-    float bedrock;           // Lowest air of this and all coarser levels above the camera, in metres.
+    float bedrock;           // Lowest air of this and all coarser levels.
     uint loaded;
 };
 
@@ -67,17 +73,37 @@ struct Sector {
     uint slab;               // The root's, in steps of 1/128, as signed numbers of 16 bits.
 };
 layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Table { Sector at[]; };
+// The map around a corner of the cube, as `Corner` in src/globe.rs. Points are as in `Sight`,
+// and other lengths are in voxels.
+struct Corner {
+    vec2 point;
+    vec2 closeness;          // One divided by the point.
+    float size2;             // Square of its length.
+    vec2 cube;
+    vec2 scale;
+    vec2 place;
+    // Points for which the products with both are positive lie behind another corner.
+    vec2 gates[2];
+    vec2 pivot;              // The place of that,
+    vec2 turn;               // and by how much the map is turned there.
+};
 layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Frame {
     vec3 right;              // Scaled so that the image spans -1 to 1.
-    float planet_radius;
+    float radius;            // Of the planet at sea level, in voxels as high as there.
     vec3 up;
-    float camera_height;
+    float distance;          // From the planet's centre to the camera, in metres.
     vec3 forward;
     float pixel;             // Edge of a pixel at distance one, at the image centre.
     vec2 image;
-    float range;             // No ray gets further inside the largest box, in metres.
-    uint unused;
+    float range;             // No ray meets terrain further away, in metres.
+    uint corner_count;       // Of the corners that rays may get close to, closest first.
     Table table;
+    // For places closer than any corner: a power series of how far it is to the closest one.
+    vec2 chart[path_terms];
+    Corner corners[8];
+    float cap;               // How far the caps around corners reach,
+    float cap_angle;         // and that as seen from the planet's centre.
+    vec2 from_corner;        // The way from the closest corner to the camera, but for the cap.
     Level levels[level_count];
     Scale scales[scale_count];
     Contents groups[level_count * groups * groups * groups];
@@ -226,8 +252,8 @@ uvec2 read_leaf_near(Place place, ivec3 near, int level, uint origin_slot, ivec3
     return is_same ? leaf_at(place, cell) : read_leaf(level, origin_slot, cell);
 }
 
-// Whether a position relative to the camera, in metres, is in solid ground at the finest
-// level that is loaded there. O(levels).
+// Whether a position on the map is in solid ground at the finest level that is loaded there.
+// O(levels).
 bool is_solid_at(vec3 position)
 {
     [[dont_unroll]] for (int index = 0; index < level_count; ++index) {

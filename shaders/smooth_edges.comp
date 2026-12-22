@@ -36,7 +36,8 @@ void main()
     ivec2 pixel = edge_pixel(edge);
     vec4 colour = imageLoad(colours, pixel);
     uvec4 hit = imageLoad(hits, pixel);
-    Face face = face_at(pixel, hit);
+    Scene scene = scene_around(pixel, hit);
+    Face face = face_at(scene, pixel, hit);
     float strength = edge_strength(edge, colour);
     Border borders[4];
     vec3 beyond[4];
@@ -45,11 +46,11 @@ void main()
         ivec2 next = next_pixel(pixel, side);
         vec4 next_colour = imageLoad(colours, next);
         uvec4 next_hit = imageLoad(hits, next);
-        Face next_face = face_at(next, next_hit);
+        Face next_face = face_at(scene, next, next_hit);
         bool are_faces = is_face(next_hit);
         int kind = no_border;
-        if (is_edge_between(colour, face, next_colour, next_face, are_faces, strength)) {
-            kind = are_faces ? border_between(face, next_face, next - pixel, borders[side])
+        if (is_edge_between(scene, colour, face, next_colour, next_face, are_faces, strength)) {
+            kind = are_faces ? border_between(scene, face, next_face, next - pixel, borders[side])
                 : unclear_border;
         }
         is_clear = kind != unclear_border;

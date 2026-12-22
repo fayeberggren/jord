@@ -31,7 +31,7 @@ pub const GROUP: i64 = 4;
 /// Groups along each edge of a level.
 pub const GROUPS: usize = (SLOTS / GROUP) as usize;
 
-/// In sectors of a level, from the centre of the world.
+/// In sectors of a level: along x and z of the map, and above sea level along y.
 pub type SectorPosition = [i64; 3];
 
 /// A box in sector coordinates of its level.
@@ -133,6 +133,12 @@ impl Update {
     }
 }
 
+/// The square of how far the middle of a column is from the camera, both in sectors.
+pub fn square_distance([x, z]: [i64; 2], camera: [f64; 3]) -> i64 {
+    let offset = [x as f64 + 0.5 - camera[0], z as f64 + 0.5 - camera[2]];
+    (offset[0] * offset[0] + offset[1] * offset[1]) as i64
+}
+
 fn column_index(x: i64, z: i64) -> usize {
     slot(z) * SLOTS as usize + slot(x)
 }
@@ -227,6 +233,23 @@ impl Level {
     /// Whether a sector is loaded or being loaded.
     pub fn holds(&self, position: SectorPosition) -> bool {
         self.boxes().any(|bounds| bounds.contains(position))
+    }
+    /// The rows of a column that are loaded or being loaded, and a height below all of them.
+    pub fn held(&self, [x, z]: [i64; 2]) -> Option<(u64, i64)> {
+        let bottom = self.boxes().map(|bounds| bounds.minimum[1]).min()?;
+        let rows = self
+            .boxes()
+            .fold(0, |rows, bounds| rows | bounds.rows(x, z));
+        Some((rows, bottom))
+    }
+    /// The columns from the first ones to the last ones along x and z that hold anything, with
+    /// the rows that are loaded. O(SLOTS^2).
+    pub fn loaded(&self, first: [i64; 2], last: [i64; 2]) -> BTreeMap<[i64; 2], u64> {
+        (self.boxes().flat_map(LevelBox::columns))
+            .filter(|column| (0..2).all(|i| (first[i]..=last[i]).contains(&column[i])))
+            .map(|[x, z]| ([x, z], self.columns[column_index(x, z)].loaded))
+            .filter(|(_, rows)| *rows != 0)
+            .collect()
     }
     /// Lets boxes try again that did not fit in memory.
     pub fn retry(&mut self) {
@@ -393,10 +416,8 @@ impl Level {
             if rows == 0 {
                 continue;
             }
-            let offset = [x as f64 + 0.5 - camera[0], z as f64 + 0.5 - camera[2]];
-            let distance = (offset[0] * offset[0] + offset[1] * offset[1]) as i64;
             jobs.push(ColumnJob {
-                priority: (is_growth, level, distance),
+                priority: (is_growth, level, square_distance([x, z], camera)),
                 column: SectorColumn { level, x, z },
                 bottom: bounds.minimum[1],
                 rows,

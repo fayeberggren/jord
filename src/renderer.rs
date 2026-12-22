@@ -356,7 +356,7 @@ impl Renderer {
     ) -> Result<()> {
         self.wait_until_unfinished(FRAMES_IN_FLIGHT - 1)?;
         let targets = (self.targets.as_ref()).ok_or("The renderer has no size yet")?;
-        let position = camera.position;
+        let position = streamer.camera();
         let visible = |level| streamer.visible(level);
         let jobs = self.openness.advance(position, visible, &update.replaced);
         let uniform = FrameUniform::new(

@@ -12,11 +12,22 @@ layout(local_size_x = tile, local_size_y = tile) in;
 // between them.
 const float greatest_width = 4.0 * 256.0;
 
-// The rays around a beam from a distance on, for a line that follows it on or back.
-Beam beam_at(Level level, float t, float direction)
+// The rays around a beam from a distance on, for a line that follows it on or back. Around there,
+// a metre leads across `crowding` voxels.
+Beam beam_at(Level level, float t, float direction, float crowding)
 {
-    vec2 width = node_width / level.voxel * vec2(t, direction);
+    vec2 width = node_width * crowding / level.voxel * vec2(t, direction);
     return Beam(width, beam_spread * width);
+}
+
+// How much closer or further than a beam its rays can meet the same child, `t` metres away:
+// less than its diagonal, and a little for rounding.
+float margin_at(vec3 direction, float t)
+{
+    Ground ground = ground_at(direction, t);
+    // A child is as many voxels high as it is wide, wherever those are narrow.
+    float edge = node_width * t * crowding(ground) / min(length(ground.slope.turn), ground.rise);
+    return sqrt(3.0) * edge + 2.0 / ground.rise;
 }
 
 // How far the rays around a beam can go without seeing anything, in metres. Ends at the first
@@ -25,7 +36,7 @@ Beam beam_at(Level level, float t, float direction)
 float first_contact(vec3 direction, bool starts_inside)
 {
     Walk walk = Walk(starts_inside, ample_steps);
-    float t = 0.0;
+    Reached place = reached_after(direction, 0.0);
     // How deep the beam is when it leaves the largest box.
     float last_height = starts_inside ? ray_path(direction, frame.range).y : 0.0;
     for (int index = 0; index < level_count; ++index) {
@@ -34,32 +45,35 @@ float first_contact(vec3 direction, bool starts_inside)
         }
         Level level = frame.levels[index];
         [[dont_unroll]] for (int i = 0; i < line_limit; ++i) {
+            float t = place.t;
             if (t >= frame.range) {
                 return endless;
             }
-            Stretch stretch = stretch_at(level, direction, t);
+            Stretch stretch = stretch_at(level, direction, place);
             // Seen from here on, no ray around the beam can meet anything.
-            float height = stretch.from.y;
-            float around = node_width * t;
+            float height = place.position.y;
+            // Up to the end of the stretch, a corner can get half as far away.
+            float crowd = crowding(ground_at(direction, t)) * (frame.corner_count > 0u ? 1.2 : 1.0);
+            float around = node_width * crowd * t;
             bool is_over = walk.is_inside ? max(height, last_height) + around < level.bedrock
                 : height - around > level.summit
-                    && stretch.line.velocity.y >= node_width / level.voxel;
+                    && stretch.line.velocity.y >= node_width * crowd / level.voxel;
             if (is_over) {
                 return endless;
             }
             if (stretch.end <= 0.0) {
                 break;
             }
-            Beam beam = beam_at(level, t, 1.0);
+            Beam beam = beam_at(level, t, 1.0, crowd);
             if (beam.width.x + beam.width.y * stretch.end >= greatest_width) {
                 return t;
             }
             Find find;
             if (search(true, beam, index, level, stretch.line, 0.0, stretch.end, starts_inside,
                 walk, find)) {
-                return t + find.entry;
+                return along_stretch(direction, level, place, stretch, find.entry);
             }
-            t += stretch.end;
+            place = end_of(direction, level, place, stretch);
             if (stretch.is_last) {
                 break;
             }
@@ -92,11 +106,11 @@ float last_contact(vec3 direction, float nearest)
             if (t <= nearest) {
                 return nearest;
             }
-            float end = min(level.chord, t);
+            float end = min(chord_at(level, direction, t, false), t);
             vec3 from = ray_path(direction, t);
-            vec3 velocity = -ray_velocity(direction, t - end, end) / level.voxel;
+            vec3 velocity = (ray_path(direction, t - end) - from) / (end * level.voxel);
             Line line = make_line(level, from, velocity);
-            float first = max(box_crossing(line, level.minimum, level.maximum).x, 0.0);
+            vec2 inside = box_crossing(line, level.minimum, level.maximum);
             bool is_last = false;
             if (finer >= 0) {
                 Level next = frame.levels[finer];
@@ -105,19 +119,23 @@ float last_contact(vec3 direction, float nearest)
                 is_last = crossing.x < min(end, crossing.y);
                 end = is_last ? max(crossing.x, 0.0) : end;
             }
-            Beam beam = beam_at(level, t, -1.0);
+            float crowd = crowding(ground_at(direction, t)) * (frame.corner_count > 0u ? 1.2 : 1.0);
+            Beam beam = beam_at(level, t, -1.0, crowd);
             if (beam.width.x >= greatest_width) {
                 return t;
             }
             bool was_inside = walk.is_inside;
+            inside = vec2(max(inside.x, 0.0), min(inside.y, end));
             Find find;
-            if (search(true, beam, index, level, line, first, end, false, walk, find)) {
-                return t - find.entry;
+            if (inside.x < inside.y && search(true, beam, index, level, line, inside.x, inside.y,
+                false, walk, find)) {
+                return corrected(direction, t - find.entry,
+                    from + line.velocity * level.voxel * find.entry);
             }
             if (walk.is_inside != was_inside) {
                 return t;
             }
-            t -= end;
+            t = corrected(direction, t - end, from + line.velocity * level.voxel * end);
             if (is_last) {
                 break;
             }
@@ -143,7 +161,9 @@ void main()
     if (nearest < endless) {
         // Rays from the air end where they meet the ground, so nothing behind it matters.
         bool is_final = !is_inside && ray_path(direction, frame.range).y < 0.0;
-        range = vec2(nearest, is_final ? frame.range : last_contact(direction, nearest));
+        float furthest = is_final ? frame.range : last_contact(direction, nearest);
+        range = vec2(max(nearest - margin_at(direction, nearest), 0.0),
+            furthest + margin_at(direction, furthest));
     }
     imageStore(beams, beam, vec4(range, 0.0, 0.0));
 }

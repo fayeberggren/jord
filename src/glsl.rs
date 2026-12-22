@@ -3,6 +3,7 @@
 
 const SOURCES: &[&str] = &[
     include_str!("../shaders/world.glsl"),
+    include_str!("../shaders/rays.glsl"),
     include_str!("../shaders/beams.glsl"),
     include_str!("../shaders/edges.glsl"),
     include_str!("../shaders/image.glsl"),
@@ -16,6 +17,17 @@ pub fn assert_constants(expected: &[(&str, f64)]) {
     for (name, value) in expected {
         assert_eq!(constant(name), *value, "{name}");
     }
+}
+
+/// The values of a constant array of numbers.
+pub fn constant_array(name: &str) -> Vec<f64> {
+    let start = format!("\nconst float {name}[");
+    let (_, after) = (SOURCES.iter())
+        .find_map(|source| source.split_once(&start))
+        .unwrap_or_else(|| panic!("no constant array is called {name}"));
+    let (_, values) = after.split_once("](").expect("a list of values");
+    let (values, _) = values.split_once(");").expect("the end of the list");
+    values.split(',').map(evaluate).collect()
 }
 
 fn constant(name: &str) -> f64 {

@@ -8,7 +8,7 @@
 
 use crate::{
     level::{LevelBox, SectorPosition},
-    world::{SECTOR_EDGE, VOXEL_EDGE},
+    world::SECTOR_EDGE,
 };
 
 pub const SCALES: usize = 14;
@@ -86,7 +86,7 @@ impl Default for Openness {
     }
 }
 impl Openness {
-    /// Follows the camera, in metres, and returns the blocks to fill before the next
+    /// Follows the camera, in full-size voxels, and returns the blocks to fill before the next
     /// frame, grouped by scale. `visible` gives the visible box of a level, and
     /// `replaced` lists the sectors inside those that have changed.
     /// O(blocks of every cube that moves or is incomplete + blocks that take part in each
@@ -122,7 +122,7 @@ impl Openness {
         self.is_unfinished
     }
 
-    /// Describes the cubes for a camera position in metres, once the jobs are done.
+    /// Describes the cubes for a camera position in full-size voxels, once the jobs are done.
     /// O(blocks of every incomplete cube).
     pub fn uniform(&self, camera: [f64; 3]) -> [ScaleUniform; SCALES] {
         std::array::from_fn(|index| {
@@ -150,9 +150,9 @@ impl Scale {
         }
     }
 
-    /// Converts a position from metres to blocks.
+    /// Converts a position from full-size voxels to blocks.
     fn in_blocks(&self, position: [f64; 3]) -> [f64; 3] {
-        let edge = VOXEL_EDGE * ((self.cells * BLOCK) << self.level) as f64;
+        let edge = ((self.cells * BLOCK) << self.level) as f64;
         position.map(|axis| axis / edge)
     }
 
@@ -321,9 +321,9 @@ mod tests {
         assert_eq!(glsl::layout("OpennessJob"), (job, size_of::<FillJob>()));
     }
 
-    /// A visible box of 20 sectors around a position in metres.
+    /// A visible box of 20 sectors around a position in full-size voxels.
     fn around(camera: [f64; 3], level: usize) -> LevelBox {
-        let sector = VOXEL_EDGE * ((SECTOR_EDGE as i64) << level) as f64;
+        let sector = ((SECTOR_EDGE as i64) << level) as f64;
         LevelBox {
             minimum: camera.map(|axis| (axis / sector).round() as i64 - 10),
             span: 20,
@@ -374,7 +374,7 @@ mod tests {
     fn cubes_fill_up_and_follow_the_camera() {
         let mut openness = Openness::default();
         let mut texture = Texture::default();
-        let mut camera = [-1234.5, 77.0, 98765.4];
+        let mut camera = [-19752.5, 1232.0, 1580246.4];
         let advance = |openness: &mut Openness, texture: &mut Texture, camera| {
             let visible = |level| Some(around(camera, level));
             let jobs = openness.advance(camera, visible, &[]);
@@ -394,7 +394,7 @@ mod tests {
         }
         for _ in 0..150 {
             // Three times sprinting speed at 60 frames per second.
-            camera = [camera[0] + 0.2, camera[1] - 0.05, camera[2] - 0.25];
+            camera = [camera[0] + 3.2, camera[1] - 0.8, camera[2] - 4.0];
             advance(&mut openness, &mut texture, camera);
             texture.assert_covers(&openness, camera);
             assert!(openness.uniform(camera).iter().all(nearly_complete));
@@ -403,7 +403,7 @@ mod tests {
 
     #[test]
     fn hidden_levels_and_changed_sectors_are_filled_again() {
-        let camera = [5.0, 6.0, 7.0];
+        let camera = [80.0, 96.0, 112.0];
         let mut openness = Openness::default();
         let settle = |openness: &mut Openness, replaced: &[(usize, SectorPosition)], hidden| {
             let visible = |level| (Some(level) != hidden).then(|| around(camera, level));

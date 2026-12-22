@@ -22,7 +22,7 @@ vec2 group_range()
     for (int i = 0; i < beams_around.length(); ++i) {
         range = widened(range, beams_around[i]);
     }
-    return safe_range(range);
+    return range;
 }
 
 void main()

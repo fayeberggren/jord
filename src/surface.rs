@@ -126,9 +126,6 @@ vectorised! {
 /// terrain can have. O(SECTOR_EDGE^2).
 pub fn fit_tiles(heights: &[f32], tops: &[i32], level: u32, tiles: &mut [Tile]) {
     let scale = 1.0 / (1u32 << level) as f32;
-    // Heights are sampled at full-size voxel centres, which lie half such a voxel
-    // beyond the centre of a coarser column.
-    let excess = if level == 0 { 0.0 } else { 0.5 * scale };
     let (heights, tops) = (heights.as_chunks::<SECTOR_EDGE>().0, tops.as_chunks::<SECTOR_EDGE>().0);
     let rows = heights.as_chunks::<LEAF_EDGE>().0.iter().zip(tops.as_chunks::<LEAF_EDGE>().0);
     for ((heights, tops), tiles) in rows.zip(tiles.as_chunks_mut::<SECTOR_LEAVES>().0) {
@@ -158,7 +155,7 @@ pub fn fit_tiles(heights: &[f32], tops: &[i32], level: u32, tiles: &mut [Tile]) 
             let (low, high) = (lowest[x], highest[x]);
             *tile = Tile {
                 normal: [-slope_x * share, share, -slope_z * share],
-                height: (a + b) * 0.25 * scale - excess * (slope_x + slope_z),
+                height: (a + b) * 0.25 * scale,
                 rows: [
                     low[0].min(low[1]).min(low[2].min(low[3])) - 1 - hidden,
                     high[0].max(high[1]).max(high[2].max(high[3])),

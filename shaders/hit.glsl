@@ -11,14 +11,16 @@ struct Hit {
     int axis;                // Of the face.
     float t;                 // Metres along the ray.
     uint plane;              // Word offset of the leaf's plane in the sector, or zero.
-    // These two follow from the others and the ray.
+    // These follow from the others and the ray.
     vec3 position;           // Inside the cell, 0 to 1.
-    vec3 velocity;           // Of the ray there, in cells per metre.
+    Ground ground;           // Around it.
+    vec3 velocity;           // Of the ray there, in full-size voxels per metre.
 };
 
 Hit no_hit()
 {
-    return Hit(false, 0, ivec3(0), 0, endless, 0u, vec3(0.0), vec3(0.0));
+    Ground nowhere = Ground(vec3(0.0), Slope(vec2(0.0), vec2(0.0)), 0.0);
+    return Hit(false, 0, ivec3(0), 0, endless, 0u, vec3(0.0), nowhere, vec3(0.0));
 }
 Hit make_hit(int index, ivec3 cell, int axis, float t, uint plane, vec3 direction)
 {
@@ -30,7 +32,8 @@ Hit make_hit(int index, ivec3 cell, int axis, float t, uint plane, vec3 directio
     hit.axis = axis;
     hit.t = t;
     hit.plane = plane;
-    hit.velocity = ray_velocity(direction, t, level.chord) / level.voxel;
+    hit.ground = ground_at(direction, t);
+    hit.velocity = on_map(hit.ground, direction);
     hit.position = clamp(ray_path(direction, t) / level.voxel + level.camera_fraction
         + vec3(level.camera_cell - cell), 0.0, 1.0);
     hit.position[axis] = hit.velocity[axis] < 0.0 ? 1.0 : 0.0;

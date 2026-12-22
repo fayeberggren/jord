@@ -12,22 +12,47 @@
 // No ray needs more lines than this to cross a level.
 const int line_limit = 128;
 
-// The part of a view ray through a level, from some distance on, that is as good as straight.
+// Where a view ray has got to.
+struct Reached {
+    float t;                 // Metres from the camera.
+    vec3 position;           // On the map.
+};
+Reached reached_after(vec3 direction, float t)
+{
+    return Reached(t, ray_path(direction, t));
+}
+
+// The part of a view ray through a level, from some place on, that is as good as straight.
 struct Stretch {
-    vec3 from;               // Relative to the camera, in metres.
     Line line;
     float end;               // Metres along it. Not positive outside the level's box.
     bool is_last;            // It ends where the ray leaves the box.
+    Reached next;              // Where it would end without the box.
 };
-Stretch stretch_at(Level level, vec3 direction, float t)
+Stretch stretch_at(Level level, vec3 direction, Reached from)
 {
     Stretch stretch;
-    stretch.from = ray_path(direction, t);
-    stretch.line = make_line(level, stretch.from, ray_velocity(direction, t, level.chord) / level.voxel);
+    float length = chord_at(level, direction, from.t, true);
+    stretch.next = reached_after(direction, from.t + length);
+    vec3 way = stretch.next.position - from.position;
+    stretch.line = make_line(level, from.position, way / (length * level.voxel));
     float leave = box_crossing(stretch.line, level.minimum, level.maximum).y;
-    stretch.end = min(leave, level.chord);
-    stretch.is_last = leave <= level.chord;
+    stretch.end = min(leave, length);
+    stretch.is_last = leave <= length;
     return stretch;
+}
+// How far the ray has got some metres along a stretch.
+float along_stretch(vec3 direction, Level level, Reached from, Stretch stretch, float way)
+{
+    vec3 position = from.position + stretch.line.velocity * level.voxel * way;
+    return corrected(direction, from.t + way, position);
+}
+Reached end_of(vec3 direction, Level level, Reached from, Stretch stretch)
+{
+    if (!stretch.is_last) {
+        return stretch.next;
+    }
+    return reached_after(direction, along_stretch(direction, level, from, stretch, stretch.end));
 }
 
 // Finds the first voxel that is visible along a view ray between two distances from the
@@ -38,10 +63,10 @@ Hit trace(vec3 direction, float start, float limit, inout uint steps_left)
 {
     bool starts_inside = results.is_camera_inside != 0u;
     Walk walk;
-    walk.is_inside = starts_inside && (start == 0.0 || is_solid_at(ray_path(direction, start)));
+    Reached place = reached_after(direction, start);
+    walk.is_inside = starts_inside && (start == 0.0 || is_solid_at(place.position));
     walk.steps_left = steps_left;
-    float t = start;
-    float lowest_point = -direction.y * (frame.planet_radius + frame.camera_height);
+    float lowest_point = -direction.y * frame.distance;
     // How deep the ray is when it leaves the largest box.
     float last_height = walk.is_inside ? ray_path(direction, frame.range).y : 0.0;
     for (int index = 0; index < level_count; ++index) {
@@ -50,16 +75,16 @@ Hit trace(vec3 direction, float start, float limit, inout uint steps_left)
         }
         Level level = frame.levels[index];
         [[dont_unroll]] for (int i = 0; i < line_limit; ++i) {
-            if (t >= limit || walk.steps_left == 0u) {
+            if (place.t >= limit || walk.steps_left == 0u) {
                 return no_hit();
             }
-            Stretch stretch = stretch_at(level, direction, t);
+            Stretch stretch = stretch_at(level, direction, place);
             // Rays only ever bend upwards. Beyond its lowest point, a ray would only come out
             // of the ground where the planet curves away from it, up to hundreds of kilometres
             // away.
-            float height = stretch.from.y;
+            float height = place.position.y;
             bool is_over = walk.is_inside
-                ? max(height, last_height) < level.bedrock || direction.y < 0.0 && t > lowest_point
+                ? max(height, last_height) < level.bedrock || direction.y < 0.0 && place.t > lowest_point
                 : height > level.summit && stretch.line.velocity.y >= 0.0;
             if (is_over) {
                 return no_hit();
@@ -72,9 +97,10 @@ Hit trace(vec3 direction, float start, float limit, inout uint steps_left)
                 stretch.end, starts_inside, walk, find);
             steps_left = walk.steps_left;
             if (is_found) {
-                return make_hit(index, find.cell, find.axis, t + find.entry, find.plane, direction);
+                float t = along_stretch(direction, level, place, stretch, find.entry);
+                return make_hit(index, find.cell, find.axis, t, find.plane, direction);
             }
-            t += stretch.end;
+            place = end_of(direction, level, place, stretch);
             if (stretch.is_last) {
                 break;
             }

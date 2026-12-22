@@ -11,7 +11,7 @@ struct Line {
     vec3 velocity;           // Cells per metre, never zero.
     vec3 slowness;
 };
-// Starts at a position relative to the camera, in metres.
+// Starts at a position on the map.
 Line make_line(Level level, vec3 from, vec3 velocity)
 {
     vec3 position = from / level.voxel + level.camera_fraction;

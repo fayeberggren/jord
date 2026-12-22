@@ -1,6 +1,7 @@
 //! Keeps nested boxes of voxels loaded around the camera.
 //!
-//! [`Level`] `n` is a cube of sectors whose voxels have an edge of 2^n base voxels.
+//! The boxes lie in the flat [`Map`] of the planet, where the camera's place never jumps.
+//! [`Level`] `n` is a cube of sectors whose voxels have an edge of 2^n full-size ones.
 //! [`Workers`] build the sectors; [`Streamer::update`] only decides what to load, and in how
 //! much memory.
 //!
@@ -9,17 +10,19 @@
 //! dropped sector is free once they have finished.
 
 use crate::{
-    bits::set_bits,
-    level::{Contents, FIRST_SPAN, LEVELS, Level, LevelBox, SLACK, SPANS, Update},
-    sector::SectorColumn,
+    globe::{Globe, Map},
+    level::{Contents, FIRST_SPAN, LEVELS, Level, LevelBox, SLACK, SPANS, Update, square_distance},
+    placement::{columns_with, is_shown_alike},
+    sector::{Scene, SectorColumn},
     storage::{Retired, SectorStorage},
     torus::slot,
+    vector::Vector,
     view::View,
-    workers::{BuiltColumn, ColumnJob, Workers},
+    workers::{BuiltColumn, ColumnJob, Priority, Workers},
     world::{MAXIMUM_EDIT_LEVEL, SECTOR_EDGE, Voxel, VoxelCoordinate, World},
 };
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, RwLock},
     time::{Duration, Instant},
 };
@@ -65,62 +68,72 @@ impl MemoryLimit {
     }
 }
 
-/// A sector: its column and its height in that.
-type Sector = (SectorColumn, i64);
+/// Some rows of some columns: a bit for each, by its place in the torus.
+type Rows = BTreeMap<SectorColumn, u64>;
 
-/// The sectors that have to be built again after edits.
+/// The sectors that have to be built again, as an edit changed them or the map shows something
+/// else there now.
 #[derive(Default)]
 struct Rebuilds {
-    waiting: BTreeSet<Sector>,
-    /// Those with a job. Further edits wait for it, so that a sector which changes all
-    /// the time never takes more than one worker.
-    building: BTreeSet<Sector>,
+    waiting: Rows,
+    /// Those with a job. Further changes wait for it, so that a sector which changes all the
+    /// time never takes more than one worker.
+    building: Rows,
     /// Those that did not fit in memory. They look as before until there is room.
-    postponed: BTreeSet<Sector>,
+    postponed: Rows,
 }
 impl Rebuilds {
-    /// Adds the sectors that a voxel is in, one of each level with edits. O(log sectors).
-    fn add(&mut self, p: VoxelCoordinate) {
-        for level in 0..=MAXIMUM_EDIT_LEVEL {
-            let shift = level + SECTOR_EDGE.trailing_zeros();
-            let [x, y, z] = [p.x, p.y, p.z].map(|axis| axis >> shift);
-            self.waiting.insert((SectorColumn { level, x, z }, y));
-        }
+    /// O(log columns).
+    fn add(&mut self, column: SectorColumn, rows: u64) {
+        *self.waiting.entry(column).or_default() |= rows;
     }
     /// Jobs for the waiting sectors, one for all in a column. Those that no level holds are
-    /// forgotten. O(sectors * log sectors).
-    fn start(&mut self, is_held: impl Fn(&Sector) -> bool) -> Vec<ColumnJob> {
-        let (blocked, mut ready): (BTreeSet<_>, BTreeSet<_>) = (std::mem::take(&mut self.waiting)
-            .into_iter())
-        .partition(|sector| self.building.contains(sector));
-        self.waiting = blocked;
-        ready.retain(is_held);
-        let sectors: Vec<_> = ready.iter().copied().collect();
-        self.building.append(&mut ready);
-        (sectors.chunk_by(|a, b| a.0 == b.0))
-            .map(|sectors| ColumnJob {
-                // Before the boxes of the level.
-                priority: (false, sectors[0].0.level, -1),
-                column: sectors[0].0,
-                bottom: sectors[0].1,
-                rows: (sectors.iter()).fold(0, |rows, (_, y)| rows | 1 << slot(*y)),
-                target: None,
-            })
-            .collect()
-    }
-    /// Takes in what became of a job from here. O(sectors * log sectors).
-    fn finish(&mut self, built: &BuiltColumn) {
-        for row in set_bits(built.job.rows) {
-            let sector = (built.job.column, built.job.position(row)[1]);
-            self.building.remove(&sector);
-            if built.failed >> row & 1 == 1 {
-                self.postponed.insert(sector);
+    /// forgotten. `held` returns what [`Level::held`] does, and `priority` that of a column.
+    /// O(columns * log columns).
+    fn start(
+        &mut self,
+        held: impl Fn(SectorColumn) -> Option<(u64, i64)>,
+        priority: impl Fn(SectorColumn) -> Priority,
+    ) -> Vec<ColumnJob> {
+        let mut jobs = Vec::new();
+        for (column, rows) in std::mem::take(&mut self.waiting) {
+            let building = self.building.get(&column).copied().unwrap_or(0);
+            if rows & building != 0 {
+                self.waiting.insert(column, rows & building);
+            }
+            let (held, bottom) = held(column).unwrap_or_default();
+            let ready = rows & held & !building;
+            if ready != 0 {
+                self.building.insert(column, building | ready);
+                jobs.push(ColumnJob {
+                    priority: priority(column),
+                    column,
+                    bottom,
+                    rows: ready,
+                    target: None,
+                });
             }
         }
+        jobs
     }
-    /// Lets sectors try again that did not fit in memory. O(postponed sectors).
+    /// Takes in what became of a job from here. O(log columns).
+    fn finish(&mut self, built: &BuiltColumn) {
+        let column = built.job.column;
+        if let Some(building) = self.building.get_mut(&column) {
+            *building &= !built.job.rows;
+            if *building == 0 {
+                self.building.remove(&column);
+            }
+        }
+        if built.failed != 0 {
+            *self.postponed.entry(column).or_default() |= built.failed;
+        }
+    }
+    /// Lets sectors try again that did not fit in memory. O(postponed columns * log columns).
     fn retry(&mut self) {
-        self.waiting.append(&mut self.postponed);
+        for (column, rows) in std::mem::take(&mut self.postponed) {
+            self.add(column, rows);
+        }
     }
     fn is_loading(&self) -> bool {
         !(self.waiting.is_empty() && self.building.is_empty())
@@ -128,7 +141,12 @@ impl Rebuilds {
 }
 
 pub struct Streamer {
-    world: Arc<RwLock<World>>,
+    scene: Arc<RwLock<Scene>>,
+    globe: Globe,
+    /// The scene's.
+    map: Map,
+    /// On the map, in full-size voxels: along x and z, and above sea level along y.
+    camera: [f64; 3],
     storage: Arc<SectorStorage>,
     workers: Workers,
     levels: [Level; LEVELS],
@@ -144,10 +162,16 @@ impl Streamer {
         workers: usize,
         notify: impl Fn() + Send + Sync + 'static,
     ) -> std::io::Result<Self> {
-        let (world, storage) = (Arc::new(RwLock::new(world)), Arc::new(storage));
+        let globe = world.globe();
+        let map = Map::new(globe, [0.0, 1.0, 0.0]);
+        let scene = Arc::new(RwLock::new(Scene { world, map }));
+        let storage = Arc::new(storage);
         Ok(Self {
-            workers: Workers::new(workers, &world, &storage, notify)?,
-            world,
+            workers: Workers::new(workers, &scene, &storage, notify)?,
+            scene,
+            globe,
+            map,
+            camera: [0.0; 3],
             storage,
             levels: std::array::from_fn(Level::new),
             rebuilds: Rebuilds::default(),
@@ -161,6 +185,18 @@ impl Streamer {
         })
     }
 
+    pub fn globe(&self) -> Globe {
+        self.globe
+    }
+    /// How the planet was rolled out in the last update.
+    pub fn map(&self) -> &Map {
+        &self.map
+    }
+    /// Where the camera was then: on the map along x and z, and above sea level along y, in
+    /// full-size voxels.
+    pub fn camera(&self) -> [f64; 3] {
+        self.camera
+    }
     pub fn visible(&self, level: usize) -> Option<LevelBox> {
         self.levels[level].visible()
     }
@@ -183,20 +219,58 @@ impl Streamer {
     }
 
     /// Changes one voxel; the affected sectors are rebuilt in the background. The cost of
-    /// [`World::set_voxel`], and O(log sectors to rebuild).
+    /// [`World::set_voxel`], and O(log columns to rebuild).
     pub fn set_voxel(&mut self, p: VoxelCoordinate, value: Voxel) -> bool {
-        let changed = self.world.write().unwrap().set_voxel(p, value);
+        let changed = self.scene.write().unwrap().world.set_voxel(p, value);
         if changed {
-            self.rebuilds.add(p);
+            for level in 0..=MAXIMUM_EDIT_LEVEL.min(self.globe.coarsest_level()) {
+                let y = (p.y >> level).div_euclid(SECTOR_EDGE as i64);
+                for column in columns_with(self.globe, &self.map, p.face, [p.x, p.z], level) {
+                    if self.levels[level as usize].holds([column.x, y, column.z]) {
+                        self.rebuilds.add(column, 1 << slot(y));
+                    }
+                }
+            }
         }
         changed
     }
 
+    /// Moves the map along with a direction from the planet's centre. The squares that show
+    /// something else now than `before` are out of the camera's sight, but may come into it
+    /// soon. O(1), and O(SLOTS^2 * log columns) for each level if there are any.
+    fn follow(&mut self, direction: Vector) -> [f64; 2] {
+        let before = self.map;
+        let place = self.map.follow(self.globe, direction);
+        if self.map == before {
+            return place;
+        }
+        self.scene.write().unwrap().map = self.map;
+        let squares: BTreeSet<_> = (before.tiles().chain(self.map.tiles()))
+            .map(|(square, _)| square)
+            .filter(|square| before.tile(*square) != self.map.tile(*square))
+            .collect();
+        for (level, state) in (0..=self.globe.coarsest_level()).zip(&self.levels) {
+            let edge = self.globe.edge >> level;
+            for square in &squares {
+                let [first, last] = [0, edge - 1].map(|inside| {
+                    square.map(|axis| (axis * edge + inside).div_euclid(SECTOR_EDGE as i64))
+                });
+                for ([x, z], rows) in state.loaded(first, last) {
+                    self.rebuilds.add(SectorColumn { level, x, z }, rows);
+                }
+            }
+        }
+        place
+    }
+
     /// Advances streaming without blocking.
-    /// O((finished and freed sectors + sectors to rebuild) * log of these), and
+    /// O((finished and freed sectors + columns to rebuild) * log of these), and
     /// O(SLOTS^2 * (GROUPS + log pending jobs)) for each level that changes.
     pub fn update(&mut self, view: View, frames: FrameProgress) -> Update {
         let mut update = Update::default();
+        let [x, z] = self.follow(view.direction);
+        let camera = [x, view.height, z];
+        self.camera = camera;
         (self.retired).advance(frames.submitted, frames.completed, &self.storage);
         while let Some(built) = self.workers.finished() {
             self.accept(built, &mut update);
@@ -205,10 +279,17 @@ impl Streamer {
             self.levels.iter_mut().for_each(Level::retry);
             self.rebuilds.retry();
         }
+        let in_sectors = |level: u32| {
+            let edge = SECTOR_EDGE as f64 * f64::from(1u32 << level);
+            camera.map(|axis| axis / edge)
+        };
         let levels = &self.levels;
-        let is_held =
-            |(column, y): &Sector| levels[column.level as usize].holds([column.x, *y, column.z]);
-        self.workers.submit(self.rebuilds.start(is_held));
+        self.workers.submit(self.rebuilds.start(
+            |SectorColumn { level, x, z }| levels[level as usize].held([x, z]),
+            |SectorColumn { level, x, z }| {
+                (false, level, square_distance([x, z], in_sectors(level)))
+            },
+        ));
 
         self.memory.wanted = view.span;
         // Step by step, so that running out again costs little.
@@ -217,16 +298,17 @@ impl Streamer {
         }
         let limit = self.memory.span;
         let mut is_covered = false;
-        for (index, level) in self.levels.iter_mut().enumerate() {
+        let coarsest = self.globe.coarsest_level().min(LEVELS as u32 - 1);
+        for (index, level) in (0..=coarsest).zip(&mut self.levels) {
             let scale = SECTOR_EDGE as f64 * f64::from(1u32 << index);
             // The coarsest level has to end behind the horizon.
-            let least = if index + 1 == LEVELS {
+            let least = if index == coarsest {
                 2 * (view.reach / scale + SLACK).ceil() as i64
             } else {
                 0
             };
             let wanted = (view.span.min(limit).max(least)).clamp(*SPANS.start(), *SPANS.end());
-            let camera = view.camera.map(|axis| axis / scale);
+            let camera = in_sectors(index);
             update.changed |= level.finish_boxes(camera, &mut self.retired);
             // A level is needed when the finer boxes end before the horizon as they are now.
             if !is_covered {
@@ -241,9 +323,17 @@ impl Streamer {
         update
     }
 
-    /// Takes in a finished job. O(sectors * log(patches + sectors to rebuild)), and
+    /// Takes in a finished job. O(sectors * log patches + log(columns to rebuild)), and
     /// O(SLOTS^2) when a box did not fit in memory.
     fn accept(&mut self, built: BuiltColumn, update: &mut Update) {
+        let maps = [&built.map, &self.map];
+        if maps[0] != maps[1] && !is_shown_alike(self.globe, maps, built.job.column) {
+            // The map has changed since the job began, so it has to be done again.
+            let trees = built.trees.into_iter();
+            self.retired.extend(trees.map(|tree| tree.allocation));
+            self.workers.submit(vec![built.job]);
+            return;
+        }
         let level = &mut self.levels[built.job.column.level as usize];
         if built.failed != 0 && !built.job.is_cancelled() {
             (self.memory).run_out(level.give_up(&built.job, &mut self.retired));
@@ -259,17 +349,26 @@ impl Streamer {
 mod tests {
     use super::*;
     use crate::{
+        globe::Face,
         level::{
             GROUP, GROUPS, Patches, SectorPosition, TABLE_ENTRIES, TableEntry, tests::table_index,
         },
         sector::SectorContent,
         storage::tests::{exhaust, host_storage, read},
+        terrain::{DEFAULT_SEED, Terrain, solid_top},
         tree::tree_voxel,
+        vector::unit,
         workers::Tree,
     };
     use std::{collections::VecDeque, sync::Weak};
 
     const SPAN: i64 = 28;
+    /// The face that the camera is above, which the map shows as it is. Places in these tests
+    /// count from its middle, in full-size voxels.
+    const UP: [f64; 3] = [0.0, 1.0, 0.0];
+    fn middle(world: &World) -> i64 {
+        world.globe().edge / 2
+    }
     /// After which something waits for what never comes, however busy the computer is.
     const PATIENCE: Duration = Duration::from_secs(120);
 
@@ -288,10 +387,13 @@ mod tests {
         in_flight: VecDeque<Frame>,
         frames: FrameProgress,
         span: i64,
+        /// Where the middle of the face is on the map.
+        middle: i64,
     }
     impl Fixture {
         fn new(world: World, blocks: usize) -> Self {
             Self {
+                middle: middle(&world),
                 streamer: Streamer::new(world, host_storage(blocks), 4, || {}).unwrap(),
                 table: vec![TableEntry::default(); TABLE_ENTRIES],
                 update: Update::default(),
@@ -303,13 +405,17 @@ mod tests {
                 span: SPAN,
             }
         }
-        /// Submits one frame, with one more still in flight.
-        fn frame(&mut self, camera: [f64; 3], reach: f64) {
-            let view = View {
-                camera,
+        fn frame(&mut self, [x, height, z]: [f64; 3], reach: f64) {
+            let tile = Face::of(UP).tile();
+            self.show(View {
+                direction: self.streamer.globe().direction(tile, [x, z]),
+                height,
                 reach,
                 span: self.span,
-            };
+            });
+        }
+        /// Submits one frame, with one more still in flight.
+        fn show(&mut self, view: View) {
             (self.update).merge(self.streamer.update(view, self.frames));
             self.in_flight.push_back(Frame {
                 patches: std::mem::take(&mut self.update).patches,
@@ -348,6 +454,11 @@ mod tests {
                 .flat_map(trees)
                 .collect()
         }
+        /// A position in the sectors of level 0.
+        fn in_sectors(&self, camera: [f64; 3]) -> [f64; 3] {
+            let middle = self.middle as f64;
+            [camera[0] + middle, camera[1], camera[2] + middle].map(|axis| axis / 256.0)
+        }
         /// Hands in a finished job for one sector of level 0, after an edit or for a box.
         fn finish(
             &mut self,
@@ -366,6 +477,7 @@ mod tests {
                 _ => None,
             };
             let built = BuiltColumn {
+                map: *self.streamer.map(),
                 job: ColumnJob {
                     priority: Default::default(),
                     column: SectorColumn { level: 0, x, z },
@@ -398,6 +510,7 @@ mod tests {
                 target: state.next_job(),
             };
             let built = BuiltColumn {
+                map: *self.streamer.map(),
                 occupied: job.rows,
                 trees: Vec::new(),
                 failed: job.rows,
@@ -424,7 +537,8 @@ mod tests {
             }
         }
         /// Looks a voxel up exactly like the last frame's shaders: box, table, tree.
-        fn voxel(&self, level: usize, voxel: [i64; 3]) -> Option<bool> {
+        fn voxel(&self, level: usize, [x, y, z]: [i64; 3]) -> Option<bool> {
+            let voxel = [x + (self.middle >> level), y, z + (self.middle >> level)];
             let sector = voxel.map(|axis| axis >> 8);
             let visible = self.streamer.visible(level)?;
             if !visible.contains(sector) {
@@ -454,24 +568,48 @@ mod tests {
             assert!(solid || row >= contents.buried);
             Some(solid)
         }
+        /// The column of a face that is shown at a place, if that is in sight.
+        fn column(&self, place: [i64; 2]) -> Option<(Face, [i64; 2])> {
+            let edge = self.streamer.globe().edge;
+            let place = place.map(|axis| axis + self.middle);
+            let tile = (self.streamer.map()).tile(place.map(|axis| axis.div_euclid(edge)))?;
+            let inside = place.map(|axis| axis.rem_euclid(edge));
+            Some((tile.face(), tile.kept(edge, inside)))
+        }
         fn assert_matches_world(&self, camera: [f64; 3]) {
-            let world = self.streamer.world.read().unwrap();
+            let world = &self.streamer.scene.read().unwrap().world;
             for i in 0..400i64 {
-                let x = camera[0] as i64 + (i * 7919) % 6000 - 3000;
-                let z = camera[2] as i64 + (i * 104_729) % 6000 - 3000;
-                let height = i64::from(crate::terrain::solid_top(world.terrain().height(x, z), 0));
+                let place = [
+                    camera[0] as i64 + (i * 7919) % 6000 - 3000,
+                    camera[2] as i64 + (i * 104_729) % 6000 - 3000,
+                ];
+                let Some((face, [x, z])) = self.column(place) else {
+                    continue;
+                };
+                let height = i64::from(solid_top(world.terrain().height(face, [x, z]), 0));
                 for y in [height - 1, height, camera[1] as i64 + (i % 41) * 100 - 2000] {
-                    if let Some(solid) = self.voxel(0, [x, y, z]) {
-                        let expected = world.voxel_at(VoxelCoordinate { x, y, z });
-                        assert_eq!(solid, expected == Voxel::Solid, "({x}, {y}, {z})");
+                    if let Some(solid) = self.voxel(0, [place[0], y, place[1]]) {
+                        let expected = world.voxel_at(VoxelCoordinate { face, x, y, z });
+                        assert_eq!(solid, expected == Voxel::Solid, "{place:?} {y}");
                     }
                 }
             }
         }
     }
 
+    fn at([x, y, z]: [i64; 3]) -> VoxelCoordinate {
+        let middle = middle(&World::default());
+        let face = Face::of(UP);
+        VoxelCoordinate {
+            face,
+            x: x + middle,
+            y,
+            z: z + middle,
+        }
+    }
     fn ground(x: i64, z: i64) -> f64 {
-        f64::from(World::default().terrain().height(x, z))
+        let VoxelCoordinate { face, x, z, .. } = at([x, 0, z]);
+        f64::from(World::default().terrain().height(face, [x, z]))
     }
 
     #[test]
@@ -527,7 +665,8 @@ mod tests {
         let mut camera = [0.0, ground(0, 0), 0.0];
         fixture.settle(camera, 0.0);
         let trees = fixture.streamer.levels[0].visible_trees();
-        let is_below = |([x, _, z], _): &&(SectorPosition, _)| [*x, *z] == [0, 0];
+        let below = fixture.middle >> 8;
+        let is_below = |([x, _, z], _): &&(SectorPosition, _)| [*x, *z] == [below; 2];
         let sector = trees.iter().find(is_below).unwrap().0;
         let mut version = 0;
         let mut edit = |fixture: &mut Fixture| {
@@ -583,11 +722,7 @@ mod tests {
         let top = ground(5, 5) as i64;
         for y in top + 20..top + 60 {
             for i in 0..16 {
-                let voxel = VoxelCoordinate {
-                    x: 5 + i % 4,
-                    y,
-                    z: 5 + i / 4,
-                };
+                let voxel = at([5 + i % 4, y, 5 + i / 4]);
                 assert!(fixture.streamer.set_voxel(voxel, Voxel::Solid));
             }
         }
@@ -604,30 +739,35 @@ mod tests {
     #[test]
     fn a_sector_has_one_rebuild_at_a_time() {
         let mut rebuilds = Rebuilds::default();
-        let edge = SECTOR_EDGE as i64;
-        let start = |rebuilds: &mut Rebuilds| rebuilds.start(|(column, _)| column.level == 0);
-        // Two sectors above each other, and a third beside them.
-        for (x, y) in [(5, -1), (6, 0), (7, 1), (edge, 0)] {
-            rebuilds.add(VoxelCoordinate { x, y, z: 5 });
-        }
+        let columns = [0, 1].map(|x| SectorColumn { level: 0, x, z: 0 });
+        let start = |rebuilds: &mut Rebuilds| {
+            // Of the second column, only sectors above sea level are loaded.
+            let held = |column: SectorColumn| Some((u64::MAX << column.x, -column.x));
+            rebuilds.start(held, |column| (false, column.level, 0))
+        };
+        rebuilds.add(columns[0], 1 << 63);
+        rebuilds.add(columns[0], 1 << 3);
+        rebuilds.add(columns[1], 1 << 5 | 1);
         let jobs = start(&mut rebuilds);
-        let sectors: Vec<_> = (jobs.iter())
-            .flat_map(|job| set_bits(job.rows).map(|row| job.position(row)))
-            .collect();
-        assert_eq!(sectors, [[0, 0, 0], [0, -1, 0], [1, 0, 0]]);
+        assert_eq!(jobs[0].column, columns[0]);
+        assert_eq!((jobs[0].rows, jobs[0].bottom), (1 << 63 | 1 << 3, 0));
+        assert_eq!((jobs[1].rows, jobs[1].bottom), (1 << 5, -1));
         assert_eq!(jobs.len(), 2);
 
-        rebuilds.add(VoxelCoordinate { x: 6, y: 0, z: 5 });
+        rebuilds.add(columns[0], 1 << 3 | 1 << 4);
+        let more = start(&mut rebuilds);
+        assert_eq!((more[0].rows, more.len()), (1 << 4, 1));
         assert!(start(&mut rebuilds).is_empty());
         for job in jobs {
             rebuilds.finish(&BuiltColumn {
+                map: Map::new(World::default().globe(), UP),
                 occupied: 0,
                 trees: Vec::new(),
                 failed: 0,
                 job,
             });
         }
-        assert_eq!(start(&mut rebuilds)[0].rows, 1);
+        assert_eq!(start(&mut rebuilds)[0].rows, 1 << 3);
     }
 
     #[test]
@@ -644,17 +784,56 @@ mod tests {
         fixture.finish(sector, None, SectorContent::Solid);
         fixture.finish(sector, job, SectorContent::Air);
         fixture.settle(camera, 0.0);
-        let voxel = sector.map(|axis| axis * SECTOR_EDGE as i64);
-        assert_eq!(fixture.voxel(0, voxel), Some(true));
+        let [x, y, z] = sector.map(|axis| axis * SECTOR_EDGE as i64);
+        let place = [x - fixture.middle, y, z - fixture.middle];
+        assert_eq!(fixture.voxel(0, place), Some(true));
     }
 
     #[test]
     fn a_teleport_loads_the_new_place() {
         let mut fixture = Fixture::new(World::default(), 16);
         fixture.settle([0.0, ground(0, 0), 0.0], 0.0);
-        let far = [9.0e9, 4000.0, -3.0e9];
+        let far = [5.0e7, 4000.0, -3.0e7];
         fixture.settle(far, 0.0);
         fixture.assert_matches_world(far);
+    }
+
+    #[test]
+    fn the_way_around_a_corner_shows_every_face_in_its_place() {
+        let globe = Globe::new(2000.0);
+        let world = World::new(Terrain {
+            seed: DEFAULT_SEED,
+            globe,
+        });
+        let mut fixture = Fixture::new(world, 16);
+        let mut changes = 0;
+        for step in 0..24 {
+            // Around the corner where the three axes are alike, a few sectors away.
+            let turn = f64::from(step) * std::f64::consts::PI / 12.0;
+            let direction = unit([0, 1, 2].map(|axis| {
+                let third = f64::from(axis) * std::f64::consts::PI / 1.5;
+                1.0 + 0.04 * (turn + third).cos()
+            }));
+            let before = *fixture.streamer.map();
+            let view = View {
+                direction,
+                height: 1000.0,
+                reach: 0.0,
+                span: *SPANS.start(),
+            };
+            let start = Instant::now();
+            fixture.show(view);
+            while fixture.streamer.is_loading() {
+                assert!(start.elapsed() < PATIENCE, "waited in vain");
+                std::thread::sleep(Duration::from_millis(1));
+                fixture.show(view);
+            }
+            changes += usize::from(before != *fixture.streamer.map());
+            let [x, height, z] = fixture.streamer.camera();
+            let middle = fixture.middle as f64;
+            fixture.assert_matches_world([x - middle, height, z - middle]);
+        }
+        assert!(changes >= 6, "{changes}");
     }
 
     #[test]
@@ -697,11 +876,7 @@ mod tests {
         fixture.settle(camera, 0.0);
         let hoard = exhaust(&fixture.streamer.storage);
         let top = ground(5, 5) as i64;
-        let voxel = VoxelCoordinate {
-            x: 5,
-            y: top + 20,
-            z: 5,
-        };
+        let voxel = at([5, top + 20, 5]);
         assert!(fixture.streamer.set_voxel(voxel, Voxel::Solid));
         fixture.settle(camera, 0.0);
         assert!(!fixture.streamer.rebuilds.postponed.is_empty());
@@ -809,7 +984,7 @@ mod tests {
             camera[0] += 1.5 * SECTOR_EDGE as f64;
             fixture.settle(camera, 0.0);
             let visible = fixture.streamer.visible(0).unwrap();
-            assert!(visible.is_near(camera.map(|axis| axis / 256.0), SLACK));
+            assert!(visible.is_near(fixture.in_sectors(camera), SLACK));
             assert!(visible.span >= *SPANS.start());
         }
         assert!(fixture.streamer.memory.retry.is_some());
@@ -831,7 +1006,7 @@ mod tests {
             camera[0] += 1.5 * SECTOR_EDGE as f64;
             fixture.settle(camera, 0.0);
             let visible = fixture.streamer.visible(0).unwrap();
-            assert!(visible.is_near(camera.map(|axis| axis / 256.0), SLACK));
+            assert!(visible.is_near(fixture.in_sectors(camera), SLACK));
             assert_eq!(visible.span, FIRST_SPAN);
         }
         fixture.assert_matches_world(camera);
@@ -868,7 +1043,7 @@ mod tests {
         let y = ground(5, 5) as i64 + 20;
         let start = Instant::now();
         for i in 0.. {
-            let voxel = VoxelCoordinate { x: 5, y, z: 5 };
+            let voxel = at([5, y, 5]);
             let value = [Voxel::Solid, Voxel::Air][i % 2];
             assert!(fixture.streamer.set_voxel(voxel, value));
             fixture.frame(camera, 0.0);

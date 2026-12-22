@@ -2,12 +2,12 @@
 
 use crate::{
     bits::set_bits,
-    sector::{ColumnSource, SectorBuilder, SectorColumn, SectorContent},
+    globe::Map,
+    sector::{ColumnSource, Scene, SectorBuilder, SectorColumn, SectorContent},
     storage::{Allocation, SectorStorage},
     system::lower_priority,
     torus,
     tree::{root_slab, vertical_extent},
-    world::World,
 };
 use std::{
     collections::BTreeMap,
@@ -33,7 +33,7 @@ pub struct ColumnJob {
     /// A bit for each row of the torus that has to be built.
     pub rows: u64,
     /// The box that the sectors are for, which cancels the job by going away. `None` if they
-    /// replace what an edit has changed.
+    /// replace what is out of date.
     pub target: Option<Weak<()>>,
 }
 impl ColumnJob {
@@ -49,6 +49,8 @@ impl ColumnJob {
 
 pub struct BuiltColumn {
     pub job: ColumnJob,
+    /// The map that the sectors are part of.
+    pub map: Map,
     /// The rows of the job that are not air, as [`ColumnJob::rows`] has them.
     pub occupied: u64,
     pub trees: Vec<Tree>,
@@ -76,7 +78,7 @@ impl Workers {
     /// `notify` runs on one of the threads whenever a result is waiting.
     pub fn new(
         count: usize,
-        world: &Arc<RwLock<World>>,
+        scene: &Arc<RwLock<Scene>>,
         storage: &Arc<SectorStorage>,
         notify: impl Fn() + Send + Sync + 'static,
     ) -> io::Result<Self> {
@@ -88,11 +90,11 @@ impl Workers {
         };
         let notify = Arc::new(notify);
         for index in 0..count.max(1) {
-            let (queue, world, storage) = (workers.queue.clone(), world.clone(), storage.clone());
+            let (queue, scene, storage) = (workers.queue.clone(), scene.clone(), storage.clone());
             let (sender, notify) = (sender.clone(), notify.clone());
             let thread = std::thread::Builder::new()
                 .name(format!("jord-world-{index}"))
-                .spawn(move || work(&queue, &world, &storage, &sender, &*notify))?;
+                .spawn(move || work(&queue, &scene, &storage, &sender, &*notify))?;
             workers.threads.push(thread);
         }
         Ok(workers)
@@ -170,7 +172,7 @@ impl Queue {
 /// each of its sectors.
 fn work(
     queue: &Queue,
-    world: &RwLock<World>,
+    scene: &RwLock<Scene>,
     storage: &SectorStorage,
     results: &Sender<BuiltColumn>,
     notify: &(impl Fn() + ?Sized),
@@ -183,9 +185,14 @@ fn work(
         // The same rows, but with the one of the sector at the bottom as bit 0.
         let rows = job.rows.rotate_right(torus::slot(job.bottom) as u32);
         let sectors_y = job.bottom..job.bottom + i64::from(rows.ilog2() + 1);
-        let source = ColumnSource::capture(&world.read().unwrap(), job.column, sectors_y);
+        let (source, map) = {
+            let scene = scene.read().unwrap();
+            let source = ColumnSource::capture(&scene, job.column, sectors_y);
+            (source, scene.map)
+        };
         let mut sectors = builder.begin(source);
         let mut built = BuiltColumn {
+            map,
             occupied: 0,
             trees: Vec::new(),
             failed: 0,

@@ -2,7 +2,9 @@
 
 use crate::{
     bits::low_bits,
-    terrain::{ColumnGrid, DEFAULT_SEED, Terrain, solid_top, solid_tops},
+    globe::{Face, Globe},
+    terrain::{BLOCK_EDGE, Block, DEFAULT_SEED, Terrain, solid_top, solid_tops},
+    vector::{Vector, length, unit},
 };
 use std::{
     cmp::Ordering,
@@ -14,7 +16,7 @@ use std::{
 /// Edge of a full-size voxel in metres.
 pub const VOXEL_EDGE: f64 = 1.0 / 16.0;
 /// Earth's mean radius in metres.
-pub const PLANET_RADIUS: f64 = 6_371_000.0;
+pub const EARTH_RADIUS: f64 = 6_371_000.0;
 /// Edge of a logical chunk in voxels.
 pub const CHUNK_EDGE: usize = 64;
 /// Edge of a sector in voxels of its level.
@@ -30,8 +32,11 @@ pub enum Voxel {
     Solid,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// A full-size voxel: its column counted from the lowest corner of a face, and its height above
+/// sea level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct VoxelCoordinate {
+    pub face: Face,
     pub x: i64,
     pub y: i64,
     pub z: i64,
@@ -40,16 +45,18 @@ impl VoxelCoordinate {
     pub fn chunk(self) -> ChunkPosition {
         let edge = CHUNK_EDGE as i64;
         ChunkPosition {
+            face: self.face,
             x: self.x.div_euclid(edge),
             y: self.y.div_euclid(edge),
             z: self.z.div_euclid(edge),
         }
     }
 }
-/// Ordered by the bits of x and z in turns, and then by y. Every square of 2^n by 2^n columns
-/// of chunks that lies at a multiple of its edge is therefore contiguous.
+/// Ordered by face, then by the bits of x and z in turns, and then by y. Every square of 2^n by
+/// 2^n columns of chunks that lies at a multiple of its edge is therefore contiguous.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChunkPosition {
+    pub face: Face,
     pub x: i64,
     pub y: i64,
     pub z: i64,
@@ -63,7 +70,8 @@ impl Ord for ChunkPosition {
         } else {
             self.z.cmp(&other.z)
         };
-        columns.then(self.y.cmp(&other.y))
+        let faces = self.face.cmp(&other.face);
+        faces.then(columns).then(self.y.cmp(&other.y))
     }
 }
 impl PartialOrd for ChunkPosition {
@@ -146,25 +154,46 @@ pub struct World {
 }
 impl Default for World {
     fn default() -> Self {
-        Self {
-            terrain: Terrain { seed: DEFAULT_SEED },
-            edits: BTreeMap::new(),
-        }
+        Self::new(Terrain {
+            seed: DEFAULT_SEED,
+            globe: Globe::new(EARTH_RADIUS),
+        })
     }
 }
 impl World {
+    pub fn new(terrain: Terrain) -> Self {
+        Self {
+            terrain,
+            edits: BTreeMap::new(),
+        }
+    }
+    pub fn globe(&self) -> Globe {
+        self.terrain.globe
+    }
     pub fn terrain(&self) -> Terrain {
         self.terrain
     }
-    /// The voxel before any edit. O(1).
+    /// How far from the planet's centre the ground is before any edit, in metres, in a
+    /// direction of length one. O(BLOCK_EDGE).
+    pub fn ground(&self, direction: Vector) -> f64 {
+        let (face, column) = self.globe().column(direction);
+        (self.globe()).distance(f64::from(self.terrain.height(face, column)))
+    }
+    /// The voxel at a position in metres from the planet's centre, which must not be that.
+    pub fn voxel_around(&self, position: Vector) -> VoxelCoordinate {
+        let (face, [x, z]) = self.globe().column(unit(position));
+        let y = self.globe().height(length(position)).floor() as i64;
+        VoxelCoordinate { face, x, y, z }
+    }
+    /// The voxel before any edit. O(BLOCK_EDGE).
     pub fn generated_voxel_at(&self, p: VoxelCoordinate) -> Voxel {
-        if p.y < i64::from(solid_top(self.terrain.height(p.x, p.z), 0)) {
+        if p.y < i64::from(solid_top(self.terrain.height(p.face, [p.x, p.z]), 0)) {
             Voxel::Solid
         } else {
             Voxel::Air
         }
     }
-    /// O(log edited chunks).
+    /// O(log edited chunks), and the cost of [`Self::generated_voxel_at`] outside of them.
     pub fn voxel_at(&self, p: VoxelCoordinate) -> Voxel {
         match self.edits.get(&p.chunk()) {
             Some(edits) => {
@@ -187,7 +216,7 @@ impl World {
             .map(|column| column.count_ones() as usize)
             .sum()
     }
-    /// Returns whether the voxel changed. O(log edited chunks + CHUNK_EDGE^2).
+    /// Returns whether the voxel changed. O(log edited chunks + BLOCK_EDGE^2).
     pub fn set_voxel(&mut self, p: VoxelCoordinate, value: Voxel) -> bool {
         if self.voxel_at(p) == value {
             return false;
@@ -212,19 +241,26 @@ impl World {
         }
         true
     }
-    /// Edited chunks at heights `y` in a square of 2^`shift` chunks along x and z, whose
-    /// position counts such squares.
+    /// Edited chunks at heights `y` in a square of 2^`shift` chunks along x and z on a face,
+    /// whose position counts such squares.
     /// O(log edited chunks + edited chunks in the square, whatever their y).
     pub fn edited_chunks(
         &self,
+        face: Face,
         square: [i64; 2],
         shift: u32,
         y: Range<i64>,
     ) -> impl Iterator<Item = (ChunkPosition, &EditSnapshot)> {
         let [x, z] = square.map(|axis| axis << shift);
         let last = (1 << shift) - 1;
-        let first = ChunkPosition { x, y: i64::MIN, z };
+        let first = ChunkPosition {
+            face,
+            x,
+            y: i64::MIN,
+            z,
+        };
         let last = ChunkPosition {
+            face,
             x: x + last,
             y: i64::MAX,
             z: z + last,
@@ -242,21 +278,26 @@ fn local(p: VoxelCoordinate) -> (usize, u32) {
     ((z * edge + x) as usize, p.y.rem_euclid(edge) as u32)
 }
 
-/// Generated occupancy of one chunk. O(CHUNK_EDGE^2).
+/// Generated occupancy of one chunk. O(BLOCK_EDGE^2).
 fn generate_chunk(terrain: Terrain, position: ChunkPosition) -> Box<DenseChunk> {
-    let mut occupancy = Box::new([0; CHUNK_COLUMNS]);
-    let edge = CHUNK_EDGE as i64;
-    let mut heights = [0.0; CHUNK_COLUMNS];
-    let mut tops = [0; CHUNK_COLUMNS];
-    let grid = ColumnGrid {
-        origin: [position.x * edge, position.z * edge],
-        stride_shift: 0,
-        size: CHUNK_EDGE,
+    let chunks = (BLOCK_EDGE / CHUNK_EDGE) as i64;
+    let mut heights = vec![0.0; BLOCK_EDGE * BLOCK_EDGE];
+    let mut tops = vec![0; BLOCK_EDGE * BLOCK_EDGE];
+    let block = Block {
+        face: position.face,
+        level: 0,
+        position: [position.x, position.z].map(|axis| axis.div_euclid(chunks)),
     };
-    terrain.heights(grid, &mut heights);
+    terrain.heights(block, &mut heights);
     solid_tops(&heights, 0, &mut tops);
-    for (column, top) in occupancy.iter_mut().zip(tops) {
-        *column = low_bits((i64::from(top) - position.y * edge).clamp(0, 64) as u32);
+    let [x, z] = [position.x, position.z].map(|axis| axis.rem_euclid(chunks) as usize * CHUNK_EDGE);
+    let mut occupancy = Box::new([0; CHUNK_COLUMNS]);
+    for (row, columns) in occupancy.chunks_exact_mut(CHUNK_EDGE).enumerate() {
+        let tops = &tops[(z + row) * BLOCK_EDGE + x..];
+        for (column, top) in columns.iter_mut().zip(tops) {
+            let bottom = position.y * CHUNK_EDGE as i64;
+            *column = low_bits((i64::from(*top) - bottom).clamp(0, 64) as u32);
+        }
     }
     occupancy
 }
@@ -265,27 +306,35 @@ fn generate_chunk(terrain: Terrain, position: ChunkPosition) -> Box<DenseChunk> 
 mod tests {
     use super::*;
 
+    fn face() -> Face {
+        Face::of([0.0, -1.0, 0.2])
+    }
     fn at(x: i64, y: i64, z: i64) -> VoxelCoordinate {
-        VoxelCoordinate { x, y, z }
+        VoxelCoordinate {
+            face: face(),
+            x,
+            y,
+            z,
+        }
     }
     /// The edited chunk whose lowest voxel is at x 0, y [`SKY`], z 0.
     fn snapshot_at_sky(world: &World) -> EditSnapshot {
         let y = at(0, SKY, 0).chunk().y;
-        let mut chunks = world.edited_chunks([0, 0], 0, y..y + 1);
+        let mut chunks = world.edited_chunks(face(), [0, 0], 0, y..y + 1);
         chunks.next().unwrap().1.clone()
     }
 
     #[test]
     fn edits_override_terrain_and_disappear_when_reverted() {
         let mut world = World::default();
-        let height = i64::from(solid_top(world.terrain().height(-65, 130), 0));
-        let ground = at(-65, height - 1, 130);
+        let height = i64::from(solid_top(world.terrain().height(face(), [65_000, 130]), 0));
+        let ground = at(65_000, height - 1, 130);
         assert_eq!(world.voxel_at(ground), Voxel::Solid);
-        assert_eq!(world.voxel_at(at(-65, height, 130)), Voxel::Air);
+        assert_eq!(world.voxel_at(at(65_000, height, 130)), Voxel::Air);
         assert!(!world.set_voxel(ground, Voxel::Solid));
         assert!(world.set_voxel(ground, Voxel::Air));
         assert_eq!(world.voxel_at(ground), Voxel::Air);
-        assert_eq!(world.voxel_at(at(-65, height - 2, 130)), Voxel::Solid);
+        assert_eq!(world.voxel_at(at(65_000, height - 2, 130)), Voxel::Solid);
         assert_eq!(world.generated_voxel_at(ground), Voxel::Solid);
         assert_eq!(world.edit_count(), 1);
         assert!(world.set_voxel(ground, Voxel::Solid));
@@ -328,9 +377,10 @@ mod tests {
         let sky = at(0, SKY, 0).chunk().y;
         let chunks: Vec<_> = (0..200)
             .map(|i| ChunkPosition {
-                x: i * 37 % 41 - 20,
+                face: face(),
+                x: i * 37 % 41,
                 y: sky + i % 3,
-                z: i * 53 % 43 - 20,
+                z: i * 53 % 43,
             })
             .collect();
         for p in &chunks {
@@ -343,7 +393,7 @@ mod tests {
                     .filter(|p| square(p) == square(of) && p.y > sky)
                     .collect();
                 expected.sort();
-                let found = world.edited_chunks(square(of), shift, sky + 1..sky + 9);
+                let found = world.edited_chunks(face(), square(of), shift, sky + 1..sky + 9);
                 assert_eq!(found.map(|(p, _)| p).collect::<Vec<_>>(), expected);
             }
         }

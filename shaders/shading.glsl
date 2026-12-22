@@ -15,8 +15,8 @@ int tread_axis(vec3 normal)
     return size.y >= max(size.x, size.z) ? 1 : size.x >= size.z ? 0 : 2;
 }
 
-// Where the light on a hit is measured, relative to the camera in metres: every face of a
-// full-size voxel has a single such point. It lies on the voxels' plane if they have one,
+// Where on the map the light on a hit is measured: every face of a full-size voxel has a single
+// such point. It lies on the voxels' plane if they have one,
 // which leaves out their steps.
 vec3 light_position(Hit hit, Plane plane)
 {
@@ -42,18 +42,18 @@ const float filter_radius = 0.8;
 struct Footprint {
     vec3 normal;
     ivec3 origin;            // The world voxel that positions count from.
-    vec3 view;               // Direction of the pixel's ray.
+    vec3 view;               // Direction of the pixel's ray on the map.
     vec3 centre;             // Where the ray meets the plane.
     vec3 right;              // How far the pixel's filter reaches from there, to the right
     vec3 up;                 // and upwards.
 };
-// For a plane through `centre` that faces the ray, `t` metres along it.
-Footprint make_footprint(vec3 normal, ivec3 origin, vec3 centre, vec3 view, vec3 direction, float t)
+// For a plane through `centre` that faces the ray, where that has met something.
+Footprint make_footprint(vec3 normal, ivec3 origin, vec3 centre, vec3 view, vec3 direction, Hit hit)
 {
-    float reach = dot(direction, frame.forward) * t * filter_radius * 2.0 / voxel_edge;
+    float reach = dot(direction, frame.forward) * hit.t * filter_radius * 2.0;
     float slant = min(dot(normal, view), -1e-6);
-    vec3 right = frame.right * (reach / frame.image.x);
-    vec3 up = frame.up * (reach / frame.image.y);
+    vec3 right = on_map(hit.ground, frame.right) * (reach / frame.image.x);
+    vec3 up = on_map(hit.ground, frame.up) * (reach / frame.image.y);
     right -= view * (dot(normal, right) / slant);
     up -= view * (dot(normal, up) / slant);
     return Footprint(normal, origin, view, centre, right, up);
@@ -77,7 +77,7 @@ float face_grain(Hit hit, vec3 view, vec3 direction)
     vec3 normal = vec3(0.0);
     normal[hit.axis] = -sign(view[hit.axis]);
     ivec3 voxel = world_voxel(0, hit.cell);
-    Footprint footprint = make_footprint(normal, voxel, hit.position, view, direction, hit.t);
+    Footprint footprint = make_footprint(normal, voxel, hit.position, view, direction, hit);
     vec3 width = max(abs(footprint.right) + abs(footprint.up), vec3(1e-6));
     bvec3 is_upper = greaterThan(hit.position, vec3(0.5));
     vec3 to_side = mix(hit.position, 1.0 - hit.position, is_upper);
@@ -338,7 +338,8 @@ vec3 surface_colour(Hit hit, vec3 direction, out float sharpness)
     if (!hit.is_found) {
         return vec3(0.0);
     }
-    float pixels = voxel_edge / (hit.t * dot(direction, frame.forward) * frame.pixel);
+    float pixels = 1.0
+        / (crowding(hit.ground) * hit.t * dot(direction, frame.forward) * frame.pixel);
     float distinct = smoothstep(distinct_width.x, distinct_width.y, pixels);
     Plane plane = hit_plane(hit);
     vec3 view = normalize(hit.velocity);
@@ -369,7 +370,7 @@ vec3 surface_colour(Hit hit, vec3 direction, out float sharpness)
         }
         ivec3 origin = world_voxel(hit.level, (hit.cell & ~3) + 2);
         Footprint footprint = make_footprint(normal, origin, position * float(1 << hit.level), view,
-            direction, hit.t);
+            direction, hit);
         float stepped = distinct * smoothstep(stepped_slant.x, stepped_slant.y, abs(slant));
         if (stepped > 0.0) {
             light += (1.0 - single_face) * stepped * stepped_light(footprint, openness);

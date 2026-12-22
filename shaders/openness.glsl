@@ -18,14 +18,14 @@ const float full_share_of_reach = 0.7;
 
 layout(set = 0, binding = 2) uniform sampler3D solid_shares[scale_count];
 
-// Openness at a position relative to the camera, in metres. One for flat ground.
+// Openness at a position on the map. One for flat ground.
 // O(scales).
 float openness_at(vec3 position)
 {
     float distance = max(abs(position.x), max(abs(position.y), abs(position.z)));
     float excess = 0.0;
     for (int i = 0; i < scale_count; ++i) {
-        float texel = voxel_edge * float(smallest_texel << i);
+        float texel = float(smallest_texel << i);
         float reach = frame.scales[i].reach * texel;
         if (distance < reach) {
             vec3 place = (frame.scales[i].camera + position / texel) / cube_edge;

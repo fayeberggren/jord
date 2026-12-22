@@ -2,13 +2,13 @@
 
 use crate::{
     bits::low_bits,
+    globe::Map,
+    placement::{Piece, Placement, pieces},
     surface::{LEAF_EDGE, SECTOR_LEAVES, SLAB_EDGES, Slab, Tile, fit_slabs, fit_tiles},
-    terrain::{ColumnGrid, Terrain, solid_tops},
+    terrain::{BLOCK_EDGE, NO_GROUND, Terrain, solid_tops},
     tree::{Compressed, NODE_WORDS, Surface, child_position, compress, node_words},
     vectorised::vectorised,
-    world::{
-        CHUNK_EDGE, ChunkPosition, DenseChunk, EditSnapshot, MAXIMUM_EDIT_LEVEL, SECTOR_EDGE, World,
-    },
+    world::{CHUNK_EDGE, DenseChunk, EditSnapshot, MAXIMUM_EDIT_LEVEL, SECTOR_EDGE, World},
 };
 
 use std::ops::Range;
@@ -16,7 +16,7 @@ use std::ops::Range;
 const SECTOR_COLUMNS: usize = SECTOR_EDGE * SECTOR_EDGE;
 const CHUNKS: usize = SECTOR_EDGE / CHUNK_EDGE;
 
-/// A vertical stack of sectors at one level, in sector coordinates.
+/// A vertical stack of sectors at one level, in sectors along x and z of the map.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SectorColumn {
     pub level: u32,
@@ -31,46 +31,108 @@ pub enum SectorContent<'a> {
     Tree(&'a [u64]),
 }
 
+/// What there is to build: the world, and the map that shows it.
+pub struct Scene {
+    pub world: World,
+    pub map: Map,
+}
+
+/// An edited chunk, as the sectors of a column show it.
+#[derive(Clone)]
+struct Edit {
+    /// In chunks above sea level.
+    y: i64,
+    snapshot: EditSnapshot,
+    /// Of its columns at the sectors' level.
+    placement: Placement,
+}
 /// Everything a column of sectors needs from the world, captured without holding on
 /// to it: edits are shared snapshots.
 pub struct ColumnSource {
-    column: SectorColumn,
+    level: u32,
     terrain: Terrain,
+    pieces: Vec<Piece>,
     /// The edited chunks inside each column of chunks, ordered z, x.
-    edits: [Vec<(ChunkPosition, EditSnapshot)>; CHUNKS * CHUNKS],
+    edits: [Vec<Edit>; CHUNKS * CHUNKS],
 }
 impl ColumnSource {
-    /// Captures the vertical sector range `sectors_y`.
-    /// O(log edited chunks + edited chunks in the column, whatever their y).
-    pub fn capture(world: &World, column: SectorColumn, sectors_y: Range<i64>) -> Self {
+    /// Captures the vertical sector range `sectors_y` of a column of the map.
+    /// O(log edited chunks + edited chunks in the column, whatever their y) for each piece.
+    pub fn capture(scene: &Scene, column: SectorColumn, sectors_y: Range<i64>) -> Self {
+        let Scene { world, map } = scene;
         let mut edits: [Vec<_>; _] = Default::default();
         let level = column.level;
+        let pieces = pieces(world.globe(), map, column);
         if level <= MAXIMUM_EDIT_LEVEL {
             let heights = [sectors_y.start, sectors_y.end].map(|y| (y * CHUNKS as i64) << level);
             let shift = level + CHUNKS.trailing_zeros();
-            let chunks = world.edited_chunks([column.x, column.z], shift, heights[0]..heights[1]);
-            for (position, snapshot) in chunks {
-                let [x, z] = [position.x, position.z].map(|axis| (axis >> level) as usize % CHUNKS);
-                edits[z * CHUNKS + x].push((position, snapshot.clone()));
+            for Piece {
+                block, placement, ..
+            } in &pieces
+            {
+                let chunks =
+                    world.edited_chunks(block.face, block.position, shift, heights[0]..heights[1]);
+                for (position, snapshot) in chunks {
+                    let edge = (CHUNK_EDGE >> level) as i64;
+                    let inside =
+                        [position.x, position.z].map(|axis| axis.rem_euclid(1 << shift) * edge);
+                    let edit = Edit {
+                        y: position.y,
+                        snapshot: snapshot.clone(),
+                        placement: placement.part(inside),
+                    };
+                    // It covers more than one column of chunks only on planets so small that
+                    // their faces are no whole number of chunks.
+                    let corners = [[0, 0], [edge - 1, 0], [0, edge - 1], [edge - 1, edge - 1]];
+                    let mut chunks = corners.map(|corner| {
+                        let [x, z] = (edit.placement.column(corner)).map(|axis| {
+                            axis.clamp(0, SECTOR_EDGE as i64 - 1) as usize / CHUNK_EDGE
+                        });
+                        z * CHUNKS + x
+                    });
+                    chunks.sort();
+                    for chunk in chunks.chunk_by(|a, b| a == b) {
+                        edits[chunk[0]].push(edit.clone());
+                    }
+                }
             }
         }
         Self {
-            column,
+            level,
             terrain: world.terrain(),
+            pieces,
             edits,
         }
     }
 
     /// Edited chunks inside one chunk of the column's level: the one at an offset from
     /// the chunk row `base`. O(edited chunks above and below it).
-    fn edits_inside(
-        &self,
-        [cx, cy, cz]: [usize; 3],
-        base: i64,
-    ) -> impl Iterator<Item = &(ChunkPosition, EditSnapshot)> {
-        let level = self.column.level;
+    fn edits_inside(&self, [cx, cy, cz]: [usize; 3], base: i64) -> impl Iterator<Item = &Edit> {
         let y = base + cy as i64;
-        (self.edits[cz * CHUNKS + cx].iter()).filter(move |(p, _)| p.y >> level == y)
+        (self.edits[cz * CHUNKS + cx].iter()).filter(move |edit| edit.y >> self.level == y)
+    }
+
+    /// Writes the surface height of every column, in base voxels. `block` is working memory
+    /// for as many. O(SECTOR_COLUMNS) for each piece.
+    fn heights(&self, block: &mut [f32], heights: &mut [f32]) {
+        if let [piece] = &*self.pieces
+            && piece.is_whole()
+        {
+            self.terrain.heights(piece.block, heights);
+            return;
+        }
+        heights.fill(NO_GROUND);
+        for piece in &self.pieces {
+            self.terrain.heights(piece.block, block);
+            let [xs, zs] = piece.columns.clone();
+            for z in zs {
+                let row = &block[z as usize * BLOCK_EDGE..];
+                for x in xs.clone() {
+                    let [to_x, to_z] = piece.placement.column([x, z]);
+                    heights[to_z as usize * SECTOR_EDGE + to_x as usize] = row[x as usize];
+                }
+            }
+        }
     }
 }
 
@@ -78,6 +140,8 @@ impl ColumnSource {
 pub struct SectorBuilder {
     /// Surface height of every column, in base voxels.
     heights: Vec<f32>,
+    /// The same for a block of a face, before it is put in its place.
+    block: Vec<f32>,
     /// Solid voxel count of every column, measured from voxel coordinate zero.
     tops: Vec<i32>,
     /// The surface over every leaf-sized tile of columns.
@@ -95,6 +159,7 @@ impl Default for SectorBuilder {
     fn default() -> Self {
         Self {
             heights: vec![0.0; SECTOR_COLUMNS],
+            block: vec![0.0; BLOCK_EDGE * BLOCK_EDGE],
             tops: vec![0; SECTOR_COLUMNS],
             tiles: vec![Tile::default(); SECTOR_LEAVES * SECTOR_LEAVES],
             slabs: SLAB_EDGES.map(|edge| vec![Slab::NONE; (SECTOR_EDGE / edge).pow(2)]),
@@ -106,23 +171,11 @@ impl Default for SectorBuilder {
     }
 }
 impl SectorBuilder {
-    /// Evaluates the surface of a column. O(SECTOR_EDGE^2).
+    /// Evaluates the surface of a column. O(SECTOR_EDGE^2) for each of its pieces.
     pub fn begin(&mut self, source: ColumnSource) -> ColumnBuilder<'_> {
-        let column = source.column;
-        let edge = (SECTOR_EDGE as i64) << column.level;
-        // Coarse columns sample the middle of the voxels they stand for.
-        let centre = (1i64 << column.level) >> 1;
-        let grid = ColumnGrid {
-            origin: [
-                column.x.wrapping_mul(edge).wrapping_add(centre),
-                column.z.wrapping_mul(edge).wrapping_add(centre),
-            ],
-            stride_shift: column.level,
-            size: SECTOR_EDGE,
-        };
-        source.terrain.heights(grid, &mut self.heights);
-        solid_tops(&self.heights, column.level, &mut self.tops);
-        fit_tiles(&self.heights, &self.tops, column.level, &mut self.tiles);
+        source.heights(&mut self.block, &mut self.heights);
+        solid_tops(&self.heights, source.level, &mut self.tops);
+        fit_tiles(&self.heights, &self.tops, source.level, &mut self.tiles);
         for (edge, slabs) in SLAB_EDGES.into_iter().zip(&mut self.slabs) {
             fit_slabs(&self.tiles, &self.tops, edge, slabs);
         }
@@ -230,7 +283,7 @@ impl ColumnBuilder<'_> {
     /// O(CHUNK_EDGE^2 + edited chunks above and below it), and O((CHUNK_EDGE >> level)^2) for
     /// each edited chunk inside.
     fn fill(&mut self, offset: [usize; 3], base: i64) -> bool {
-        let level = self.source.column.level;
+        let level = self.source.level;
         let bottom = (base + offset[1] as i64) * CHUNK_EDGE as i64;
         let first = offset[2] * CHUNK_EDGE * SECTOR_EDGE + offset[0] * CHUNK_EDGE;
         let dense = &mut self.memory.dense;
@@ -240,15 +293,18 @@ impl ColumnBuilder<'_> {
             return false;
         }
         self.memory.generated.copy_from_slice(&**dense);
-        for (position, snapshot) in edits {
+        let corner = [offset[0], offset[2]].map(|axis| axis * CHUNK_EDGE);
+        for edit in edits {
             let edge = CHUNK_EDGE >> level;
-            let inside = |chunk: i64| (chunk & ((1 << level) - 1)) as usize * edge;
-            let (x, y, z) = (inside(position.x), inside(position.y), inside(position.z));
+            let y = (edit.y & ((1 << level) - 1)) as usize * edge;
             let mask = low_bits(edge as u32) << y;
-            for (row, source) in snapshot.columns(level).chunks(edge).enumerate() {
-                let target = &mut dense[(z + row) * CHUNK_EDGE + x..][..edge];
-                for (column, bits) in target.iter_mut().zip(source) {
-                    *column = *column & !mask | bits << y;
+            for (index, bits) in edit.snapshot.columns(level).iter().enumerate() {
+                let column = [index % edge, index / edge].map(|axis| axis as i64);
+                let [x, z] = edit.placement.column(column).map(|axis| axis as usize);
+                let [x, z] = [x.wrapping_sub(corner[0]), z.wrapping_sub(corner[1])];
+                if x < CHUNK_EDGE && z < CHUNK_EDGE {
+                    let target = &mut dense[z * CHUNK_EDGE + x];
+                    *target = *target & !mask | bits << y;
                 }
             }
         }
@@ -289,7 +345,9 @@ fn fill_below(tops: &[i32], bottom: i32, dense: &mut DenseChunk) {
 mod tests {
     use super::*;
     use crate::{
+        globe::Face,
         surface::{Plane, SPREAD_SCALE},
+        terrain::Block,
         tree::{
             TABLE_SLAB_SCALE, child_index, child_offset, root_slab, tree_voxel, vertical_extent,
         },
@@ -303,9 +361,23 @@ mod tests {
             SectorContent::Tree(words) => tree_voxel(words, voxel),
         }
     }
+    /// The face that the map shows as it is.
+    const UP: [f64; 3] = [0.0, 1.0, 0.0];
+    fn scene(world: World) -> Scene {
+        let map = Map::new(world.globe(), UP);
+        Scene { world, map }
+    }
+    fn at(x: i64, y: i64, z: i64) -> VoxelCoordinate {
+        let face = Face::of(UP);
+        VoxelCoordinate { face, x, y, z }
+    }
+    fn height(world: &World, x: i64, z: i64) -> f32 {
+        world.terrain().height(Face::of(UP), [x, z])
+    }
     fn voxel(column: SectorColumn, y: i64, local: [usize; 3]) -> VoxelCoordinate {
         let edge = SECTOR_EDGE as i64;
         VoxelCoordinate {
+            face: Face::of(UP),
             x: column.x * edge + local[0] as i64,
             y: y * edge + local[1] as i64,
             z: column.z * edge + local[2] as i64,
@@ -315,32 +387,33 @@ mod tests {
     #[test]
     fn sectors_reproduce_the_world_exactly() {
         let mut world = World::default();
-        let height = i64::from(world.terrain().height(700, -300) as i32);
+        let height = i64::from(height(&world, 700, 300) as i32);
         let mut edits = Vec::new();
         // A floating slab, a shaft into the ground, and isolated voxels.
         for i in 0..90 {
             let mut set = |x, y, z, value| {
                 edits.push([x, y, z]);
-                world.set_voxel(VoxelCoordinate { x, y, z }, value);
+                world.set_voxel(at(x, y, z), value);
             };
-            set(690 + i, height + 40, -300, Voxel::Solid);
-            set(700, height - i, -300, Voxel::Air);
+            set(690 + i, height + 40, 300, Voxel::Solid);
+            set(700, height - i, 300, Voxel::Air);
             set(
                 650 + 3 * i % 97,
                 height + 60 + 5 * i % 31,
-                -310 + i,
+                290 + i,
                 Voxel::Solid,
             );
         }
         let column = SectorColumn {
             level: 0,
             x: 700i64.div_euclid(256),
-            z: (-300i64).div_euclid(256),
+            z: 300i64.div_euclid(256),
         };
         let y = height.div_euclid(256);
         let heights = y - 1..y + 2;
+        let scene = scene(world);
         let mut builder = SectorBuilder::default();
-        let mut sectors = builder.begin(ColumnSource::capture(&world, column, heights.clone()));
+        let mut sectors = builder.begin(ColumnSource::capture(&scene, column, heights.clone()));
         for y in heights {
             let content = sectors.build(y);
             // Columns spread over the sector, then every edit and what is above and below it.
@@ -348,13 +421,12 @@ mod tests {
                 let rows = (0..SECTOR_EDGE).step_by(7).chain([255]);
                 rows.map(move |row| voxel(column, y, [i % SECTOR_EDGE, row, i / SECTOR_EDGE]))
             });
-            let edited = (edits.iter()).flat_map(|[x, y, z]| {
-                [y - 1, *y, y + 1].map(|y| VoxelCoordinate { x: *x, y, z: *z })
-            });
+            let edited =
+                (edits.iter()).flat_map(|[x, y, z]| [y - 1, *y, y + 1].map(|y| at(*x, y, *z)));
             for p in sampled.chain(edited) {
                 if [p.x >> 8, p.y >> 8, p.z >> 8] == [column.x, y, column.z] {
                     let local = [p.x, p.y, p.z].map(|axis| (axis & 255) as usize);
-                    let expected = world.voxel_at(p) == Voxel::Solid;
+                    let expected = scene.world.voxel_at(p) == Voxel::Solid;
                     assert_eq!(solid(content, local), expected, "{p:?}");
                 }
             }
@@ -363,13 +435,12 @@ mod tests {
 
     #[test]
     fn coarse_sectors_follow_the_surface_within_one_voxel() {
-        let world = World::default();
-        let terrain = world.terrain();
+        let scene = scene(World::default());
         let mut builder = SectorBuilder::default();
         for level in [1, 4, 9] {
-            let column = SectorColumn { level, x: -2, z: 1 };
+            let column = SectorColumn { level, x: 2, z: 1 };
             let range = -20..34;
-            let mut sectors = builder.begin(ColumnSource::capture(&world, column, range.clone()));
+            let mut sectors = builder.begin(ColumnSource::capture(&scene, column, range.clone()));
             let mut tops = vec![i64::MIN; SECTOR_COLUMNS];
             for y in range {
                 let content = sectors.build(y);
@@ -385,7 +456,10 @@ mod tests {
             for (i, top) in tops.iter().enumerate().step_by(37) {
                 let x = (column.x * 256 + (i % 256) as i64) * stride + stride / 2;
                 let z = (column.z * 256 + (i / 256) as i64) * stride + stride / 2;
-                let height = f64::from(terrain.height(x, z)) / stride as f64;
+                // The middle lies between four full-size columns.
+                let around = [[-1, -1], [0, -1], [-1, 0], [0, 0]]
+                    .map(|[i, j]| f64::from(height(&scene.world, x + i, z + j)));
+                let height = around.iter().sum::<f64>() / 4.0 / stride as f64;
                 // Each level follows the terrain within a twentieth of its voxels.
                 assert!((*top as f64 - height).abs() <= 0.5 + 0.05);
             }
@@ -445,10 +519,10 @@ mod tests {
 
     /// Checks what the slabs of a column's sectors promise, and returns the share of points
     /// near their nodes that they promise something about.
-    fn promised_share(world: &World, column: SectorColumn, heights: Range<i64>) -> f64 {
+    fn promised_share(scene: &Scene, column: SectorColumn, heights: Range<i64>) -> f64 {
         let (mut promised, mut checked) = (0, 0);
         let mut builder = SectorBuilder::default();
-        let mut sectors = builder.begin(ColumnSource::capture(world, column, heights.clone()));
+        let mut sectors = builder.begin(ColumnSource::capture(scene, column, heights.clone()));
         for y in heights {
             let SectorContent::Tree(words) = sectors.build(y) else {
                 continue;
@@ -499,16 +573,13 @@ mod tests {
     #[test]
     fn slabs_enclose_the_surface_of_every_node() {
         let generated = World::default();
-        let ground = generated.terrain().height(3 * 256 + 100, -2 * 256 + 30) as i64;
-        let voxel = VoxelCoordinate {
-            x: 3 * 256 + 100,
-            y: ground + 9,
-            z: -2 * 256 + 30,
-        };
+        let ground = height(&generated, 17 * 256 + 100, 2 * 256 + 30) as i64;
+        let voxel = at(17 * 256 + 100, ground + 9, 2 * 256 + 30);
         let mut edited = World::default();
         edited.set_voxel(voxel, Voxel::Solid);
+        let [generated, edited] = [generated, edited].map(scene);
         for level in [0, 1, 6, 11] {
-            let column = SectorColumn { level, x: 3, z: -2 };
+            let column = SectorColumn { level, x: 17, z: 2 };
             let y = (voxel.y >> level).div_euclid(256);
             let share = promised_share(&generated, column, y - 1..y + 2);
             assert!(share > 0.9, "level {level}: {share}");
@@ -519,17 +590,19 @@ mod tests {
     /// Every visible voxel of generated ground knows the exact surface, at any level.
     #[test]
     fn stored_planes_follow_the_unrounded_surface() {
-        let world = World::default();
-        let terrain = world.terrain();
+        let scene = scene(World::default());
+        let mut heights = vec![0.0; BLOCK_EDGE * BLOCK_EDGE];
         let mut builder = SectorBuilder::default();
         for level in 0..3 {
-            let stride = 1i64 << level;
-            let column = SectorColumn { level, x: 3, z: -2 };
+            let column = SectorColumn { level, x: 17, z: 2 };
+            let block = Block {
+                face: Face::of(UP),
+                level,
+                position: [column.x, column.z],
+            };
+            scene.world.terrain().heights(block, &mut heights);
             let height = |x: i64, z: i64| {
-                f64::from(terrain.height(
-                    (column.x * 256 + x) * stride + stride / 2,
-                    (column.z * 256 + z) * stride + stride / 2,
-                )) / stride as f64
+                f64::from(heights[z as usize * BLOCK_EDGE + x as usize]) / f64::from(1 << level)
             };
             let mut points: Vec<_> = (0..900)
                 .map(|i| (i * 37 % 256, i * 101 % 256))
@@ -538,7 +611,7 @@ mod tests {
             points.sort();
             let sector = |top: i64| (top - 1).div_euclid(256);
             let rows = sector(points[0].0)..sector(points[899].0) + 1;
-            let mut sectors = builder.begin(ColumnSource::capture(&world, column, rows));
+            let mut sectors = builder.begin(ColumnSource::capture(&scene, column, rows));
             for points in points.chunk_by(|a, b| sector(a.0) == sector(b.0)) {
                 let y = sector(points[0].0);
                 let SectorContent::Tree(words) = sectors.build(y) else {
@@ -549,9 +622,8 @@ mod tests {
                     assert!(tree_voxel(words, voxel));
                     let plane =
                         Plane::unpacked(stored_plane(words, voxel).expect("a visible leaf"));
-                    // Where the surface is sampled, measured from the leaf's centre.
-                    let shift = if level == 0 { 0.0 } else { 0.5 / stride as f64 };
-                    let from_centre = |axis: usize| (axis % 4) as f64 + 0.5 + shift - 2.0;
+                    // The middle of the column, measured from the leaf's centre.
+                    let from_centre = |axis: usize| (axis % 4) as f64 + 0.5 - 2.0;
                     let [nx, ny, nz] = plane.normal.map(f64::from);
                     let above = (f64::from(plane.distance)
                         - nx * from_centre(voxel[0])
@@ -568,23 +640,17 @@ mod tests {
     #[test]
     fn edited_leaves_store_no_plane() {
         let mut world = World::default();
-        let height = i64::from(world.terrain().height(20, 40) as i32);
-        world.set_voxel(
-            VoxelCoordinate {
-                x: 20,
-                y: height + 9,
-                z: 40,
-            },
-            Voxel::Solid,
-        );
+        let height = i64::from(height(&world, 20, 40) as i32);
+        world.set_voxel(at(20, height + 9, 40), Voxel::Solid);
         let column = SectorColumn {
             level: 0,
             x: 0,
             z: 0,
         };
+        let scene = scene(world);
         let mut builder = SectorBuilder::default();
         let y = (height + 9).div_euclid(256);
-        let mut sectors = builder.begin(ColumnSource::capture(&world, column, y..y + 1));
+        let mut sectors = builder.begin(ColumnSource::capture(&scene, column, y..y + 1));
         let SectorContent::Tree(words) = sectors.build(y) else {
             panic!("the edit is in this sector");
         };
@@ -596,16 +662,17 @@ mod tests {
     fn edits_far_above_the_ground_bring_no_ground_with_them() {
         let mut world = World::default();
         // On level 1, 2^32 rows above the ground.
-        let y = (1 << 33) + world.terrain().height(20, 40) as i64;
-        world.set_voxel(VoxelCoordinate { x: 20, y, z: 40 }, Voxel::Solid);
+        let y = (1 << 33) + height(&world, 20, 40) as i64;
+        world.set_voxel(at(20, y, 40), Voxel::Solid);
         let column = SectorColumn {
             level: 1,
             x: 0,
             z: 0,
         };
         let y = (y >> 1).div_euclid(256);
+        let scene = scene(world);
         let mut builder = SectorBuilder::default();
-        let mut sectors = builder.begin(ColumnSource::capture(&world, column, y..y + 1));
+        let mut sectors = builder.begin(ColumnSource::capture(&scene, column, y..y + 1));
         // The edit covers an eighth of a coarse voxel, which stays air.
         assert_eq!(sectors.build(y), SectorContent::Air);
     }
@@ -615,16 +682,17 @@ mod tests {
         let mut world = World::default();
         for (x, y, z) in [(3, 70, 9), (200, 71, 100), (31, 201, 77), (32, 200, 78)] {
             let y = SKY + y;
-            world.set_voxel(VoxelCoordinate { x, y, z }, Voxel::Solid);
+            world.set_voxel(at(x, y, z), Voxel::Solid);
         }
         let column = SectorColumn {
             level: 0,
             x: 0,
             z: 0,
         };
+        let scene = scene(world);
         let mut builder = SectorBuilder::default();
         let y = SKY / 256;
-        let mut sectors = builder.begin(ColumnSource::capture(&world, column, y..y + 1));
+        let mut sectors = builder.begin(ColumnSource::capture(&scene, column, y..y + 1));
         let SectorContent::Tree(words) = sectors.build(y) else {
             panic!("the sector has four voxels");
         };
@@ -635,28 +703,30 @@ mod tests {
     fn edits_reach_coarser_levels() {
         let mut world = World::default();
         for i in 0..32 * 32 * 32 {
-            let (x, y, z) = (i % 32 - 32, SKY + i / 32 % 32, i / 1024);
-            world.set_voxel(VoxelCoordinate { x, y, z }, Voxel::Solid);
+            let (x, y, z) = (i % 32 + 224, SKY + i / 32 % 32, i / 1024);
+            world.set_voxel(at(x, y, z), Voxel::Solid);
         }
+        let scene = scene(world);
         let mut builder = SectorBuilder::default();
         for level in 0..=5 {
             let edge = 32usize >> level;
-            let column = SectorColumn { level, x: -1, z: 0 };
+            let column = SectorColumn { level, x: 0, z: 0 };
             let y = (SKY / 256) >> level;
-            let mut sectors = builder.begin(ColumnSource::capture(&world, column, y..y + 1));
+            let mut sectors = builder.begin(ColumnSource::capture(&scene, column, y..y + 1));
             let content = sectors.build(y);
-            assert!(solid(content, [256 - edge, 0, 0]));
-            assert!(solid(content, [255, edge - 1, edge - 1]));
-            assert!(!solid(content, [255, edge, 0]));
-            assert!(!solid(content, [255 - edge, 0, 0]));
+            let first = 224 >> level;
+            assert!(solid(content, [first, 0, 0]));
+            assert!(solid(content, [first + edge - 1, edge - 1, edge - 1]));
+            assert!(!solid(content, [first, edge, 0]));
+            assert!(!solid(content, [first - 1, 0, 0]));
         }
         let column = SectorColumn {
             level: 0,
-            x: 0,
+            x: 1,
             z: 0,
         };
         let y = SKY / 256;
-        let mut sectors = builder.begin(ColumnSource::capture(&world, column, y..y + 1));
+        let mut sectors = builder.begin(ColumnSource::capture(&scene, column, y..y + 1));
         assert_eq!(sectors.build(y), SectorContent::Air);
     }
 }

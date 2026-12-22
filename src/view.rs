@@ -2,9 +2,11 @@
 
 use crate::{
     camera::Camera,
+    globe::{Face, Globe},
     level::SPANS,
     terrain::{MAXIMUM_HEIGHT, MINIMUM_HEIGHT},
-    world::{PLANET_RADIUS, SECTOR_EDGE, VOXEL_EDGE},
+    vector::{Vector, length},
+    world::SECTOR_EDGE,
 };
 
 /// Largest edge of a voxel on the screen, in pixels at the image's centre, where a level
@@ -14,57 +16,93 @@ const LARGEST_COARSE_VOXEL: f64 = 0.45;
 
 #[derive(Clone, Copy, Debug)]
 pub struct View {
-    /// In base voxels.
-    pub camera: [f64; 3],
-    /// How far terrain can be visible, in base voxels.
+    /// From the planet's centre to the camera, with length one.
+    pub direction: Vector,
+    /// Above sea level, in full-size voxels.
+    pub height: f64,
+    /// How far terrain can be visible along x or z of the map, in full-size voxels.
     pub reach: f64,
     /// Sectors along each edge of the boxes that keep voxels small on the screen.
     pub span: i64,
 }
 impl View {
-    /// What a camera sees in an image of that many rows of pixels.
-    pub fn new(camera: &Camera, image_height: u32) -> Self {
+    /// What a camera sees of a planet in an image of that many rows of pixels.
+    pub fn new(camera: &Camera, globe: Globe, image_height: u32) -> Self {
         let half_height = f64::from(camera.fov.to_radians() * 0.5).tan();
         // Pixels covered by something as large as it is far away.
         let focal = f64::from(image_height) * 0.5 / half_height;
         // Level n + 1 begins half a box, or span / 2 * SECTOR_EDGE voxels of level n, away
         // from the camera, and its voxels are twice as large as those.
         let span = 4.0 * focal / (LARGEST_COARSE_VOXEL * SECTOR_EDGE as f64);
+        let distance = length(camera.position);
+        let direction = camera.position.map(|axis| axis / distance);
+        let chart = globe.chart(Face::of(direction).tile(), direction);
         Self {
-            camera: camera.position.map(|axis| axis / VOXEL_EDGE),
-            reach: reach(camera.position[1]) / VOXEL_EDGE,
+            direction,
+            height: globe.height(distance),
+            reach: chart.furthest(Sight::from(globe, distance).angle),
             span: ((span / 2.0).ceil() as i64 * 2).clamp(*SPANS.start(), *SPANS.end()),
         }
     }
 }
 
-/// How far terrain can be visible from a height above sea level, in metres: the
-/// line of sight that grazes the lowest ground and still meets the highest.
-fn reach(height: f64) -> f64 {
-    let floor = PLANET_RADIUS + f64::from(MINIMUM_HEIGHT) * VOXEL_EDGE;
-    let to_horizon = |height: f64| (floor / (PLANET_RADIUS + height).max(floor)).acos();
-    PLANET_RADIUS * (to_horizon(height) + to_horizon(f64::from(MAXIMUM_HEIGHT) * VOXEL_EDGE))
+/// The furthest that terrain can be visible: along the line of sight that grazes the lowest
+/// ground, or starts below it, and still meets the highest.
+#[derive(Clone, Copy, Debug)]
+pub struct Sight {
+    /// As seen from the planet's centre.
+    pub angle: f64,
+    /// In metres.
+    pub range: f64,
+}
+impl Sight {
+    /// From some metres from the planet's centre.
+    pub fn from(globe: Globe, distance: f64) -> Self {
+        let [floor, summit] =
+            [MINIMUM_HEIGHT, MAXIMUM_HEIGHT].map(|height| globe.distance(f64::from(height)));
+        let lowest = floor.min(distance);
+        let ends = [distance, summit];
+        Self {
+            angle: ends.map(|end| (lowest / end).acos()).iter().sum(),
+            range: (ends
+                .map(|end| ((end - lowest) * (end + lowest)).sqrt())
+                .iter())
+            .sum(),
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        vector::unit,
+        world::{EARTH_RADIUS, VOXEL_EDGE},
+    };
 
     #[test]
-    fn reach_grows_with_height_and_stays_finite_underground() {
-        let sea_level = reach(0.0);
-        assert!((150_000.0..160_000.0).contains(&sea_level), "{sea_level}");
-        assert!(reach(500.0) > sea_level);
-        assert!(reach(-10_000.0) > 90_000.0);
+    fn terrain_is_in_sight_up_to_the_horizon() {
+        let globe = Globe::new(EARTH_RADIUS);
+        let metres = |height: f64| {
+            let sight = Sight::from(globe, globe.radius + height);
+            let metres = sight.angle * globe.radius;
+            assert!((metres / sight.range - 1.0).abs() < 0.01);
+            metres
+        };
+        let sea_level = metres(0.0);
+        assert!((160_000.0..175_000.0).contains(&sea_level), "{sea_level}");
+        assert!(metres(500.0) > sea_level);
+        assert!(metres(-10_000.0) > 90_000.0);
         // Every level together reaches the horizon from any mountain.
         let covered = *SPANS.start() as f64 / 2.0 * SECTOR_EDGE as f64 * VOXEL_EDGE * 2048.0;
-        assert!(covered > reach(2_000.0));
+        assert!(covered > metres(2_000.0));
     }
 
     #[test]
     fn boxes_are_as_wide_as_the_pixels_call_for() {
-        let mut camera = Camera::new(10.0, 0.0);
-        let span = |camera: &Camera, lines| View::new(camera, lines).span;
+        let globe = Globe::new(EARTH_RADIUS);
+        let mut camera = Camera::new(unit([0.2, 0.3, 1.0]), globe.radius + 10.0, 0.0);
+        let span = |camera: &Camera, lines| View::new(camera, globe, lines).span;
         let documented = [
             (100, 20),
             (1055, 20),
@@ -79,7 +117,7 @@ mod tests {
         }
         camera.fov = 90.0;
         assert_eq!(span(&camera, 1440), 26);
-        let position = View::new(&camera, 1440).camera;
-        assert_eq!(position, camera.position.map(|axis| axis * 16.0));
+        let height = View::new(&camera, globe, 1440).height;
+        assert!((height - 160.0).abs() < 0.01, "{height}");
     }
 }
