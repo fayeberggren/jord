@@ -8,7 +8,6 @@
 // Those of a beam through each corner of the image's tiles, beginning one tile before the
 // first pixel: metres, with nothing between them if the beam meets nothing.
 layout(set = 0, binding = 4, rg32f) uniform image2D beams;
-const int tile = 8;
 // A cube that a ray meets is also met by one of the 4x4 beams around the ray's tile, if it
 // is at least sqrt(2) times as wide as beams are apart. Beams stop at children up to four
 // times as wide as that, the step from one size of children to the next, and a tenth more

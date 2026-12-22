@@ -3,6 +3,9 @@
 #define IMAGE_GLSL
 #include "world.glsl"
 
+// Pixels along each edge of the squares that passes divide the image into.
+const int tile = 8;
+
 // Its colours, sRGB-encoded, and how much more rays through the pixel would improve each, from
 // 0 to 1.
 layout(set = 0, binding = 0, rgba8) uniform image2D colours;

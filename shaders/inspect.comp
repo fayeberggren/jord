@@ -7,7 +7,7 @@
 #include "shading.glsl"
 #include "trace.glsl"
 
-layout(local_size_x = 8, local_size_y = 8) in;
+layout(local_size_x = tile, local_size_y = tile) in;
 
 // As in src/renderer.rs.
 const uint reference_mode = 1u;

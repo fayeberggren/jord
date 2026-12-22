@@ -6,7 +6,7 @@
 #include "beams.glsl"
 #include "trace.glsl"
 
-layout(local_size_x = 8, local_size_y = 8) in;
+layout(local_size_x = tile, local_size_y = tile) in;
 
 // Beams this many cells wide have no children large enough to stop at.
 const float greatest_width = 1024.0;
