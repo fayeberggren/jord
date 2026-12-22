@@ -13,6 +13,7 @@ use crate::{
     bits::{low_bits, set_bits},
     sector::{SECTOR_EDGE, SectorColumn},
     storage::{Allocation, SectorStorage},
+    torus::{self, SLOTS, slot},
     workers::{BuiltColumn, Edited, Job, Queue, Tree, work},
     world::{MAXIMUM_EDIT_LEVEL, Voxel, VoxelCoordinate, World},
 };
@@ -29,8 +30,6 @@ use std::{
 };
 
 pub const LEVELS: usize = 12;
-/// Table slots along each edge: one bit each in the `u64` masks of a [`Column`].
-pub const SLOTS: i64 = 64;
 pub const LEVEL_SLOTS: usize = (SLOTS * SLOTS * SLOTS) as usize;
 /// Sectors along each edge of the smallest and largest visible boxes. The largest
 /// leaves room in the torus for the sectors that enter when it moves.
@@ -76,7 +75,7 @@ impl LevelBox {
     /// The rows of a column that are inside, as a mask of its torus.
     fn rows(&self, x: i64, z: i64) -> u64 {
         if self.contains([x, self.minimum[1], z]) {
-            low_bits(self.span as u32).rotate_left(torus(self.minimum[1]) as u32)
+            low_bits(self.span as u32).rotate_left(slot(self.minimum[1]) as u32)
         } else {
             0
         }
@@ -186,15 +185,8 @@ impl SectorTable {
     }
 }
 
-pub(crate) fn torus(axis: i64) -> usize {
-    axis.rem_euclid(SLOTS) as usize
-}
 fn column_index(x: i64, z: i64) -> usize {
-    torus(z) * SLOTS as usize + torus(x)
-}
-/// The sector that a row of the torus stands for among the [`SLOTS`] from `bottom` upwards.
-pub(crate) fn sector_y(bottom: i64, row: u32) -> i64 {
-    bottom + (i64::from(row) - bottom).rem_euclid(SLOTS)
+    slot(z) * SLOTS as usize + slot(x)
 }
 
 /// The loaded sectors with one x and z. All are inside the level's visible or target
@@ -551,7 +543,7 @@ impl Streamer {
         let SectorColumn { level: index, x, z } = job.column;
         let index = index as usize;
         let level = &mut self.levels[index];
-        let position = |row| (index, [x, sector_y(job.bottom, row), z]);
+        let position = |row| (index, [x, torus::sector(job.bottom, row), z]);
         let visible = level.visible.map_or(0, |visible| visible.rows(x, z));
         let target = (level.target.as_ref()).map_or(0, |target| target.bounds.rows(x, z));
         let is_wanted = job.is_edit
@@ -671,7 +663,7 @@ impl Streamer {
                         z: position[2],
                     },
                     bottom: position[1],
-                    rows: 1 << torus(position[1]),
+                    rows: 1 << slot(position[1]),
                     is_edit: true,
                 });
             }
@@ -745,7 +737,7 @@ impl Level {
         };
         let origin = visible.origin();
         let [x0, y0, z0] = visible.minimum;
-        let turn = torus(y0) as u32;
+        let turn = slot(y0) as u32;
         let (mut lowest, mut highest, mut buried) = (u32::MAX, 0, visible.span as u32);
         for z in z0..z0 + visible.span {
             for x in x0..x0 + visible.span {
@@ -803,7 +795,7 @@ mod tests {
 
     /// Index of a sector's table entry within its level.
     fn slot_index([x, y, z]: SectorPosition) -> usize {
-        column_index(x, z) * SLOTS as usize + torus(y)
+        column_index(x, z) * SLOTS as usize + slot(y)
     }
 
     struct HostTable(Vec<TableEntry>);

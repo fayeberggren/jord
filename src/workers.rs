@@ -6,7 +6,7 @@ use crate::{
         ColumnSource, SectorBuilder, SectorColumn, SectorContent, root_slab, vertical_extent,
     },
     storage::{Allocation, SectorStorage},
-    streaming::{sector_y, torus},
+    torus,
     world::World,
 };
 use std::{
@@ -121,7 +121,7 @@ pub fn work(
         let (source, edits) = {
             let edited = world.read().unwrap();
             // The same rows, but with the one of the sector at the bottom as bit 0.
-            let rows = job.rows.rotate_right(torus(job.bottom) as u32);
+            let rows = job.rows.rotate_right(torus::slot(job.bottom) as u32);
             let sectors_y = job.bottom..job.bottom + i64::from(rows.ilog2() + 1);
             let source = ColumnSource::capture(&edited.world, job.column, sectors_y);
             (source, edited.edits)
@@ -135,7 +135,7 @@ pub fn work(
             job,
         };
         for row in set_bits(built.job.rows) {
-            match sectors.build(sector_y(built.job.bottom, row)) {
+            match sectors.build(torus::sector(built.job.bottom, row)) {
                 SectorContent::Air => continue,
                 SectorContent::Solid => {}
                 SectorContent::Tree(words) => match storage.store(words) {

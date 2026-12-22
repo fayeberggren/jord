@@ -7,8 +7,9 @@ use crate::{
     camera::Camera,
     openness::{JOBS, Job, SCALES, ScaleUniform},
     sector::SECTOR_EDGE,
-    streaming::{Groups, LEVELS, SLOTS, SPANS, Streamer, View},
+    streaming::{Groups, LEVELS, SPANS, Streamer, View},
     terrain::{MAXIMUM_HEIGHT, MINIMUM_HEIGHT},
+    torus::slot,
 };
 
 /// Edge of a full-size voxel in metres.
@@ -129,7 +130,7 @@ fn level_uniform(streamer: &Streamer, index: usize, camera: [f64; 3]) -> Option<
         std::array::from_fn(|axis| (camera[axis].floor() as i64 - origin[axis] * edge) as i32);
     let far = (visible.span * edge) as i32;
     let highest = corner[1] + contents.occupied[1] as i32;
-    let slot = origin.map(|axis| axis.rem_euclid(SLOTS) as u32);
+    let origin_slot = origin.map(|axis| slot(axis) as u32);
     let buried = corner[1] + contents.buried as i32;
     // In cells.
     let above_camera = |row: i32| f64::from(row - camera_cell[1]) - (camera[1] - camera[1].floor());
@@ -143,7 +144,7 @@ fn level_uniform(streamer: &Streamer, index: usize, camera: [f64; 3]) -> Option<
         // A quarter voxel covers what chords and rounding may add.
         summit: ((above_camera(highest) + 0.25) * voxel) as f32,
         maximum: corner.map(|axis| axis + far - BORDER),
-        origin_slot: slot[1] | slot[0] << 8 | slot[2] << 16,
+        origin_slot: origin_slot[1] | origin_slot[0] << 8 | origin_slot[2] << 16,
         lowest: corner[1] + (contents.occupied[0] as i32).max(BORDER),
         highest: highest.min(corner[1] + far - BORDER),
         buried,
@@ -187,7 +188,10 @@ fn reach(height: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::glsl::{self, fields};
+    use crate::{
+        glsl::{self, fields},
+        torus::SLOTS,
+    };
 
     #[test]
     fn reach_grows_with_height_and_stays_finite_underground() {

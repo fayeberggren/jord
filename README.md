@@ -25,7 +25,7 @@ loading, rendering, light, movement, performance, and what is planned.
 | `src/camera.rs` | Position, direction, field of view |
 | `src/world.rs`, `src/terrain.rs` | Voxels, edits, generated heights |
 | `src/sector.rs`, `src/surface.rs` | Trees built from the world, planes fitted to its surface |
-| `src/streaming.rs`, `src/storage.rs` | What is loaded, and where |
+| `src/streaming.rs`, `src/torus.rs`, `src/storage.rs` | What is loaded, and where |
 | `src/workers.rs` | Building sectors in the background |
 | `src/frame.rs` | What the shaders know about a frame |
 | `src/openness.rs` | Which parts of the openness cubes to measure |

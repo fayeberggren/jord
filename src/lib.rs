@@ -14,6 +14,7 @@ pub mod storage;
 pub mod streaming;
 mod surface;
 pub mod terrain;
+mod torus;
 mod vectorised;
 mod workers;
 pub mod world;
