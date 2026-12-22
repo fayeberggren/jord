@@ -16,7 +16,7 @@ nothing more.
 
 The grid itself is flat and has no edge. It is bent when it is drawn: a view ray, which is
 straight in space, becomes a curve through the flat grid. The curve is that of a planet with
-Earth's mean radius, 6371 kilometres, so land sinks behind the horizon as it does on Earth.
+Earth's mean radius, 6.371 kilometres, so land sinks behind the horizon as it does on Earth.
 
 From standing height the curve hardly shows. In an image of 2560×1440 pixels with an 85° field
 of view, the middle of a bare horizon stands above its ends by:
@@ -44,12 +44,12 @@ which is smooth random relief of one typical width:
 
 | Layer | Width | Height |
 | --- | --- | --- |
-| Broad hills | 2048 m and 1024 m, mixed 70 to 30 | up to 288 m up or down |
+| Broad hills | 2.048 m and 1.024 m, mixed 70 to 30 | up to 288 m up or down |
 | Ridges, only on higher ground | 512 m | up to 160 m |
 | Detail | 128 m | up to 20 m up or down |
 
 The hills lie around a middle height of 64 metres. Ridges begin where the broad hills alone reach
--8 metres, and have their full height where they reach 222. Two more layers, 2048 metres wide,
+-8 metres, and have their full height where they reach 222. Two more layers, 2.048 metres wide,
 push the others sideways by up to 256 metres, which bends the hills into less regular shapes.
 
 Each layer is computed only at fixed points, 128 along its width for full-size voxels, and

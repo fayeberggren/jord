@@ -18,7 +18,7 @@ This page lists how far the present game goes. [Plans](plans.md) describes what 
 
 ## How far things reach
 
-The distances hold for a window of 1440 lines, where [cubes](loading.md#levels) are 28 sectors
+The distances hold for a window of 1.440 lines, where [cubes](loading.md#levels) are 28 sectors
 wide.
 
 | What | Limit | Reason |
