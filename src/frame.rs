@@ -12,7 +12,7 @@ use crate::{
     torus::slot,
     vector::{Complex, Vector, cross, divide, dot, length, multiply, square_length},
     view::Sight,
-    world::{SECTOR_EDGE, VOXEL_EDGE},
+    world::{SECTOR_EDGE, SUN, VOXEL_EDGE},
 };
 
 /// Cells at the border of a level's box that rays never enter, so that lookups
@@ -90,6 +90,7 @@ pub struct FrameUniform {
     distance: f32,
     forward: [f32; 3],
     pixel: f32,
+    sun: [f32; 3],
     image: [f32; 2],
     range: f32,
     top: f32,
@@ -178,6 +179,7 @@ impl FrameUniform {
             distance: distance as f32,
             forward: mixed(pitch_cosine, pitch_sine),
             pixel: 2.0 * half_height / image[1] as f32,
+            sun: on_map(SUN),
             image: image.map(|axis| axis as f32),
             range: sight.range as f32,
             top: globe.distance(streamer.camera()[1] + f64::from(summit)) as f32,
@@ -263,8 +265,8 @@ mod tests {
         );
         assert_eq!(glsl::layout("Level"), (level, size_of::<LevelUniform>()));
         let mut frame = fields!(
-            FrameUniform: right, radius, up, distance, forward, pixel, image, range, top,
-            first_level, end_level, corner_count, table, chart, corners, cap, cap_angle,
+            FrameUniform: right, radius, up, distance, forward, pixel, sun, image, range,
+            top, first_level, end_level, corner_count, table, chart, corners, cap, cap_angle,
             from_corner, levels, scales
         );
         for (name, offset) in [("groups", GROUPS_OFFSET), ("jobs", JOBS_OFFSET)] {

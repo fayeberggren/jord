@@ -94,6 +94,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Fra
     float distance;          // From the planet's centre to the camera, in metres.
     vec3 forward;
     float pixel;             // Edge of a pixel at distance one, at the image centre.
+    vec3 sun;                // The direction to it, of length one.
     vec2 image;
     float range;             // No ray meets terrain further away, in metres,
     float top;               // or further than this from the planet's centre.

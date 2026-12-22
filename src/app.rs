@@ -10,10 +10,9 @@ use crate::{
     storage::SectorStorage,
     streaming::Streamer,
     system::processor_time,
-    vector::Vector,
     view::View,
     window::Window,
-    world::World,
+    world::{START, World},
 };
 use std::{
     thread,
@@ -95,8 +94,6 @@ impl Timing {
     }
 }
 
-/// The direction from the planet's centre to where the game starts.
-const START: Vector = [0.6, 0.0, 0.8];
 /// Above the ground there, looking slightly down.
 fn first_camera(world: &World) -> Camera {
     let distance = world.ground(START) + 2.0;

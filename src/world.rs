@@ -17,6 +17,12 @@ use std::{
 pub const VOXEL_EDGE: f64 = 1.0 / 16.0;
 /// Earth's mean radius in metres.
 pub const EARTH_RADIUS: f64 = 6_371_000.0;
+/// The direction in which a new game starts from the planet's centre: on the line from pole to
+/// pole through the middle of a face, where the grid runs from south to north.
+pub const START: Vector = [0.0, 0.342_020, 0.939_693];
+/// The direction to the sun, which has length one. The sun stands 25 degrees high at the start,
+/// behind someone who looks north.
+pub const SUN: Vector = [0.394_157, -0.622_704, 0.675_907];
 /// Edge of a logical chunk in voxels.
 pub const CHUNK_EDGE: usize = 64;
 /// Edge of a sector in voxels of its level.

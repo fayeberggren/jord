@@ -233,15 +233,29 @@ Ground ground_at(vec3 direction, float t)
     vec3 up = (t * direction + vec3(0.0, frame.distance, 0.0)) / sight.distance;
     return Ground(up, slope, frame.radius / sight.distance);
 }
+// Splits a way through space into its parts upwards there, as y, and along the ground, which is
+// turned against that below the camera, about an axis across the ray.
+vec3 at_ground(Ground ground, vec3 way)
+{
+    float upward = dot(way, ground.up);
+    vec2 along = way.xz - ground.up.xz * ((upward + way.y) / (1.0 + ground.up.y));
+    return vec3(along.x, upward, along.y);
+}
 // Turns a way through space into one over the map there, from metres into voxels.
 vec3 on_map(Ground ground, vec3 way)
 {
-    // The ground there is turned against that below the camera, about an axis across the ray.
-    float upward = dot(way, ground.up);
-    vec2 along = way.xz - ground.up.xz * ((upward + way.y) / (1.0 + ground.up.y));
-    vec2 place = product(along, ground.slope.turn);
+    way = at_ground(ground, way);
+    vec2 place = product(way.xz, ground.slope.turn);
     place += ground.slope.stretch * dot(ground.slope.stretch, place);
-    return vec3(place.x, upward * ground.rise, place.y);
+    return vec3(place.x, way.y * ground.rise, place.y);
+}
+// How far a direction leads the way that each face of the voxels there looks, as if these were
+// cubes in the caps around corners too.
+vec3 towards_faces(Ground ground, vec3 direction)
+{
+    direction = at_ground(ground, direction);
+    vec2 along = product(direction.xz, normalize(ground.slope.turn));
+    return vec3(along.x, direction.y, along.y);
 }
 // The most voxels that a metre in any direction can lead across.
 float crowding(Slope slope)

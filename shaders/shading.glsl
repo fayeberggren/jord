@@ -46,6 +46,7 @@ struct Footprint {
     vec3 centre;             // Where the ray meets the plane.
     vec3 right;              // How far the pixel's filter reaches from there, to the right
     vec3 up;                 // and upwards.
+    vec3 to_sun;             // As for `face_lights`.
 };
 // For a plane through `centre` that faces the ray, where that has met something.
 Footprint make_footprint(vec3 normal, ivec3 origin, vec3 centre, vec3 view, vec3 direction, Hit hit)
@@ -56,14 +57,16 @@ Footprint make_footprint(vec3 normal, ivec3 origin, vec3 centre, vec3 view, vec3
     vec3 up = on_map(hit.ground, frame.up) * (reach / frame.image.y);
     right -= view * (dot(normal, right) / slant);
     up -= view * (dot(normal, up) / slant);
-    return Footprint(normal, origin, view, centre, right, up);
+    return Footprint(normal, origin, view, centre, right, up,
+        towards_faces(hit.ground, frame.sun));
 }
 
 // Light on the face a ray hit, times the grain of its voxel. O(1).
 float face_light(Hit hit, float shade, float openness)
 {
     bvec3 is_positive = lessThan(hit.velocity, vec3(0.0));
-    return shade * face_lights(is_positive, openness)[hit.axis]
+    vec3 to_sun = towards_faces(hit.ground, frame.sun);
+    return shade * face_lights(is_positive, to_sun, openness)[hit.axis]
         * contact_light(hit.level, hit.cell, hit.axis, is_positive[hit.axis] ? 1 : -1);
 }
 
@@ -220,8 +223,8 @@ float plane_light(Footprint footprint, float openness)
     vec3 centre = along(footprint.centre, axes);
     vec3 right = along(footprint.right, axes);
     vec3 up = along(footprint.up, axes);
-    vec3 light = along(face_lights(greaterThan(footprint.normal, vec3(0.0)), openness)
-        * mean_contact_light(footprint.normal), axes);
+    vec3 light = along(face_lights(greaterThan(footprint.normal, vec3(0.0)), footprint.to_sun,
+        openness) * mean_contact_light(footprint.normal), axes);
     vec2 shares = riser_and_joint_share(outward, view);
     float riser_share = shares.x;
     float joint_share = shares.y;
@@ -278,7 +281,7 @@ float stepped_light(Footprint footprint, float openness)
     vec3 normal = footprint.normal * flip;
     vec3 speed = max(footprint.view * flip, vec3(1e-6));
     vec3 slowness = 1.0 / speed;
-    vec3 light = face_lights(is_mirrored, openness);
+    vec3 light = face_lights(is_mirrored, footprint.to_sun, openness);
     // Voxels are solid when their centre is not above the plane, so nothing solid
     // reaches further than half the sum of the normal's components.
     vec3 centre = footprint.centre * flip + speed * (0.5 / dot(footprint.normal, footprint.view));

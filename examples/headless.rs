@@ -220,7 +220,7 @@ fn dig(streamer: &mut Streamer, mut camera: Camera, above: f64, length: f64) {
 }
 
 fn camera(settings: &Settings) -> Camera {
-    let [latitude, longitude] = [("latitude", 0.0), ("longitude", 53.13)]
+    let [latitude, longitude] = [("latitude", 20.0), ("longitude", 90.0)]
         .map(|(name, default)| settings.number(name, default).to_radians());
     let up = [
         latitude.cos() * longitude.cos(),
