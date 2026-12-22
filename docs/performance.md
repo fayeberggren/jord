@@ -21,10 +21,15 @@ Milliseconds on the reference card, with everything loaded and a camera that sta
 | 150 m up, looking 15° down | 1,70 | 0,31 | 0,34 | 0,02 | 2,37 |
 | 10 m underground, looking level | 2,74 | 0,09 | 0,73 | 0,03 | 3,59 |
 
+*Rays* includes the [beams](rendering.md#following-a-ray), and *Edges* all three steps that
+[find and smooth them](rendering.md#edges). Measuring openness costs nothing while the camera
+stands still. The table leaves out the processor. For each frame it only moves the
+camera, decides what to load, and tells the graphics card what to do.
+
 The card ran at 1,64 GHz during these measurements, well below the 2,4 GHz it can reach. At
 full speed the times shrink to about two thirds, which puts every view below 2,5 milliseconds.
-Underground is the slowest place: there, rays pass close under the surface for
-kilometres before they come out of it.
+Underground is the slowest place: there, rays pass close under the surface for kilometres before
+they come out of it.
 
 Rays take longest where they pass close to the ground without touching it, because empty
 space can only be skipped where nothing is near.
@@ -45,45 +50,61 @@ Where a card has only queues that also draw, the compositor has to wait for whol
 
 ## Loading
 
-The whole view takes about 20 seconds of processor time to generate, spread over a quarter
-of the processor's threads. At the reference settings the game uses about 1,1 gigabytes
-of graphics memory, of which most holds sectors.
+The whole view takes about 20 seconds of processor time to generate, spread over a
+[quarter of the processor's threads](loading.md#what-happens-when-you-move).
+
+## Memory
+
+At the reference settings the game uses about 1,1 gigabytes of graphics memory:
+
+| What | Megabytes | Grows with |
+| --- | --- | --- |
+| Sectors | the rest, in blocks of 67 | The area of ground in the cubes |
+| Images and lists between the steps of a frame | 118 | Pixels, 32 bytes for each |
+| Up to four images shared with the compositor | 59 | Pixels, 4 bytes for each in each image |
+| Table of sectors | 50 | Levels, 64³ entries of 16 bytes for each |
+| Openness cubes | 29 | Cubes, 128³ measurements of one byte for each |
+
+[Memory](loading.md#memory) in the page about loading says what happens when it runs out. In main
+memory, each edited chunk takes about 76 kilobytes.
 
 ## What the cost of each algorithm grows with
 
+On the graphics card, for each frame:
+
 | Algorithm | Cost | Where |
 | --- | --- | --- |
-| Following a ray | O(tree children crossed) | `advance` in [search.glsl](../shaders/search.glsl) |
+| Following a ray or a beam | O(cubes of any size crossed) | `advance` in [search.glsl](../shaders/search.glsl) |
 | Jumping to a slab | O(1) for each node | `clear_until` in [search.glsl](../shaders/search.glsl) |
-| Light on a pixel of small voxels | O(steps under the pixel), at most 6 | `plane_light` in [shading.glsl](../shaders/shading.glsl) |
-| Smoothing a pixel between near faces | O(places in the pixel · neighbours), 16 · 4 | [smooth_edges.comp](../shaders/smooth_edges.comp) |
+| Light on a large voxel | O(1) | `face_light` in [shading.glsl](../shaders/shading.glsl) |
+| Light on voxels of about a pixel | O(8 short rays · voxels between the steps) | `stepped_light` in [shading.glsl](../shaders/shading.glsl) |
+| Light on smaller voxels | O(steps under the pixel), at most 6 | `plane_light` in [shading.glsl](../shaders/shading.glsl) |
 | Openness of a point | O(openness cubes), 14 | `openness_at` in [openness.glsl](../shaders/openness.glsl) |
+| Measuring openness | O(measurements that changed · 64 leaves) | [openness.comp](../shaders/openness.comp) |
+| Finding edges | O(pixels · 4 neighbours) | [find_edges.comp](../shaders/find_edges.comp) |
+| Smoothing a pixel between near faces | O(16 places · 4 neighbours) | [smooth_edges.comp](../shaders/smooth_edges.comp) |
+| Tracing a pixel that this leaves | O(4 rays · steps), at most 48 steps each | [trace_edges.comp](../shaders/trace_edges.comp) |
+
+On the processor, only when something changes:
+
+| Algorithm | Cost | Where |
+| --- | --- | --- |
 | Heights of a sector column | O(256²) | [terrain.rs](../src/terrain.rs) |
 | Building a sector | O(chunks the ground crosses · 64² + leaves stored) | [sector.rs](../src/sector.rs) |
-| Storing or freeing a sector | O(words), O(1) | [storage.rs](../src/storage.rs) |
+| Storing a sector | O(bytes of its tree) | [storage.rs](../src/storage.rs) |
+| Freeing a sector | O(1) | [storage.rs](../src/storage.rs) |
 | Moving a level's cube | O(64² sector columns · 16 groups + waiting jobs) | [streaming.rs](../src/streaming.rs) |
+| Adding or taking a job | O(log waiting jobs) | [workers.rs](../src/workers.rs) |
+| Choosing which openness to measure | O(blocks of the cubes that move or have changed), 16³ for each | [openness.rs](../src/openness.rs) |
 | Looking up a voxel in the world | O(log edited chunks) | [world.rs](../src/world.rs) |
+| Editing a voxel | O(log edited chunks + 64²) | [world.rs](../src/world.rs) |
 
 The number of levels grows with the logarithm of the viewing distance, so seeing twice as far
-costs one more level. How much of the world is loaded does not change the cost of a frame.
+costs one more level. A ray
+pays only for what it crosses, not for how much of the world is loaded.
 
 ## Measure it yourself
 
-Print the times of each second while you play:
-
-```sh
-JORD_TIMING=1 ./target/release/jord
-```
-
-Fly eight fixed paths without a window:
-
-```sh
-cargo run --release --example headless -- benchmark
-```
-
-The benchmark keeps the graphics card fully busy for several seconds. To see where the work
-goes, render one view with `mode=steps`. Red shows the steps of each ray:
-
-```sh
-cargo run --release --example headless -- image steps.ppm mode=steps above=2 pitch=-15
-```
+[Building, testing, and measuring](building.md#print-the-times-of-each-second) describes how to
+print the times of each second while you play, run a benchmark without a window, and render an
+image that shows the steps of each ray.
