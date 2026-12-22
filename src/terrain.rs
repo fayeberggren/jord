@@ -521,10 +521,12 @@ mod tests {
         let wx = warp * noise(x, z, 0.0, 0.0, WARP_WAVELENGTH_SHIFT, seed ^ WARP_SEEDS[0]);
         let wz = warp * noise(x, z, 0.0, 0.0, WARP_WAVELENGTH_SHIFT, seed ^ WARP_SEEDS[1]);
         let at = |shift, salt| noise(x, z, wx, wz, shift, seed ^ salt);
-        let broad = 0.70 * at(BROAD_WAVELENGTH_SHIFTS[0], BROAD_SEEDS[0])
-            + 0.30 * at(BROAD_WAVELENGTH_SHIFTS[1], BROAD_SEEDS[1]);
+        let broad: f64 = (0..2)
+            .map(|i| f64::from(BROAD_SHARES[i]) * at(BROAD_WAVELENGTH_SHIFTS[i], BROAD_SEEDS[i]))
+            .sum();
         let ridge = 1.0 - at(RIDGE_WAVELENGTH_SHIFT, RIDGE_SEED).abs();
-        let mask = ((broad + 0.25) / 0.80).clamp(0.0, 1.0);
+        let [begin, end] = RIDGE_ONSET.map(f64::from);
+        let mask = ((broad - begin) / (end - begin)).clamp(0.0, 1.0);
         let mask = mask * mask * (3.0 - 2.0 * mask);
         f64::from(BASE_HEIGHT)
             + broad * f64::from(BROAD_AMPLITUDE)
@@ -541,7 +543,7 @@ mod tests {
             [(1 << 40) - 130, -(1 << 47) - 7],
             [(1 << 32) * 32768 - 256, -(1 << 32) * 2048 - 256],
         ] {
-            for stride_shift in [0, 1, 5, 8, 12] {
+            for stride_shift in 0..12 {
                 let grid = ColumnGrid {
                     origin,
                     stride_shift,
@@ -549,7 +551,7 @@ mod tests {
                 };
                 let mut heights = vec![0.0; 256 * 256];
                 TERRAIN.heights(grid, &mut heights);
-                for (i, height) in heights.iter().enumerate().step_by(97) {
+                for (i, height) in heights.iter().enumerate().step_by(211) {
                     let x = origin[0] + (((i % 256) as i64) << stride_shift);
                     let z = origin[1] + (((i / 256) as i64) << stride_shift);
                     let expected = reference(x, z, TERRAIN.seed);
@@ -558,9 +560,14 @@ mod tests {
                         (f64::from(*height) - expected).abs() < tolerance,
                         "({x}, {z}): {height} instead of {expected}"
                     );
-                    if stride_shift < 3 {
-                        assert_eq!(height.to_bits(), TERRAIN.height(x, z).to_bits());
-                    }
+                    let mut single = [0.0];
+                    let column = ColumnGrid {
+                        origin: [x, z],
+                        size: 1,
+                        ..grid
+                    };
+                    TERRAIN.heights(column, &mut single);
+                    assert_eq!(height.to_bits(), single[0].to_bits());
                     assert!((MINIMUM_HEIGHT..=MAXIMUM_HEIGHT).contains(height));
                 }
             }
