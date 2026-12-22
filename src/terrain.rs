@@ -139,7 +139,7 @@ fn evaluate<const N: usize>(seed: u32, grid: ColumnGrid, out: &mut [f32]) {
     }
 }
 vectorised! {
-/// The [`solid_top`] of every height. O(heights).
+/// The [`solid_top`] of every height, with the same condition. O(heights).
 pub fn solid_tops(heights: &[f32], level: u32, out: &mut [i32]) {
     for (top, height) in out.iter_mut().zip(heights) {
         *top = solid_top(*height, level);
@@ -467,7 +467,8 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
 
 /// Number of solid voxels of edge 2^`level` below the surface, counted from
 /// voxel coordinate zero; negative below it. A voxel is solid when its centre
-/// does not lie above the surface.
+/// does not lie above the surface. The height must be one that the terrain can have: only
+/// then does the result fit an integer.
 #[inline(always)]
 pub fn solid_top(height: f32, level: u32) -> i32 {
     let voxels = height * (1.0 / (1u32 << level) as f32) + 0.5;

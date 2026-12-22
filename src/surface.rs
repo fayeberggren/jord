@@ -62,7 +62,7 @@ fn octahedral([x, y, z]: [f32; 3], scale: f32) -> [i32; 2] {
     }
     [u, v].map(|axis| {
         let scaled = (axis.clamp(-1.0, 1.0) * scale).round_ties_even();
-        // SAFETY: the clamp keeps every number inside the integer's range.
+        // SAFETY: a component of a normal is a number, and the clamp keeps it in range.
         unsafe { scaled.to_int_unchecked() }
     })
 }
@@ -122,7 +122,8 @@ pub struct Tile {
 }
 
 vectorised! {
-/// Fits a plane to every leaf-sized tile of columns. O(SECTOR_EDGE^2).
+/// Fits a plane to every leaf-sized tile of columns. The heights must be ones that the
+/// terrain can have. O(SECTOR_EDGE^2).
 pub fn fit_tiles(heights: &[f32], tops: &[i32], level: u32, tiles: &mut [Tile]) {
     let scale = 1.0 / (1u32 << level) as f32;
     // Heights are sampled at full-size voxel centres, which lie half such a voxel
@@ -152,7 +153,7 @@ pub fn fit_tiles(heights: &[f32], tops: &[i32], level: u32, tiles: &mut [Tile]) 
             let share = 1.0 / (slope_x.abs() + 1.0 + slope_z.abs());
             // Neighbouring columns can be lower by the slope, rounded up.
             let steepest = slope_x.abs().max(slope_z.abs());
-            // SAFETY: terrain slopes are finite and small.
+            // SAFETY: slopes between heights of the terrain are finite and small.
             let hidden: i32 = unsafe { steepest.to_int_unchecked() };
             let (low, high) = (lowest[x], highest[x]);
             *tile = Tile {
