@@ -174,32 +174,8 @@ bool advance(const bool is_beam, vec2 width, int level, uint origin_slot, Chord 
             is_clear = true;
             clear = 1e30;
         }
-        if (!is_clear && has_bit(wanted, child)) {
-            is_new = true;
-            if (is_beam && float(1 << shift) <= width.x + width.y * reached
-                || !has_bit(mixed, child)) {
-                bool is_passed = is_inside;
-                if (!is_beam && starts_inside && !is_inside && shift == 0) {
-                    ivec3 real_cell = mirrored(chord, cell);
-                    Plane plane = read_plane(Words(sector), plane_offset(sector, brick, real_cell));
-                    vec3 velocity = mix(chord.speed, -chord.speed, chord.is_mirrored);
-                    is_passed = dot(plane.normal, velocity) > 0.0;
-                    shift = is_passed ? 2 : 0;
-                }
-                if (is_beam || !is_passed) {
-                    found = true;
-                    break;
-                }
-                // Look at the same place again, now for the opposite.
-                is_inside = !is_inside;
-                continue;
-            }
-            uint offset = shift == 8 ? 0u : child_offset(mixed, children, child, shift - 2);
-            shift -= 2;
-            chunk = shift == 4 ? offset : chunk;
-            brick = shift == 2 ? offset : brick;
-            leaf = offset;
-        } else {
+        bool is_stopping = !is_clear && has_bit(wanted, child);
+        if (!is_stopping) {
             // Cross the child, or all of the 2x2x2 or 4x4x4 around it if none is wanted.
             uint corner = child & 42u;
             uint around = (corner < 32u ? wanted.x : wanted.y) >> (corner & 31u) & 0x00330033u;
@@ -225,6 +201,35 @@ bool advance(const bool is_beam, vec2 width, int level, uint origin_slot, Chord 
                 is_new = true;
                 shift = 6;
             }
+            child = child_index(cell, shift) ^ child_flip;
+            // The next sector's slab has to be looked up first.
+            is_stopping = !is_new && shift < 8 && has_bit(wanted, child);
+        }
+        if (is_stopping) {
+            is_new = true;
+            if (is_beam && float(1 << shift) <= width.x + width.y * reached
+                || !has_bit(mixed, child)) {
+                bool is_passed = is_inside;
+                if (!is_beam && starts_inside && !is_inside && shift == 0) {
+                    ivec3 real_cell = mirrored(chord, cell);
+                    Plane plane = read_plane(Words(sector), plane_offset(sector, brick, real_cell));
+                    vec3 velocity = mix(chord.speed, -chord.speed, chord.is_mirrored);
+                    is_passed = dot(plane.normal, velocity) > 0.0;
+                    shift = is_passed ? 2 : 0;
+                }
+                if (is_beam || !is_passed) {
+                    found = true;
+                    break;
+                }
+                // Look at the same place again, now for the opposite.
+                is_inside = !is_inside;
+                continue;
+            }
+            uint offset = shift == 8 ? 0u : child_offset(mixed, children, child, shift - 2);
+            shift -= 2;
+            chunk = shift == 4 ? offset : chunk;
+            brick = shift == 2 ? offset : brick;
+            leaf = offset;
         }
     }
     walk.cell = cell;
