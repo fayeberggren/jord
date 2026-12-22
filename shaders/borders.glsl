@@ -125,15 +125,18 @@ int border_between(Face face, Face next, ivec2 step, out Border border)
             return unclear_border;
         }
         // Both end where their planes meet: at an edge of one voxel, or in a hollow, where the
-        // cells in front of them are the same.
+        // cells in front of them are the same. Pixels next to each other can show cells that are
+        // a few apart along the edge.
         ivec3 apart = face.cell - next.cell;
         if (!hides) {
             apart[face.axis] -= face.ray[face.axis] > 0.0 ? 1 : -1;
             apart[next.axis] += next.ray[next.axis] > 0.0 ? 1 : -1;
         }
+        ivec3 greatest = ivec3(1);
+        greatest[3 - face.axis - next.axis] = 3;
         border.line = edge_line(face.ray, face.axis, face.side, next.axis, next.side);
         return inside_line(border.line, vec2(step)) < 0.0
-            && all(lessThanEqual(abs(apart), ivec3(1))) ? clear_border : unclear_border;
+            && all(lessThanEqual(abs(apart), greatest)) ? clear_border : unclear_border;
     }
 
     // The front face ends at a side of its cell. Which one follows from where the ray to the
