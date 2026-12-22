@@ -339,6 +339,9 @@ impl Renderer {
     /// streamer returned since the last submitted frame, and is empty afterwards. The output
     /// is written after `acquired` and is ready when `finished` is signalled.
     ///
+    /// On the CPU this takes O(patches + groups of the levels that have changed), besides
+    /// [`Openness::advance`] and [`Openness::uniform`].
+    ///
     /// # Safety
     /// The output's image and the semaphores belong to the renderer's device and live until
     /// the frame has finished. Something signals `acquired`, and `finished` is not signalled.

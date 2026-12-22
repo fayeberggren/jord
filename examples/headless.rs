@@ -128,7 +128,7 @@ impl Headless {
         }
     }
 
-    /// Writes the last frame as a binary PPM file.
+    /// Writes the last frame as a binary PPM file. O(pixels).
     fn save(&self, path: &str) -> Result<()> {
         self.renderer.wait_until_unfinished(0)?;
         let pixels = self.extent.width as usize * self.extent.height as usize;
@@ -174,6 +174,7 @@ fn ground(x: f64, z: f64) -> f64 {
 }
 
 /// Digs a cave as wide as it is high along the way to `x + length`, in metres.
+/// O(length * radius^3 edits).
 fn dig(streamer: &mut Streamer, [x, z]: [f64; 2], above: f64, length: f64) {
     let voxel = |axis: f64| (axis / VOXEL_EDGE).floor() as i64;
     for step in 0..=length.ceil() as i32 {
