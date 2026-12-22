@@ -17,8 +17,8 @@ field of view. At 1440 lines and 85° a cube is 28 sectors wide, and level 1 beg
 metres away. Coarse voxels are lit as the full-size voxels they stand for, which hides
 where one level ends. [Light](light.md) explains how.
 
-A cube has 20 to 60 sectors along each edge. The upper limit is enough down to a field of
-view of about 48° at 1440 lines. Narrower views show slightly larger coarse voxels.
+A cube has 20 to 60 sectors along each edge. The upper limit is enough for windows of up to
+about 3.170 lines at 85°. Taller ones show slightly larger coarse voxels.
 
 ## What happens when you move
 
