@@ -36,7 +36,7 @@ const SECTOR_COLUMNS: usize = SECTOR_EDGE * SECTOR_EDGE;
 const CHUNKS: usize = SECTOR_EDGE / CHUNK_EDGE;
 
 /// A vertical stack of sectors at one level, in sector coordinates.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SectorColumn {
     pub level: u32,
     pub x: i64,

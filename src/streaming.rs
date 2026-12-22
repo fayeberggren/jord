@@ -257,29 +257,19 @@ struct Level {
     target: Option<Target>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Jobs are done in ascending order.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Job {
+    /// Boxes that only grow come last, then nearest sectors of the finest level first.
+    priority: (bool, u32, i64),
+    revision: u64,
     column: SectorColumn,
     /// No sector that has to be built is below this one.
     bottom: i64,
     /// A bit for each row of the torus that has to be built.
     rows: u64,
-    revision: u64,
     /// Whether this replaces sectors that an edit has changed.
     is_edit: bool,
-    /// Boxes that only grow come last, then nearest sectors of the finest level first.
-    priority: (bool, u32, i64),
-}
-impl Ord for Job {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        (Reverse(self.priority), Reverse(self.revision))
-            .cmp(&(Reverse(other.priority), Reverse(other.revision)))
-    }
-}
-impl PartialOrd for Job {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
 }
 
 struct BuiltColumn {
@@ -298,7 +288,7 @@ struct Queue {
     available: Condvar,
 }
 struct QueueState {
-    pending: BinaryHeap<Job>,
+    pending: BinaryHeap<Reverse<Job>>,
     closed: bool,
 }
 impl Queue {
@@ -307,7 +297,9 @@ impl Queue {
     fn cancel(&self, revision: u64) -> usize {
         let mut queue = self.jobs.lock().unwrap();
         let before = queue.pending.len();
-        queue.pending.retain(|job| job.revision != revision);
+        queue
+            .pending
+            .retain(|Reverse(job)| job.revision != revision);
         before - queue.pending.len()
     }
 }
@@ -613,6 +605,7 @@ impl Streamer {
             return;
         }
         self.jobs += jobs.len();
+        let jobs = jobs.into_iter().map(Reverse);
         self.queue.jobs.lock().unwrap().pending.extend(jobs);
         self.queue.available.notify_all();
     }
@@ -730,6 +723,8 @@ impl Streamer {
                 .any(|bounds| bounds.contains(position))
             {
                 jobs.push(Job {
+                    priority: (false, index as u32, -1),
+                    revision: self.revision,
                     column: SectorColumn {
                         level: index as u32,
                         x: position[0],
@@ -737,9 +732,7 @@ impl Streamer {
                     },
                     bottom: position[1],
                     rows: 1 << torus(position[1]),
-                    revision: self.revision,
                     is_edit: true,
-                    priority: (false, index as u32, -1),
                 });
             }
         }
@@ -760,6 +753,12 @@ impl Level {
                 }
                 let offset = [x as f64 + 0.5 - camera[0], z as f64 + 0.5 - camera[2]];
                 jobs.push(Job {
+                    priority: (
+                        is_growth,
+                        index as u32,
+                        (offset[0] * offset[0] + offset[1] * offset[1]) as i64,
+                    ),
+                    revision,
                     column: SectorColumn {
                         level: index as u32,
                         x,
@@ -767,13 +766,7 @@ impl Level {
                     },
                     bottom,
                     rows,
-                    revision,
                     is_edit: false,
-                    priority: (
-                        is_growth,
-                        index as u32,
-                        (offset[0] * offset[0] + offset[1] * offset[1]) as i64,
-                    ),
                 });
             }
         }
@@ -876,7 +869,7 @@ fn work(
                     return;
                 }
                 match state.pending.pop() {
-                    Some(job) => break job,
+                    Some(Reverse(job)) => break job,
                     None => state = queue.available.wait(state).unwrap(),
                 }
             }
