@@ -106,9 +106,9 @@ on, and the pixel becomes their average.
 [trace_edges.comp](../shaders/trace_edges.comp) takes the pixels that this leaves: small far
 voxels, the sky line, and places where something else lies between the two faces. Each gets four
 more rays. The five rays divide the pixel's width and its height evenly, so an upright or level
-edge gets four shades between the colours on its two sides. A ray gives up after 48 steps and
-takes the colour of the furthest thing around the pixel, because a few long rays would hold up
-the whole image.
+edge gets four shades between the colours on its two sides. A ray gives up after 64 steps,
+because a few long rays would hold up the whole image. It then takes the colour of the furthest
+thing around the pixel. If all four give up, the pixel remains as it was.
 
 Where something near ends in front of something far, the average counts in full. On a connected
 surface, it counts only as far as the pixel shows single voxels or ground seen from its side.
@@ -119,7 +119,7 @@ This is all the anti-aliasing there is. Each frame stands alone: nothing is take
 frames, so nothing smears or leaves a trail.
 
 Finding edges costs O(pixels · 4 neighbours). Smoothing one pixel costs O(16 places ·
-4 neighbours), and tracing one O(4 rays · steps), at most 48 for each.
+4 neighbours), and tracing one O(4 rays · steps), at most 64 for each.
 
 Filters such as SMAA, FXAA, or CMAA2 look at the finished image and guess where an edge ran. Jord
 finds out from the voxels, so such a filter would only bend edges that are right already.

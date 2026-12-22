@@ -83,7 +83,7 @@ On the graphics card, for each frame:
 | Measuring openness | O(measurements that changed · 64 leaves) | [openness.comp](../shaders/openness.comp) |
 | Finding edges | O(pixels · 4 neighbours) | [find_edges.comp](../shaders/find_edges.comp) |
 | Smoothing a pixel between near faces | O(16 places · 4 neighbours) | [smooth_edges.comp](../shaders/smooth_edges.comp) |
-| Tracing a pixel that this leaves | O(4 rays · steps), at most 48 steps each | [trace_edges.comp](../shaders/trace_edges.comp) |
+| Tracing a pixel that this leaves | O(4 rays · steps), at most 64 steps each | [trace_edges.comp](../shaders/trace_edges.comp) |
 
 On the processor, only when something changes:
 
