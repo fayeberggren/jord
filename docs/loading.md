@@ -168,7 +168,7 @@ When graphics memory runs out, cubes become smaller, so far ground loses detail 
 nothing goes missing. The game tries again after 5 seconds. The cubes then grow by two sectors
 at a time until they have their full size or memory runs out again, and they keep the largest
 size that fitted. Each time memory runs out, the wait before the next attempt doubles, up to
-about 5 minutes. It is 5 seconds again once a cube of full size has loaded.
+about 5 minutes. It is 5 seconds again once every cube has its full size.
 
 Cubes follow you as usual meanwhile. One that does not fit at its next place becomes smaller
 there. Only when even 20 sectors do not fit does it stay behind until the next attempt, or until

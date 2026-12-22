@@ -178,16 +178,6 @@ impl Target {
     }
 }
 
-/// What became of a level's boxes.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum BoxChange {
-    None,
-    /// The camera has left one.
-    Dropped,
-    /// The next one is visible now.
-    Published,
-}
-
 pub struct Level {
     index: usize,
     columns: Vec<Column>,
@@ -244,11 +234,12 @@ impl Level {
     }
 
     /// Drops the boxes that the camera has left, and publishes the next one once it is
-    /// complete. O(1), and O(SLOTS^2 * GROUPS) when something visible has changed.
-    pub fn finish_boxes(&mut self, camera: [f64; 3], retired: &mut Retired) -> BoxChange {
+    /// complete. Returns whether it did either.
+    /// O(1), and O(SLOTS^2 * GROUPS) when something visible has changed.
+    pub fn finish_boxes(&mut self, camera: [f64; 3], retired: &mut Retired) -> bool {
         // Whether the camera is still well inside a box.
         let is_useful = |bounds: &LevelBox| bounds.is_near(camera, bounds.span as f64 / 2.0 - 1.0);
-        let mut change = BoxChange::None;
+        let mut is_changed = false;
         self.is_blocked = false;
         // The box is useless once the camera has left it, and its slots are
         // needed elsewhere.
@@ -257,27 +248,26 @@ impl Level {
             .take_if(|visible| !is_useful(visible))
             .is_some()
         {
-            change = BoxChange::Dropped;
+            is_changed = true;
             // What it held is enough for the next box.
             self.too_wide = None;
         }
         let is_over =
             |target: &mut Target| !is_useful(&target.bounds) || Arc::weak_count(&target.jobs) == 0;
         if let Some(target) = self.target.take_if(is_over) {
-            change = BoxChange::Dropped;
+            is_changed = true;
             if is_useful(&target.bounds) {
-                change = BoxChange::Published;
                 self.visible = Some(target.bounds);
             }
         }
-        if change != BoxChange::None {
+        if is_changed {
             self.evict(retired);
             self.is_stale = true;
         }
         if self.is_stale {
             self.summarise();
         }
-        change
+        is_changed
     }
 
     /// Starts loading the next box, of about `span` sectors along each edge, if the camera or

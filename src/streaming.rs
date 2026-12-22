@@ -10,7 +10,7 @@
 
 use crate::{
     bits::set_bits,
-    level::{BoxChange, Contents, FIRST_SPAN, LEVELS, Level, LevelBox, SLACK, SPANS, Update},
+    level::{Contents, FIRST_SPAN, LEVELS, Level, LevelBox, SLACK, SPANS, Update},
     sector::SectorColumn,
     storage::{Retired, SectorStorage},
     torus::slot,
@@ -227,17 +227,16 @@ impl Streamer {
             };
             let span = (view.span.min(limit).max(least)).clamp(*SPANS.start(), *SPANS.end());
             let camera = view.camera.map(|axis| axis / scale);
-            let change = level.finish_boxes(camera, &mut self.retired);
-            update.changed |= change != BoxChange::None;
-            if change == BoxChange::Published && limit >= view.span {
-                self.memory.delay = MEMORY_RETRY;
-            }
+            update.changed |= level.finish_boxes(camera, &mut self.retired);
             // A level is needed when the finer boxes end before the horizon as they are now.
             if !is_covered {
                 (self.workers).submit(level.start_box(camera, span, limit, frames.completed));
             }
             let span = level.visible().map_or(FIRST_SPAN, |visible| visible.span);
             is_covered |= (span as f64 / 2.0 - SLACK) * scale >= view.reach;
+        }
+        if self.memory.retry.is_none() && !self.is_loading() {
+            self.memory.delay = MEMORY_RETRY;
         }
         update
     }
@@ -385,6 +384,27 @@ mod tests {
             let streamer = &mut self.streamer;
             (streamer.retired).advance(submitted, completed, &streamer.storage);
             streamer.accept(built, &mut self.update);
+        }
+        /// Lets the next box of a level run out of memory, of which there is none for a while.
+        fn refuse(&mut self, level: usize) {
+            let state = &self.streamer.levels[level];
+            let [x, y, z] = state.next().unwrap().minimum;
+            let level = level as u32;
+            let job = ColumnJob {
+                priority: Default::default(),
+                column: SectorColumn { level, x, z },
+                bottom: y,
+                rows: 1 << slot(y),
+                target: state.next_job(),
+            };
+            let built = BuiltColumn {
+                occupied: job.rows,
+                trees: Vec::new(),
+                failed: job.rows,
+                job,
+            };
+            self.streamer.accept(built, &mut self.update);
+            self.streamer.memory.retry = Some(Instant::now() + PATIENCE);
         }
         /// Submits frames until something has happened.
         fn wait(&mut self, camera: [f64; 3], reach: f64, is_done: impl Fn(&Self) -> bool) {
@@ -742,6 +762,38 @@ mod tests {
         assert!(span > SPAN && span < 60, "{span}");
         assert_eq!(fixture.streamer.memory.span, span);
         fixture.assert_matches_world(camera);
+    }
+
+    #[test]
+    fn the_wait_for_memory_doubles_until_every_box_fits() {
+        let mut fixture = Fixture::new(World::default(), 16);
+        let camera = [0.0, ground(0, 0), 0.0];
+        let reach = 6000.0;
+        fixture.span = SPAN - 2;
+        fixture.settle(camera, reach);
+        fixture.span = SPAN;
+        for doublings in 1..4 {
+            fixture.streamer.memory.retry = Some(Instant::now());
+            fixture.wait(camera, reach, |fixture| {
+                fixture.streamer.levels[1].next().is_some()
+            });
+            // The finer level fits, but this one does not.
+            let endless = fixture.streamer.levels[1].next_job();
+            fixture.wait(camera, reach, |fixture| {
+                (fixture.streamer.visible(0)).is_some_and(|visible| visible.span == SPAN)
+            });
+            fixture.refuse(1);
+            drop(endless);
+            assert_eq!(
+                fixture.streamer.memory.delay,
+                MEMORY_RETRY * (1 << doublings)
+            );
+            fixture.settle(camera, reach);
+        }
+        fixture.streamer.memory.retry = Some(Instant::now());
+        fixture.settle(camera, reach);
+        assert_eq!(fixture.streamer.visible(1).unwrap().span, SPAN);
+        assert_eq!(fixture.streamer.memory.delay, MEMORY_RETRY);
     }
 
     #[test]
