@@ -1,6 +1,23 @@
 //! Where the player looks from, and how input moves that.
 
 use std::f32::consts::PI;
+
+/// In metres per second.
+const SPEED: f64 = 2.5;
+const SPRINTING_SPEED: f64 = 6.0;
+/// Vertical fields of view in degrees.
+const FOV: f32 = 85.0;
+const SPRINTING_FOV: f32 = 90.0;
+/// Radians that the view turns for each count of the mouse: as much as in Minecraft at a
+/// sensitivity of 57 %.
+const SENSITIVITY: f32 = {
+    const BASE: f32 = 0.57 / 2.0 * 0.6 + 0.2;
+    (BASE * BASE * BASE * 8.0 * 0.15f32).to_radians()
+};
+/// The view never turns to where up and down have no direction.
+const STEEPEST: f32 = 89.0 * PI / 180.0;
+
+/// Which way the player wants to go, each part from -1 to 1.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Movement {
     pub rightward: f32,
@@ -8,11 +25,15 @@ pub struct Movement {
     pub forward: f32,
     pub sprinting: bool,
 }
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Camera {
+    /// In metres.
     pub position: [f64; 3],
+    /// Radians to the right of +z, and above the horizon.
     pub yaw: f32,
     pub pitch: f32,
+    /// Vertical, in degrees.
     pub fov: f32,
 }
 impl Camera {
@@ -21,33 +42,39 @@ impl Camera {
             position: [96.0, height, -160.0],
             yaw: 0.0,
             pitch,
-            fov: 85.0,
+            fov: FOV,
         }
     }
+
+    /// Moves for `elapsed` seconds.
     pub fn update(&mut self, m: Movement, elapsed: f32) {
         let length =
             (m.rightward * m.rightward + m.upward * m.upward + m.forward * m.forward).sqrt();
-        if length > 0.0 {
-            let scale = if m.sprinting { 6.0 } else { 2.5 } * elapsed as f64 / length as f64;
-            let (s, c) = (self.yaw.sin() as f64, self.yaw.cos() as f64);
-            self.position[0] += (m.rightward as f64 * c + m.forward as f64 * s) * scale;
-            self.position[1] += m.upward as f64 * scale;
-            self.position[2] += (m.forward as f64 * c - m.rightward as f64 * s) * scale;
-        }
-        let target_fov = if m.sprinting { 90.0 } else { 85.0 };
-        let next_fov = self.fov + (target_fov - self.fov) * (1.0 - (-8.0 * elapsed).exp());
-        self.fov = if (target_fov - next_fov).abs() <= 1e-4 {
-            target_fov
+        let (speed, fov) = if m.sprinting {
+            (SPRINTING_SPEED, SPRINTING_FOV)
         } else {
-            next_fov
+            (SPEED, FOV)
         };
+        if length > 0.0 {
+            let way = speed * f64::from(elapsed) / f64::from(length);
+            let [rightward, upward, forward] = [m.rightward, m.upward, m.forward].map(f64::from);
+            let (sine, cosine) = f64::from(self.yaw).sin_cos();
+            self.position[0] += (rightward * cosine + forward * sine) * way;
+            self.position[1] += upward * way;
+            self.position[2] += (forward * cosine - rightward * sine) * way;
+        }
+        self.fov += (fov - self.fov) * (1.0 - (-8.0 * elapsed).exp());
+        // Come to rest, so that a still image needs no new frame.
+        if (fov - self.fov).abs() <= 1e-4 {
+            self.fov = fov;
+        }
     }
+
+    /// Turns the view by counts of the mouse.
     pub fn look(&mut self, right: f32, up: f32) {
-        const BASE: f32 = 57.0 / 200.0 * 0.6 + 0.2;
-        const SENSITIVITY: f32 = BASE * BASE * BASE * 8.0 * 0.15 * PI / 180.0;
         let yaw = self.yaw + right * SENSITIVITY;
         self.yaw = yaw - (yaw / (2.0 * PI)).round_ties_even() * (2.0 * PI);
-        self.pitch = (self.pitch + up * SENSITIVITY).clamp(-89.0 * PI / 180.0, 89.0 * PI / 180.0);
+        self.pitch = (self.pitch + up * SENSITIVITY).clamp(-STEEPEST, STEEPEST);
     }
 }
 
