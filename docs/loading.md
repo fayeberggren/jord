@@ -76,8 +76,9 @@ are small, level 11 is needed too, and its cube grows until it reaches the horiz
 
 ## What happens when you move
 
-1. `Streamer::update` compares the camera with each level's cube. When the camera is more
-   than one sector from the middle, the cube has to move.
+1. `Streamer::update` in [streaming.rs](../src/streaming.rs) compares the camera with each
+   level's cube. When the camera is more than one sector from the middle along any axis, the cube
+   has to move.
 2. The missing sectors become jobs, one for each column of them. Background threads take
    the job with the finest level first, and of one level the nearest. Sectors changed by edits
    come before the others of their level. Jobs that only make a cube larger come last of all.
@@ -91,17 +92,38 @@ the camera comes within a sector of a cube's side before the next cube is ready,
 disappears and the next coarser one shows in its place.
 
 A level always starts with a cube of only 12 sectors, less than a fifth of the work of a
-full one. The whole view up to the horizon is there early, and gets sharper as the cubes
-grow.
+cube of 28. The whole view up to the horizon is there early, and gets sharper as the cubes
+grow:
 
-Generation uses a quarter of the processor's threads, at most eight, with lowered priority.
+```mermaid
+flowchart LR
+    A[Small cubes, level 0 to 11] --> B[Full cubes, level 0 to the last one needed] --> C[Only what comes into the cubes as you move]
+```
+
+Generation uses a quarter of the processor's threads, at least one and at most eight, with
+lowered priority. [Terrain](world.md#terrain) says how the heights are computed.
+
+## What happens after an edit
+
+The sectors that hold the changed voxel are built again, one for each level from 0 to 6. The old
+ones stay visible until the new ones are ready. A sector has only one such job at a time, and
+further edits to it wait for that job. A voxel that changes all the time therefore never keeps
+more than one thread busy for each level.
 
 ## How a sector is stored
 
 A sector is a tree. Each node covers a cube and divides it into 4×4×4 smaller cubes, from
-256 voxels wide down to single voxels. Two 64-bit masks tell which of the 64 parts are not
-air, and which hold both air and solid. Only mixed parts need nodes of their own, so solid
-ground and open air cost nothing.
+256 voxels wide down to single voxels:
+
+```text
+sector 256³ ── 64 chunks 64³ ── 64 bricks 16³ ── 64 leaves 4³ ── 64 voxels
+   node            node             node            one bit for each voxel
+```
+
+Two 64-bit masks tell which of the 64 parts are not air, and which hold both air and solid.
+Only mixed parts need nodes of their own, so solid ground and open air cost nothing. Leaves at
+the surface are the exception: they are stored even where they are solid throughout, because the
+light needs their planes.
 
 Each node also stores a *slab*: two parallel planes with a direction of their own. Below the
 lower one everything is solid, and above the upper one everything is air. Rays use it to jump
@@ -110,16 +132,36 @@ over the space where nothing can be found.
 Each leaf of 4×4×4 voxels near the surface has a *plane* next to it: the smooth surface that
 its voxels round off. Light on voxels smaller than a pixel is computed from this plane.
 
+| Part | Bytes | Holds |
+| --- | --- | --- |
+| Node | 32 | Two masks, where its children are, and the slab |
+| Leaf | 16 | 64 voxels of one bit each, and the plane |
+
 A sector with ground in it takes about 95 kilobytes on average.
+
+## How a sector is found
+
+Each level has a table with 64×64×64 places. A sector's place is its position modulo 64, so its
+entry stays where it is while the cube moves, and only what comes in is written. A cube has at
+most 60 sectors along an edge, which leaves room for the sectors of its next position. No frame
+that is being drawn reads those places, so they can be filled meanwhile.
+
+An entry has 16 bytes: where the tree is, and the slab around the whole sector. Two bits for each
+sector stand apart from the table and tell whether it is not air and whether it has a tree. They
+are grouped by 4×4×4 sectors, so a ray crosses 64 empty sectors in one step.
 
 ## Memory
 
 Sectors live in blocks of 67 megabytes that the graphics card reads and the processor
-writes. Freed places are reused by size, with at most an eighth of each wasted. A sector is
-freed only once no frame still reads it.
+writes. [storage.rs](../src/storage.rs) hands out places in them. Freed places are reused by size,
+with at most an eighth of each wasted. A sector is freed only once no frame still reads it.
+
+Jord takes a new block only while its own use stays below 90 % of what the driver grants it, which
+leaves room for other programs. If the processor can reach only a small part of the graphics
+memory, the remaining blocks lie in main memory, where the graphics card reads them more slowly.
 
 When graphics memory runs out, cubes become smaller, so far ground loses detail but
 nothing goes missing. The game tries again after 5 seconds. The cubes then grow by two sectors
 at a time until they have their full size or memory runs out again, and they keep the largest
 size that fitted. Each time memory runs out, the wait before the next attempt doubles, up to
-about 5 minutes.
+about 5 minutes. It is 5 seconds again once a cube of full size has loaded.
