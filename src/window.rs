@@ -44,6 +44,8 @@ pub(crate) enum Object {
     RelativePointer,
     Lock,
     Formats,
+    /// Turns into a buffer.
+    BufferPlanes,
     Buffer,
     /// Tells when the frame of this number is on the display.
     Shown(u64),
@@ -89,6 +91,7 @@ const FORMATS_ON_TRANCHE_FORMATS: u16 = 5;
 const BUFFER_PLANES_DESTROY: u16 = 0;
 const BUFFER_PLANES_ADD: u16 = 1;
 const BUFFER_PLANES_CREATE_IMMED: u16 = 3;
+const BUFFER_PLANES_ON_FAILED: u16 = 1;
 const BUFFER_DESTROY: u16 = 0;
 const BUFFER_ON_RELEASE: u16 = 0;
 const PRESENTATION_FEEDBACK: u16 = 1;
@@ -321,7 +324,7 @@ impl Window {
 
     /// Makes an image known to the compositor. O(planes).
     pub fn add_buffer(&mut self, image: &SharedImage) -> Result<BufferId> {
-        let object = Object::Silent("zwp_linux_buffer_params_v1");
+        let object = Object::BufferPlanes;
         let planes = (self.connection).make(self.dma_bufs, DMA_BUF_CREATE_PARAMS, object, &[]);
         for (index, [offset, pitch]) in image.planes.iter().enumerate() {
             self.connection.attach(image.dma_buf.try_clone_to_owned()?);
@@ -405,6 +408,10 @@ impl Window {
             }
             _ => None,
         };
+        // This one is always late, as the planes are destroyed right after their only use.
+        if (event.object, event.opcode) == (Object::BufferPlanes, BUFFER_PLANES_ON_FAILED) {
+            return Err("The compositor could not use an image from the graphics card".into());
+        }
         if event.is_late {
             return Ok(());
         }
@@ -759,6 +766,15 @@ pub(crate) mod tests {
         scene.send(shown, BUFFER_ON_RELEASE, &[]).unwrap();
         assert_eq!(scene.requests(), [(shown, BUFFER_DESTROY, vec![])]);
         assert!(!scene.window.holds(shown));
+    }
+
+    #[test]
+    fn an_image_that_the_compositor_cannot_use_is_an_error() {
+        let mut scene = Scene::new(&[]);
+        scene.add_buffer();
+        let planes = scene.id(Object::BufferPlanes);
+        let error = scene.send(planes, BUFFER_PLANES_ON_FAILED, &[]);
+        assert!(error.unwrap_err().to_string().contains("could not use"));
     }
 
     #[test]
