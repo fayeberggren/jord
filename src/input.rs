@@ -28,6 +28,10 @@ const POINTER_SET_CURSOR: u16 = 0;
 const POINTER_RELEASE: u16 = 1;
 const POINTER_ON_ENTER: u16 = 0;
 const POINTER_ON_MOTION: u16 = 2;
+const POINTER_ON_AXIS: u16 = 4;
+const POINTER_VERTICAL: u32 = 0;
+/// How far one notch of a wheel scrolls, by the libraries that most compositors use.
+const NOTCH: f64 = 15.0;
 const RELATIVE_POINTER_GET_RELATIVE_POINTER: u16 = 1;
 const RELATIVE_POINTER_DESTROY: u16 = 0;
 const RELATIVE_POINTER_ON_MOTION: u16 = 0;
@@ -86,6 +90,7 @@ pub struct Input {
     is_captured: bool,
     keys: Vec<u32>,
     look: [f32; 2],
+    scroll: f32,
 }
 impl Input {
     /// Input for a surface.
@@ -106,6 +111,7 @@ impl Input {
             is_captured: true,
             keys: Vec::new(),
             look: [0.0; 2],
+            scroll: 0.0,
         };
         input.choose_seat(connection, globals);
         input
@@ -142,6 +148,10 @@ impl Input {
     /// How far the mouse has moved to the right and up since the last call.
     pub fn take_look(&mut self) -> [f32; 2] {
         std::mem::take(&mut self.look)
+    }
+    /// By how many notches the wheel has turned up since the last call.
+    pub fn take_scroll(&mut self) -> f32 {
+        std::mem::take(&mut self.scroll)
     }
 
     /// Takes in an event of the seat or one of its devices.
@@ -270,6 +280,12 @@ impl Input {
                     self.look[1] -= (position[1] - previous[1]) as f32;
                 }
             }
+            (Object::Pointer, POINTER_ON_AXIS) => {
+                let (_time, axis, down) = (event.uint()?, event.uint()?, event.fixed()?);
+                if axis == POINTER_VERTICAL && pointer.is_turning(self.is_captured) {
+                    self.scroll -= (down / NOTCH) as f32;
+                }
+            }
             (Object::RelativePointer, RELATIVE_POINTER_ON_MOTION) => {
                 let _time = [event.uint()?, event.uint()?];
                 let _accelerated = [event.fixed()?, event.fixed()?];
@@ -386,6 +402,25 @@ mod tests {
         press_escape(&mut scene).unwrap();
         assert_ne!(scene.id(Object::Lock), lock);
         assert_eq!(hides_cursor(&mut scene), Some(false));
+    }
+
+    #[test]
+    fn the_wheel_counts_only_while_the_mouse_turns_the_view() {
+        let mut scene = scene(&[]);
+        let pointer = scene.id(Object::Pointer);
+        let scroll = |scene: &mut Scene, axis: u32, down: i32| {
+            let notch = [Uint(0), Uint(axis), Int((15 * down) << 8)];
+            scene.send(pointer, POINTER_ON_AXIS, &notch).unwrap();
+        };
+        for down in [-1, -1, -1, 1] {
+            scroll(&mut scene, POINTER_VERTICAL, down);
+        }
+        scroll(&mut scene, POINTER_VERTICAL + 1, 1);
+        assert_eq!(scene.window.input.take_scroll(), 2.0);
+        assert_eq!(scene.window.input.take_scroll(), 0.0);
+        press_escape(&mut scene).unwrap();
+        scroll(&mut scene, POINTER_VERTICAL, -1);
+        assert_eq!(scene.window.input.take_scroll(), 0.0);
     }
 
     #[test]

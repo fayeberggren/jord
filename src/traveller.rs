@@ -101,6 +101,7 @@ mod tests {
         forward: 1.0,
         roll: 0.0,
         sprinting: true,
+        haste: 0.0,
     };
 
     const RISE: Movement = Movement {

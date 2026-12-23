@@ -13,6 +13,7 @@ There is no gravity, digging, or building. [Limits](docs/limits.md) lists what t
 | `Space`, `Shift` | Rise, sink |
 | `Q`, `E` | Lean, in space |
 | `R` | Sprint |
+| Mouse wheel | Fly faster, slower |
 | `Escape` | Release or capture the mouse |
 
 To leave the game, close its window.

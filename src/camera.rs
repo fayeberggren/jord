@@ -48,6 +48,8 @@ pub struct Movement {
     /// Leaning to the right.
     pub roll: f32,
     pub sprinting: bool,
+    /// How many times to double the usual speed. Below 0, it is halved that often.
+    pub haste: f32,
 }
 
 /// What a camera's way depends on besides the player: the body that it is relative to, and how
@@ -170,7 +172,10 @@ impl Camera {
         ]);
         let share = length(way);
         if share > 1e-6 {
-            let metres = pace.speed.max(around.clearance / pace.seconds) * seconds;
+            let seconds = seconds * f64::from(m.haste).exp2();
+            // However few frames there are, none leads as far as the closest surface.
+            let share_of_clearance = (seconds / pace.seconds).min(0.5);
+            let metres = (pace.speed * seconds).max(around.clearance * share_of_clearance);
             // Two ways that nearly cancel each other out are slow, not one fast way to the side.
             let way = way.map(|axis| axis * metres / share.max(1.0));
             // Where the way ahead leads along the view, turning the view would bend it.
@@ -347,6 +352,7 @@ mod tests {
         forward: 1.0,
         roll: 0.0,
         sprinting: false,
+        haste: 0.0,
     };
     const SPRINTING: Movement = Movement {
         sprinting: true,
@@ -378,6 +384,7 @@ mod tests {
             forward: 1.0,
             roll: 1.0,
             sprinting: true,
+            haste: 0.0,
         };
         let part = SPRINT.speed / f64::sqrt(3.0);
         // To the east, up, and to the north. Looking down does not lead down.
@@ -545,6 +552,38 @@ mod tests {
         };
         pass(&mut camera, movement, 1.0, EARTH_RADIUS);
         assert!(apart(camera.position, start) < 10.0);
+    }
+
+    #[test]
+    fn haste_doubles_the_speed_but_never_leads_past_a_surface() {
+        let moved = |height: f64, upward: f32, haste: f32| {
+            let mut camera = Camera::new(UP, EARTH_RADIUS + height, 0.0);
+            let movement = Movement {
+                upward,
+                haste,
+                ..Movement::default()
+            };
+            pass(&mut camera, movement, 1.0, EARTH_RADIUS);
+            length(camera.position) - EARTH_RADIUS - height
+        };
+        for haste in [-1.0, 0.0, 1.0, 2.0] {
+            // Down from close to the ground, and up through space.
+            let speed = WALK.speed * f64::from(haste).exp2();
+            assert!((moved(9.0, -1.0, haste) + speed.min(9.0 + speed)).abs() < 0.2);
+            let growth = (f64::from(haste).exp2() / WALK.seconds).exp();
+            let left = moved(1e7, -1.0, haste) / 1e7 + 1.0;
+            assert!((left * growth - 1.0).abs() < 0.01, "{left} {growth}");
+        }
+        // Even if there are very few frames.
+        let mut camera = Camera::new(UP, EARTH_RADIUS + 1e4, 0.0);
+        let sinking = Movement {
+            upward: -1.0,
+            forward: 0.0,
+            haste: 6.0,
+            ..SPRINTING
+        };
+        camera.update(sinking, 1.0, &above_sea(EARTH_RADIUS, &camera));
+        assert!((length(camera.position) - EARTH_RADIUS - 5e3).abs() < 1.0);
     }
 
     #[test]

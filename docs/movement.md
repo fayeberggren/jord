@@ -9,6 +9,7 @@
 | `Space`, `Shift` | Rise, sink |
 | `Q`, `E` | Lean to the left, to the right, in space |
 | `R` | Sprint |
+| Mouse wheel | Fly faster, slower |
 | `Escape` | Release or capture the mouse |
 
 Keys count by their place on the keyboard and are named after the US layout. On other layouts,
@@ -46,6 +47,10 @@ for a sprint. It counts below the ground as well, so you do not get deep into it
 sprint from the ground to a height of 6.000 km takes about 15 seconds. Moving in
 several directions at once is not faster. Speed changes at once, and the field of view follows
 within half a second.
+
+The mouse wheel changes both of these speeds. Two notches up double them, and two notches down halve
+them, from a sixteenth to 64 times as fast. Each start begins with the usual speed. You still slow
+down in front of a surface, but the least speed grows as well, so a fast landing ends in the ground.
 
 ### Up and ahead
 

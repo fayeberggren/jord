@@ -35,7 +35,11 @@ mod key {
     pub const SPACE: u32 = 57;
 }
 
-fn movement(window: &Window) -> Movement {
+/// How many times the wheel can halve and double the speed, and how often one notch does.
+const HASTE: [f32; 2] = [-4.0, 6.0];
+const HASTE_OF_NOTCH: f32 = 0.5;
+
+fn movement(window: &Window, haste: f32) -> Movement {
     let is_down = |key| window.input.is_down(key);
     let axis = |positive, negative| f32::from(i8::from(positive) - i8::from(negative));
     Movement {
@@ -47,6 +51,7 @@ fn movement(window: &Window) -> Movement {
         forward: axis(is_down(key::W), is_down(key::S)),
         roll: axis(is_down(key::E), is_down(key::Q)),
         sprinting: is_down(key::R),
+        haste,
     }
 }
 
@@ -134,6 +139,7 @@ pub fn run() -> Result<()> {
     let mut drawn = None;
     // The movement and window size for which that frame remains right.
     let mut settled = None;
+    let mut haste = 0.0;
     loop {
         // Let earlier frames go first, so that this one answers to the latest input.
         renderer.wait_until_unfinished(FRAMES_IN_FLIGHT - 1)?;
@@ -145,7 +151,7 @@ pub fn run() -> Result<()> {
 
         window.receive(Some(Duration::ZERO))?;
         window.wait_while(streamer.next_update(), |window| {
-            settled == Some((movement(window), window.size()))
+            settled == Some((movement(window, haste), window.size()))
                 && !(window.input.has_look() || window.is_woken || window.is_closing)
         })?;
         let was_hidden = window.is_hidden;
@@ -154,7 +160,9 @@ pub fn run() -> Result<()> {
             return Ok(());
         }
         window.is_woken = false;
-        let (movement, size) = (movement(&window), window.size());
+        let scroll = HASTE_OF_NOTCH * window.input.take_scroll();
+        haste = (haste + scroll).clamp(HASTE[0], HASTE[1]);
+        let (movement, size) = (movement(&window, haste), window.size());
         if settled.take().is_some() || was_hidden {
             clock.resume();
         }
