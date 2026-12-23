@@ -6,15 +6,18 @@ use crate::{
     view::loading_height,
     world::{EARTH_RADIUS, START, SUN},
 };
+use std::f64::consts::PI;
 
 /// The distance from Earth to the sun, in metres.
 pub const ASTRONOMICAL_UNIT: f64 = 149_597_870_700.0;
+/// The sun's light on Earth, of which the magnitude is -26,74, relative to a star of magnitude zero.
+pub const SUNLIGHT: f64 = 4.97e10;
 /// The most bodies around one star, itself included.
 pub const MOST_BODIES: usize = 16;
 
 /// A place in space, in steps of 2^-32 metres from a middle that all of space shares. The numbers
 /// reach 45 times as far as the universe that can be observed.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Location([i128; 3]);
 const STEPS: f64 = (1u64 << 32) as f64;
 impl Location {
@@ -23,6 +26,28 @@ impl Location {
         Self(std::array::from_fn(|i| {
             self.0[i] + (way[i] * STEPS).round() as i128
         }))
+    }
+    /// Some units of 2^`unit` steps further along each axis.
+    pub fn further(self, unit: u32, way: [i64; 3]) -> Self {
+        Self(std::array::from_fn(|i| {
+            self.0[i] + (i128::from(way[i]) << unit)
+        }))
+    }
+    /// The cell around it in a lattice of cells that are 2^`shift` steps wide.
+    pub fn cell(self, shift: u32) -> [i64; 3] {
+        self.0.map(|axis| (axis >> shift) as i64)
+    }
+    /// The lowest corner of such a cell.
+    pub fn of_cell(shift: u32, cell: [i64; 3]) -> Self {
+        Self(cell.map(|axis| i128::from(axis) << shift))
+    }
+    /// The way from another place to this one in whole units of 2^`unit` steps, as far as numbers
+    /// of 32 bits reach.
+    pub fn units_from(self, other: Self, unit: u32) -> [i32; 3] {
+        std::array::from_fn(|i| {
+            let units = (self.0[i] - other.0[i]) >> unit;
+            units.clamp(i32::MIN.into(), i32::MAX.into()) as i32
+        })
     }
     /// The way from another place to this one, in metres.
     pub fn from(self, other: Self) -> Vector {
@@ -40,11 +65,22 @@ pub struct Star {
     pub power: f64,
 }
 impl Star {
+    /// With a radius that suits its power.
+    pub fn new(location: Location, power: f64) -> Self {
+        const SUN_RADIUS: f64 = 6.957e8;
+        Self {
+            location,
+            radius: SUN_RADIUS * power.powf(0.22),
+            power,
+        }
+    }
+    /// From how many metres away it gives that much light.
+    pub fn visibility(&self, light: f64) -> f64 {
+        ASTRONOMICAL_UNIT * (SUNLIGHT * self.power / light).sqrt()
+    }
     /// Its light on a face that looks at it from some metres away. A star of magnitude zero gives
     /// one unit.
-    fn light(&self, distance: f64) -> f64 {
-        /// The sun's light on Earth, of which the magnitude is -26,74.
-        const SUNLIGHT: f64 = 4.97e10;
+    pub fn light(&self, distance: f64) -> f64 {
         let share = ASTRONOMICAL_UNIT / distance;
         SUNLIGHT * self.power * share * share
     }
@@ -81,11 +117,7 @@ pub struct System {
 impl System {
     /// Where the game starts: on the first body.
     pub fn home() -> Self {
-        let star = Star {
-            location: Location::default(),
-            radius: 6.957e8,
-            power: 1.0,
-        };
+        let star = Star::new(Location::default(), 1.0);
         // Planets stand around it in one plane, some degrees from the first one.
         let beside = unit(cross(SUN, START));
         let planet = |units: f64, degrees: f64, radius: f64, seed: u32| {
@@ -212,7 +244,7 @@ impl Ball {
         let Some(sun) = self.sun else { return 1.0 };
         let cosine = (-dot(unit(self.way), sun)).clamp(-1.0, 1.0);
         let angle = cosine.acos();
-        (angle.sin() + (std::f64::consts::PI - angle) * cosine) / std::f64::consts::PI
+        (angle.sin() + (PI - angle) * cosine) / PI
     }
 }
 
@@ -302,7 +334,7 @@ mod tests {
             roughness: 0.0,
         };
         assert_eq!(ball([0.0, 0.0, -1.0]).phase(), 1.0);
-        assert!((ball([1.0, 0.0, 0.0]).phase() - 1.0 / std::f64::consts::PI).abs() < 1e-12);
+        assert!((ball([1.0, 0.0, 0.0]).phase() - 1.0 / PI).abs() < 1e-12);
         assert!(ball([0.0, 0.0, 1.0]).phase().abs() < 1e-12);
         assert_eq!(ball(START).tangent(), Some(99f64.sqrt()));
     }
