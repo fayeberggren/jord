@@ -50,7 +50,7 @@ fn movement(window: &Window, haste: f32) -> Movement {
         ),
         forward: axis(is_down(key::W), is_down(key::S)),
         roll: axis(is_down(key::E), is_down(key::Q)),
-        sprinting: is_down(key::R),
+        sprint: if is_down(key::R) { 1.0 } else { 0.0 },
         haste,
     }
 }

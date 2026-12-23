@@ -35,14 +35,18 @@ const SENSITIVITY: f64 = {
 const STEEPEST: f64 = 89.0 * PI / 180.0;
 /// Radians per second at most, for a player who rolls and for a body that turns the view upright.
 const ROLLING: f64 = PI / 3.0;
-/// Metres above the ground up to which the way ahead is level, and from which on it leads where the
-/// camera looks.
+/// Metres above the ground up to which the way ahead never leads down, and from which on it leads
+/// where the camera looks.
 const LEVEL: [f64; 2] = [8.0, 32.0];
+/// Radians above what is level up to which it does not lead up there either, and from which on it
+/// leads where the camera looks.
+const RISE: [f64; 2] = [10.0 * PI / 180.0, 25.0 * PI / 180.0];
 /// Radians from the horizon up to which looking there means to fly around a body, and from which
 /// on the way ahead leads exactly where the camera looks.
 const AIM: [f64; 2] = [5.0 * PI / 180.0, 15.0 * PI / 180.0];
 
-/// Which way the player wants to go, each part from -1 to 1.
+/// Which way the player wants to go, or how much of that has come about yet: each part from -1 to
+/// 1.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Movement {
     pub rightward: f32,
@@ -50,13 +54,54 @@ pub struct Movement {
     pub forward: f32,
     /// Leaning to the right.
     pub roll: f32,
-    pub sprinting: bool,
+    /// From 0 for normal movement to 1 for a sprint.
+    pub sprint: f32,
     /// How many times to double the usual speed. Below 0, it is halved that often.
     pub haste: f32,
 }
 impl Movement {
+    /// Comes closer to what the player `wanted` for some `elapsed` seconds, so that nothing starts,
+    /// stops, or turns all at once.
+    pub fn follow(&mut self, wanted: Self, elapsed: f32) {
+        /// Seconds in which most of a change comes about.
+        const EASING: f32 = 0.12;
+        /// What is left of a change that nobody can see.
+        const NOTHING: f32 = 1e-3;
+        if self.is_still() {
+            (self.sprint, self.haste) = (wanted.sprint, wanted.haste);
+        }
+        let share = 1.0 - (-elapsed / EASING).exp();
+        for (now, wanted) in [
+            (&mut self.rightward, wanted.rightward),
+            (&mut self.upward, wanted.upward),
+            (&mut self.forward, wanted.forward),
+            (&mut self.roll, wanted.roll),
+            (&mut self.sprint, wanted.sprint),
+            (&mut self.haste, wanted.haste),
+        ] {
+            *now += (wanted - *now) * share;
+            if (wanted - *now).abs() < NOTHING {
+                *now = wanted;
+            }
+        }
+    }
+    /// Whether it leads nowhere.
+    pub fn is_still(&self) -> bool {
+        [self.rightward, self.upward, self.forward] == [0.0; 3]
+    }
+    /// Whether it leads ahead and nowhere else.
+    pub fn is_ahead(&self) -> bool {
+        self.forward > 0.0 && [self.rightward, self.upward] == [0.0; 2]
+    }
     fn pace(&self) -> Pace {
-        if self.sprinting { SPRINT } else { WALK }
+        let sprint = f64::from(self.sprint);
+        // Halfway between the two is as many times faster than one as it is slower than the other.
+        let between = |walk: f64, run: f64| walk * (run / walk).powf(sprint);
+        Pace {
+            speed: between(WALK.speed, SPRINT.speed),
+            seconds: between(WALK.seconds, SPRINT.seconds),
+            fov: WALK.fov + (SPRINT.fov - WALK.fov) * self.sprint,
+        }
     }
     /// How many times as fast as usual it is.
     fn factor(&self) -> f64 {
@@ -81,6 +126,8 @@ pub struct Surroundings {
     /// How far a fast way may lead at once: to the closest surface, or further through empty
     /// space. It is 0 below the ground, so that nobody gets deep into it by accident.
     pub reach: f64,
+    /// The direction that the way ahead leads in, if it is not for the view to say.
+    pub course: Option<Vector>,
 }
 impl Surroundings {
     /// At some place around a body with nothing else near. O(BLOCK_EDGE).
@@ -92,6 +139,7 @@ impl Surroundings {
             core: terrain.globe().core(),
             ground,
             reach: (distance - ground).max(0.0),
+            course: None,
         }
     }
     /// How much of the way up is the body's, from 0 to 1, at some distance from its centre. At 1,
@@ -101,14 +149,25 @@ impl Surroundings {
         let ends = [0.2 * self.radius + 10.0, 0.5 * self.radius + 40.0];
         1.0 - smoothstep(ends, distance - self.radius)
     }
+    /// How much of its lean a view keeps at some distance from the body's centre, from 0 to 1. On
+    /// the way to the body, that gets less with every metre, and all of it is gone before the body
+    /// holds the view upright.
+    fn lean(&self, distance: f64) -> f64 {
+        let ends = [0.2 * self.radius + 10.0, 1.5 * self.radius + 100.0];
+        smoothstep(ends.map(f64::ln), (distance - self.radius).max(1.0).ln())
+    }
     /// How much of the way ahead is level for a view that leads up by `pitch`, in radians: all of
-    /// it close to the ground, and further up if the camera looks to the horizon.
+    /// it close to the ground unless the camera looks up, and further up if it looks to the
+    /// horizon. In space, it leads where the camera looks.
     fn levelness(&self, distance: f64, pitch: f64) -> f64 {
         let close = 1.0 - smoothstep(LEVEL, distance - self.ground);
+        let height = distance - self.radius;
+        let low = 1.0 - smoothstep([0.03, 0.1].map(|share| share * self.radius + 30.0), height);
         // From high up, the horizon is lower than what is level. All between them counts.
         let horizon = -(self.radius / distance).min(1.0).acos();
         let beside = pitch.max(horizon - pitch);
-        close.max(self.hold(distance) * (1.0 - smoothstep(AIM, beside)))
+        let around = low * self.hold(distance) * (1.0 - smoothstep(AIM, beside));
+        around.max(close * (1.0 - smoothstep(RISE, pitch)))
     }
 }
 /// From 0 at the first end to 1 at the other.
@@ -183,23 +242,22 @@ impl Camera {
         let distance = length(self.position);
         let [rightward, upward, forward] = [m.rightward, m.upward, m.forward].map(f64::from);
         let hold = around.hold(distance);
-        let levelness = around.levelness(distance, self.pitch());
         let aside = sum([
             (rightward, self.right()),
             (upward, between(self.above, self.up(), hold)),
         ]);
-        let ahead = between(self.ahead, self.heading(), levelness).map(|axis| axis * forward);
-        [aside, ahead]
-    }
-    /// The direction in which a movement leads. Its length is of no use, but 0 leads nowhere.
-    pub fn way(&self, m: Movement, around: &Surroundings) -> Vector {
-        sum(self.ways(m, around).map(|way| (1.0, way)))
+        let ahead = around.course.unwrap_or_else(|| {
+            let levelness = around.levelness(distance, self.pitch());
+            between(self.ahead, self.heading(), levelness)
+        });
+        [aside, ahead.map(|axis| axis * forward)]
     }
     /// Moves and turns for `elapsed` seconds.
     pub fn update(&mut self, m: Movement, elapsed: f32, around: &Surroundings) {
         let pace = m.pace();
         let seconds = f64::from(elapsed);
-        let share = length(self.way(m, around));
+        let [aside, ahead] = self.ways(m, around);
+        let share = length(sum([(1.0, aside), (1.0, ahead)]));
         if share > 1e-6 {
             let distance = length(self.position);
             let hold = around.hold(distance);
@@ -209,10 +267,14 @@ impl Camera {
             let metres = (pace.speed * m.factor() * seconds).max(around.reach * share_of_reach);
             // Two ways that nearly cancel each other out are slow, not one fast way to the side.
             let [aside, ahead] =
-                (self.ways(m, around)).map(|way| way.map(|axis| axis * metres / share.max(1.0)));
+                [aside, ahead].map(|way| way.map(|axis| axis * metres / share.max(1.0)));
             self.go(aside, hold, hold, around.core);
             // Where the way ahead leads along the view, turning the view would bend it.
             self.go(ahead, levelness, hold * levelness, around.core);
+            let [before, after] = [distance, length(self.position)].map(|at| around.lean(at));
+            if after < before {
+                self.lean_less(after / before);
+            }
         }
         let hold = around.hold(length(self.position));
         let most = ROLLING * seconds;
@@ -312,6 +374,33 @@ impl Camera {
         self.ahead = unit(ahead);
         self.above = unit(beside(above, self.ahead));
     }
+    /// Radians by which the image has to turn to the right to be upright.
+    fn roll(&self) -> f64 {
+        let upright = beside(self.up(), self.ahead);
+        dot(cross(self.above, upright), self.ahead).atan2(dot(self.above, upright))
+    }
+    /// Leaves only that part of how far the view leans.
+    fn lean_less(&mut self, left: f64) {
+        /// Radians of the pitch between which a roll, which keeps what the camera looks at in the
+        /// middle, becomes a turn. Looking down more steeply, a small turn does what would take a
+        /// roll halfway around.
+        const STEEP: [f64; 2] = [PI / 3.0, 4.0 * PI / 9.0];
+        let turning = smoothstep(STEEP, self.pitch().abs());
+        self.turn(self.ahead, (1.0 - left) * (1.0 - turning) * self.roll());
+        let (up, right) = (self.up(), self.right());
+        let level = beside(right, up);
+        if turning > 0.0 && length(level) > 0.1 {
+            let next = between(right, unit(level), (1.0 - left) * turning);
+            let [ahead, above] = [self.ahead, self.above].map(|way| turned(way, right, next));
+            self.face(ahead, above);
+        }
+        // Upside down, the view has gone past straight down, or up.
+        if dot(self.above, up) < 0.0 {
+            let pitch = self.pitch();
+            let beyond = (FRAC_PI_2 - pitch.abs()) * -pitch.signum();
+            self.tilt((1.0 - left) * turning * beyond);
+        }
+    }
     /// Turns by an angle of at most `most` to where the view leans by no more than `lean` and is no
     /// steeper than [`STEEPEST`].
     fn right_itself(&mut self, most: f64, lean: f64) {
@@ -319,8 +408,7 @@ impl Camera {
         const STEEP: f64 = FRAC_PI_2 - 0.1;
         const NOTHING: f64 = 1e-9;
         let (up, pitch) = (self.up(), self.pitch());
-        let upright = beside(up, self.ahead);
-        let roll = dot(cross(self.above, upright), self.ahead).atan2(dot(self.above, upright));
+        let roll = self.roll();
         let excess = roll.abs() - lean;
         let is_too_steep = pitch.abs() > STEEPEST + NOTHING;
         if is_too_steep || pitch.abs() > STEEP && excess > 0.1 {
@@ -364,6 +452,7 @@ mod tests {
             core: 0.0,
             ground: radius,
             reach: (length(camera.position) - radius).max(0.0),
+            course: None,
         }
     }
     /// Lets time pass, in seconds.
@@ -384,11 +473,11 @@ mod tests {
         upward: 0.0,
         forward: 1.0,
         roll: 0.0,
-        sprinting: false,
+        sprint: 0.0,
         haste: 0.0,
     };
     const SPRINTING: Movement = Movement {
-        sprinting: true,
+        sprint: 1.0,
         ..FORWARD
     };
 
@@ -416,7 +505,7 @@ mod tests {
             upward: 1.0,
             forward: 1.0,
             roll: 1.0,
-            sprinting: true,
+            sprint: 1.0,
             haste: 0.0,
         };
         let part = SPRINT.speed / f64::sqrt(3.0);
@@ -576,8 +665,77 @@ mod tests {
     }
 
     #[test]
+    fn w_leaves_the_ground_for_a_view_up() {
+        let mut camera = Camera::new(UP, EARTH_RADIUS + 2.0, 0.6);
+        let start = camera;
+        pass(&mut camera, SPRINTING, 1.0, EARTH_RADIUS);
+        let way = sum([(1.0, camera.position), (-1.0, start.position)]);
+        assert!(apart(unit(way), start.ahead) < 1e-6);
+        assert!(length(camera.position) > EARTH_RADIUS + 5.0);
+    }
+
+    #[test]
+    fn from_space_w_leads_where_the_camera_looks_beside_a_planet_too() {
+        // At what is just above the horizon, which stands far below what is level.
+        let mut camera = Camera::new(UP, 1.3 * EARTH_RADIUS, -0.5);
+        let start = camera;
+        pass(&mut camera, SPRINTING, 3.0, EARTH_RADIUS);
+        let way = sum([(1.0, camera.position), (-1.0, start.position)]);
+        assert!(apart(unit(way), start.ahead) < 1e-9);
+        assert!(apart(camera.ahead, start.ahead) < 1e-9);
+    }
+
+    #[test]
+    fn a_view_turns_upright_little_by_little_on_the_way_to_a_body() {
+        // Straight at its middle, a little beside that, and further beside.
+        for beside in [0.0, 0.02, 0.1, 0.18] {
+            for lean in 0..8 {
+                let mut camera = Camera::new(UP, 5.0 * EARTH_RADIUS, beside - FRAC_PI_2);
+                camera.turn(camera.ahead, f64::from(lean) * PI / 4.0 + 0.01);
+                let mut last = [camera.ahead, camera.above];
+                while length(camera.position) > 1.2 * EARTH_RADIUS {
+                    pass(&mut camera, SPRINTING, ELAPSED, EARTH_RADIUS);
+                    let now = [camera.ahead, camera.above];
+                    let turned = [0, 1].map(|i| apart(now[i], last[i]));
+                    // Never as fast as half a turn in a second, and most of the time far slower.
+                    let most = 3.0 * f64::from(ELAPSED);
+                    assert!(
+                        turned.iter().all(|turned| *turned < most),
+                        "{beside} {lean}"
+                    );
+                    last = now;
+                }
+                assert!(roll(&camera) < 0.02, "{beside} {lean}: {}", roll(&camera));
+                pass(&mut camera, Movement::default(), 0.5, EARTH_RADIUS);
+                assert!(roll(&camera) < 1e-8 && dot(camera.above, camera.up()) > 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_movement_starts_and_ends_smoothly_and_comes_to_rest() {
+        let mut movement = Movement::default();
+        let mut last = movement;
+        for step in 0..128 {
+            let wanted = if step < 64 {
+                SPRINTING
+            } else {
+                Movement::default()
+            };
+            movement.follow(wanted, ELAPSED);
+            let change = (movement.forward - last.forward).abs();
+            assert!((0.0..=1.0).contains(&movement.forward) && change < 0.13);
+            last = movement;
+            if step % 64 == 63 {
+                assert_eq!(movement, wanted);
+            }
+        }
+        assert_eq!(movement, Movement::default());
+    }
+
+    #[test]
     fn w_leads_around_a_body_for_a_view_to_the_horizon() {
-        for height in [100.0, 1e4, 1e6] {
+        for height in [100.0, 1e4, 1.5e5] {
             let distance = EARTH_RADIUS + height;
             let horizon = -(EARTH_RADIUS / distance).acos();
             for pitch in [0.05, 0.0, 0.5 * horizon, horizon, horizon - 0.05] {

@@ -46,8 +46,8 @@ and you slow down by yourself on arrival. In one second you cover this much:
 Close to the ground, the least speed counts: up to 10 m above it for normal movement, and up to 6 m
 for a sprint. It counts below the ground as well, so you do not get deep into it by accident. A
 sprint from the ground to a height of 6.000 km takes about 15 seconds. Moving in
-several directions at once is not faster. Speed changes at once, and the field of view follows
-within half a second.
+several directions at once is not faster. Starting, stopping, and changing direction or speed take
+about a quarter of a second, so nothing jerks. The field of view follows within half a second.
 
 The surface below you is the ground right there, but its height counts as a mean over about the last
 second. Hills that you fly over would shake your speed otherwise.
@@ -58,21 +58,23 @@ down in front of a surface, but the least speed grows as well, so a fast landing
 
 ### Between stars
 
-A flight to another star takes about half a minute, and about two minutes to the furthest ones that
-you can see. The rule is the same, but asks what lies ahead instead of what is close: you may pass
-beside a star much faster than fly to it. Your speed grows by the factor e, 2,7, in half a second of
-a sprint, or in 2 seconds without. In detail, the furthest that you can get in one second of a
-sprint is the least of these:
+A sprint to another star takes about a minute, however far away it is, because you get faster all
+the way through empty space. Most of the time goes into leaving one place and arriving at the other.
 
-- The way to each body and star, times (b/r)⁴ where the way ahead passes it by a distance b larger
-  than r. For a body, r is 1.000 times the distance between Earth and the sun, and 1,75 % of the way
-  to it. For a star, the 1,75 % count up to ten times as much the brighter it is.
-- 300 parsecs, and as much more as you are away from the galaxy's disc.
+From 4.000 times the distance between Earth and the sun on, the closest surface no longer sets your
+speed. It grows by the factor e, 2,7, in half a second of a sprint, or in 2 seconds without. Its
+limit is 300 parsecs for each second of a sprint, and as much more as you are away from the galaxy's
+disc. Stars that you pass do not change your speed, so a flight through a field of stars is even.
 
-So if you look at a star and hold `W` and `R`, you arrive there, and slow down on the way as you do
-near the ground. `Stars::ahead` in [stars.rs](../src/stars.rs) looks at all listed stars for this in
-every frame, which costs O(listed stars). Within 1.000 times the distance between Earth and the sun
-from any body, only the closest surface counts, which costs O(bodies).
+`W` leads to a star if you look at one when you press it, or when you leave the last one with `W`
+held down. Bright stars count within 3° from the middle of the view, and the faintest ones only
+within 0,05°. You then fly exactly at that star, even if your view was a little off, and slow down
+until you stand right in front of it. If you look at none, or turn away from it, `W` leads
+where you look, and goes on for as long as you hold it. To pick another star, press `W` again.
+
+`Stars::aim` in [stars.rs](../src/stars.rs) looks at all listed stars to find the one you mean, once
+for each flight. While you are slow and no star has been picked, `Stars::nearest` also looks for one
+that you come close to. Both cost O(listed stars).
 
 ### Up and ahead
 
@@ -80,11 +82,14 @@ Close to a planet, you stand upright on it: up is away from its centre, wherever
 space, no direction is up, and you turn freely. Between the two, one turns into the other step by
 step:
 
-- `W`, `A`, `S`, and `D` move you level up to 8 m above the ground: you keep your height, whichever
-  way you look up or down.
-- Higher up, `W` leads around the planet as well if you look to the horizon, or level, or up to 5°
-  beside these. If you look 15° or more above or below, it moves you where you look, in a straight
-  line: away from the planet, or to the ground. `A` and `D` always lead around it.
+- Up to 8 m above the ground, `W`, `A`, `S`, and `D` move you level: you keep your height if you look
+  down, ahead, or up to 10° above that. To take off, look up by 25° or more, and press `W`.
+- Higher up, up to about a thirtieth of the planet's radius, 200 km for Earth, `W` leads around the
+  planet if you look to the horizon, or level, or up to 5° beside these. If you look 15° or more
+  above or below, it moves you where you look, in a straight line: away from the planet, or to the
+  ground.
+- From a tenth of the radius on, `W` always leads exactly where you look. `A` and `D` lead around the
+  planet for as long as the view stays upright.
 - The view stays upright, and at most 89° up or down, up to a fifth of the planet's radius above sea
   level, which is 1.270 km for Earth. From half of the radius on, it turns and leans every way, and
   all ways are straight.
@@ -92,8 +97,9 @@ step:
   turns every way, `Space` moves you to what is up in the image.
 
 Level movement follows the planet's surface. If you go straight on, you come back to the same place
-from behind after a whole turn. If you arrive from space leaning to one side, or straight down, the
-planet turns the view upright on the way, by at most 60° per second. `Q` and `E` turn it as fast.
+from behind after a whole turn. If you arrive from space leaning to one side, the planet turns the
+view upright little by little on the way, a part of it with every metre from one and a half radii
+above it on. What you look at stays in the middle. `Q` and `E` turn the view by 60° per second.
 
 To land, fly at the ground with `W`. You slow down and level out about 10 m above it, and `Shift`
 takes you the rest of the way. A slope that rises in front of you does not stop you.

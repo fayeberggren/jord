@@ -74,8 +74,8 @@ stars can be seen, and a thread of its own makes a new one before you get to the
 lists around the sun hold 324.000 stars, which take 5,2 megabytes. Classes whose stars you would
 pass in less than a quarter of a second fade out, and have no list while you are that fast.
 
-A star's planets appear once it is the closest one, and closer than 4.000 times the distance
-between Earth and the sun. From there, they are far too faint to be seen.
+A star's planets appear once you are closer to it than 4.000 times the distance between Earth and
+the sun, and it is the closest one. From there, they are far too faint to be seen.
 
 ### How stars look
 

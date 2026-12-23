@@ -322,34 +322,43 @@ impl Stars {
     fn is_waiting(&self) -> bool {
         self.desk.state.lock().unwrap().wanted.is_some()
     }
-    /// What stars mean for a fast way in some direction of length one. O(stars).
-    pub fn ahead(&self, place: Location, direction: Vector) -> Ahead {
-        let direction = direction.map(|axis| axis as f32);
-        let mut ahead = Ahead {
-            reach: self.galaxy.reach(place),
-            nearest: f64::INFINITY,
-            close: None,
-        };
-        for list in self.lists.iter().filter(|list| list.is_usable(place)) {
+    /// The star nearest to a place. O(stars).
+    pub fn nearest(&self, place: Location) -> Option<Star> {
+        let square = |least: f32, unit: f64| f64::from(least) * unit * unit;
+        self.least(place, [0.0; 3], |[nearest, _], unit| {
+            (square(nearest.0, unit), nearest.1)
+        })
+    }
+    /// The star that a camera means that looks in a direction of length one, if there is one close to
+    /// the middle of the view. A bright one may be further from that than a faint one. O(stars).
+    pub fn aim(&self, place: Location, ahead: Vector) -> Option<Star> {
+        self.least(place, ahead, |[_, meant], _| (f64::from(meant.0), meant.1))
+    }
+    /// The star with the least value of those that `value` takes from what [`look_at`] finds in a
+    /// list with some unit. O(stars).
+    fn least(
+        &self,
+        place: Location,
+        ahead: Vector,
+        value: impl Fn([Least; 2], f64) -> (f64, usize),
+    ) -> Option<Star> {
+        let lists = self.lists.iter().filter(|list| list.is_usable(place));
+        let found = lists.map(|list| {
             let unit = list.unit();
-            let brake = Brake {
+            let sight = Sight {
                 camera: list.place(place),
-                direction,
-                space: (NEAR / unit) as f32,
+                ahead: ahead.map(|axis| axis as f32),
                 least_light: self.least_light() as f32,
             };
-            let [least, square] = slow_down(&brake, &list.stars);
-            ahead.reach = ahead.reach.min(f64::from(least) * unit);
-            let distance = f64::from(square).sqrt() * unit;
-            if distance < ahead.nearest.min(CLOSE) {
-                let distance = |star: &Star| length(star.location.from(place));
-                ahead.close = (0..list.stars.len())
-                    .map(|index| list.star(index))
-                    .min_by(|a, b| distance(a).total_cmp(&distance(b)));
-            }
-            ahead.nearest = ahead.nearest.min(distance);
-        }
-        ahead
+            let (least, index) = value(look_at(&sight, &list.stars), unit);
+            (least, list, index)
+        });
+        let (least, list, index) = found.min_by(|a, b| a.0.total_cmp(&b.0))?;
+        least.is_finite().then(|| list.star(index))
+    }
+    /// How far a fast way may lead at once between the stars, in metres.
+    pub fn reach(&self, place: Location) -> f64 {
+        self.galaxy.reach(place)
     }
     /// What a camera that stands at some place sees, with the bodies of the star at another one
     /// around it.
@@ -388,78 +397,77 @@ impl Drop for Stars {
     }
 }
 
-/// What a camera on a fast way finds.
-#[derive(Clone, Copy, Debug)]
-pub struct Ahead {
-    /// How far the way may lead at once, in metres: that is less where it leads to a star.
-    pub reach: f64,
-    /// Metres to the nearest star.
-    pub nearest: f64,
-    /// That one, if it is no further away than some thousand times Earth from the sun.
-    pub close: Option<Star>,
-}
-/// Within so many metres of a star, its bodies are more important than those of any other.
-const CLOSE: f64 = 0.02 * PARSEC;
-/// Any way leads to what is no more than so many metres beside it.
-pub const NEAR: f64 = 1000.0 * ASTRONOMICAL_UNIT;
-/// How far beside a way ahead something may be for the way to lead to it, as a share of how far
-/// away it is.
-pub const SPREAD: f64 = 0.0175;
-/// How much more a way that passes something allows for than one that ends there: a function of
-/// how far it passes it, relative to how far beside it may lead.
-pub fn passing(beside: f64) -> f64 {
-    beside.powi(4).max(1.0)
-}
+/// The bodies of a star are there for a camera that is no more than so many metres away from it.
+pub const NEAR: f64 = 4000.0 * ASTRONOMICAL_UNIT;
 
-/// The way to a bright star may lead that many times further beside it than that to a faint one.
-const MOST_REACH: f32 = 10.0;
-
-/// How stars slow down a camera, in the units of a list. The brighter one is, the more it does, and
-/// those that just come into sight do nothing yet.
-struct Brake {
+/// What a camera looks at, in the units of a list.
+struct Sight {
     camera: ([i32; 3], [f32; 3]),
-    direction: [f32; 3],
-    /// How far beside a star the way may lead anyhow.
-    space: f32,
+    /// Of length one.
+    ahead: [f32; 3],
     least_light: f32,
 }
+/// Some value of the star for which it is least, and where that is in its list.
+type Least = (f32, usize);
+/// How far from the middle of the view a star may be to be the one that is meant, as a tangent, if
+/// it is at least that many times as bright as the faintest ones. For others, it is less, down to
+/// a share of it: there are so many of them that some are always close to the middle.
+const AIM: f32 = 0.0524;
+const BRIGHT: f32 = 300.0;
+const LEAST_AIM: f32 = 1.0 / 60.0;
 vectorised! {
-/// The least that any of some stars allows for, and the square of the way to the closest one, both
-/// in the units of their list. O(stars).
-fn slow_down(brake: &Brake, stars: &[ListedStar]) -> [f32; 2] {
+/// The star of a list with the shortest way to the camera, by the square of that in the units of
+/// the list, and the one that the camera means, by how far it is from the middle of the view.
+/// O(stars).
+fn look_at(sight: &Sight, stars: &[ListedStar]) -> [Least; 2] {
     const LANES: usize = 16;
-    let (whole, rest) = brake.camera;
-    let (mut allowed, mut closest) = ([f32::INFINITY; LANES], [f32::INFINITY; LANES]);
-    for chunk in stars.chunks(LANES) {
+    let (whole, rest) = sight.camera;
+    let mut least = [[f32::INFINITY; LANES]; 2];
+    let mut found = [[0u32; LANES]; 2];
+    for (index, chunk) in (0u32..).zip(stars.chunks(LANES)) {
         // What is missing gives no light.
         let mut lanes = [ListedStar::default(); LANES];
         lanes[..chunk.len()].copy_from_slice(chunk);
         for i in 0..LANES {
             let ListedStar { place, light } = lanes[i];
+            let way: [f32; 3] = std::array::from_fn(|axis| {
+                place[axis].wrapping_sub(whole[axis]) as f32 - rest[axis]
+            });
             let mut square = 0.0;
             let mut along = 0.0;
             for axis in 0..3 {
-                let way = place[axis].wrapping_sub(whole[axis]) as f32 - rest[axis];
-                square += way * way;
-                along += way * brake.direction[axis];
+                square += way[axis] * way[axis];
+                along += way[axis] * sight.ahead[axis];
             }
-            let along = along.max(0.0);
-            let beside = (square - along * along).max(0.0);
-            // How much brighter it is than the faintest stars.
-            let brightness = light / (square * brake.least_light);
-            let reach = brightness.sqrt().sqrt().min(MOST_REACH);
-            let reach = brake.space + SPREAD as f32 * square.sqrt() * reach;
-            let missed = beside / (reach * reach);
-            let share = 1.0 - 1.0 / brightness;
-            let least = square.sqrt() * (missed * missed).max(1.0) / share;
-            let is_seen = brightness > 1.0;
-            let least = if is_seen { least } else { f32::INFINITY };
-            allowed[i] = if least < allowed[i] { least } else { allowed[i] };
-            let square = if light > 0.0 { square } else { f32::INFINITY };
-            closest[i] = if square < closest[i] { square } else { closest[i] };
+            // The difference of the two squares would be too coarse next to the middle.
+            let mut beside = 0.0;
+            for axis in 0..3 {
+                let part = way[axis] - along * sight.ahead[axis];
+                beside += part * part;
+            }
+            let distance = if light > 0.0 { square } else { f32::INFINITY };
+            // The square of how far it is from the middle of the view, relative to how far it may be.
+            let brightness = light / (square * sight.least_light);
+            let most = AIM * (brightness / BRIGHT).clamp(LEAST_AIM, 1.0);
+            let aside = beside / (along * along * most * most);
+            let is_meant = along > 0.0 && aside < 1.0 && brightness > 1.0;
+            let meant = if is_meant { aside } else { f32::INFINITY };
+            for (which, value) in [distance, meant].into_iter().enumerate() {
+                let is_less = value < least[which][i];
+                least[which][i] = if is_less { value } else { least[which][i] };
+                found[which][i] = if is_less { index } else { found[which][i] };
+            }
         }
     }
-    [allowed, closest].map(|lanes| lanes.into_iter().fold(f32::INFINITY, f32::min))
+    [0, 1].map(|which| {
+        let mut best = (f32::INFINITY, 0);
+        for i in 0..LANES {
+            if least[which][i] < best.0 {
+                best = (least[which][i], found[which][i] as usize * LANES + i);
+            }
+        }
+        best
+    })
 }
 }
 
@@ -585,19 +593,20 @@ mod tests {
     }
 
     #[test]
-    fn what_stands_ahead_slows_down() {
+    fn a_camera_means_what_is_close_to_the_middle_of_its_view() {
         let home = System::home().star.location;
         let place = home.beside([0.5 * PARSEC, 0.0, 0.0]);
         let stars = stars_at(place);
-        let back = stars.ahead(place, [-1.0, 0.0, 0.0]);
-        assert!((back.reach / (0.5 * PARSEC) - 1.0).abs() < 0.01, "{back:?}");
-        assert!((back.nearest / (0.5 * PARSEC) - 1.0).abs() < 1e-6);
-        assert!(back.close.is_none());
-        let ahead = stars.ahead(place, [1.0, 0.0, 0.0]);
-        assert!(ahead.reach > 3.0 * back.reach, "{ahead:?}");
-        let place = home.beside([0.9 * CLOSE, 0.0, 0.0]);
-        let ahead = stars.ahead(place, [1.0, 0.0, 0.0]);
-        assert_eq!(ahead.close.unwrap().location, home);
+        assert_eq!(stars.nearest(place).unwrap().location, home);
+        // The sun is far brighter than anything around it.
+        for aside in [0.0, 0.02, -0.04] {
+            let star = stars.aim(place, unit([-1.0, aside, 0.0])).unwrap();
+            assert_eq!(star.location, home, "{aside}");
+        }
+        for star in stars.seen_from(place).iter().step_by(997) {
+            let ahead = unit(star.location.from(place));
+            assert_eq!(stars.aim(place, ahead).unwrap().location, star.location);
+        }
     }
 
     #[test]

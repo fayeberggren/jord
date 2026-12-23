@@ -2,7 +2,7 @@
 
 use crate::{
     population::Random,
-    stars::{NEAR, SPREAD, Stars, StarsInView, passing},
+    stars::{NEAR, Stars, StarsInView},
     terrain::{DEFAULT_SEED, Terrain},
     vector::{Vector, cross, dot, length, sum, unit},
     view::loading_height,
@@ -287,7 +287,7 @@ impl System {
                 height *= 1.5;
             }
             distance *= 1.4 + 0.8 * random.share();
-            if distance > NEAR || bodies.len() == MOST_BODIES - 1 {
+            if distance > 0.25 * NEAR || bodies.len() == MOST_BODIES - 1 {
                 break;
             }
         }
@@ -325,24 +325,6 @@ impl System {
         bodies
             .chain([star])
             .map(|(location, radius)| length(self.way(now, position, location)) - radius)
-            .fold(f64::INFINITY, f64::min)
-    }
-
-    /// How far a fast way may lead such a camera at once in a direction of length one, in metres:
-    /// to the closest thing, or further if it only passes that one. O(bodies).
-    pub fn reach(&self, now: usize, position: Vector, direction: Vector) -> f64 {
-        let star = (self.star.location, self.star.radius);
-        let bodies = (self.bodies.iter()).map(|body| (body.location, body.radius()));
-        let reach = |(location, radius)| {
-            let way = self.way(now, position, location);
-            let along = dot(way, direction).max(0.0);
-            let beside = length(sum([(1.0, way), (-along, direction)]));
-            let distance = length(way) - radius;
-            distance * passing(beside / (NEAR + SPREAD * distance))
-        };
-        bodies
-            .chain([star])
-            .map(reach)
             .fold(f64::INFINITY, f64::min)
     }
 

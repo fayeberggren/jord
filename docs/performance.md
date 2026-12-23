@@ -121,7 +121,7 @@ On the processor, only when something changes:
 | Adding or taking a job | O(log waiting jobs) | [workers.rs](../src/workers.rs) |
 | Choosing which openness to measure | O(blocks of the cubes that move or have changed), 16³ for each | [openness.rs](../src/openness.rs) |
 | Making a list of stars | O(stars in it) | [population.rs](../src/population.rs) |
-| Speed between stars | O(listed stars), in each frame of the flight | `slow_down` in [stars.rs](../src/stars.rs) |
+| Finding the star that a flight leads to | O(listed stars), once when it begins, and while it is slow | `aim` and `nearest` in [stars.rs](../src/stars.rs) |
 | Looking up a voxel in the world | O(log edited chunks) | [world.rs](../src/world.rs) |
 | Editing a voxel | O(log edited chunks + 64²) | [world.rs](../src/world.rs) |
 
