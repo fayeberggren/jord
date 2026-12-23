@@ -24,6 +24,8 @@ pub struct View {
     pub reach: f64,
     /// Sectors along x and z of the boxes that keep voxels small on the screen.
     pub span: i64,
+    /// Of the camera, in full-size voxels per second.
+    pub speed: f64,
 }
 /// How much wider than the way to the ground a box has to be before it is loaded, so that this
 /// is over when the box is needed.
@@ -38,8 +40,8 @@ fn box_reach(span: i64) -> f64 {
     0.5 * span as f64 * SECTOR_EDGE as f64 * VOXEL_EDGE
 }
 impl View {
-    /// What a camera sees of a planet in an image of that many rows of pixels. The planet has
-    /// something between the heights of its `range`, in voxels.
+    /// What a camera that stands still sees of a planet, in an image of that many rows of pixels.
+    /// The planet has something between the heights of its `range`, in voxels.
     pub fn new(camera: &Camera, globe: Globe, range: [f64; 2], image_height: u32) -> Self {
         let half_height = f64::from(camera.half_height());
         // Pixels covered by something as large as it is far away.
@@ -56,6 +58,7 @@ impl View {
             distance,
             reach: chart.furthest(Sight::from(globe, range, distance).angle),
             span,
+            speed: 0.0,
         }
     }
     /// The finest level that is needed: no box of a finer one would hold anything, as that is

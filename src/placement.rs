@@ -67,6 +67,15 @@ pub fn is_shown_alike(globe: Globe, maps: [&Map; 2], column: SectorColumn) -> bo
     squares(globe, column).all(|square| maps[0].tile(square) == maps[1].tile(square))
 }
 
+/// Whether a column of sectors shows some ground, and whether it does so everywhere.
+/// O(squares that it is part of).
+pub fn is_shown(globe: Globe, map: &Map, column: SectorColumn) -> [bool; 2] {
+    squares(globe, column).fold([false, true], |[some, all], square| {
+        let is_shown = map.tile(square).is_some();
+        [some || is_shown, all && is_shown]
+    })
+}
+
 /// What a column of sectors shows: a single block on large planets. Columns that no piece has
 /// are out of sight. O(pieces).
 pub fn pieces(globe: Globe, map: &Map, column: SectorColumn) -> Vec<Piece> {

@@ -78,6 +78,10 @@ impl Traveller {
             seen: (Location::default(), false),
         })
     }
+    /// Of the camera, in metres per second.
+    pub fn speed(&self) -> f64 {
+        self.speed
+    }
     /// That of the body which the camera's place is relative to.
     pub fn terrain(&self) -> Terrain {
         self.system.bodies[self.now].terrain

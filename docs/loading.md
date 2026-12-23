@@ -47,7 +47,7 @@ Boxes do not shrink for a small change: the wider view while you sprint calls fo
 instead of 28, and the loaded 28 stay.
 
 No box is loaded further than you can see. Such a box ends a tenth behind the horizon, and may have
-as few as 12 sectors along a side.
+as few as 6 sectors along a side.
 
 Every box is 52 sectors high, or as high as it is wide if that is more. Only a few of the sectors
 above each other hold ground, and those share most of the work, so the height costs little. In
@@ -79,14 +79,15 @@ for, with the hills that they are too wide to show, which hides where one level 
 ### Which levels are loaded
 
 The horizon of the ground is the line of sight that grazes the lowest valley and still meets the
-highest peak. A level is loaded only if the finer boxes end before this distance. From high up, the
-finest levels are left out as well, since their boxes would not reach down to the ground:
+highest peak. The boxes of levels that are so coarse that finer ones already end behind it are
+small, take next to no work, and are ready before you rise and need them. From high up, the finest
+levels are left out, since their boxes would not reach down to the ground:
 
 | Height | Horizon | Levels |
 | --- | --- | --- |
-| 2 m | 168 km | 0 to 10 |
-| 1 km | 235 km | 1 to 11 |
-| 10 km | 468 km | 6 to 12 |
+| 2 m | 168 km | 0 to 13 |
+| 1 km | 235 km | 1 to 13 |
+| 10 km | 468 km | 6 to 13 |
 | 100 km | 1.229 km | 9 to 13 |
 | 1.000 km | 3.464 km | 12 and 13 |
 | 2.500 km | 5.009 km | None |
@@ -96,34 +97,34 @@ ground looks like from there: from 205 kilometres up it begins to show at the ho
 2.300 kilometres up it is all there is. Below the highest peaks the ball never shows, not even while
 levels are missing.
 
-While boxes are small, more levels are needed. The last one then grows until it reaches the
-horizon.
-
 ## What happens when you move
 
-1. `Streamer::update` in [streaming.rs](../src/streaming.rs) compares the camera with each
-   level's box. When the camera is more than one sector from the middle along the ground, or too far
-   above or below it, the box has to move.
-2. The missing sectors become jobs, one for each column of them. Background threads take
-   the job with the finest level first, and of one level the nearest. Sectors changed by edits
-   come before the others of their level. Jobs that only make a box larger come last of all.
-3. A thread computes the heights of the column's 256×256 voxel columns once, then builds
-   each sector the ground passes through.
+Each level has a *window*, the place where its box should be, and the box itself, which is what you
+see. The window follows you all the time, and the box grows into it:
+
+1. `Streamer::update` in [streaming.rs](../src/streaming.rs) compares the camera with each level's
+   window. When the camera is more than one sector from the middle along the ground, or too far
+   above or below it, the window moves on, and drops what it leaves behind.
+2. The sectors that it lacks become jobs, one for each column of them. Background threads take the
+   job that is closest to the camera first, in sectors of its own level, so all levels grow at the
+   same pace around you. Of jobs that are equally close, the coarsest comes first. Whenever a window
+   moves, the jobs of its level that no thread has begun are sorted again.
+3. A thread computes the heights of the column's 256×256 voxel columns once, then builds each sector
+   the ground passes through.
 4. It writes the finished sector straight into graphics memory.
-5. When every sector of the new box is ready, the box replaces the old one.
+5. As soon as a whole row of columns beside the box is ready, the box takes it in. This goes on
+   until the box fills the window.
 
-What is visible therefore never has holes, and nothing appears piece by piece. If
-the camera comes within a sector of a box's side before the next box is ready, that level
-disappears and the next coarser one shows in its place.
+The box is therefore never without a sector, and grows and moves by one row at a time, also while
+you fly without a stop. If the camera comes within a sector of a box's side because the threads
+cannot keep up, that level disappears and the next coarser one shows in its place.
 
-A level always starts with a box of only 12 sectors, less than a fifth of the work of a
-box of 28. The whole view up to the horizon is there early, and gets sharper as the boxes
-grow:
+At the start, the boxes grow from the camera outwards. The view reaches the horizon early, and gets
+sharper as the finer ones reach further.
 
-```mermaid
-flowchart LR
-    A[Small boxes, level 0 to 12] --> B[Full boxes, level 0 to the last one needed] --> C[Only what comes into the boxes as you move]
-```
+A level whose sectors you pass faster than 32 in a second gets no new ones until you slow down. You
+would have left them before you could see them, and they would take the threads away from the
+coarser levels that you do see.
 
 Generation uses a quarter of the processor's threads, at least one and at most eight, with
 lowered priority. [Terrain](world.md#terrain) says how the heights are computed.
@@ -194,12 +195,10 @@ Jord takes a new block only while its own use stays below 90 % of what the drive
 leaves room for other programs. If the processor can reach only a small part of the graphics
 memory, the remaining blocks lie in main memory, where the graphics card reads them more slowly.
 
-When graphics memory runs out, boxes become smaller, so far ground loses detail but
-nothing goes missing. The game tries again after 5 seconds. The boxes then grow by two sectors
-at a time until they have their full size or memory runs out again, and they keep the largest
-size that fitted. Each time memory runs out, the wait before the next attempt doubles, up to
-about 5 minutes. It is 5 seconds again once every box has its full size.
+When graphics memory runs out, all windows become narrower by two sectors at a time until the rest
+fits, so far ground loses detail but nothing goes missing. The game tries again after 5 seconds. The
+windows then grow by two sectors at a time until they have their full size or memory runs out again.
+Each time memory runs out, the wait before the next attempt doubles, up to about 5 minutes. It is 5
+seconds again once every box has its full size.
 
-Boxes follow you as usual meanwhile. One that does not fit at its next place becomes smaller
-there. If even 20 sectors do not fit, the box stays behind until the next attempt, or until you
-leave it. It then starts over with 12 sectors, and follows you at that size until more fit.
+The windows follow you as usual meanwhile, in the memory of what they leave behind.

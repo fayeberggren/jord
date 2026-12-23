@@ -3,6 +3,7 @@
 use crate::{
     bits::set_bits,
     globe::Map,
+    level::{LEVELS, LevelBox},
     sector::{ColumnSource, Scene, SectorBuilder, SectorColumn, SectorContent},
     storage::{Allocation, SectorStorage},
     system::lower_priority,
@@ -10,10 +11,10 @@ use crate::{
     tree::{root_slab, vertical_extent},
 };
 use std::{
-    collections::BTreeMap,
+    cmp::Reverse,
     io,
     sync::{
-        Arc, Condvar, Mutex, RwLock, Weak,
+        Arc, Condvar, Mutex, RwLock,
         mpsc::{self, Receiver, Sender},
     },
     thread::JoinHandle,
@@ -21,8 +22,29 @@ use std::{
 
 const NICENESS: i32 = 10;
 
-/// Boxes that only grow come last, then the nearest columns of the finest level first.
-pub type Priority = (bool, u32, i64);
+/// What is built first: the columns closest to the camera, each counted in sectors of its own
+/// level. The rest of a level is stood in for by the next coarser one, whose voxels look the larger
+/// there the closer that is. Of equally close ones, the coarser come first, as they show more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Priority {
+    /// Columns between it and the camera, along x or z.
+    ring: i64,
+    level: Reverse<u32>,
+    square_distance: i64,
+}
+impl Priority {
+    /// For a camera in sectors of the level.
+    pub fn new(level: u32, column: [i64; 2], camera: [f64; 3]) -> Self {
+        let camera = [camera[0], camera[2]];
+        let ways = [0, 1].map(|i| (column[i] - camera[i].floor() as i64).abs());
+        let offset = [0, 1].map(|i| column[i] as f64 + 0.5 - camera[i]);
+        Self {
+            ring: ways[0].max(ways[1]),
+            level: Reverse(level),
+            square_distance: (offset[0] * offset[0] + offset[1] * offset[1]) as i64,
+        }
+    }
+}
 
 /// Sectors above each other that have to be built.
 pub struct ColumnJob {
@@ -32,9 +54,6 @@ pub struct ColumnJob {
     pub bottom: i64,
     /// A bit for each row of the torus that has to be built.
     pub rows: u64,
-    /// The box that the sectors are for, which cancels the job by going away. `None` if they
-    /// replace what is out of date.
-    pub target: Option<Weak<()>>,
 }
 impl ColumnJob {
     /// The sector that a row stands for.
@@ -42,8 +61,11 @@ impl ColumnJob {
         let SectorColumn { x, z, .. } = self.column;
         [x, torus::sector(self.bottom, row), z]
     }
-    pub fn is_cancelled(&self) -> bool {
-        (self.target.as_ref()).is_some_and(|target| target.strong_count() == 0)
+    /// Those of its rows whose sectors lie in a box. O(rows).
+    pub fn inside(&self, bounds: &LevelBox) -> u64 {
+        set_bits(self.rows)
+            .filter(|row| bounds.contains(self.position(*row)))
+            .fold(0, |rows, row| rows | 1 << row)
     }
 }
 
@@ -89,7 +111,7 @@ impl Workers {
             threads: Vec::new(),
         };
         let notify = Arc::new(notify);
-        for index in 0..count.max(1) {
+        for index in 0..count {
             let (queue, scene, storage) = (workers.queue.clone(), scene.clone(), storage.clone());
             let (sender, notify) = (sender.clone(), notify.clone());
             let thread = std::thread::Builder::new()
@@ -99,11 +121,15 @@ impl Workers {
         }
         Ok(workers)
     }
-    /// O(jobs * log pending jobs).
-    pub fn submit(&self, jobs: Vec<ColumnJob>) {
+    /// Adds jobs for a level that has none waiting. O(jobs * log jobs).
+    pub fn submit(&self, level: usize, jobs: Vec<ColumnJob>) {
         if !jobs.is_empty() {
-            self.queue.submit(jobs);
+            self.queue.submit(level, jobs);
         }
+    }
+    /// Takes back all jobs of a level that no worker has begun. O(1).
+    pub fn recall(&self, level: usize) -> Vec<ColumnJob> {
+        self.queue.recall(level)
     }
     /// The next finished job, if there is one.
     pub fn finished(&self) -> Option<BuiltColumn> {
@@ -128,34 +154,41 @@ struct Queue {
 }
 #[derive(Default)]
 struct QueueState {
-    /// In the order in which they are done: jobs of one priority as they came.
-    pending: BTreeMap<(Priority, u64), ColumnJob>,
-    /// Jobs submitted so far.
-    count: u64,
+    /// Those of each level, the first one to be done last.
+    waiting: [Vec<ColumnJob>; LEVELS],
     is_closed: bool,
 }
+impl QueueState {
+    /// The first job. O(LEVELS).
+    fn pop(&mut self) -> Option<ColumnJob> {
+        (self.waiting.iter_mut())
+            .filter(|jobs| !jobs.is_empty())
+            .min_by_key(|jobs| jobs.last().map(|job| job.priority))
+            .and_then(Vec::pop)
+    }
+}
 impl Queue {
-    /// O(jobs * log pending jobs).
-    fn submit(&self, jobs: Vec<ColumnJob>) {
+    /// O(jobs * log jobs).
+    fn submit(&self, level: usize, mut jobs: Vec<ColumnJob>) {
+        jobs.sort_by_key(|job| Reverse(job.priority));
         let mut state = self.state.lock().unwrap();
-        for job in jobs {
-            state.count += 1;
-            let place = (job.priority, state.count);
-            state.pending.insert(place, job);
-        }
+        debug_assert!(state.waiting[level].is_empty());
+        state.waiting[level] = jobs;
         self.changed.notify_all();
     }
-    /// Waits for the first job; `None` once the queue is closed. O(log pending jobs), also for
-    /// each cancelled job that it finds first.
+    /// O(1).
+    fn recall(&self, level: usize) -> Vec<ColumnJob> {
+        std::mem::take(&mut self.state.lock().unwrap().waiting[level])
+    }
+    /// Waits for the first job; `None` once the queue is closed. O(LEVELS).
     fn next(&self) -> Option<ColumnJob> {
         let mut state = self.state.lock().unwrap();
         loop {
             if state.is_closed {
                 return None;
             }
-            match state.pending.pop_first() {
-                Some((_, job)) if job.is_cancelled() => {}
-                Some((_, job)) => return Some(job),
+            match state.pop() {
+                Some(job) => return Some(job),
                 None => state = self.changed.wait(state).unwrap(),
             }
         }
@@ -167,9 +200,7 @@ impl Queue {
     }
 }
 
-/// Builds the sectors of one job after the other until the queue is closed. Each job costs
-/// O(SECTOR_EDGE^2), and [`ColumnBuilder::build`](crate::sector::ColumnBuilder::build) for
-/// each of its sectors.
+/// Does one job after the other until the queue is closed.
 fn work(
     queue: &Queue,
     scene: &RwLock<Scene>,
@@ -182,41 +213,72 @@ fn work(
     let _ = lower_priority(NICENESS);
     let mut builder = SectorBuilder::default();
     while let Some(job) = queue.next() {
-        // The same rows, but with the one of the sector at the bottom as bit 0.
-        let rows = job.rows.rotate_right(torus::slot(job.bottom) as u32);
-        let sectors_y = job.bottom..job.bottom + i64::from(rows.ilog2() + 1);
-        let (source, map) = {
-            let scene = scene.read().unwrap();
-            let source = ColumnSource::capture(&scene, job.column, sectors_y);
-            (source, scene.map)
-        };
-        let mut sectors = builder.begin(source);
-        let mut built = BuiltColumn {
-            map,
-            occupied: 0,
-            trees: Vec::new(),
-            failed: 0,
-            job,
-        };
-        for row in set_bits(built.job.rows) {
-            match sectors.build(torus::sector(built.job.bottom, row)) {
-                SectorContent::Air => continue,
-                SectorContent::Solid => {}
-                SectorContent::Tree(words) => match storage.store(words) {
-                    Some(allocation) => built.trees.push(Tree {
-                        row,
-                        allocation,
-                        slab: root_slab(words),
-                        occupied: vertical_extent(words),
-                    }),
-                    None => built.failed |= 1 << row,
-                },
-            }
-            built.occupied |= 1 << row;
-        }
-        if results.send(built).is_err() {
+        if results
+            .send(build(job, &mut builder, scene, storage))
+            .is_err()
+        {
             return;
         }
         notify();
+    }
+}
+/// Builds the sectors of a job. O(SECTOR_EDGE^2), and
+/// [`ColumnBuilder::build`](crate::sector::ColumnBuilder::build) for each of them.
+fn build(
+    job: ColumnJob,
+    builder: &mut SectorBuilder,
+    scene: &RwLock<Scene>,
+    storage: &SectorStorage,
+) -> BuiltColumn {
+    // The same rows, but with the one of the sector at the bottom as bit 0.
+    let rows = job.rows.rotate_right(torus::slot(job.bottom) as u32);
+    let sectors_y = job.bottom..job.bottom + i64::from(rows.ilog2() + 1);
+    let (source, map) = {
+        let scene = scene.read().unwrap();
+        let source = ColumnSource::capture(&scene, job.column, sectors_y);
+        (source, scene.map)
+    };
+    let mut sectors = builder.begin(source);
+    let mut built = BuiltColumn {
+        map,
+        occupied: 0,
+        trees: Vec::new(),
+        failed: 0,
+        job,
+    };
+    for row in set_bits(built.job.rows) {
+        match sectors.build(torus::sector(built.job.bottom, row)) {
+            SectorContent::Air => continue,
+            SectorContent::Solid => {}
+            SectorContent::Tree(words) => match storage.store(words) {
+                Some(allocation) => built.trees.push(Tree {
+                    row,
+                    allocation,
+                    slab: root_slab(words),
+                    occupied: vertical_extent(words),
+                }),
+                None => built.failed |= 1 << row,
+            },
+        }
+        built.occupied |= 1 << row;
+    }
+    built
+}
+
+#[cfg(test)]
+impl Workers {
+    /// Does up to so many jobs right here.
+    pub fn build(
+        &self,
+        jobs: usize,
+        scene: &RwLock<Scene>,
+        storage: &SectorStorage,
+    ) -> Vec<BuiltColumn> {
+        let mut builder = SectorBuilder::default();
+        let next = || self.queue.state.lock().unwrap().pop();
+        std::iter::from_fn(next)
+            .take(jobs)
+            .map(|job| build(job, &mut builder, scene, storage))
+            .collect()
     }
 }

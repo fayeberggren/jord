@@ -277,7 +277,7 @@ fn level_uniform(
     let camera_cell: [i32; 3] =
         std::array::from_fn(|axis| (camera[axis].floor() as i64 - origin[axis] * edge) as i32);
     let far: [i32; 3] = {
-        let size = visible.size();
+        let size = visible.size;
         std::array::from_fn(|axis| corner[axis] + (size[axis] * edge) as i32)
     };
     let (mut minimum, mut maximum) = (
@@ -285,7 +285,7 @@ fn level_uniform(
         far.map(|axis| axis - BORDER),
     );
     // Boxes are higher than they are wide, but coarser voxels are good enough that far away.
-    let reach = (visible.span * edge / 2) as i32;
+    let reach = (visible.size[0].max(visible.size[2]) * edge / 2) as i32;
     minimum[1] = minimum[1].max(camera_cell[1] - reach);
     maximum[1] = maximum[1].min(camera_cell[1] + reach);
     let highest = corner[1] + contents.occupied[1] as i32;
@@ -359,7 +359,7 @@ mod tests {
     fn a_level_is_described_from_its_origin_and_the_camera() {
         let visible = LevelBox {
             minimum: [-10, 3, 5],
-            span: 20,
+            size: [20, 52, 20],
         };
         assert_eq!(visible.origin(), [-12, 0, 4]);
         let mut contents = Contents::default();
@@ -389,7 +389,7 @@ mod tests {
         assert_eq!(level_uniform(1, visible, &contents, camera, bend), expected);
 
         // Rays stay off the box's border, and nothing below them is known to be solid.
-        let height = visible.size()[1] as u32 * 256;
+        let height = visible.size[1] as u32 * 256;
         (contents.occupied, contents.buried) = ([0, height], 0);
         let uniform = level_uniform(1, visible, &contents, camera, bend);
         let highest = 768 + height as i32 - 4;

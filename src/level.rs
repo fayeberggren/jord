@@ -1,8 +1,9 @@
-//! One level: the sectors it holds, the box of them that is visible, and the next box.
+//! One level: the sectors it holds around the camera, and the box of them that is visible.
 //!
-//! The visible box has no holes, because a new one takes its place only once every sector in
-//! it is loaded. Both boxes share a torus of [`SLOTS`]^3 sectors, so a sector keeps its place
-//! while it goes from one to the other.
+//! The level's window follows the camera all the time, and what it lacks is built from the camera
+//! outwards. The visible box has no holes: it is the part of the window around the camera where
+//! every sector is loaded, and grows by one row of columns after the other. All sectors share a
+//! torus of [`SLOTS`]^3, so they keep their places while the window moves on.
 
 use crate::{
     bits::{low_bits, set_bits},
@@ -10,28 +11,24 @@ use crate::{
     storage::{Allocation, Retired},
     terrain::FLAT_LEVEL,
     torus::{SLOTS, slot},
-    workers::{BuiltColumn, ColumnJob, Tree},
+    workers::{BuiltColumn, ColumnJob, Priority, Tree, Workers},
     world::SECTOR_EDGE,
 };
-use std::{collections::BTreeMap, sync::Arc};
+use std::collections::BTreeMap;
 
 /// Those that show hills. From further away, a planet looks like a smooth ball.
 pub const LEVELS: usize = FLAT_LEVEL as usize;
 const LEVEL_SLOTS: usize = (SLOTS * SLOTS * SLOTS) as usize;
 /// Entries in the sector tables of all levels.
 pub const TABLE_ENTRIES: usize = LEVELS * LEVEL_SLOTS;
-/// Sectors along x and z of the smallest and largest boxes that keep voxels small on the
-/// screen. The largest leaves room in the torus for the sectors that enter when it moves.
+/// Sectors along x and z of the smallest and largest windows that keep voxels small on the
+/// screen. The largest leaves room in the torus.
 pub const SPANS: std::ops::RangeInclusive<i64> = 20..=SLOTS - 4;
-/// Sectors along x and z of the box a level starts with, which shows something of every
-/// level early on.
-pub const FIRST_SPAN: i64 = 12;
-/// Sectors along y of all boxes that are not wider. A whole column costs little more than one
-/// of its sectors, as its surface is worked out once. So boxes are as high from the start as
-/// they will be, and higher than rays need, so that they seldom have to follow upwards or
-/// downwards, where the whole box would change.
+/// Sectors along y of all windows that are not wider. A whole column costs little more than one
+/// of its sectors, as its surface is worked out once. So windows are higher than rays need, and
+/// seldom have to follow upwards or downwards, where every column would change.
 const HEIGHT: i64 = 52;
-/// Sectors the camera may drift along x or z from a box's centre before the box follows.
+/// Sectors the camera may drift along x or z from a window's centre before the window follows.
 pub const SLACK: f64 = 1.0;
 /// Sectors along each edge of a [`Group`].
 pub const GROUP: i64 = 4;
@@ -45,57 +42,103 @@ pub type SectorPosition = [i64; 3];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LevelBox {
     pub minimum: SectorPosition,
-    /// Sectors along x and z.
-    pub span: i64,
+    /// Sectors along each edge.
+    pub size: [i64; 3],
 }
 impl LevelBox {
-    /// Sectors along each edge.
-    pub fn size(&self) -> [i64; 3] {
-        Self::size_with(self.span)
-    }
-    fn size_with(span: i64) -> [i64; 3] {
-        [span, HEIGHT.max(span), span]
-    }
     /// Lowest sector of the group that contains the box's lowest sector.
     pub fn origin(&self) -> SectorPosition {
         self.minimum.map(|axis| axis & !(GROUP - 1))
     }
     pub fn contains(&self, position: SectorPosition) -> bool {
-        let size = self.size();
-        (0..3).all(|i| (0..size[i]).contains(&(position[i] - self.minimum[i])))
+        (0..3).all(|i| (0..self.size[i]).contains(&(position[i] - self.minimum[i])))
     }
-    /// The rows of a column that are inside, as a mask of its torus.
-    fn rows(&self, x: i64, z: i64) -> u64 {
+    /// The rows inside, as a mask of the torus.
+    fn rows(&self) -> u64 {
+        rows_between(self.minimum[1], self.minimum[1] + self.size[1])
+    }
+    /// The same for one column, which may be outside.
+    fn rows_of(&self, [x, z]: [i64; 2]) -> u64 {
         if self.contains([x, self.minimum[1], z]) {
-            low_bits(self.size()[1] as u32).rotate_left(slot(self.minimum[1]) as u32)
+            self.rows()
         } else {
             0
         }
     }
-    /// The x and z of every column. O(span^2).
+    /// The x and z of every column. O(columns).
     fn columns(self) -> impl Iterator<Item = [i64; 2]> {
-        let [x0, _, z0] = self.minimum;
-        (z0..z0 + self.span).flat_map(move |z| (x0..x0 + self.span).map(move |x| [x, z]))
+        let ([x0, _, z0], [width, _, depth]) = (self.minimum, self.size);
+        (z0..z0 + depth).flat_map(move |z| (x0..x0 + width).map(move |x| [x, z]))
     }
-    /// Sectors from the centre to the camera, along each axis.
-    fn drift(&self, camera: [f64; 3]) -> [f64; 3] {
-        let size = self.size();
-        std::array::from_fn(|i| (camera[i] - self.minimum[i] as f64 - size[i] as f64 / 2.0).abs())
+    /// The columns next to one of the sides: before and behind the box along x, then along z.
+    fn beside(&self, side: usize) -> Self {
+        let mut beside = *self;
+        let axis = side / 2 * 2;
+        beside.minimum[axis] += if side.is_multiple_of(2) {
+            -1
+        } else {
+            self.size[axis]
+        };
+        beside.size[axis] = 1;
+        beside
     }
-    /// Whether the camera, in sectors, is so close to the centre that the box can stay. A box
-    /// that has to follow upwards or downwards then finds room in the torus.
+    /// The box with those.
+    fn widened(&self, side: usize) -> Self {
+        let mut wider = *self;
+        let axis = side / 2 * 2;
+        wider.minimum[axis] -= i64::from(side.is_multiple_of(2));
+        wider.size[axis] += 1;
+        wider
+    }
+    /// Sectors from a place to each of the sides, in the same order.
+    fn ways(&self, place: [f64; 3]) -> [f64; 4] {
+        std::array::from_fn(|side| {
+            let axis = side / 2 * 2;
+            let before = place[axis] - self.minimum[axis] as f64;
+            if side % 2 == 0 {
+                before
+            } else {
+                self.size[axis] as f64 - before
+            }
+        })
+    }
+    /// Sectors from a place to the closest side along x or z.
+    pub fn reach(&self, place: [f64; 3]) -> f64 {
+        self.ways(place).into_iter().fold(f64::INFINITY, f64::min)
+    }
+    /// Sectors from the centre to a place, along each axis.
+    fn drift(&self, place: [f64; 3]) -> [f64; 3] {
+        std::array::from_fn(|i| {
+            (place[i] - self.minimum[i] as f64 - self.size[i] as f64 / 2.0).abs()
+        })
+    }
+    /// Whether the camera, in sectors, is so close to the centre that a window can stay. One that
+    /// has to follow upwards or downwards then finds room in the torus.
     pub fn is_centred(&self, camera: [f64; 3]) -> bool {
-        let [_, height, _] = self.size();
-        let slack = ((height - self.span) as f64 / 2.0 + SLACK).min((SLOTS - height) as f64);
+        let [width, height, _] = self.size;
+        let slack = ((height - width) as f64 / 2.0 + SLACK).min((SLOTS - height) as f64);
         let [x, y, z] = self.drift(camera);
         x.max(z) <= SLACK && y <= slack
     }
-    /// Whether the camera, in sectors, is still well inside.
-    fn is_useful(&self, camera: [f64; 3]) -> bool {
-        let size = self.size();
+    /// Whether the camera, in sectors, is well inside.
+    fn is_around(&self, camera: [f64; 3]) -> bool {
         let drift = self.drift(camera);
-        (0..3).all(|i| drift[i] <= size[i] as f64 / 2.0 - 1.0)
+        (0..3).all(|i| drift[i] <= self.size[i] as f64 / 2.0 - 1.0)
     }
+    /// All rows of the columns that another box has as well.
+    fn within(&self, other: &Self) -> Option<Self> {
+        let mut inside = *self;
+        for axis in [0, 2] {
+            let ends = [self, other].map(|bounds| bounds.minimum[axis] + bounds.size[axis]);
+            inside.minimum[axis] = self.minimum[axis].max(other.minimum[axis]);
+            inside.size[axis] = ends[0].min(ends[1]) - inside.minimum[axis];
+        }
+        inside.size.iter().all(|size| *size > 0).then_some(inside)
+    }
+}
+/// Rows from the first one to before the last one, as a mask of the torus.
+fn rows_between(first: i64, end: i64) -> u64 {
+    low_bits((end - first).clamp(0, SLOTS) as u32).rotate_left(slot(first) as u32)
 }
 
 /// What [`GROUP`]^3 sectors contain: a bit for each that is not air, and for each that
@@ -161,23 +204,19 @@ impl Update {
     }
 }
 
-/// The square of how far the middle of a column is from the camera, both in sectors.
-pub fn square_distance([x, z]: [i64; 2], camera: [f64; 3]) -> i64 {
-    let offset = [x as f64 + 0.5 - camera[0], z as f64 + 0.5 - camera[2]];
-    (offset[0] * offset[0] + offset[1] * offset[1]) as i64
-}
-
 fn column_index(x: i64, z: i64) -> usize {
     slot(z) * SLOTS as usize + slot(x)
 }
 
-/// The loaded sectors with one x and z. All are inside the level's visible or next
-/// box, which share the torus, so a row stands for exactly one sector.
+/// The loaded sectors with one x and z. All are inside the level's visible box or its window,
+/// which share the torus, so a row stands for exactly one sector.
 #[derive(Default)]
 struct Column {
     /// A bit for each row of the torus.
     loaded: u64,
     occupied: u64,
+    /// Those that have changed since they were last asked for.
+    outdated: u64,
     trees: Vec<Tree>,
 }
 impl Column {
@@ -199,49 +238,55 @@ impl Column {
     }
 }
 
-/// A box that is being loaded.
-struct Target {
-    bounds: LevelBox,
-    /// Each job for the box refers to this until its result has been stored. The box is
-    /// complete when no job does any more, and dropping it cancels those that are left.
-    jobs: Arc<()>,
-}
-impl Target {
-    fn has(&self, job: &ColumnJob) -> bool {
-        (job.target.as_ref()).is_some_and(|target| target.as_ptr() == Arc::as_ptr(&self.jobs))
-    }
+/// What a level should hold.
+#[derive(Clone, Copy, Debug)]
+pub struct Demand {
+    /// In sectors of the level.
+    pub camera: [f64; 3],
+    /// Sectors along x and z of the window. `None` if the level is of no use.
+    pub span: Option<i64>,
+    /// The widest window for which there is memory.
+    pub limit: i64,
+    /// Nothing more should be built: the camera would be gone before that is seen.
+    pub is_passing: bool,
 }
 
 pub struct Level {
     index: usize,
     columns: Vec<Column>,
+    /// Everything in here is loaded, or will be.
+    window: Option<LevelBox>,
+    /// All of it is loaded. It never reaches out of the window along x or z.
     visible: Option<LevelBox>,
     /// Of `visible`.
     contents: Contents,
+    /// Rows of columns that have a job.
+    asked: BTreeMap<[i64; 2], u64>,
+    is_passing: bool,
+    /// Something is missing or outdated that has no job yet.
+    is_behind: bool,
+    /// Sectors have come since the visible box was last looked for.
+    is_growing: bool,
     /// A visible sector changed since `contents` was computed.
     is_stale: bool,
-    target: Option<Target>,
-    /// The memory of dropped sectors is free once this many frames completed.
-    freed_after: u64,
-    /// The next box has to wait for that.
-    is_blocked: bool,
-    /// Span of the last box that did not fit in memory. Others at least as wide wait until
-    /// more memory is asked for.
-    too_wide: Option<i64>,
 }
 impl Level {
     pub fn new(index: usize) -> Self {
         Self {
             index,
             columns: (0..SLOTS * SLOTS).map(|_| Column::default()).collect(),
+            window: None,
             visible: None,
             contents: Contents::default(),
+            asked: BTreeMap::new(),
+            is_passing: false,
+            is_behind: false,
+            is_growing: false,
             is_stale: false,
-            target: None,
-            freed_after: 0,
-            is_blocked: false,
-            too_wide: None,
         }
+    }
+    pub fn window(&self) -> Option<LevelBox> {
+        self.window
     }
     pub fn visible(&self) -> Option<LevelBox> {
         self.visible
@@ -249,173 +294,282 @@ impl Level {
     pub fn contents(&self) -> &Contents {
         &self.contents
     }
-    /// Whether another box is on its way.
+    /// Whether more is on its way, or will be.
     pub fn is_loading(&self) -> bool {
-        self.target.is_some() || self.is_blocked
+        self.is_behind
+            || self.is_growing
+            || self.is_passing && self.window.is_some()
+            || self.has_jobs()
     }
-    /// The visible box and the next one. Together they fit in the torus.
-    fn boxes(&self) -> impl Iterator<Item = LevelBox> {
-        let target = self.target.as_ref().map(|target| target.bounds);
-        self.visible.into_iter().chain(target)
+    /// Whether something is on its way that has been asked for.
+    pub fn has_jobs(&self) -> bool {
+        !self.asked.is_empty()
     }
-    /// Whether a sector is loaded or being loaded.
-    pub fn holds(&self, position: SectorPosition) -> bool {
-        self.boxes().any(|bounds| bounds.contains(position))
+    fn boxes(&self) -> impl Iterator<Item = LevelBox> + use<> {
+        self.visible.into_iter().chain(self.window)
     }
-    /// The rows of a column that are loaded or being loaded, and a height below all of them.
-    pub fn held(&self, [x, z]: [i64; 2]) -> Option<(u64, i64)> {
-        let bottom = self.boxes().map(|bounds| bounds.minimum[1]).min()?;
-        let rows = self
-            .boxes()
-            .fold(0, |rows, bounds| rows | bounds.rows(x, z));
-        Some((rows, bottom))
+    /// The rows of a column that are loaded, or will be.
+    fn kept(&self, column: [i64; 2]) -> u64 {
+        self.boxes()
+            .fold(0, |rows, bounds| rows | bounds.rows_of(column))
     }
-    /// The columns from the first ones to the last ones along x and z that hold anything, with
-    /// the rows that are loaded. O(SLOTS^2).
-    pub fn loaded(&self, first: [i64; 2], last: [i64; 2]) -> BTreeMap<[i64; 2], u64> {
-        (self.boxes().flat_map(LevelBox::columns))
-            .filter(|column| (0..2).all(|i| (first[i]..=last[i]).contains(&column[i])))
-            .map(|[x, z]| ([x, z], self.columns[column_index(x, z)].loaded))
-            .filter(|(_, rows)| *rows != 0)
-            .collect()
-    }
-    /// Lets boxes try again that did not fit in memory.
-    pub fn retry(&mut self) {
-        self.too_wide = None;
-    }
+}
 
-    /// Drops the boxes that the camera has left, or all if they are not `needed` any more, and
-    /// publishes the next one once it is complete. Returns whether it did either.
-    /// O(1), and O(SLOTS^2 * GROUPS) when something visible has changed.
-    pub fn finish_boxes(
+/// What to load.
+impl Level {
+    /// Moves the window along with the camera, asks the `workers` for what it lacks now unless
+    /// they are to wait, and makes the visible box as wide as it can be. A column may hold anything
+    /// from the first sector that `open` returns to before the second one. All below are solid,
+    /// and all above are air. Returns whether something visible has changed.
+    /// O(1), and O(SLOTS^2 * (GROUPS + log jobs)) after any change.
+    pub fn update(
         &mut self,
-        camera: [f64; 3],
-        is_needed: bool,
+        demand: Demand,
+        open: impl Fn([i64; 2]) -> [i64; 2],
+        workers: Option<&Workers>,
         retired: &mut Retired,
     ) -> bool {
-        let is_useful = |bounds: LevelBox| is_needed && bounds.is_useful(camera);
-        let mut is_changed = false;
-        self.is_blocked = false;
-        // The box is useless once the camera has left it, and its slots are
-        // needed elsewhere.
-        if self
-            .visible
-            .take_if(|visible| !is_useful(*visible))
-            .is_some()
-        {
-            is_changed = true;
-            // What it held is enough for the next box.
-            self.too_wide = None;
+        let camera = demand.camera;
+        let before = self.visible;
+        let window = demand
+            .span
+            .map(|span| self.window_around(camera, span, demand.limit));
+        self.visible = (self.visible.filter(|visible| visible.is_around(camera)))
+            .zip(window)
+            .and_then(|(visible, window)| visible.within(&window));
+        if window != self.window || self.visible != before {
+            self.window = window;
+            self.evict(retired);
+            (self.is_behind, self.is_growing) = (true, true);
         }
-        let is_over =
-            |target: &mut Target| !is_useful(target.bounds) || Arc::weak_count(&target.jobs) == 0;
-        if let Some(target) = self.target.take_if(is_over) {
-            is_changed = true;
-            if is_useful(target.bounds) {
-                self.visible = Some(target.bounds);
+        if self.is_passing != demand.is_passing {
+            (self.is_behind, self.is_passing) = (true, demand.is_passing);
+        }
+        if self.is_behind
+            && let Some(workers) = workers
+        {
+            self.recall(workers);
+            workers.submit(self.index, self.ask(camera, open));
+            self.is_behind = false;
+        }
+        if std::mem::take(&mut self.is_growing) {
+            let rows = |visible: LevelBox| visible.rows();
+            let kept = self.visible.map(rows);
+            self.visible = self.widest_box(camera);
+            // The one that is given up may have had other rows.
+            if kept.is_some() && self.visible.map(rows) != kept {
+                self.evict(retired);
             }
         }
-        if is_changed {
-            self.evict(retired);
-            self.is_stale = true;
-        }
-        if self.is_stale {
+        let is_changed = self.visible != before;
+        if std::mem::take(&mut self.is_stale) || is_changed {
             self.summarise();
         }
         is_changed
     }
 
-    /// Starts loading the next box, of about `span` sectors along x and z, if the camera or
-    /// the span calls for one and there is room, and returns the jobs for that. A visible box
-    /// wider than `limit` takes too much memory.
-    /// O(1), and O(SLOTS^2) if a box starts.
-    pub fn start_box(
-        &mut self,
-        camera: [f64; 3],
-        mut span: i64,
-        limit: i64,
-        completed: u64,
-    ) -> Vec<ColumnJob> {
-        if self.target.is_some() {
-            return Vec::new();
-        }
-        if self.visible.is_none() {
-            span = span.min(FIRST_SPAN);
-        }
-        let mut allowed = [[i64::MIN, i64::MAX]; 3];
-        if let Some(visible) = self.visible {
+    /// The window that a camera calls for: the one there is, as long as that will do. A window
+    /// wider than `limit` takes too much memory. O(1).
+    fn window_around(&self, camera: [f64; 3], span: i64, limit: i64) -> LevelBox {
+        let mut span = span.min(limit);
+        if let Some(window) = self.window {
+            let [before, ..] = window.size;
             // Small changes of the field of view are no reason to shrink.
-            if visible.span <= limit && span <= visible.span && span * 4 > visible.span * 3 {
-                span = visible.span;
+            if before <= limit && span <= before && span * 4 > before * 3 {
+                span = before;
             }
-            // Nothing wider fits, but a box of the same size may.
-            if (self.too_wide).is_some_and(|failed| visible.span < failed && failed <= span) {
-                span = visible.span;
+            if span == before && window.is_centred(camera) {
+                return window;
             }
-            if span == visible.span && visible.is_centred(camera) {
-                return Vec::new();
+        }
+        let size = [span, HEIGHT.max(span), span];
+        let mut minimum: [i64; 3] =
+            std::array::from_fn(|i| (camera[i] - size[i] as f64 / 2.0).round() as i64);
+        if let Some(visible) = self.visible {
+            // Both must share the torus.
+            let ends = [
+                visible.minimum[1] + visible.size[1] - SLOTS,
+                visible.minimum[1] + SLOTS - size[1],
+            ];
+            minimum[1] = minimum[1].clamp(ends[0], ends[1]);
+        }
+        LevelBox { minimum, size }
+    }
+
+    /// Jobs for all that is missing or outdated and has none, the closest first. O(SLOTS^2).
+    fn ask(&mut self, camera: [f64; 3], open: impl Fn([i64; 2]) -> [i64; 2]) -> Vec<ColumnJob> {
+        let Some(window) = self.window else {
+            return Vec::new();
+        };
+        let bottom = (self.boxes()).fold(i64::MAX, |bottom, bounds| bottom.min(bounds.minimum[1]));
+        let level = self.index as u32;
+        let mut jobs = Vec::new();
+        for [x, z] in window.columns() {
+            let kept = self.kept([x, z]);
+            let column = &mut self.columns[column_index(x, z)];
+            let [first, end] = open([x, z]).map(|y| y.clamp(bottom, bottom + SLOTS));
+            let missing = window.rows() & !column.loaded;
+            let solid = missing & rows_between(bottom, first);
+            let known = solid | missing & rows_between(end, bottom + SLOTS);
+            if known != 0 {
+                column.loaded |= known;
+                column.occupied |= solid;
+                self.is_growing = true;
             }
-            // Old and new position must share the torus.
-            let (before, after) = (visible.size(), LevelBox::size_with(span));
-            allowed = std::array::from_fn(|i| {
-                [before[i] - SLOTS, SLOTS - after[i]].map(|way| visible.minimum[i] + way)
+            let asked = self.asked.get(&[x, z]).copied().unwrap_or(0);
+            let rows = (missing & !known | column.outdated & kept) & !asked;
+            if rows == 0 || self.is_passing {
+                continue;
+            }
+            column.outdated &= !rows;
+            self.asked.insert([x, z], asked | rows);
+            jobs.push(ColumnJob {
+                priority: Priority::new(level, [x, z], camera),
+                column: SectorColumn { level, x, z },
+                bottom,
+                rows,
             });
         }
-        let size = LevelBox::size_with(span);
-        let minimum = std::array::from_fn(|i| {
-            let centred = (camera[i] - size[i] as f64 / 2.0).round() as i64;
-            centred.clamp(allowed[i][0], allowed[i][1])
-        });
-        if self.too_wide.is_some_and(|failed| failed <= span) {
-            return Vec::new();
-        }
-        self.is_blocked = completed < self.freed_after;
-        if self.is_blocked {
-            return Vec::new();
-        }
-        let target = Target {
-            bounds: LevelBox { minimum, span },
-            jobs: Arc::new(()),
-        };
-        let jobs = self.missing(&target, camera);
-        self.target = Some(target);
         jobs
     }
-
-    /// Gives the next box up if that is what a job without room was for, and returns the span
-    /// of one that may fit. O(1), and O(SLOTS^2) if so.
-    pub fn give_up(&mut self, job: &ColumnJob, retired: &mut Retired) -> Option<i64> {
-        let span = self.target.take_if(|target| target.has(job))?.bounds.span;
-        self.too_wide = Some(span);
-        self.evict(retired);
-        // As wide as the box that fitted, or a quarter narrower. Spans are even.
-        let fitting = (self.visible.map(|visible| visible.span)).filter(|visible| *visible < span);
-        Some(fitting.unwrap_or((span * 3 / 4) & !1))
+    /// Takes back all jobs that no worker has begun. O(jobs * (SLOTS + log jobs)).
+    pub fn recall(&mut self, workers: &Workers) {
+        for job in workers.recall(self.index) {
+            self.take_back(&job, job.rows);
+        }
+    }
+    /// Takes note that some rows no longer have a job. O(log jobs).
+    fn finish(&mut self, SectorColumn { x, z, .. }: SectorColumn, rows: u64) {
+        if let Some(asked) = self.asked.get_mut(&[x, z]) {
+            *asked &= !rows;
+            if *asked == 0 {
+                self.asked.remove(&[x, z]);
+            }
+        }
+    }
+    /// The same if they have not been built. O(rows + log jobs).
+    fn take_back(&mut self, job: &ColumnJob, rows: u64) {
+        let SectorColumn { x, z, .. } = job.column;
+        self.finish(job.column, rows);
+        let lost = rows & self.inside(job);
+        let column = &mut self.columns[column_index(x, z)];
+        // What is loaded had a job because it is out of date.
+        column.outdated |= lost & column.loaded;
+        self.is_behind |= lost != 0;
+    }
+    /// The rows of a job that the level still has a place for. O(rows).
+    fn inside(&self, job: &ColumnJob) -> u64 {
+        self.boxes()
+            .fold(0, |rows, bounds| rows | job.inside(&bounds))
     }
 
+    /// The visible box as wide as it can be around the camera: the one there is and what has come
+    /// beside it, or another one with the rows of the window, if that has as many columns.
+    /// O(SLOTS^2).
+    fn widest_box(&self, camera: [f64; 3]) -> Option<LevelBox> {
+        let window = self.window?;
+        let mut widest = self
+            .visible
+            .map(|visible| self.widened(visible, window, camera));
+        if widest.is_none_or(|widest| widest.rows() != window.rows()) {
+            let [x, _, z] = camera.map(|axis| axis.floor() as i64);
+            let first = LevelBox {
+                minimum: [x - 1, window.minimum[1], z - 1],
+                size: [3, window.size[1], 3],
+            };
+            if self.is_complete(first) {
+                let other = self.widened(first, window, camera);
+                let columns = |bounds: LevelBox| bounds.size[0] * bounds.size[2];
+                if widest.is_none_or(|widest| columns(widest) <= columns(other)) {
+                    widest = Some(other);
+                }
+            }
+        }
+        widest
+    }
+    /// Adds complete rows of columns to a box, on the side closest to the camera first.
+    /// O(columns of the result).
+    fn widened(&self, mut bounds: LevelBox, window: LevelBox, camera: [f64; 3]) -> LevelBox {
+        let mut is_open = [true; 4];
+        loop {
+            let ways = bounds.ways(camera);
+            let closest = (0..4)
+                .filter(|side| is_open[*side])
+                .min_by(|a, b| ways[*a].total_cmp(&ways[*b]));
+            let Some(side) = closest else {
+                return bounds;
+            };
+            let beside = bounds.beside(side);
+            is_open[side] = beside.within(&window) == Some(beside) && self.is_complete(beside);
+            if is_open[side] {
+                bounds = bounds.widened(side);
+            }
+        }
+    }
+    /// Whether all sectors of a box are loaded. O(columns).
+    fn is_complete(&self, bounds: LevelBox) -> bool {
+        let rows = bounds.rows();
+        bounds
+            .columns()
+            .all(|[x, z]| self.columns[column_index(x, z)].loaded & rows == rows)
+    }
+
+    /// Forgets the sectors outside the visible box and the window. O(SLOTS^2).
+    fn evict(&mut self, retired: &mut Retired) {
+        let mut kept = vec![0u64; self.columns.len()];
+        for bounds in self.boxes() {
+            for [x, z] in bounds.columns() {
+                kept[column_index(x, z)] |= bounds.rows();
+            }
+        }
+        for (column, kept) in self.columns.iter_mut().zip(kept) {
+            retired.extend(column.take_trees(!kept));
+            column.loaded &= kept;
+            column.occupied &= kept;
+            column.outdated &= kept;
+        }
+    }
+}
+
+/// What has been built, and what has to be built again.
+impl Level {
+    /// Has a sector built again that shows an edited voxel. O(1).
+    pub fn outdate(&mut self, [x, y, z]: SectorPosition) {
+        if self.boxes().any(|bounds| bounds.contains([x, y, z])) {
+            self.columns[column_index(x, z)].outdated |= 1 << slot(y);
+            self.is_behind = true;
+        }
+    }
+    /// Has all loaded sectors built again that lie between the first and the last columns.
+    /// O(SLOTS^2).
+    pub fn outdate_columns(&mut self, first: [i64; 2], last: [i64; 2]) {
+        let Some(window) = self.window else {
+            return;
+        };
+        let is_between =
+            |column: &[i64; 2]| (0..2).all(|i| (first[i]..=last[i]).contains(&column[i]));
+        for [x, z] in window.columns().filter(is_between) {
+            let column = &mut self.columns[column_index(x, z)];
+            column.outdated |= column.loaded;
+            self.is_behind |= column.loaded != 0;
+        }
+    }
+
+    /// Drops what a job has built from something that is no longer there. O(sectors).
+    pub fn discard(&mut self, built: BuiltColumn, retired: &mut Retired) {
+        self.take_back(&built.job, built.job.rows);
+        retired.extend(built.trees.into_iter().map(|tree| tree.allocation));
+    }
     /// Stores the sectors of a finished job that are still wanted. O(sectors * log patches).
     pub fn store(&mut self, built: BuiltColumn, retired: &mut Retired, update: &mut Update) {
         let job = &built.job;
         let SectorColumn { x, z, .. } = job.column;
         let index = column_index(x, z);
+        let visible = (self.visible).map_or(0, |visible| job.inside(&visible));
+        let accepted = self.inside(job) & !built.failed;
+        self.finish(job.column, job.rows);
+        self.take_back(job, built.failed);
         let column = &mut self.columns[index];
-        let inside = |bounds: LevelBox| {
-            (set_bits(job.rows).filter(|row| bounds.contains(job.position(*row))))
-                .fold(0, |rows, row| rows | 1 << row)
-        };
-        let visible = self.visible.map_or(0, inside);
-        let next = (self.target.as_ref()).map_or(0, |target| inside(target.bounds));
-        let wanted = if job.target.is_none() {
-            visible | next
-        } else if job.is_cancelled() {
-            0
-        } else {
-            // What is loaded by now has been built again after an edit, which this job may
-            // have missed.
-            next & !column.loaded
-        };
-        let accepted = wanted & !built.failed;
-
         retired.extend(column.take_trees(accepted));
         let (trees, unwanted): (Vec<_>, Vec<_>) =
             (built.trees.into_iter()).partition(|tree| accepted >> tree.row & 1 == 1);
@@ -431,6 +585,9 @@ impl Level {
         column.trees.extend(trees);
         column.loaded |= accepted;
         column.occupied = column.occupied & !accepted | built.occupied & accepted;
+        self.is_growing = true;
+        // What has changed meanwhile waited for this job.
+        self.is_behind |= column.outdated != 0;
 
         if accepted & visible != 0 {
             self.is_stale = true;
@@ -438,44 +595,6 @@ impl Level {
             let replaced = set_bits(accepted & visible).map(|row| (self.index, job.position(row)));
             update.replaced.extend(replaced);
         }
-    }
-
-    /// Jobs for the sectors of a box that are not loaded. O(SLOTS^2).
-    fn missing(&self, target: &Target, camera: [f64; 3]) -> Vec<ColumnJob> {
-        let bounds = target.bounds;
-        let is_growth = (self.visible).is_some_and(|visible| visible.span < bounds.span);
-        let level = self.index as u32;
-        let mut jobs = Vec::new();
-        for [x, z] in bounds.columns() {
-            let rows = bounds.rows(x, z) & !self.columns[column_index(x, z)].loaded;
-            if rows == 0 {
-                continue;
-            }
-            jobs.push(ColumnJob {
-                priority: (is_growth, level, square_distance([x, z], camera)),
-                column: SectorColumn { level, x, z },
-                bottom: bounds.minimum[1],
-                rows,
-                target: Some(Arc::downgrade(&target.jobs)),
-            });
-        }
-        jobs
-    }
-
-    /// Forgets the sectors outside the visible and the next box. O(SLOTS^2).
-    fn evict(&mut self, retired: &mut Retired) {
-        let mut kept = vec![0u64; self.columns.len()];
-        for bounds in self.boxes() {
-            for [x, z] in bounds.columns() {
-                kept[column_index(x, z)] |= bounds.rows(x, z);
-            }
-        }
-        for (column, kept) in self.columns.iter_mut().zip(kept) {
-            retired.extend(column.take_trees(!kept));
-            column.loaded &= kept;
-            column.occupied &= kept;
-        }
-        self.freed_after = retired.submitted();
     }
 
     /// Recomputes what the visible box's sectors add up to. O(SLOTS^2 * GROUPS).
@@ -491,10 +610,10 @@ impl Level {
         let origin = visible.origin();
         let y0 = visible.minimum[1];
         let turn = slot(y0) as u32;
-        let (mut lowest, mut highest, mut buried) = (u32::MAX, 0, visible.size()[1] as u32);
+        let (mut lowest, mut highest, mut buried) = (u32::MAX, 0, visible.size[1] as u32);
         for [x, z] in visible.columns() {
             let column = &self.columns[column_index(x, z)];
-            let rows = visible.rows(x, z);
+            let rows = visible.rows();
             // From here on bit 0 is the lowest row of the box.
             let occupied = (column.occupied & rows).rotate_right(turn);
             let mixed = (column.mixed() & rows).rotate_right(turn);
@@ -530,8 +649,10 @@ impl Level {
 pub(crate) mod tests {
     use super::*;
     use crate::{
+        globe::Map,
         glsl::{self, fields},
         torus,
+        world::World,
     };
 
     /// Index of a sector's table entry.
@@ -540,16 +661,6 @@ pub(crate) mod tests {
     }
 
     impl Level {
-        /// The box that is being loaded.
-        pub fn next(&self) -> Option<LevelBox> {
-            self.target.as_ref().map(|target| target.bounds)
-        }
-        /// What a job for that box holds.
-        pub fn next_job(&self) -> Option<std::sync::Weak<()>> {
-            self.target
-                .as_ref()
-                .map(|target| Arc::downgrade(&target.jobs))
-        }
         /// Number of loaded trees.
         pub fn tree_count(&self) -> usize {
             self.columns.iter().map(|column| column.trees.len()).sum()
@@ -561,7 +672,7 @@ pub(crate) mod tests {
                 .flat_map(|visible| visible.columns().map(move |column| (visible, column)))
             {
                 let column = &self.columns[column_index(x, z)];
-                let rows = visible.rows(x, z);
+                let rows = visible.rows();
                 assert_eq!(column.loaded & rows, rows);
                 for tree in column.trees.iter().filter(|tree| rows >> tree.row & 1 == 1) {
                     let position = [x, torus::sector(visible.minimum[1], tree.row), z];
@@ -574,6 +685,85 @@ pub(crate) mod tests {
             }
             trees
         }
+    }
+    /// The result of a job that has found only solid ground.
+    fn built(job: ColumnJob) -> BuiltColumn {
+        BuiltColumn {
+            map: Map::new(World::default().globe(), [0.0, 1.0, 0.0]),
+            occupied: job.rows,
+            trees: Vec::new(),
+            failed: 0,
+            job,
+        }
+    }
+
+    #[test]
+    fn a_sector_has_one_job_at_a_time() {
+        let mut level = Level::new(0);
+        level.window = Some(LevelBox {
+            minimum: [-3, -26, -3],
+            size: [6, 52, 6],
+        });
+        let ask = |level: &mut Level| level.ask([0.5; 3], |_| [-1, 1]);
+        let first = 1 << slot(-1) | 1 << slot(0);
+        let mut jobs = ask(&mut level);
+        assert_eq!(jobs.len(), 36);
+        assert!(jobs.iter().all(|job| job.rows == first));
+        assert!(ask(&mut level).is_empty());
+
+        // An edit waits for the job that may have missed it.
+        level.outdate([0, 0, 0]);
+        assert!(ask(&mut level).is_empty());
+        let index = (jobs.iter())
+            .position(|job| [job.column.x, job.column.z] == [0; 2])
+            .unwrap();
+        level.store(
+            built(jobs.swap_remove(index)),
+            &mut Retired::default(),
+            &mut Update::default(),
+        );
+        assert!(level.is_behind);
+        let more = ask(&mut level);
+        assert_eq!((more.len(), more[0].rows), (1, 1 << slot(0)));
+
+        // So does one that nobody has begun, unless it is taken back.
+        level.outdate([0, 0, 0]);
+        assert!(ask(&mut level).is_empty());
+        level.take_back(&more[0], more[0].rows);
+        assert_eq!(ask(&mut level)[0].rows, 1 << slot(0));
+    }
+
+    #[test]
+    fn the_visible_box_grows_by_what_is_complete() {
+        let mut level = Level::new(0);
+        let window = LevelBox {
+            minimum: [-6, -26, -6],
+            size: [12, 52, 12],
+        };
+        level.window = Some(window);
+        let load = |level: &mut Level, [x, z]: [i64; 2]| {
+            level.columns[column_index(x, z)].loaded = window.rows();
+            level.visible = level.widest_box([0.5; 3]);
+        };
+        for [x, z] in window.columns() {
+            if x < 3 && [x, z] != [-1, -1] && [x, z] != [0, 4] {
+                load(&mut level, [x, z]);
+            }
+        }
+        // Without one of the columns around the camera, there is no box.
+        assert_eq!(level.visible, None);
+        load(&mut level, [-1, -1]);
+        let expected = |minimum: [i64; 2], size: [i64; 2]| LevelBox {
+            minimum: [minimum[0], -26, minimum[1]],
+            size: [size[0], 52, size[1]],
+        };
+        assert_eq!(level.visible, Some(expected([-6, -6], [9, 10])));
+        load(&mut level, [0, 4]);
+        assert_eq!(level.visible, Some(expected([-6, -6], [9, 12])));
+        for z in -6..6 {
+            load(&mut level, [3, z]);
+        }
+        assert_eq!(level.visible, Some(expected([-6, -6], [10, 12])));
     }
 
     #[test]

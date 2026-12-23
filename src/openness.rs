@@ -159,7 +159,7 @@ impl Scale {
     /// Whether a block lies inside the visible box, with a texel to spare around it.
     fn can_fill(&self, block: [i64; 3]) -> bool {
         self.visible.is_some_and(|visible| {
-            let size = visible.size();
+            let size = visible.size;
             (0..3).all(|i| {
                 let [first, end] =
                     [0, size[i]].map(|sectors| (visible.minimum[i] + sectors) * SECTOR_EDGE as i64);
@@ -327,7 +327,7 @@ mod tests {
         let sector = ((SECTOR_EDGE as i64) << level) as f64;
         LevelBox {
             minimum: camera.map(|axis| (axis / sector).round() as i64 - 10),
-            span: 20,
+            size: [20, 52, 20],
         }
     }
 

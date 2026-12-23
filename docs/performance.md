@@ -117,8 +117,9 @@ On the processor, only when something changes:
 | Building a sector | O(chunks the ground crosses · 64² + leaves stored) | [sector.rs](../src/sector.rs), [tree.rs](../src/tree.rs) |
 | Storing a sector | O(bytes of its tree + log free places) | [storage.rs](../src/storage.rs) |
 | Freeing a sector | O(log free places) | [storage.rs](../src/storage.rs) |
-| Moving a level's box | O(64² sector columns · (16 groups + log waiting jobs)) | [level.rs](../src/level.rs) |
-| Adding or taking a job | O(log waiting jobs) | [workers.rs](../src/workers.rs) |
+| Moving a level's window or box | O(64² sector columns · (16 groups + log waiting jobs)) | [level.rs](../src/level.rs) |
+| Adding the jobs of a level | O(jobs · log jobs) | [workers.rs](../src/workers.rs) |
+| Taking a job | O(levels), 14 | [workers.rs](../src/workers.rs) |
 | Choosing which openness to measure | O(blocks of the cubes that move or have changed), 16³ for each | [openness.rs](../src/openness.rs) |
 | Making a list of stars | O(stars in it) | [population.rs](../src/population.rs) |
 | Finding the star that a flight leads to | O(listed stars), once when it begins, and while it is slow | `aim` and `nearest` in [stars.rs](../src/stars.rs) |

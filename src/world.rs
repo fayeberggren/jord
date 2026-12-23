@@ -159,6 +159,8 @@ pub struct World {
     edits: BTreeMap<ChunkPosition, EditSnapshot>,
     /// Voxels above sea level to the top of the highest voxel ever placed.
     highest_edit: i64,
+    /// The same to the bottom of the lowest one ever changed.
+    lowest_edit: i64,
 }
 impl Default for World {
     fn default() -> Self {
@@ -171,6 +173,7 @@ impl World {
             terrain,
             edits: BTreeMap::new(),
             highest_edit: i64::MIN,
+            lowest_edit: i64::MAX,
         }
     }
     pub fn globe(&self) -> Globe {
@@ -184,6 +187,11 @@ impl World {
     pub fn range(&self) -> [f64; 2] {
         let [lowest, highest] = self.terrain.range();
         [lowest, highest.max(self.highest_edit as f64)]
+    }
+    /// Below these heights, in voxels, all is solid, and above them, there is only air.
+    pub fn bounds(&self) -> [f64; 2] {
+        let [lowest, highest] = self.range();
+        [lowest.min(self.lowest_edit as f64), highest]
     }
     /// The voxel at a position in metres from the planet's centre, which must not be that.
     pub fn voxel_around(&self, position: Vector) -> VoxelCoordinate {
@@ -230,6 +238,7 @@ impl World {
         if value == Voxel::Solid {
             self.highest_edit = self.highest_edit.max(p.y + 1);
         }
+        self.lowest_edit = self.lowest_edit.min(p.y);
         let position = p.chunk();
         let terrain = self.terrain;
         let snapshot = self.edits.entry(position).or_insert_with(|| {

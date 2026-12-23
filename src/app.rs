@@ -14,7 +14,7 @@ use crate::{
     universe::System,
     view::View,
     window::Window,
-    world::World,
+    world::{VOXEL_EDGE, World},
 };
 use std::{
     thread,
@@ -184,15 +184,16 @@ pub fn run() -> Result<()> {
         if is_new {
             drawn = None;
         }
-        update.merge(streamer.update(
-            View::new(
+        let view = View {
+            speed: traveller.speed() / VOXEL_EDGE,
+            ..View::new(
                 &traveller.camera,
                 traveller.terrain().globe(),
                 streamer.range(),
                 extent.height,
-            ),
-            renderer.progress()?,
-        ));
+            )
+        };
+        update.merge(streamer.update(view, renderer.progress()?));
         let is_changed = traveller.update_stars()
             || traveller.is_blurred()
             || update.changed

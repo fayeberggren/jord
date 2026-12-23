@@ -68,22 +68,19 @@ pub struct Retired {
     sectors: VecDeque<(u64, Allocation)>,
 }
 impl Retired {
-    /// Takes in how far the frames are, and frees what none of them reads any more.
-    /// O(freed sectors * log free places).
-    pub fn advance(&mut self, submitted: u64, completed: u64, storage: &SectorStorage) {
+    /// Takes in how far the frames are, and frees what none of them reads any more. Returns
+    /// whether that was anything. O(freed sectors * log free places).
+    pub fn advance(&mut self, submitted: u64, completed: u64, storage: &SectorStorage) -> bool {
         self.submitted = submitted;
+        let before = self.sectors.len();
         while (self.sectors.front()).is_some_and(|(frame, _)| *frame <= completed) {
             let (_, allocation) = self.sectors.pop_front().unwrap();
             storage.free(allocation);
         }
+        self.sectors.len() < before
     }
-    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.sectors.is_empty()
-    }
-    /// Frames that may read what is dropped now.
-    pub fn submitted(&self) -> u64 {
-        self.submitted
     }
     /// O(dropped sectors).
     pub fn extend(&mut self, dropped: impl Iterator<Item = Allocation>) {
