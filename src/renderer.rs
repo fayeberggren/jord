@@ -85,6 +85,7 @@ enum Draw {
     /// For [`Mode::Normal`].
     InSteps {
         trace: Pipeline,
+        draw_glow: Pipeline,
         draw_stars: Pipeline,
         shade: Pipeline,
         find_edges: Pipeline,
@@ -212,6 +213,7 @@ impl Renderer {
             draw: match mode {
                 Mode::Normal => Draw::InSteps {
                     trace: compute(shader!("trace.comp"))?,
+                    draw_glow: compute(shader!("draw_glow.comp"))?,
                     draw_stars: compute(shader!("draw_stars.comp"))?,
                     shade: compute(shader!("shade.comp"))?,
                     find_edges: compute(shader!("find_edges.comp"))?,
@@ -552,6 +554,7 @@ impl Recording<'_> {
         match &compute.draw {
             Draw::InSteps {
                 trace,
+                draw_glow,
                 draw_stars,
                 shade,
                 find_edges,
@@ -560,6 +563,7 @@ impl Recording<'_> {
             } => {
                 self.over_image(trace);
                 self.timestamp(2, COMPUTE_WRITE.0);
+                self.over_image(draw_glow);
                 self.over_stars(draw_stars);
                 self.over_image(shade);
                 self.timestamp(3, COMPUTE_WRITE.0);

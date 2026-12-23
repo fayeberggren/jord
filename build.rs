@@ -1,9 +1,10 @@
 use std::{env, path::PathBuf, process::Command};
 
-const SHADERS: [&str; 9] = [
+const SHADERS: [&str; 10] = [
     "openness.comp",
     "trace_beams.comp",
     "trace.comp",
+    "draw_glow.comp",
     "draw_stars.comp",
     "shade.comp",
     "find_edges.comp",

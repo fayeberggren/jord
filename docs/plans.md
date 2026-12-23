@@ -15,8 +15,12 @@ that:
 nothing that leaves the ground. Later in the game, you get engines that are faster than light, and
 later still wormholes between far places. Until then, flying at any speed is free.
 
-**Galaxies** follow from the seed, as stars do. The glow of a galaxy is computed from the same
-density as its stars, so its stars take the place of the glow as you fly into it.
+**Galaxies** follow from the seed, as stars do. There are others besides the one you start in, each
+with a [glow](space.md#the-glow-of-the-galaxy) of its own that its stars take the place of as you
+fly into it.
+
+**Gas and colour** make up the rest of a galaxy: clouds that stars light up, dark ones that hide
+what is behind them, and stars and glow in the colours of their temperatures.
 
 Undecided are:
 

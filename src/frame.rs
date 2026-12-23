@@ -116,6 +116,10 @@ pub struct FrameUniform {
     stars: [StarListUniform; CLASSES],
     star_axes: [[f32; 3]; 3],
     least_light: f32,
+    galaxy_axes: [[f32; 3]; 3],
+    galaxy_place: [f32; 3],
+    glow: f32,
+    resolved: f32,
     levels: [LevelUniform; LEVELS],
     scales: [ScaleUniform; SCALES],
 }
@@ -225,6 +229,10 @@ impl FrameUniform {
             stars,
             star_axes: star_axes(camera, image[1]),
             least_light: sky.stars.least_light as f32,
+            galaxy_axes: (sky.stars.glow.axes).map(|axis| axis.map(|part| part as f32)),
+            galaxy_place: sky.stars.glow.place.map(|axis| axis as f32),
+            glow: sky.stars.glow.strength as f32,
+            resolved: sky.stars.glow.resolved as f32,
             levels,
             scales,
         }
@@ -327,7 +335,7 @@ mod tests {
             FrameUniform: right, radius, up, distance, forward, pixel, sun, image, range,
             top, roughness, broadest_waves, axes, first_level, end_level, corner_count, ball_count,
             table, chart, corners, cap, cap_angle, from_corner, balls, stars, star_axes,
-            least_light, levels, scales
+            least_light, galaxy_axes, galaxy_place, glow, resolved, levels, scales
         );
         for (name, offset) in [("groups", GROUPS_OFFSET), ("jobs", JOBS_OFFSET)] {
             frame.push(Field {

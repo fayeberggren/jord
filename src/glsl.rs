@@ -12,6 +12,7 @@ const SOURCES: &[&str] = &[
     include_str!("../shaders/material.glsl"),
     include_str!("../shaders/relief.glsl"),
     include_str!("../shaders/sky.glsl"),
+    include_str!("../shaders/draw_glow.comp"),
     include_str!("../shaders/inspect.comp"),
 ];
 

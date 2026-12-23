@@ -11,7 +11,7 @@ size. A still camera therefore gives a still image.
 ```mermaid
 flowchart LR
     O[Openness] --> S
-    B[Beams] --> R[Rays] --> D[Stars] --> S[Shading] --> F[Finding edges] --> M[Smoothing edges] --> T[Tracing edges] --> C[Copy to the window]
+    B[Beams] --> R[Rays] --> G[Glow] --> D[Stars] --> S[Shading] --> F[Finding edges] --> M[Smoothing edges] --> T[Tracing edges] --> C[Copy to the window]
 ```
 
 | Step | Shader | What it does |
@@ -19,6 +19,7 @@ flowchart LR
 | Openness | [openness.comp](../shaders/openness.comp) | Measures how much of the space around the camera is solid, only where that has changed |
 | Beams | [trace_beams.comp](../shaders/trace_beams.comp) | Finds the stretch of each ray on which it could meet anything |
 | Rays | [trace.comp](../shaders/trace.comp) | Finds the voxel face behind each pixel |
+| Glow | [draw_glow.comp](../shaders/draw_glow.comp) | Adds the light of all stars that are [too faint to be seen](space.md#the-glow-of-the-galaxy) |
 | Stars | [draw_stars.comp](../shaders/draw_stars.comp) | Adds up the light of the [stars](space.md#how-stars-look) in the pixels without a face |
 | Shading | [shade.comp](../shaders/shade.comp) | Turns that face into a colour |
 | Finding edges | [find_edges.comp](../shaders/find_edges.comp) | Lists the pixels that an edge crosses |
@@ -145,7 +146,8 @@ finds out from the voxels, so such a filter would only bend edges that are right
 Light is added up in linear units, which is how light behaves. Each step stores its colours as
 sRGB, the display's own scale, with 8 bits for each of red, green, and blue. Smoothing turns them
 back into linear units before it averages them. There is no fog, and distance changes no colour.
-The sky is black, and shows [stars](space.md#other-stars) and the closest one's
+The sky is black, and shows [stars](space.md#other-stars), the
+[glow](space.md#the-glow-of-the-galaxy) of the galaxy, and the closest star's
 [bodies](space.md#bodies-from-afar).
 
 The finished image then goes [to the window](window.md#sharing-images-with-the-compositor).

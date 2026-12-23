@@ -6,7 +6,9 @@
 //! none while the camera passes their stars too quickly for the eye.
 
 use crate::{
-    population::{CLASSES, Class, FAINTEST, Galaxy, PARSEC, SUN_MAGNITUDE, brighter},
+    population::{
+        CLASSES, Class, FAINTEST, Galaxy, PARSEC, SUN_MAGNITUDE, brighter, light_around_home,
+    },
     universe::{ASTRONOMICAL_UNIT, Location, SUNLIGHT, Star},
     vector::{Vector, length},
     vectorised::vectorised,
@@ -158,6 +160,35 @@ pub struct StarsInView {
     /// The light of the faintest stars to be shown, relative to a star of magnitude zero. They are
     /// black, and brighter ones show how much more light they have.
     pub least_light: f64,
+    pub glow: Glow,
+}
+/// The light of all the stars that are too faint to be drawn one by one.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Glow {
+    /// Of the galaxy, as in [`Galaxy::axes`].
+    pub axes: [Vector; 3],
+    /// The camera's, as from [`Galaxy::place`].
+    pub place: Vector,
+    /// How much light a pixel gets from each parsec of its way that is as full of stars as the
+    /// space around the sun, relative to that of the faintest stars to be shown.
+    pub strength: f64,
+    /// From how many parsecs away half of all light comes from stars that are drawn.
+    pub resolved: f64,
+}
+impl Glow {
+    fn new(galaxy: &Galaxy, place: Location, faintest: f64) -> Self {
+        /// Square radians of a pixel in the middle of an image with 1.440 lines, at 85 degrees. The
+        /// glow is as bright in any other image.
+        const PIXEL: f64 = 1.62e-6;
+        /// That distance where the faintest stars are those of [`FAINTEST`].
+        const RESOLVED: f64 = 118.0;
+        Self {
+            axes: galaxy.axes,
+            place: galaxy.place(place),
+            strength: PIXEL * light_around_home() / brighter(faintest, 0.0),
+            resolved: RESOLVED * 10f64.powf(0.2 * (faintest - FAINTEST)),
+        }
+    }
 }
 #[cfg(test)]
 impl Stars {
@@ -183,6 +214,7 @@ impl StarsInView {
             motion: Vector::default(),
             star: Location::default(),
             least_light: brighter(FAINTEST, 0.0),
+            glow: Glow::default(),
         }
     }
 }
@@ -334,7 +366,8 @@ impl Stars {
             place,
             motion: Vector::default(),
             star,
-            least_light: self.least_light(),
+            least_light: brighter(faintest, 0.0),
+            glow: Glow::new(&self.galaxy, place, faintest),
         }
     }
     /// That of the faintest stars to be shown, relative to a star of magnitude zero.
@@ -476,7 +509,10 @@ fn make_lists(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{universe::System, vector::unit};
+    use crate::{
+        universe::System,
+        vector::{sum, unit},
+    };
 
     fn stars_at(place: Location) -> Stars {
         let mut stars = Stars::new(System::home().star, || {}).unwrap();
@@ -489,14 +525,14 @@ mod tests {
         let home = Location::default().beside([ASTRONOMICAL_UNIT, 0.0, 0.0]);
         let stars = stars_at(home);
         let seen = stars.seen_from(home);
-        // Without dust between them, there are somewhat more: 24.000 in truth.
-        assert!((30_000..45_000).contains(&seen.len()), "{}", seen.len());
+        assert!((120_000..180_000).contains(&seen.len()), "{}", seen.len());
         let to_magnitude = |magnitude: f64| {
             let light = brighter(magnitude, 0.0);
             let is_bright = |star: &&Star| star.light(length(star.location.from(home))) > light;
             seen.iter().filter(is_bright).count()
         };
-        // Those of magnitude 3 and 5: 171 and 1.602 in truth, besides the sun.
+        // Those of magnitude 3, 5, and 7,5: 171, 1.602, and 24.000 in truth, besides the sun.
+        // Without dust between them, there are more faint ones.
         assert!(
             (90..260).contains(&to_magnitude(3.0)),
             "{}",
@@ -506,6 +542,11 @@ mod tests {
             (1300..2400).contains(&to_magnitude(5.0)),
             "{}",
             to_magnitude(5.0)
+        );
+        assert!(
+            (24_000..45_000).contains(&to_magnitude(7.5)),
+            "{}",
+            to_magnitude(7.5)
         );
         assert_eq!(
             seen.iter()
@@ -570,11 +611,11 @@ mod tests {
             (4000.0, 100.0),
             (0.0, 2000.0),
         ] {
-            let way = std::array::from_fn(|i| (beside[i] * out + galaxy.normal[i] * up) * PARSEC);
+            let way = sum([(out * PARSEC, beside), (up * PARSEC, galaxy.axes[2])]);
             let place = galaxy.middle.beside(way);
             let stars = stars_at(place);
             let seen = stars.seen_from(place).len();
-            assert!((15_000..60_000).contains(&seen), "{out} {up}: {seen}");
+            assert!((60_000..180_000).contains(&seen), "{out} {up}: {seen}");
         }
     }
 }

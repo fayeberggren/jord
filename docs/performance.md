@@ -103,7 +103,8 @@ On the graphics card, for each frame:
 | Light on ground with hidden hills, and on the smooth ball | O(16 slopes) | `relief_light` in [relief.glsl](../shaders/relief.glsl) |
 | Openness of a point | O(openness cubes), 14 | `openness_at` in [openness.glsl](../shaders/openness.glsl) |
 | Measuring openness | O(measurements that changed · 64 leaves) | [openness.comp](../shaders/openness.comp) |
-| Stars | O(1) for each listed star, about 90.000 | [draw_stars.comp](../shaders/draw_stars.comp) |
+| Stars | O(1) for each listed star, about 324.000 | [draw_stars.comp](../shaders/draw_stars.comp) |
+| Glow of the galaxy | O(28 steps) for each of 9 lines through a tile of 8×8 pixels, or for each pixel where it is not smooth | [draw_glow.comp](../shaders/draw_glow.comp) |
 | Finding edges | O(pixels · 4 neighbours) | [find_edges.comp](../shaders/find_edges.comp) |
 | Smoothing a pixel between near faces | O(16 places · 4 neighbours) | [smooth_edges.comp](../shaders/smooth_edges.comp) |
 | Tracing a pixel that this leaves | O(4 rays · steps), at most 64 steps each | [trace_edges.comp](../shaders/trace_edges.comp) |

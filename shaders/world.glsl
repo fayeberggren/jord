@@ -157,6 +157,12 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Fra
     // first two are as long as something that is as far away as wide has pixels.
     vec3 star_axes[3];
     float least_light;       // That of the faintest stars to be shown, which is black.
+    // The galaxy, and where the camera is along its axes from its middle, in parsecs.
+    vec3 galaxy_axes[3];
+    vec3 galaxy_place;
+    float glow;              // How much light a parsec of stars as around the sun gives, relative
+                             // to the faintest ones.
+    float resolved;          // Parsecs away, half of it comes from stars that are drawn.
     Level levels[level_count];
     Scale scales[scale_count];
     Contents groups[level_count * groups * groups * groups];

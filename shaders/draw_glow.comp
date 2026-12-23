@@ -1,0 +1,228 @@
+#version 460
+
+// Fills the image of starlight with the glow of the galaxy: the light of all stars that are too
+// faint to be drawn one by one. O(places * glow_steps) for each tile that shows some sky, spread
+// over its pixels, and O(glow_steps) for each pixel where the glow changes quickly.
+
+#include "hit.glsl"
+#include "image.glsl"
+#include "sky.glsl"
+
+layout(local_size_x = tile, local_size_y = tile) in;
+
+const float pi = 3.14159265;
+// Glow is worked out at so many places along each edge of a tile, and only between them if that
+// changes no colour by more than `most_missed`.
+const int edge_places = 3;
+const int places = edge_places * edge_places;
+const float most_missed = 1.0 / 255.0;
+// Each invocation takes one part of the way from one of the places.
+const int parts = tile * tile / places;
+const int part_steps = 4;
+const int glow_steps = parts * part_steps;
+
+// The galaxy, as in src/population.rs. Lengths are in parsecs.
+const float home_radius = 8200.0;
+const float disc_length = 2600.0;
+const float disc_height = 230.0;
+const float bulge = 1240.0;
+const float bulge_core = 75.0;
+const float bulge_end = 2100.0;
+const float bulge_flatness = 0.5;
+const float arms = 0.6;
+const float arms_steepness = 0.25;
+const float arms_begin = 1000.0;
+const float arms_end = 4000.0;
+
+// Dust in the disc: how much of the light it takes away in the middle of it, per parsec, by how
+// many parsecs above that it is e times thinner, and how far out it reaches.
+const float dust = 0.0008;
+const float dust_height = 100.0;
+const float dust_end = 11000.0;
+
+// Stars in the same space as one around the sun. O(1).
+float star_density(vec3 place)
+{
+    float radius = length(place.xy);
+    float strength = arms * smoothstep(arms_begin, arms_end, radius);
+    float turn = atan(place.y, place.x) - log(max(radius, 1.0) / home_radius) / arms_steepness;
+    float disc = exp((home_radius - radius) / disc_length - abs(place.z) / disc_height);
+    float distance = length(vec2(radius, place.z / bulge_flatness));
+    float share = distance / bulge_end;
+    return disc * (1.0 - strength * sin(2.0 * turn))
+        + bulge * exp(-share * share) * pow(1.0 + distance / bulge_core, -1.8);
+}
+
+// Dust between the disc and a height above it, relative to one parsec in the middle. O(1).
+float dust_below(float height)
+{
+    return sign(height) * dust_height * (1.0 - exp(-abs(height) / dust_height));
+}
+
+// A way through the galaxy. Its lengths are in parsecs from the camera.
+struct Way {
+    vec3 direction;
+    // The way ends steps at `nearest` + `width` * sinh(`first` + `turn` * steps).
+    float nearest;
+    float width;
+    float first;
+    float turn;
+    // Where the ray enters the dust, and leaves it.
+    vec2 dusty;
+    // How much height it gains.
+    float rise;
+};
+// The way that leads to a pixel. O(1).
+Way way_to(vec2 pixel)
+{
+    vec2 aside = (pixel - 0.5 * frame.image) * frame.pixel * frame.pixel;
+    vec3 direction = normalize(frame.star_axes[2] + aside.x * frame.star_axes[0]
+        + aside.y * frame.star_axes[1]);
+    Way way;
+    way.direction = vec3(dot(direction, frame.galaxy_axes[0]),
+        dot(direction, frame.galaxy_axes[1]), dot(direction, frame.galaxy_axes[2]));
+    // Where the disc is stretched to about a ball, the steps are the longer the further they are
+    // from where the ray comes closest to its middle. So they are short in the thick of it.
+    const vec3 stretch = vec3(1.0, 1.0, 12.0);
+    const float least_width = 300.0;
+    const float furthest = 60000.0;
+    vec3 camera = frame.galaxy_place * stretch;
+    vec3 along = way.direction * stretch;
+    float speed = length(along);
+    way.nearest = -dot(camera, along) / (speed * speed);
+    way.width = length(vec2(length(camera + way.nearest * along), least_width)) / speed;
+    way.first = asinh(-way.nearest / way.width);
+    float last = asinh(max(furthest / speed - way.nearest, 0.0) / way.width);
+    way.turn = (last - way.first) / float(glow_steps);
+    vec2 place = frame.galaxy_place.xy;
+    float square = max(dot(way.direction.xy, way.direction.xy), 1e-12);
+    float middle = -dot(place, way.direction.xy) / square;
+    float inside = (dust_end * dust_end - dot(place, place)) / square + middle * middle;
+    way.dusty = max(middle + sqrt(max(inside, 0.0)) * vec2(-1.0, 1.0), 0.0);
+    // Along the disc, the height alone would not tell how much dust there is on the way.
+    way.rise = (way.direction.z < 0.0 ? -1.0 : 1.0) * max(abs(way.direction.z), 1e-3);
+    return way;
+}
+// How far along the way a step ends, or, for half of one more, where its middle is.
+float place_on(Way way, float steps)
+{
+    return max(way.nearest + way.width * sinh(way.first + way.turn * steps), 0.0);
+}
+// How often the light from some distance gets e times weaker in the dust. O(1).
+float dust_before(Way way, float distance)
+{
+    vec2 heights = frame.galaxy_place.z
+        + way.rise * vec2(way.dusty.x, clamp(distance, way.dusty.x, way.dusty.y));
+    return dust * (dust_below(heights.y) - dust_below(heights.x)) / way.rise;
+}
+// The light from some of the steps of a way. O(steps).
+float light_from(Way way, int first_step, int steps)
+{
+    float light = 0.0;
+    float start = place_on(way, float(first_step));
+    float taken = dust_before(way, start);
+    for (int i = first_step; i < first_step + steps; ++i) {
+        float distance = place_on(way, float(i) + 0.5);
+        float end = place_on(way, float(i + 1));
+        float taken_after = max(dust_before(way, end), taken + 1e-4);
+        // The mean of what the dust in this step lets through.
+        float left = (exp(-taken) - exp(-taken_after)) / (taken_after - taken);
+        // Of the light from there, this much is not that of stars bright enough to be drawn.
+        float share = 1.0 / (1.0 + pow(frame.resolved / max(distance, 1e-3), 1.4));
+        light += star_density(frame.galaxy_place + distance * way.direction) * share * left
+            * (end - start);
+        start = end;
+        taken = taken_after;
+    }
+    return light;
+}
+float shown_glow(float light)
+{
+    return shown_dot(frame.glow * light).x;
+}
+
+// A number from 0 to 1 for each pixel, such that those of any few next to each other are spread
+// evenly. From Jimenez, "Next Generation Post Processing in Call of Duty: Advanced Warfare", 2014.
+float scattered(ivec2 pixel)
+{
+    return fract(52.9829189 * fract(dot(vec2(pixel), vec2(0.06711056, 0.00583715))));
+}
+
+// Pixels of the tile that show the sky.
+shared uint sky_pixels;
+shared float lights[places * parts];
+shared float glows[places];
+// Those with another glow than what is between the corners.
+shared uint missed_places;
+
+// What is at a place between four corners.
+float between(vec2 place, float corners[4])
+{
+    return mix(mix(corners[0], corners[1], place.x), mix(corners[2], corners[3], place.x), place.y);
+}
+// Where in the image a place in the tile is, from 0 to 1 along each edge.
+vec2 tile_place(vec2 place)
+{
+    return (vec2(gl_WorkGroupID.xy) + place) * float(tile);
+}
+
+void main()
+{
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    int index = int(gl_LocalInvocationIndex);
+    if (index == 0) {
+        sky_pixels = 0u;
+        missed_places = 0u;
+    }
+    barrier();
+    bool is_shown = is_in_image(pixel) && !is_hit(imageLoad(hits, pixel));
+    if (is_shown) {
+        atomicAdd(sky_pixels, 1u);
+    }
+    barrier();
+    if (sky_pixels == 0u) {
+        return;
+    }
+    const int last = edge_places - 1;
+    if (index < places * parts) {
+        int which = index / parts;
+        vec2 place = vec2(which % edge_places, which / edge_places) / float(last);
+        lights[index] = light_from(way_to(tile_place(place)), index % parts * part_steps,
+            part_steps);
+    }
+    barrier();
+    if (index < places) {
+        float light = 0.0;
+        for (int i = 0; i < parts; ++i) {
+            light += lights[index * parts + i];
+        }
+        glows[index] = shown_glow(light);
+    }
+    barrier();
+    if (index < places) {
+        vec2 place = vec2(index % edge_places, index / edge_places) / float(last);
+        float expected = between(place, float[](glows[0], glows[last], glows[places - 1 - last],
+            glows[places - 1]));
+        if (abs(encoded(vec3(expected)).x - encoded(vec3(glows[index])).x) > most_missed) {
+            atomicAdd(missed_places, 1u);
+        }
+    }
+    barrier();
+    if (!is_shown) {
+        return;
+    }
+    float light;
+    if (missed_places == 0u) {
+        vec2 place = (vec2(gl_LocalInvocationID.xy) + 0.5) * float(last) / float(tile);
+        ivec2 part = ivec2(place);
+        int corner = part.y * edge_places + part.x;
+        light = between(place - vec2(part), float[](glows[corner], glows[corner + 1],
+            glows[corner + edge_places], glows[corner + edge_places + 1]));
+    } else {
+        light = shown_glow(light_from(way_to(vec2(pixel) + 0.5), 0, glow_steps));
+    }
+    // By less than one step of a colour, so that slow changes do not show as bands.
+    float value = encoded(vec3(light)).x + (scattered(pixel) - 0.5) / 255.0;
+    light = decoded(vec3(max(value, 0.0))).x;
+    imageStore(starlight, pixel, uvec4(uint(light * starlight_scale)));
+}

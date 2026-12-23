@@ -57,12 +57,11 @@ the radius of Earth close to the star, and mostly giants where water freezes. Pl
 moon, and giants up to three. Like [terrain](world.md#terrain), all stars and bodies
 follow from fixed numbers, so the same ones are there whenever you come back.
 
-[population.rs](../src/population.rs) spreads the stars. The galaxy is a flat disc with a bulge in
-its middle, about as large as ours, and the sun stands 8.200 parsecs from its middle, as the real
-one does. One parsec is 3,26 light-years. How many stars there are of each brightness follows from
-counts of the stars around the sun, so the sky of Earth holds about as many bright ones as the real
-one, but not in the same places. There is no dust, so more faint ones are seen: 41.000 instead of
-24.000.
+[population.rs](../src/population.rs) spreads the stars. The galaxy is a flat disc with two spiral
+arms and a bulge in its middle, about as large as ours, and the sun stands 8.200 parsecs from its
+middle, as the real one does. One parsec is 3,26 light-years. How many stars there are of each
+brightness follows from counts of the stars around the sun, so the sky of Earth holds about as many
+bright ones as the real one, but not in the same places.
 
 Stars of similar brightness form one of 14 classes. Each class doubles the distance from which the
 one before can be seen. It has its own lattice of cubic cells, and each cell holds stars by a
@@ -72,8 +71,8 @@ can be seen), and none of the other 30 thousand million is ever looked at.
 
 [stars.rs](../src/stars.rs) keeps one list for each class. It reaches a quarter further than its
 stars can be seen, and a thread of its own makes a new one before you get to the end of that. The
-lists around the sun hold 90.000 stars, which take 1,4 megabytes. Classes whose stars you would pass
-in less than a quarter of a second fade out, and have no list while you are that fast.
+lists around the sun hold 324.000 stars, which take 5,2 megabytes. Classes whose stars you would
+pass in less than a quarter of a second fade out, and have no list while you are that fast.
 
 A star's planets appear once it is the closest one, and closer than 4.000 times the distance
 between Earth and the sun. From there, they are far too faint to be seen.
@@ -90,12 +89,33 @@ stars that differ by a factor of thousands at once, and so does the image: the b
 nearly white, and the faintest ones that are shown are black, so no star ever appears or vanishes
 all at once.
 
-Around the sun, the faintest ones have magnitude 7,5. Where more than 40.000 stars would be
-brighter than that, such as in the middle of the galaxy, the limit is a lower magnitude, and dims all
-of them.
+How faint the faintest ones are depends on where you are, as eyes get used to the dark: about
+150.000 stars are brighter than them everywhere, unless that takes more than magnitude 11. Around
+the sun, they have magnitude 8,7. Where the limit is higher, all stars and the glow of the galaxy
+are brighter.
 
 While you fly past stars, each one shows the line that it has drawn since the last image, with the
 light of one dot spread over it. So a fast flight shows lines and not single dots that jump.
+
+### The glow of the galaxy
+
+Stars that are too faint to be seen one by one still add up to a glow: the band of the Milky Way in
+the sky of a planet, and a spiral from outside. [draw_glow.comp](../shaders/draw_glow.comp) adds up
+the light along the line of sight through each pixel. It uses the same density by which
+[population.rs](../src/population.rs) spreads the stars, so the glow is where they are, and as
+bright as all of them together. Light from as close as stars are drawn one by one counts only as far
+as it comes from fainter ones.
+
+Dust in the galaxy's disc hides part of what is behind it. It lies in a thin layer around the middle
+of the disc, and leaves the dark line that splits the band. It dims the glow only, not the stars
+that are drawn.
+
+The light along a line has no simple formula, so the shader takes 28 steps, short ones where the
+line comes close to the middle of the galaxy. The dust in each step follows from a formula. Compared
+with 512 steps, no part of an image is off by more than 1,5 of 255 steps of brightness. The glow is
+smooth, so nine lines are enough for a tile of 8×8 pixels, unless they differ by more than their
+neighbours explain. Then every pixel of the tile has its own line. That costs O(28 steps) for each
+line, wherever you are.
 
 ## Positions
 
@@ -142,4 +162,5 @@ of the ball that you see is on average, but fades like a [star](#how-stars-look)
 light. That light follows from its size, its distance, and how far away the star is. The star's own
 disc is white.
 
-Drawing the sky costs O(bodies) for each pixel that shows it, and O(1) for each listed star.
+Drawing the sky costs O(bodies) for each pixel that shows it, O(1) for each listed star, and O(28
+steps) for each line through the glow.
