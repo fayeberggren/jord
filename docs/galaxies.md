@@ -146,7 +146,13 @@ what shines through it is redder.
 
 `add_galaxy` in [glow.glsl](../shaders/glow.glsl) adds up the light along the line of sight through
 a pixel, in steps that are short where a line passes close to the disc, to the middle, or to you.
-The dust in each step follows from a formula. A line takes at most 80 steps, and mostly far fewer.
+The dust in each step follows from a formula. A line takes at most 80 steps, and mostly about 40.
+
+In a galaxy with a disc, the steps lead from one slice of it to the next. The slices have fixed
+places in the galaxy, so clouds keep their shapes while you fly past them. They are a power of two
+apart. Where they get too close to each other for how far away they are, every second one becomes
+thinner until it is gone. Six sets of slices cross each other, and a line takes the one that it
+meets most squarely.
 
 A glow is mostly smooth, so few pixels need a line of their own:
 

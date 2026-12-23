@@ -146,9 +146,9 @@ float dust_between(float column, float from, float to)
     return dust * column * dust_heights.x / height * layers_between(vec3(height), from, to).x;
 }
 // How long steps through a galaxy with a disc can be: across the disc, by how thick it is and how far
-// away, along it, by how far from the axis that is, around the middle, and close to the camera.
+// away, along it, by how far from the axis and the disc that is, around the middle, and close to the camera.
 const vec2 steps_across = vec2(90.0, 0.5);
-const vec2 steps_along = vec2(0.05, 0.15);
+const vec3 steps_along = vec3(0.05, 0.15, 0.3);
 const vec2 steps_around = vec2(0.1, 0.25);
 const vec2 steps_ahead = vec2(12.0, 0.2);
 // O(1).
@@ -157,7 +157,8 @@ float disc_step(uint galaxy, vec3 place, vec2 middle, vec3 direction, float dist
     float disc_length = frame.galaxies[galaxy].disc_length;
     vec4 steps = vec4(
         dot(steps_across, vec2(middle.y, abs(place.z - middle.x))) / max(abs(direction.z), 1e-6),
-        dot(steps_along, vec2(disc_length, length(place.xy))) / max(length(direction.xy), 1e-6),
+        dot(steps_along, vec3(disc_length, length(place.xy), abs(place.z)))
+            / max(length(direction.xy), 1e-6),
         dot(steps_around, vec2(disc_length, length(place))),
         dot(steps_ahead, vec2(middle.y, distance)));
     return min(min(steps.x, steps.y), min(steps.z, steps.w));
