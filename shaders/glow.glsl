@@ -3,6 +3,7 @@
 #ifndef GLOW_GLSL
 #define GLOW_GLSL
 #include "galaxy.glsl"
+#include "wisps.glsl"
 
 const int most_steps = 80;
 // How long steps are in galaxies without a disc, relative to how far away their middle is.
@@ -33,6 +34,28 @@ struct Passed {
     vec3 light;
     float taken;
 };
+#ifdef KEEPS_PARTS
+// What the image `parts` gets, and how much each step adds to it.
+vec4 part_sums[part_count];
+float part_places[part_count];
+float part_share = 0.0;
+// Adds a step along a ray to the parts of its way. O(parts that it leads through).
+void keep(vec4 met, float way, float away)
+{
+    if (part_share == 0.0) {
+        return;
+    }
+    float at = max(away - 0.5 * way, 0.0);
+    float end = away + 0.5 * way;
+    for (int i = part_at(at); i < part_count && at < end; ++i) {
+        float next = min(part_end(i), end);
+        vec4 some = part_share * (next - at) / way * met;
+        part_sums[i] += some;
+        part_places[i] += clouds_of(vec4(part_unit * some.xyz, some.w)) * 0.5 * (at + next);
+        at = next;
+    }
+}
+#endif
 // Adds a part of a ray to all of it that is closer to the camera, with so many stars and so much shining
 // hydrogen, and dust that takes away so much light for each parsec. O(1).
 void pass_through(uint galaxy, vec3 density, float dust, float way, float away, inout Passed all)
@@ -47,6 +70,9 @@ void pass_through(uint galaxy, vec3 density, float dust, float way, float away, 
         frame.galaxies[galaxy].light[2]);
     all.light += colours * density * way * left;
     all.taken += taken;
+#ifdef KEEPS_PARTS
+    keep(vec4(density * way, taken), way, away);
+#endif
 }
 // Goes through a galaxy without a disc. O(steps).
 Passed pass_round(uint galaxy, Path path)
@@ -143,18 +169,11 @@ Passed pass_disc(uint galaxy, Path path, vec3 axis)
             float uneven = inversesqrt(1.0 + cloud_way / (uneven_way * middle.y));
             dust = mix(1.0, from.w, uneven) * dust_between(columns.z, level - rise, level + rise);
         }
-        pass_through(galaxy, density, dust, way, away, all);
+        pass_through(galaxy, density, dust, way, 0.5 * (at + end) + path.distance, all);
         at = end;
     }
     return all;
 }
-// The axes of the slices: every direction is less than 38 degrees from one of them.
-const vec3 slice_axes[6] = vec3[](vec3(0.0, 0.0, 1.0), vec3(0.894427, 0.0, 0.447214),
-    vec3(0.276393, 0.850651, 0.447214), vec3(-0.723607, 0.525731, 0.447214),
-    vec3(-0.723607, -0.525731, 0.447214), vec3(0.276393, -0.850651, 0.447214));
-// Between two of them, a ray changes over from one to the other, while the cosine of its angle to the
-// second one is by less than that smaller.
-const float slice_change = 0.04;
 // Adds what a galaxy sends along a view ray, and what its dust takes away from all that is behind it.
 // Pixels are so wide at distance one. O(steps).
 void add_galaxy(uint galaxy, vec3 ray, float pixel, inout vec3 light, inout float taken)
@@ -168,32 +187,25 @@ void add_galaxy(uint galaxy, vec3 ray, float pixel, inout vec3 light, inout floa
         return;
     }
     path.ends = vec2(max(-half_way, -path.distance), half_way);
-    Passed all = Passed(vec3(0.0), 0.0);
-    if (frame.galaxies[galaxy].reach > 0.0) {
-        float slopes[6];
-        float most = 0.0;
-        for (int i = 0; i < 6; ++i) {
-            slopes[i] = abs(dot(path.direction, slice_axes[i]));
-            most = max(most, slopes[i]);
-        }
-        float sum = 0.0;
-        for (int i = 0; i < 6; ++i) {
-            float share = slopes[i] - most + slice_change;
-            if (share > 0.0) {
-                Passed part = pass_disc(galaxy, path, slice_axes[i]);
-                all.light += share * part.light;
-                all.taken += share * part.taken;
-                sum += share;
-            }
-        }
-        all.light /= sum;
-        all.taken /= sum;
-    } else {
-        all = pass_round(galaxy, path);
-    }
     // Nothing ends all at once.
     float aside = length(path.closest) / frame.galaxies[galaxy].bounds;
     float share = frame.galaxies[galaxy].share * (1.0 - smoothstep(0.7, 1.0, aside));
+    Passed all = Passed(vec3(0.0), 0.0);
+    if (frame.galaxies[galaxy].reach > 0.0) {
+        float shares[6] = slice_shares(path.direction);
+        for (int i = 0; i < 6; ++i) {
+            if (shares[i] > 0.0) {
+#ifdef KEEPS_PARTS
+                part_share = galaxy == frame.host ? share * shares[i] : 0.0;
+#endif
+                Passed some = pass_disc(galaxy, path, slice_axes[i]);
+                all.light += shares[i] * some.light;
+                all.taken += shares[i] * some.taken;
+            }
+        }
+    } else {
+        all = pass_round(galaxy, path);
+    }
     light += exp(-taken * dimming) * share * all.light;
     taken += share * all.taken;
 }
@@ -207,6 +219,17 @@ vec3 shown_glow(vec3 light)
     }
     float seen = most * most / (most + darkest);
     return light / most * (seen / (1.0 + seen));
+}
+
+// The other way around.
+vec3 glow_behind(vec3 shown)
+{
+    float most = max(shown.r, max(shown.g, shown.b));
+    if (most <= 0.0) {
+        return vec3(0.0);
+    }
+    float seen = most / max(1.0 - most, 1e-4);
+    return shown / most * (0.5 * (seen + sqrt(seen * (seen + 4.0 * darkest))));
 }
 
 // The glow in squares of pixels, in large ones first and then in small ones, as it is shown. The fourth

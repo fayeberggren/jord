@@ -24,7 +24,7 @@ const REACH: f64 = 45.0;
 /// Nothing is moved by more than so many times that along any axis.
 const MOST: f32 = 3.0;
 /// The cube is turned, so that rows of the same swirls do not lie in the disc.
-const TURN: [Vector; 3] = [[0.6, -0.8, 0.0], [0.48, 0.36, -0.8], [0.64, 0.48, 0.6]];
+pub const TURN: [Vector; 3] = [[0.6, -0.8, 0.0], [0.48, 0.36, -0.8], [0.64, 0.48, 0.6]];
 
 pub static SWIRLS: LazyLock<Swirls> = LazyLock::new(Swirls::new);
 /// A cube of swirls that repeats. The first level has the finest texels, and those of each further one are
@@ -116,7 +116,7 @@ impl Swirls {
 /// Ways around three fields of numbers, which are the axes along which these grow least: the curl. What
 /// moves along them never gathers anywhere, so there is as much of everything as before. The mean square
 /// along each axis is one. O(texels).
-fn around(fields: &[Vec<f32>]) -> Vec<[f32; 3]> {
+pub fn around(fields: &[Vec<f32>]) -> Vec<[f32; 3]> {
     let way = |index: usize| -> [f32; 3] {
         let place = [index % EDGE, index / EDGE % EDGE, index / (EDGE * EDGE)];
         // By how much a field grows along an axis.
@@ -163,7 +163,7 @@ fn steepest(swirls: &[[f32; 4]]) -> f64 {
 /// A square or a cube of numbers that repeats beyond its edges: noise of every size from the edge
 /// divided by `largest` down to a few entries, with a mean of zero and a mean square of one. Each halving
 /// of the size makes it `gain` times as strong. O(entries).
-fn noise<const AXES: usize>(edge: usize, largest: usize, gain: f64, seed: u64) -> Vec<f32> {
+pub fn noise<const AXES: usize>(edge: usize, largest: usize, gain: f64, seed: u64) -> Vec<f32> {
     /// Of what is smaller than so many entries, nothing would be left between them.
     const SMALLEST: usize = 2;
     let mut random = Random::new(&[seed]);
@@ -185,17 +185,20 @@ fn noise<const AXES: usize>(edge: usize, largest: usize, gain: f64, seed: u64) -
         size *= 2;
         strength *= gain;
     }
+    usual(&mut values);
+    values
+}
+/// Gives numbers a mean of zero and a mean square of one. O(entries).
+pub fn usual(values: &mut [f32]) {
     let count = values.len() as f32;
     let mean = values.iter().sum::<f32>() / count;
-    let square = values
-        .iter()
+    let square = (values.iter())
         .map(|value| (value - mean).powi(2))
         .sum::<f32>()
         / count;
-    for value in &mut values {
+    for value in values {
         *value = (*value - mean) / square.sqrt();
     }
-    values
 }
 /// Twice as many values along an axis, on smooth curves between the old ones. Those along the axes
 /// before that one are there twice as often already. O(entries).
@@ -219,7 +222,7 @@ fn widened(values: &[f32], size: usize, axis: usize) -> Vec<f32> {
 }
 
 /// A cube with texels that are twice as wide each time, down to a single one. O(texels).
-fn coarser_cubes(finest: Vec<[f32; 4]>) -> Vec<Vec<[f32; 4]>> {
+pub fn coarser_cubes(finest: Vec<[f32; 4]>) -> Vec<Vec<[f32; 4]>> {
     let mut edge = EDGE;
     let mut levels = vec![finest];
     while edge > 1 {

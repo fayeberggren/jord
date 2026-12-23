@@ -13,9 +13,10 @@ use crate::{
     streaming::{FrameProgress, Streamer},
     textures::{Copies, Textures},
     universe::Sky,
+    wisps::WISPS,
 };
 use ash::vk;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 /// Frames the CPU may prepare before the GPU has finished the first of them.
 pub const FRAMES_IN_FLIGHT: u64 = 2;
@@ -112,7 +113,14 @@ const SMALL_MAPS_BINDING: u32 = 9;
 const LARGE_MAPS_BINDING: u32 = 10;
 const SWIRLS_BINDING: u32 = 11;
 const OPEN_TILES_BINDING: u32 = 12;
-const _: () = assert!(openness::SCALES as u32 + 10 == STORAGE_IMAGES);
+const WRITTEN_PARTS_BINDING: u32 = 13;
+const PARTS_BINDING: u32 = 14;
+const WISPS_BINDING: u32 = 15;
+const _: () = assert!(openness::SCALES as u32 + 11 == STORAGE_IMAGES);
+
+/// Parts of the way through a galaxy, and layers of [`Targets::parts`].
+const PARTS: u32 = 8;
+const PART_LAYERS: u32 = PARTS + PARTS / 4 + 1;
 
 /// Images and buffers that depend on the output's size.
 struct Targets {
@@ -129,6 +137,8 @@ struct Targets {
     starlight: [Image; 3],
     /// That of galaxies that are more than dots, for squares of 4 and of 2 pixels along each edge.
     glow: [Image; 2],
+    /// What the galaxy around the camera has at different distances, for squares of 4 pixels.
+    parts: Image,
     /// What passes leave for later ones, ending in lists of pixels on edges.
     results: Buffer,
 }
@@ -214,6 +224,8 @@ fn beams(image: vk::Extent2D) -> [u32; 2] {
 
 impl Renderer {
     pub fn new(gpu: Arc<Gpu>, mode: Mode) -> Result<Self> {
+        // The textures need them, once the pipelines are there.
+        std::thread::spawn(|| LazyLock::force(&WISPS));
         let samplers = [
             Sampler::new(&gpu, vk::SamplerAddressMode::REPEAT, false)?,
             Sampler::new(&gpu, vk::SamplerAddressMode::CLAMP_TO_EDGE, false)?,
@@ -237,6 +249,9 @@ impl Renderer {
                 (exact, 1),
                 (repeated, 1),
                 (Kind::Storage, 1),
+                (Kind::Storage, 1),
+                (ending, 1),
+                (repeated, 1),
             ],
             size_of::<Push>(),
         )?;
@@ -298,6 +313,7 @@ impl Renderer {
                 (SMALL_MAPS_BINDING, &textures.small.image),
                 (LARGE_MAPS_BINDING, &textures.large.image),
                 (SWIRLS_BINDING, &textures.swirls),
+                (WISPS_BINDING, &textures.wisps),
             ] {
                 (compute.bindings).write(binding, &[image.view]);
             }
@@ -391,6 +407,13 @@ impl Renderer {
             open_tiles: small(tiles(extent), vk::Format::R32_UINT)?,
             starlight: [starlight()?, starlight()?, starlight()?],
             glow: [glow(squares[0])?, glow(squares[1])?],
+            parts: Image::with_levels(
+                &self.gpu,
+                squares[0].into(),
+                vk::Format::R16G16B16A16_SFLOAT,
+                storage | vk::ImageUsageFlags::SAMPLED,
+                [1, PART_LAYERS],
+            )?,
             results: Buffer::new(
                 &self.gpu,
                 size_of_val(&NO_RESULTS) as u64 + listed * size_of::<u32>() as u64,
@@ -408,6 +431,8 @@ impl Renderer {
             (STARLIGHT_BINDING, &starlight),
             (WRITTEN_GLOW_BINDING, &glow),
             (GLOW_BINDING, &glow),
+            (WRITTEN_PARTS_BINDING, &[targets.parts.view]),
+            (PARTS_BINDING, &[targets.parts.view]),
         ];
         for (binding, images) in bindings {
             // SAFETY: the wait above means that no frame uses the set, and the images
@@ -722,6 +747,7 @@ impl Recording<'_> {
                 (&targets.hits, COMPUTE_READ),
                 (&targets.beams, COMPUTE_READ),
                 (&targets.open_tiles, COMPUTE_READ),
+                (&targets.parts, COMPUTE_READ),
             ]
             .map(|(image, before)| image_barrier(image.handle, new, before, COMPUTE_WRITE)),
         );
@@ -934,6 +960,7 @@ mod tests {
     fn results_and_constants_match_the_shaders() {
         glsl::assert_constants(&[
             ("tile", TILE.into()),
+            ("part_count", PARTS.into()),
             ("reference_mode", Mode::Reference as u32 as f64),
             ("steps_mode", Mode::Steps as u32 as f64),
         ]);

@@ -51,5 +51,6 @@ pub mod view;
 mod wayland;
 pub mod web;
 mod window;
+mod wisps;
 mod workers;
 pub mod world;

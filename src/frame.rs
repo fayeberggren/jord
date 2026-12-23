@@ -16,6 +16,7 @@ use crate::{
     universe::{MOST_BODIES, Sky},
     vector::{Complex, Vector, divide, dot, length, multiply, square_length},
     view::Sight,
+    wisps::SIZES,
     world::{SECTOR_EDGE, VOXEL_EDGE},
 };
 
@@ -115,6 +116,7 @@ pub struct FrameUniform {
     balls: [BallUniform; MOST_BODIES],
     dots: [DotListUniform; LISTS],
     star_axes: [[f32; 3]; 3],
+    wisps: [[f32; 3]; SIZES],
     galaxy_count: u32,
     host: u32,
     smallest_galaxy: f32,
@@ -233,6 +235,7 @@ impl FrameUniform {
             balls,
             dots,
             star_axes: star_axes(camera, image[1]),
+            wisps: glow.wisps,
             galaxy_count: glow.count,
             host: glow.host,
             smallest_galaxy: glow.smallest,
@@ -339,7 +342,7 @@ mod tests {
             FrameUniform: right, radius, up, distance, forward, pixel, sun, image, range,
             top, roughness, broadest_waves, axes, first_level, end_level, corner_count, ball_count,
             table, chart, corners, cap, cap_angle, from_corner, balls, dots, star_axes,
-            galaxy_count, host, smallest_galaxy, galaxies, levels, scales
+            wisps, galaxy_count, host, smallest_galaxy, galaxies, levels, scales
         );
         for (name, offset) in [("groups", GROUPS_OFFSET), ("jobs", JOBS_OFFSET)] {
             frame.push(Field {

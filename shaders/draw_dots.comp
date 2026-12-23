@@ -3,7 +3,7 @@
 // Adds the light of the dots of one list to the pixels that show the sky. O(1) for each dot, and
 // O(pixels that it has passed since the last image), at most `most_steps`.
 
-#include "galaxy.glsl"
+#include "wisps.glsl"
 #include "hit.glsl"
 #include "image.glsl"
 #include "sky.glsl"
@@ -13,6 +13,10 @@ layout(local_size_x = 64) in;
 const int most_steps = 128;
 // Less light than this leaves a pixel black.
 const float least_shown = 1e-4;
+// Behind dust that leaves less than e^-most_taken, nothing can be seen.
+const float most_taken = 7.0;
+// How bright the light around a dot counts as at least, encoded.
+const float least_brightness = 0.2;
 
 vec2 place_in_image(vec3 way)
 {
@@ -37,42 +41,25 @@ void add_dot(vec2 place, float width, vec3 brightness)
         }
     }
 }
-// How much red, green, and blue light the dust on the way to a dot leaves, which is so many parsecs
-// away in the direction `ray`. O(dust_steps).
-const int dust_steps = 14;
-vec3 light_through_dust(vec3 ray, float distance)
+// How much red, green, and blue light the dust on the way to a dot leaves, which is at a place in the
+// image, and so many parsecs away in the direction `ray`. O(parts).
+vec3 light_through_dust(vec2 place, vec3 ray, float distance)
 {
-    // All dust there is on the way to closer ones makes no difference.
     uint host = frame.host;
-    if (host >= frame.galaxy_count || distance < 20.0 || frame.galaxies[host].reach == 0.0) {
+    if (host >= frame.galaxy_count || frame.galaxies[host].reach == 0.0) {
         return vec3(1.0);
     }
-    vec3 direction = vec3(dot(ray, frame.galaxies[host].axes[0]),
-        dot(ray, frame.galaxies[host].axes[1]), dot(ray, frame.galaxies[host].axes[2]));
-    vec3 closest;
-    float to_closest;
-    float half_way;
-    if (!passes(host, direction, closest, to_closest, half_way)) {
-        return vec3(1.0);
-    }
-    float at = max(-half_way, -to_closest);
-    float end = min(half_way, distance - to_closest);
+    Sightline sight = sightline(clamp(place, vec2(0.5), frame.image - 0.5), ray);
     float taken = 0.0;
-    for (int i = 0; i < dust_steps && at < end; ++i) {
-        vec3 place = closest + at * direction;
-        vec2 middle = middle_at(host, place.xy);
-        // Longer ones than those of the glow.
-        float way = 2.0 * disc_step(host, place, middle, direction, at + to_closest);
-        way = min(way, end - at);
-        place += 0.5 * way * direction;
-        middle = middle_at(host, place.xy);
-        float level = (place.z - middle.x) / middle.y;
-        float rise = 0.5 * way * direction.z / middle.y;
-        vec2 patch_way = way * direction.xy;
-        float column = columns_at(host, place.xy, patch_way,
-            0.05 * vec2(-patch_way.y, patch_way.x)).z;
-        taken += way * dust_between(column / middle.y, level - rise, level + rise);
-        at += way;
+    float begin = 0.0;
+    for (int i = 0; i < part_count && begin < distance && taken < most_taken; ++i) {
+        float end = part_end(i);
+        // The last one has no end.
+        float share = i == part_count - 1 ? 1.0 - exp(1.0 - distance / begin)
+            : min((distance - begin) / (end - begin), 1.0);
+        vec4 all = part_of(sight, i);
+        taken += share * all.w * gathered(sight, i, all, share * least_brightness);
+        begin = end;
     }
     return exp(-taken * dimming);
 }
@@ -125,6 +112,12 @@ void main()
     if (any(lessThan(ends[1], vec2(-2.0))) || any(greaterThan(ends[0], frame.image + 2.0))) {
         return;
     }
+    // Most of those behind the ground are left out at once.
+    ivec2 first = ivec2(max(ends[0] - widest_dot, 0.0));
+    ivec2 last = min(ivec2(ends[1] + widest_dot), ivec2(frame.image) - 1);
+    if (all(lessThan(last / tile - first / tile, ivec2(2))) && !shows_sky(first, last)) {
+        return;
+    }
     float distance = length(way);
     float share = list.share;
     if (!is_star) {
@@ -133,7 +126,7 @@ void main()
             return;
         }
     }
-    vec3 left = light_through_dust(way / distance, distance * list.unit);
+    vec3 left = light_through_dust(place, way / distance, distance * list.unit);
     vec3 colour = colour_of(seen, is_star) * left / left.r;
     light = (light + 1.0) * left.g - 1.0;
     if (light <= 0.0) {

@@ -16,6 +16,7 @@
 | `src/web.rs`, `src/cosmos.rs` | Which galaxies exist and where, and how far and how long ago something is |
 | `src/galaxy.rs` | The sizes and amounts of everything in a galaxy |
 | `src/groups.rs`, `src/swirls.rs`, `src/anatomy.rs` | Arms and clouds, the ways in which clouds are ragged, and the map of a galaxy made of these |
+| `src/wisps.rs` | How clouds split into smaller ones, down to any size |
 | `src/stellar.rs` | How many stars there are of each kind, with their sizes, temperatures, and colours |
 | `src/spread.rs`, `src/population.rs` | Where a galaxy's stars are, and which of them are close enough to be seen |
 | `src/dots.rs`, `src/stars.rs`, `src/galaxies.rs` | Lists of what is seen as dots: those of stars and those of galaxies, with the maps of these |
@@ -50,6 +51,7 @@
 | `shaders/shading.glsl` | What a pixel sees of them |
 | `shaders/sky.glsl` | What a pixel sees beyond all voxels |
 | `shaders/galaxy.glsl`, `shaders/glow.glsl` | What there is at a place in a galaxy, and the light along a line through it |
+| `shaders/wisps.glsl` | The finest detail of clouds, and how it changes the light of a pixel |
 | `examples/headless.rs` | Images and benchmarks without a window |
 | `build.rs`, `build.sh` | Compiling the shaders, [commands](building.md#commands) |
 

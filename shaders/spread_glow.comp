@@ -8,6 +8,7 @@
 layout(local_size_x = tile, local_size_y = tile) in;
 
 #include "glow.glsl"
+#include "hit.glsl"
 #include "lists.glsl"
 #include "sky.glsl"
 
@@ -45,7 +46,14 @@ void main()
     }
     vec4 light = texture(glow[scale_index], (vec2(part) + 0.5) / (2.0 * vec2(size)));
     if (is_last) {
-        show_glow(part, light.rgb);
+        vec3 shown = light.rgb;
+        // Next to the sky, a part of a pixel that shows ground may show the sky as well. It needs no
+        // detail.
+        if (light.a > 0.0 && !is_hit(imageLoad(hits, part))) {
+            vec2 pixel = vec2(part) + 0.5;
+            shown = shown_glow(glow_behind(shown) * light_with_wisps(pixel, star_ray(pixel), shown));
+        }
+        show_glow(part, shown);
     } else {
         imageStore(written_glow[1], part, light);
     }

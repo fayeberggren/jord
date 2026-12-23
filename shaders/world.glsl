@@ -24,6 +24,7 @@ const int most_balls = 24;
 const int star_classes = 14;
 const int dot_lists = 24;        // Those of the classes of stars, and then of galaxies.
 const int most_galaxies = 128;
+const int wisps_sizes = 6;
 const int profile_steps = 16;
 const int slots = 64;            // Sectors along each edge of a level.
 const int groups = slots / 4;
@@ -193,6 +194,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Fra
     // The camera's directions along the axes that count for stars: right, down, and forward. The
     // first two are as long as something that is as far away as wide has pixels.
     vec3 star_axes[3];
+    vec3 wisps[wisps_sizes]; // Where the camera is in the cube of `wisps.glsl` for each size.
     uint galaxy_count;
     uint host;               // Which galaxy the stars belong to, or no number of one.
     float smallest_galaxy;   // Those that look no larger than so many radians are dots.

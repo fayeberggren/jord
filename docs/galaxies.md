@@ -154,7 +154,8 @@ apart. Where they get too close to each other for how far away they are, every s
 thinner until it is gone. Six sets of slices cross each other, and a line takes the one that it
 meets most squarely.
 
-A glow is mostly smooth, so few pixels need a line of their own:
+This is the light without the finest detail of its clouds, which is mostly smooth. So few pixels
+need a line of their own:
 
 1. [draw_glow.comp](../shaders/draw_glow.comp) follows one line for each square of 4×4 pixels.
 2. [spread_glow.comp](../shaders/spread_glow.comp) fills in squares of 2×2 pixels between these, and
@@ -163,6 +164,37 @@ A glow is mostly smooth, so few pixels need a line of their own:
 4. The last two run once more, from squares of 2×2 pixels to single ones.
 
 So the cost is O(steps · squares of 4×4 pixels + steps · pixels where the glow has details).
+
+### Detail down to a pixel
+
+The map and the swirls know no cloud smaller than some dozen light-years. Real clouds consist of
+smaller ones, which consist of even smaller ones, and
+[measurements](https://arxiv.org/abs/1605.08360) find the same rule for that from 160 light-years
+down to the thirtieth part of one. The game splits clouds by this rule, down to the size of a pixel
+wherever you are:
+
+1. While `draw_glow.comp` follows a line, it also notes what is in each of eight stretches of the
+   way: old stars, young stars, shining hydrogen, dust, and how far away most of the clouds are.
+2. For each pixel, `light_with_wisps` in [wisps.glsl](../shaders/wisps.glsl) looks up at these
+   distances how much more or less gas there is than on average.
+3. It adds up the stretches again with these amounts, and changes the light of the pixel to match.
+
+More gas means more dust, and more young stars. Hydrogen shines most on the skin of a cloud, because
+the light of hot stars does not get far into it.
+
+The amounts come from a cube of 128³ numbers, which [wisps.rs](../src/wisps.rs) makes once. It has
+clouds of five sizes, each half as large as the one before. The same cube, 32 times smaller, says
+how the smallest of these split further, and so on for six cubes. Each one is bent by the larger one
+before it, so no pattern repeats. On average there is about as much gas as without them. All of
+them have fixed places in the galaxy, on slices like those above, so you can fly up to any detail
+that you see.
+
+This costs O(stretches · sizes · slices) for each pixel that shows clouds, which is at most 8 · 6 ·
+3 for nearly all pixels, and mostly far less. Where clouds are too thin to make a visible
+difference, a pixel takes one look. Only the galaxy that you are in, or close to, has such fine
+clouds. All others show what is on their maps.
+
+### Brightness
 
 Light keeps the ratios between its colours, however bright it is. The brightest places approach
 white and never reach it. Where the whole sky is bright, as in the middle of a galaxy, the image

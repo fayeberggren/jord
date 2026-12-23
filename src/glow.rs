@@ -12,6 +12,7 @@ use crate::{
     universe::Sky,
     vector::{dot, length},
     web::PALETTE,
+    wisps::{self, SIZES},
 };
 use std::sync::LazyLock;
 
@@ -74,6 +75,8 @@ pub struct Glow {
     pub count: u32,
     /// Which of them has the stars that are drawn, or one that does not exist.
     pub host: u32,
+    /// Where the camera is among the wisps of the host.
+    pub wisps: [[f32; 3]; SIZES],
     /// Those that look no larger than so many radians are dots.
     pub smallest: f32,
 }
@@ -129,10 +132,12 @@ impl Glow {
         let pixel = 2.0 * half_height / height;
         let smallest = SMALLEST.max(DOT * pixel).max(more);
         seen.retain(|seen| seen.size() > smallest);
-        seen.sort_by(|a, b| a.distance.total_cmp(&b.distance));
         let exposure = exposure(sky.stars.night.glow);
         let host = sky.stars.host.map(|(host, _)| host);
         let is_host = |seen: &&Seen| Some(seen.neighbour.galaxy.seed) == host;
+        // The camera is in the host, even where the middle of a small one is closer.
+        let order = |seen: &&Seen| if is_host(seen) { 0.0 } else { seen.distance };
+        seen.sort_by(|a, b| order(a).total_cmp(&order(b)));
         let mut galaxies = Box::new([GalaxyUniform::default(); MOST_GALAXIES]);
         for (uniform, seen) in galaxies.iter_mut().zip(&seen) {
             let size = seen.size() / smallest - 1.0;
@@ -142,13 +147,13 @@ impl Glow {
                 ..GalaxyUniform::new(seen, sky, exposure, maps(seen.neighbour.galaxy.seed))
             };
         }
+        let host = seen.iter().position(is_host);
+        let place = host.map_or([0.0; 3], |host| seen[host].neighbour.place(sky.place));
         Self {
             galaxies,
             count: seen.len() as u32,
-            host: seen
-                .iter()
-                .position(is_host)
-                .map_or(u32::MAX, |host| host as u32),
+            host: host.map_or(u32::MAX, |host| host as u32),
+            wisps: wisps::places(place),
             smallest: smallest as f32,
         }
     }

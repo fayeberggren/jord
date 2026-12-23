@@ -1,6 +1,7 @@
 // What a view ray hit first: the face of a voxel.
 #ifndef HIT_GLSL
 #define HIT_GLSL
+#include "image.glsl"
 #include "rays.glsl"
 #include "world.glsl"
 
@@ -61,6 +62,18 @@ layout(set = 0, binding = 1, rgba32ui) uniform uimage2D hits;
 
 // Whether any pixel of a tile shows no voxel: one or zero.
 layout(set = 0, binding = 12, r32ui) uniform uimage2D open_tiles;
+// Whether any tile between two pixels does. O(tiles).
+bool shows_sky(ivec2 first, ivec2 last)
+{
+    for (int y = first.y / tile; y <= last.y / tile; ++y) {
+        for (int x = first.x / tile; x <= last.x / tile; ++x) {
+            if (imageLoad(open_tiles, ivec2(x, y)).x != 0u) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
 
 uvec4 packed_hit(Hit hit)
 {

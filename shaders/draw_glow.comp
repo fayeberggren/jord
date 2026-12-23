@@ -1,11 +1,13 @@
 #version 460
 
-// Draws the glow of galaxies for large squares of pixels, as far as they show any sky.
+// Draws the glow of galaxies for large squares of pixels, as far as they show any sky, and finds out
+// what the galaxy around the camera has at different distances there.
 // O(galaxies * steps) for each of them.
 
 #include "image.glsl"
 layout(local_size_x = tile, local_size_y = tile) in;
 
+#define KEEPS_PARTS
 #include "glow.glsl"
 #include "hit.glsl"
 
@@ -43,16 +45,8 @@ bool is_seen(ivec2 square)
 {
     const int aside = 3;
     ivec2 pixel = square_width[0] * square;
-    ivec2 first = max(pixel - aside, 0) / tile;
-    ivec2 last = min(pixel + square_width[0] - 1 + aside, ivec2(frame.image) - 1) / tile;
-    for (int y = first.y; y <= last.y; ++y) {
-        for (int x = first.x; x <= last.x; ++x) {
-            if (imageLoad(open_tiles, ivec2(x, y)).x != 0u) {
-                return true;
-            }
-        }
-    }
-    return false;
+    ivec2 last = min(pixel + square_width[0] - 1 + aside, ivec2(frame.image) - 1);
+    return shows_sky(max(pixel - aside, 0), last);
 }
 
 void main()
@@ -66,12 +60,36 @@ void main()
         return;
     }
     vec3 ray = star_ray((vec2(square) + 0.5) * width);
+    for (int i = 0; i < part_count; ++i) {
+        part_sums[i] = vec4(0.0);
+        part_places[i] = 0.0;
+    }
+    // The galaxy around the camera is the first one, and all others are behind it.
     vec3 light = vec3(0.0);
     float taken = 0.0;
+    if (frame.host == 0u && (near[0] & 1u) != 0u) {
+        add_galaxy(0u, ray, width * frame.pixel, light, taken);
+    }
+    vec3 others = vec3(0.0);
+    float others_taken = 0.0;
     for (int word = 0; word < near.length(); ++word) {
-        for (uint left = near[word]; left != 0u && taken < most_taken; left &= left - 1u) {
-            add_galaxy(uint(word * 32 + findLSB(left)), ray, width * frame.pixel, light, taken);
+        uint left = word == 0 ? near[word] & ~uint(frame.host == 0u) : near[word];
+        for (; left != 0u && taken + others_taken < most_taken; left &= left - 1u) {
+            uint galaxy = uint(word * 32 + findLSB(left));
+            add_galaxy(galaxy, ray, width * frame.pixel, others, others_taken);
         }
     }
+    light += exp(-taken * dimming) * others;
+    float most = 0.0;
+    for (int i = 0; i < part_count; ++i) {
+        vec4 all = vec4(part_unit * part_sums[i].xyz, part_sums[i].w);
+        most = max(most, clouds_of(all));
+        imageStore(written_parts, ivec3(square, i), all);
+    }
+    for (int i = 0; i < part_count; i += 4) {
+        vec4 places = vec4(part_places[i], part_places[i + 1], part_places[i + 2], part_places[i + 3]);
+        imageStore(written_parts, ivec3(square, part_count + i / 4), part_unit * places);
+    }
+    imageStore(written_parts, ivec3(square, part_layers - 1), vec4(others, most));
     imageStore(written_glow[0], square, vec4(shown_glow(light), 1.0));
 }

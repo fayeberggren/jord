@@ -10,6 +10,7 @@ use crate::{
     gpu::{Buffer, COLOUR, Gpu, Image, Reader, Result},
     streaming::FrameProgress,
     swirls::{EDGE, SWIRLS, Swirl},
+    wisps::WISPS,
 };
 use ash::vk;
 use std::{sync::Arc, time::Instant};
@@ -23,6 +24,7 @@ pub struct Textures {
     pub small: MapLayers,
     pub large: MapLayers,
     pub swirls: Image,
+    pub wisps: Image,
 }
 /// Maps of one size.
 pub struct MapLayers {
@@ -147,7 +149,7 @@ impl Layer {
     }
 }
 impl Textures {
-    /// Waits until the swirls are there. O(texels).
+    /// Waits until the swirls and the wisps are there. O(texels).
     ///
     /// # Safety
     /// Only this thread uses the queue.
@@ -157,6 +159,8 @@ impl Textures {
             large: MapLayers::new(gpu, MAP_EDGE, LARGE_MAPS)?,
             // SAFETY: guaranteed by the caller.
             swirls: unsafe { cube(gpu, EDGE as u32, &SWIRLS.levels)? },
+            // SAFETY: the same.
+            wisps: unsafe { cube(gpu, EDGE as u32, &WISPS)? },
         };
         let ready = [&textures.small, &textures.large].map(|maps| {
             layout_change(
@@ -217,7 +221,7 @@ fn layout_change(
         .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
         .subresource_range(COLOUR)
 }
-/// A cube of swirls, with levels that are each half as wide as the one before, ready to be
+/// A cube of swirls or of wisps, with levels that are each half as wide as the one before, ready to be
 /// read by shaders. O(texels).
 ///
 /// # Safety
