@@ -2,6 +2,7 @@
 
 use crate::{
     camera::{Camera, Movement, Surroundings},
+    population::PARSEC,
     stars::{NEAR, Stars},
     terrain::Terrain,
     universe::{LEAD, Location, Sky, Star, System},
@@ -35,6 +36,10 @@ pub struct Traveller {
     stars: Stars,
     /// How far the way that the camera is on leads at once, or 0 while it stands.
     reach: f64,
+    /// Of the camera, in metres per second.
+    speed: f64,
+    /// Where the camera was in the last image, and whether stars moved in it.
+    seen: (Location, bool),
 }
 impl Traveller {
     /// Two metres above the ground of the first body, looking slightly down. `notify` runs on
@@ -48,20 +53,36 @@ impl Traveller {
             ground,
             stars: Stars::new(System::home().star, notify)?,
             reach: 0.0,
+            speed: 0.0,
+            seen: (Location::default(), false),
         })
     }
     /// That of the body which the camera's place is relative to.
     pub fn terrain(&self) -> Terrain {
         self.system.bodies[self.now].terrain
     }
-    /// O(bodies).
-    pub fn sky(&self) -> Sky {
-        (self.system).sky(self.now, self.camera.position, &self.stars)
+    /// What there is to be seen in the next image, in which stars show how far they have moved
+    /// since the one before. O(bodies).
+    pub fn sky(&mut self) -> Sky {
+        /// Metres that are too few to be seen between stars.
+        const LEAST: f64 = 1e-6 * PARSEC;
+        let mut sky = (self.system).sky(self.now, self.camera.position, &self.stars);
+        let motion = sky.stars.place.from(self.seen.0);
+        let is_moving = length(motion) > LEAST && self.seen.0 != Location::default();
+        if is_moving {
+            sky.stars.motion = motion;
+        }
+        self.seen = (sky.stars.place, is_moving);
+        sky
+    }
+    /// Whether stars moved in the last image, which is no longer right once the camera stands.
+    pub fn is_blurred(&self) -> bool {
+        self.seen.1
     }
     /// Keeps the stars right for where the camera is. Returns whether there are other ones to be
     /// seen now. O(1).
     pub fn update_stars(&mut self) -> bool {
-        self.stars.follow(self.place())
+        self.stars.follow(self.place(), self.speed)
     }
     fn place(&self) -> Location {
         self.system.place(self.now, self.camera.position)
@@ -105,6 +126,13 @@ impl Traveller {
     /// Moves for `elapsed` seconds. Returns whether the camera's place is relative to another body
     /// now. O(BLOCK_EDGE + bodies), and O(stars) far away from any body.
     pub fn go(&mut self, movement: Movement, elapsed: f32) -> bool {
+        let before = self.place();
+        let is_new = self.advance(movement, elapsed);
+        self.speed = length(self.place().from(before)) / f64::from(elapsed).max(1e-6);
+        is_new
+    }
+    /// What [`Self::go`] does, but for the speed.
+    fn advance(&mut self, movement: Movement, elapsed: f32) -> bool {
         let mut around = self.even_surroundings(f64::from(elapsed));
         let place = self.camera.position;
         let way = self.camera.way(movement, &around);
@@ -187,10 +215,7 @@ impl Traveller {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        population::PARSEC,
-        vector::{cross, dot},
-    };
+    use crate::vector::{cross, dot};
 
     const ELAPSED: f32 = 1.0 / 16.0;
     const SPRINT: Movement = Movement {

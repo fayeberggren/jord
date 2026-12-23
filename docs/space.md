@@ -72,7 +72,8 @@ can be seen), and none of the other 30 thousand million is ever looked at.
 
 [stars.rs](../src/stars.rs) keeps one list for each class. It reaches a quarter further than its
 stars can be seen, and a thread of its own makes a new one before you get to the end of that. The
-lists around the sun hold 90.000 stars, which take 1,4 megabytes.
+lists around the sun hold 90.000 stars, which take 1,4 megabytes. Classes whose stars you would pass
+in less than a quarter of a second fade out, and have no list while you are that fast.
 
 A star's planets appear once it is the closest one, and closer than 4.000 times the distance
 between Earth and the sun. From there, they are far too faint to be seen.
@@ -80,13 +81,21 @@ between Earth and the sun. From there, they are far too faint to be seen.
 ### How stars look
 
 [draw_stars.comp](../shaders/draw_stars.comp) adds the light of each star in the lists to the
-pixels around its place. A star's brightness follows from how much light it gives and from how far
-away it is. The eye sees stars that differ by a factor of thousands at once, and so does the image:
-the light of a star of magnitude 0 is nearly white, and one of magnitude 5 is a dark grey. Those of
-magnitude 7,5 are black, so no star ever appears or vanishes all at once.
+pixels at its place. Faint stars are dots as large as one pixel, and the brightest ones grow to
+three. A dot that lies on two pixels shares its light between them, so it is equally bright
+wherever it stands, and moves without steps.
 
-Where more than 40.000 stars would be brighter than that, such as in the middle of the galaxy, the
-limit is a lower magnitude, and dims all of them.
+A star's brightness follows from how much light it gives and from how far away it is. The eye sees
+stars that differ by a factor of thousands at once, and so does the image: the brightest ones are
+nearly white, and the faintest ones that are shown are black, so no star ever appears or vanishes
+all at once.
+
+Around the sun, the faintest ones have magnitude 7,5. Where more than 40.000 stars would be
+brighter than that, such as in the middle of the galaxy, the limit is a lower magnitude, and dims all
+of them.
+
+While you fly past stars, each one shows the line that it has drawn since the last image, with the
+light of one dot spread over it. So a fast flight shows lines and not single dots that jump.
 
 ## Positions
 
@@ -127,7 +136,7 @@ is black near the ground, so nothing in space shines through ground that has not
 all balls are the other stars.
 
 A ball with a radius of less than one pixel becomes a dot, and up to three pixels one turns into the
-other. A dot is never smaller than 1,6 pixels wide, so it neither flickers nor disappears while the
+other. A dot is never smaller than one pixel wide, so it neither flickers nor disappears while the
 view moves. It hides no more of what is behind it than the ball would. It is as bright as the side
 of the ball that you see is on average, but fades like a [star](#how-stars-look) that gives as much
 light. That light follows from its size, its distance, and how far away the star is. The star's own

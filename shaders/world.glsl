@@ -101,7 +101,8 @@ struct Ball {
     // The dot that stands for it if it is too small to be seen as a ball:
     vec2 pixel;              // where that is in the image,
     float size;              // the ball's radius in pixels,
-    float dot_light;         // and how bright the dot is.
+    float dot_light;         // how bright the dot is,
+    float dot_width;         // and its width in pixels.
     float is_lit;            // Zero for a ball that only hides what is behind it.
     float glow;              // One for a star.
     float roughness;         // As in `Plane`, for all of its hills.
@@ -121,6 +122,8 @@ struct StarList {
     uint count;
     vec3 camera_fraction;    // and the rest.
     uint own;                // The star of the bodies, which is one of the balls.
+    vec3 motion;             // The camera's way since the last image, in the same units.
+    float share;             // How much of their light the stars show.
 };
 layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Frame {
     vec3 right;              // Scaled so that the image spans -1 to 1.

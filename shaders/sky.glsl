@@ -31,33 +31,38 @@ vec3 grid_way(vec3 up)
 // Balls with a radius of less than the first number of pixels are dots. From the second one on,
 // they are balls, and one turns into the other between them.
 const vec2 dot_size = vec2(1.0, 3.0);
-// The radius of the smallest dot in pixels. Its light stays the same wherever it is among those.
-const float least_dot = 0.8;
 
 // The light of all listed stars in each pixel, in fractions of one.
 layout(set = 0, binding = 6, r32ui) uniform uimage2D starlight;
 const float starlight_scale = 131072.0;
 
-// How bright a dot is shown whose light is that many times as much as that of a star of magnitude
-// zero. Dim light grows this much, and bright light never quite reaches white, so the image shows
-// both at once.
-const float starlight_gain = 20.0;
-float shown(float light)
+// How a dot is shown that gives `light` times as much light as the faintest stars to be shown: how
+// bright, and how many pixels wide. Bright light never quite reaches white, but makes the dot
+// larger, so the image shows both faint and bright ones at once. Match src/sky.rs.
+const float starlight_gain = 0.02;
+const float widest_dot = 3.0;
+const float half_widened = 30.0;
+vec2 shown_dot(float light)
 {
-    return 1.0 - 1.0 / (1.0 + starlight_gain * light);
+    light *= starlight_gain;
+    return vec2(1.0 - 1.0 / (1.0 + light),
+        widest_dot - (widest_dot - 1.0) / (1.0 + light / half_widened));
 }
 
-// How much of a pixel a dot covers. O(1).
-float dot_coverage(float radius, vec2 pixel, vec2 place)
+// How much of a pixel a dot covers that is at least one pixel wide, and that far from the pixel's
+// middle. All pixels together get the same wherever it is among them, and most of them nothing, so
+// it neither flickers nor blurs. O(1).
+float dot_coverage(float width, vec2 way)
 {
-    return clamp(radius - distance(pixel, place) + 0.5, 0.0, 1.0);
+    vec2 overlap = clamp(0.5 * (width + 1.0) - abs(way), 0.0, 1.0);
+    return overlap.x * overlap.y;
 }
 // The light at a pixel with a dot in front of what gives `behind`. O(1).
 float light_with_dot(Ball ball, vec2 pixel, float behind)
 {
-    float coverage = dot_coverage(max(ball.size, least_dot), pixel, ball.pixel);
+    float coverage = dot_coverage(ball.dot_width, pixel - ball.pixel);
     // A ball smaller than its dot hides only so much of what is behind it.
-    float share = min(ball.size / least_dot, 1.0);
+    float share = min(2.0 * ball.size / ball.dot_width, 1.0);
     float front = mix(max(behind, ball.dot_light), ball.dot_light, share * share);
     return mix(behind, front, coverage);
 }

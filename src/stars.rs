@@ -2,7 +2,8 @@
 //!
 //! For every class of brightness, a list holds all of its stars that can be seen from the camera or
 //! from somewhat beside it. When the camera leaves that space, a thread makes a new list, long
-//! before the old one lacks a star that can be seen.
+//! before the old one lacks a star that can be seen. Classes that can only be seen from close by have
+//! none while the camera passes their stars too quickly for the eye.
 
 use crate::{
     population::{CLASSES, Class, FAINTEST, Galaxy, PARSEC, SUN_MAGNITUDE, brighter},
@@ -137,6 +138,8 @@ pub struct Stars {
     lists: [Arc<StarList>; CLASSES],
     /// Where the faintest stars to be shown have been worked out last, and their magnitude.
     faintest: Option<(Location, f64)>,
+    /// How fast the camera is, in metres per second.
+    speed: f64,
     desk: Arc<Desk>,
     thread: Option<JoinHandle<()>>,
 }
@@ -144,8 +147,12 @@ pub struct Stars {
 #[derive(Clone, Debug)]
 pub struct StarsInView {
     pub lists: [Arc<StarList>; CLASSES],
+    /// How much of its light each of them shows, from 0 to 1.
+    pub shares: [f32; CLASSES],
     /// That of the camera.
     pub place: Location,
+    /// Its way since the last image, in metres.
+    pub motion: Vector,
     /// That of the star of the bodies around it, which is not drawn as one of the lists.
     pub star: Location,
     /// The light of the faintest stars to be shown, relative to a star of magnitude zero. They are
@@ -171,7 +178,9 @@ impl StarsInView {
     pub fn none() -> Self {
         Self {
             lists: std::array::from_fn(|_| Arc::new(StarList::empty())),
+            shares: [1.0; CLASSES],
             place: Location::default(),
+            motion: Vector::default(),
             star: Location::default(),
             least_light: brighter(FAINTEST, 0.0),
         }
@@ -183,10 +192,37 @@ struct Desk {
     state: Mutex<DeskState>,
     changed: Condvar,
 }
+/// What lists are for.
+#[derive(Clone, Copy, PartialEq)]
+struct Wanted {
+    /// The camera's.
+    place: Location,
+    /// The magnitude of the faintest stars to be shown there.
+    faintest: f64,
+    /// The camera's, in metres per second.
+    speed: f64,
+}
+impl Wanted {
+    /// In how many seconds the camera passes stars of a class that have just come into sight.
+    fn passing(&self, class: &Class) -> f64 {
+        class.visibility(self.faintest) * PARSEC / self.speed
+    }
+    /// Whether it is time to make another list.
+    fn is_outdated(&self, class: &Class, list: &StarList) -> bool {
+        self.passing(class) > 0.7 * PASSING[0] && list.is_outdated(class, self.place, self.faintest)
+    }
+    /// How much of their light the stars of a class show.
+    fn share(&self, class: &Class) -> f64 {
+        ((self.passing(class) - PASSING[0]) / (PASSING[1] - PASSING[0])).clamp(0.0, 1.0)
+    }
+}
+/// Stars that the camera passes in no more seconds than the first number are not shown, and those
+/// that take longer than the second one give all of their light.
+const PASSING: [f64; 2] = [0.25, 0.5];
 #[derive(Default)]
 struct DeskState {
-    /// The camera's place, and the magnitude of the faintest stars there, once a list is outdated.
-    wanted: Option<(Location, f64)>,
+    /// Set once a list is outdated.
+    wanted: Option<Wanted>,
     finished: Vec<(usize, Arc<StarList>)>,
     is_closed: bool,
 }
@@ -208,13 +244,14 @@ impl Stars {
             classes,
             lists: std::array::from_fn(|_| Arc::new(StarList::empty())),
             faintest: None,
+            speed: 0.0,
             desk,
             thread: Some(thread),
         })
     }
-    /// Takes over finished lists, and has outdated ones made again. Returns whether any has
-    /// changed. O(1).
-    pub fn follow(&mut self, place: Location) -> bool {
+    /// Takes over finished lists, and has outdated ones made again, for a camera with a `speed` in
+    /// metres per second. Returns whether any has changed. O(1).
+    pub fn follow(&mut self, place: Location, speed: f64) -> bool {
         /// Metres within which the faintest stars stay the same: too few to be seen.
         const STILL: f64 = 0.003 * PARSEC;
         let faintest = match self.faintest {
@@ -225,22 +262,27 @@ impl Stars {
                 faintest
             }
         };
+        self.speed = speed;
+        let wanted = Wanted {
+            place,
+            faintest,
+            speed,
+        };
         let mut state = self.desk.state.lock().unwrap();
         let is_changed = !state.finished.is_empty();
         for (class, list) in state.finished.drain(..) {
             self.lists[class] = list;
         }
         let mut lists = self.classes.iter().zip(&self.lists);
-        let is_outdated = lists.any(|(class, list)| list.is_outdated(class, place, faintest));
-        if is_outdated {
-            state.wanted = Some((place, faintest));
+        if lists.any(|(class, list)| wanted.is_outdated(class, list)) {
+            state.wanted = Some(wanted);
             self.desk.changed.notify_one();
         }
         is_changed
     }
     /// Waits until all lists are right for a place. O(stars).
     pub fn complete(&mut self, place: Location) {
-        while self.follow(place) || self.is_waiting() {
+        while self.follow(place, 0.0) || self.is_waiting() {
             std::thread::sleep(Duration::from_millis(1));
         }
     }
@@ -277,11 +319,20 @@ impl Stars {
         }
         ahead
     }
-    /// What a camera at some place sees, with the bodies of the star at another one around it.
+    /// What a camera that stands at some place sees, with the bodies of the star at another one
+    /// around it.
     pub fn in_view(&self, place: Location, star: Location) -> StarsInView {
+        let faintest = self.faintest.map_or(FAINTEST, |(_, faintest)| faintest);
+        let wanted = Wanted {
+            place,
+            faintest,
+            speed: self.speed,
+        };
         StarsInView {
             lists: self.lists.clone(),
+            shares: std::array::from_fn(|class| wanted.share(&self.classes[class]) as f32),
             place,
+            motion: Vector::default(),
             star,
             least_light: self.least_light(),
         }
@@ -397,14 +448,17 @@ fn make_lists(
             let state = (desk.changed)
                 .wait_while(state, |state| state.wanted.is_none() && !state.is_closed)
                 .unwrap();
-            let Some((place, faintest)) = state.wanted.filter(|_| !state.is_closed) else {
+            let Some(wanted) = state.wanted.filter(|_| !state.is_closed) else {
                 return;
             };
             drop(state);
-            if last.replace((place, faintest)) != last {
+            if last.replace(wanted) != last {
                 right = 0;
             }
-            if lists[index].is_outdated(class, place, faintest) {
+            if wanted.is_outdated(class, &lists[index]) {
+                let Wanted {
+                    place, faintest, ..
+                } = wanted;
                 lists[index] = Arc::new(StarList::new(galaxy, home, class, place, faintest));
                 let finished = (index, lists[index].clone());
                 desk.state.lock().unwrap().finished.push(finished);

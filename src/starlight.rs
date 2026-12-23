@@ -21,6 +21,8 @@ pub struct StarListUniform {
     pub count: u32,
     camera_fraction: [f32; 3],
     own: u32,
+    motion: [f32; 3],
+    share: f32,
 }
 
 /// The lists that frames read.
@@ -57,7 +59,10 @@ impl Starlight {
         std::array::from_fn(|class| {
             self.replace(class, &view.lists[class]);
             let stored = self.lists[class].as_mut();
-            let Some(stored) = stored.filter(|stored| stored.list.is_usable(view.place)) else {
+            let is_shown = |stored: &&mut Stored| {
+                view.shares[class] > 0.0 && stored.list.is_usable(view.place)
+            };
+            let Some(stored) = stored.filter(is_shown) else {
                 return StarListUniform::default();
             };
             if stored.star != view.star {
@@ -65,12 +70,15 @@ impl Starlight {
                 stored.star = view.star;
             }
             let (camera, camera_fraction) = stored.list.place(view.place);
+            let unit = stored.list.unit();
             StarListUniform {
                 stars: stored.allocation.as_ref().map_or(0, Allocation::address),
                 camera,
                 count: stored.list.stars.len() as u32,
                 camera_fraction,
                 own: stored.own.map_or(u32::MAX, |own| own as u32),
+                motion: view.motion.map(|axis| (axis / unit) as f32),
+                share: view.shares[class],
             }
         })
     }
@@ -110,7 +118,8 @@ mod tests {
 
     #[test]
     fn the_uniform_matches_the_shaders() {
-        let list = fields!(StarListUniform: stars, camera, count, camera_fraction, own);
+        let list = fields!(StarListUniform: stars, camera, count, camera_fraction, own, motion,
+            share);
         assert_eq!(
             glsl::layout("StarList"),
             (list, size_of::<StarListUniform>())

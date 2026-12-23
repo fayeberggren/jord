@@ -4,7 +4,6 @@
 
 use crate::{
     camera::Camera,
-    population::{FAINTEST, brighter},
     universe::{Ball, MOST_BODIES, Sky},
     vector::{Vector, dot, length},
 };
@@ -14,8 +13,10 @@ use crate::{
 const SUNLIGHT: f64 = 0.71;
 const SKYLIGHT: f64 = 0.35;
 const GRAIN_STRENGTH: f64 = 0.15;
-/// How much dim light grows. Matches the shaders.
-const STARLIGHT_GAIN: f64 = 20.0;
+/// How dots are shown. Match the shaders.
+const STARLIGHT_GAIN: f64 = 0.02;
+const WIDEST_DOT: f64 = 3.0;
+const HALF_WIDENED: f64 = 30.0;
 /// Less light than this leaves a pixel black.
 const LEAST_LIGHT: f64 = 0.5 / 255.0 / 12.92;
 
@@ -29,6 +30,7 @@ pub struct BallUniform {
     pixel: [f32; 2],
     size: f32,
     dot_light: f32,
+    dot_width: f32,
     is_lit: f32,
     glow: f32,
     roughness: f32,
@@ -67,7 +69,7 @@ pub fn balls(
             let tangent = ball.tangent()?;
             let distance = length(ball.way);
             let size = ball.radius / distance * focal;
-            let dot_light = dot_light(&ball, distance, sky.stars.least_light);
+            let [dot_light, dot_width] = shown_dot(&ball, distance, sky.stars.least_light);
             if size < 1.0 && dot_light < LEAST_LIGHT {
                 return None;
             }
@@ -91,6 +93,7 @@ pub fn balls(
                 pixel,
                 size: size as f32,
                 dot_light: if is_lit { dot_light as f32 } else { 0.0 },
+                dot_width: dot_width as f32,
                 is_lit: f32::from(is_lit && ball.sun.is_some()),
                 glow: f32::from(ball.sun.is_none()),
                 roughness: ball.roughness,
@@ -106,17 +109,19 @@ pub fn balls(
     (seen.len() as u32, balls)
 }
 
-/// How bright a dot is shown that gives some light, relative to a star of magnitude zero, where the
-/// faintest dots give `least`. Matches the shaders.
-fn shown(light: f64, least: f64) -> f64 {
-    let light = STARLIGHT_GAIN * (light - least).max(0.0);
-    1.0 - 1.0 / (1.0 + light)
-}
-/// How bright the dot is that stands for a ball too small to be seen as one: as bright as the
-/// ball if its light allows for that. Stars that give `least_light` are black.
-fn dot_light(ball: &Ball, distance: f64, least_light: f64) -> f64 {
+/// How bright and how many pixels wide the dot is that stands for a ball too small to be seen as
+/// one: as bright as the ball if its light allows for that. Those that give no more than
+/// `least_light` are black. Matches the shaders.
+fn shown_dot(ball: &Ball, distance: f64, least_light: f64) -> [f64; 2] {
+    let shown = |light: f64| {
+        let light = STARLIGHT_GAIN * (light / least_light - 1.0).max(0.0);
+        [
+            1.0 - 1.0 / (1.0 + light),
+            WIDEST_DOT - (WIDEST_DOT - 1.0) / (1.0 + light / HALF_WIDENED),
+        ]
+    };
     if ball.sun.is_none() {
-        return shown(ball.light, least_light);
+        return shown(ball.light);
     }
     // Of a ball that scatters light evenly, and faces the camera with the side that is lit, the
     // middle is 3/2 times as bright as the mean.
@@ -125,7 +130,8 @@ fn dot_light(ball: &Ball, distance: f64, least_light: f64) -> f64 {
     let relief = 1.0 - 0.35 * f64::from(ball.roughness);
     let mean = (1.0 - 0.5 * GRAIN_STRENGTH) * relief * (sunlight + SKYLIGHT);
     let share = ball.radius / distance;
-    mean * shown(ball.light * share * share, brighter(FAINTEST, 0.0))
+    let [light, width] = shown(ball.light * share * share);
+    [mean * light, width]
 }
 
 #[cfg(test)]
@@ -173,8 +179,8 @@ mod tests {
     #[test]
     fn the_uniform_matches_the_shaders() {
         let ball = fields!(
-            BallUniform: way, radius, sun, tangent, pixel, size, dot_light, is_lit, glow,
-            roughness
+            BallUniform: way, radius, sun, tangent, pixel, size, dot_light, dot_width, is_lit,
+            glow, roughness
         );
         assert_eq!(glsl::layout("Ball"), (ball, size_of::<BallUniform>()));
         glsl::assert_constants(&[
@@ -183,6 +189,8 @@ mod tests {
             ("skylight", SKYLIGHT),
             ("grain_strength", GRAIN_STRENGTH),
             ("starlight_gain", STARLIGHT_GAIN),
+            ("widest_dot", WIDEST_DOT),
+            ("half_widened", HALF_WIDENED),
         ]);
     }
 
@@ -217,8 +225,9 @@ mod tests {
         assert!((near.size - 50.0 / 1.25f32.sqrt() / 1e3).abs() < 1e-6);
         // As much light as from a star of magnitude 5.
         let far = at(1e6, 1.25e10).unwrap();
-        let light = 20.0 * (1e-2 - 1e-3);
+        let light = 0.02 * (1e-2 / 1e-3 - 1.0);
         assert!((f64::from(far.dot_light) - mean * light / (1.0 + light)).abs() < 1e-5);
+        assert!((1.0..1.1).contains(&far.dot_width) && (2.9..3.0).contains(&near.dot_width));
         // The black ground is all that is left.
         assert_eq!(at(1e8, 1e10).unwrap().radius, 9.0);
     }

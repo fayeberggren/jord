@@ -193,7 +193,10 @@ pub fn run() -> Result<()> {
             ),
             renderer.progress()?,
         ));
-        let is_changed = traveller.update_stars() || update.changed || renderer.is_unfinished();
+        let is_changed = traveller.update_stars()
+            || traveller.is_blurred()
+            || update.changed
+            || renderer.is_unfinished();
         if !is_changed && drawn == Some((traveller.camera, size)) {
             settled = Some((movement, size));
             continue;
@@ -207,12 +210,13 @@ pub fn run() -> Result<()> {
         window.receive(Some(Duration::ZERO))?;
         let [right, up] = window.input.take_look();
         traveller.look(right, up);
+        let sky = traveller.sky();
         // SAFETY: the presenter made the image and its semaphores, and waits for the graphics
         // card before it releases them.
         unsafe {
             renderer.render(
                 &traveller.camera,
-                &traveller.sky(),
+                &sky,
                 &streamer,
                 &mut update,
                 image.output,
