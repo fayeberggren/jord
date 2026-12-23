@@ -128,7 +128,10 @@ pub fn run() -> Result<()> {
             move || waker.wake(),
         )
     };
-    let mut traveller = Traveller::new(System::home());
+    let mut traveller = {
+        let waker = waker.clone();
+        Traveller::new(System::home(), move || waker.wake())?
+    };
     let mut streamer = stream(traveller.terrain())?;
 
     let mut timing = std::env::var_os("JORD_TIMING").map(|_| Timing::new());
@@ -190,7 +193,7 @@ pub fn run() -> Result<()> {
             ),
             renderer.progress()?,
         ));
-        let is_changed = update.changed || renderer.is_unfinished();
+        let is_changed = traveller.update_stars() || update.changed || renderer.is_unfinished();
         if !is_changed && drawn == Some((traveller.camera, size)) {
             settled = Some((movement, size));
             continue;

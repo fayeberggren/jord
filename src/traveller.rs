@@ -2,11 +2,13 @@
 
 use crate::{
     camera::{Camera, Movement, Surroundings},
+    stars::Stars,
     terrain::Terrain,
     universe::{Sky, System},
     vector::{length, sum},
     world::START,
 };
+use std::io;
 
 /// Metres from the star beyond which there is nothing to fly to.
 const FURTHEST: f64 = 1e14;
@@ -23,17 +25,20 @@ pub struct Traveller {
     /// How far from the body's centre the ground below the camera has been over the last moments,
     /// in metres.
     ground: f64,
+    stars: Stars,
 }
 impl Traveller {
-    /// Two metres above the ground of the first body, looking slightly down.
-    pub fn new(system: System) -> Self {
+    /// Two metres above the ground of the first body, looking slightly down. `notify` runs on
+    /// another thread whenever there are other stars to be seen.
+    pub fn new(system: System, notify: impl Fn() + Send + 'static) -> io::Result<Self> {
         let ground = system.bodies[0].terrain.ground(START);
-        Self {
+        Ok(Self {
             system,
             now: 0,
             camera: Camera::new(START, ground + 2.0, f64::to_radians(-15.0)),
             ground,
-        }
+            stars: Stars::new(System::home().star, notify)?,
+        })
     }
     /// That of the body which the camera's place is relative to.
     pub fn terrain(&self) -> Terrain {
@@ -41,7 +46,13 @@ impl Traveller {
     }
     /// O(bodies).
     pub fn sky(&self) -> Sky {
-        self.system.sky(self.now, self.camera.position)
+        (self.system).sky(self.now, self.camera.position, &self.stars)
+    }
+    /// Keeps the stars right for where the camera is. Returns whether there are other ones to be
+    /// seen now. O(1).
+    pub fn update_stars(&mut self) -> bool {
+        let place = self.system.place(self.now, self.camera.position);
+        self.stars.follow(place)
     }
     /// O(BLOCK_EDGE + bodies).
     fn surroundings(&self) -> Surroundings {
@@ -137,6 +148,9 @@ mod tests {
         ..SPRINT
     };
 
+    fn new(system: System) -> Traveller {
+        Traveller::new(system, || {}).unwrap()
+    }
     impl Traveller {
         /// Turns the camera to look along a direction.
         fn face(&mut self, ahead: Vector) {
@@ -191,7 +205,7 @@ mod tests {
                 if index == start {
                     continue;
                 }
-                let mut traveller = Traveller::new(system.clone());
+                let mut traveller = new(system.clone());
                 traveller.stand(start, body.location);
                 // W is level close to the ground.
                 let mut seconds = 0.0;
@@ -226,7 +240,7 @@ mod tests {
                 if index == start {
                     continue;
                 }
-                let mut traveller = Traveller::new(system.clone());
+                let mut traveller = new(system.clone());
                 traveller.stand(start, above.location);
                 let (mut last, mut changes) = ((Vector::default(), false), 0);
                 for _ in 0..(60.0 / ELAPSED) as u32 {
@@ -264,7 +278,7 @@ mod tests {
 
     #[test]
     fn a_camera_stays_around_the_star_and_comes_to_rest_there() {
-        let mut traveller = Traveller::new(System::home());
+        let mut traveller = new(System::home());
         let star = traveller.system.star;
         traveller.camera.position = [0.0, 1e9, 0.0];
         for (sign, distance) in [(1.0, 1.001 * star.radius), (-1.0, FURTHEST)] {
@@ -287,7 +301,7 @@ mod tests {
     #[test]
     fn hills_that_pass_quickly_do_not_shake_the_speed() {
         // One kilometre up and eight times as fast as usual, four broad hills pass each second.
-        let mut traveller = Traveller::new(System::home());
+        let mut traveller = new(System::home());
         let height = traveller.terrain().globe().radius + 1000.0;
         traveller.camera = Camera::new(START, height, 0.0);
         let movement = Movement {

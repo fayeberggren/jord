@@ -10,7 +10,7 @@ This page lists how far the present game goes. [Plans](plans.md) describes what 
 | Changing the world | No key digs or builds, although [edits](world.md#edits) work inside the game |
 | Ground | One material, and no caves, water, or plants |
 | Light | A star that stands still, no shadows, and a black sky |
-| Space | One star with ten bodies, which all stand still. There are no other stars |
+| Space | One star with ten bodies, which all stand still. All other stars are out of reach |
 | Saving | Nothing is written to disk. Each start shows the same world from the same place |
 | Other players | None |
 | Sound, menus, settings, text on the screen | None |
@@ -29,6 +29,7 @@ wide.
 | Generated ground | From -297 m to 585 m | The [layers](world.md#terrain) of the terrain |
 | Full-size voxels | 224 m from the camera | The box of level 0 |
 | Edits | 14 km from the camera | Only levels 0 to 6 hold them |
+| Stars | 40.000 at once, or magnitude 7,5 | More would cost more and look like noise |
 | Smallest planet | A radius of 2 m | The generator |
 | Sharpness of far levels | Up to 3.170 lines at 85° | Boxes of at most 60 sectors |
 

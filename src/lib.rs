@@ -20,6 +20,7 @@ mod protocol;
 pub mod renderer;
 mod sector;
 mod sky;
+mod starlight;
 pub mod stars;
 pub mod storage;
 pub mod streaming;

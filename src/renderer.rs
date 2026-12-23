@@ -8,6 +8,8 @@ use crate::{
     level::{LEVELS, Patches, TABLE_ENTRIES, TableEntry, Update},
     openness::{self, CUBE_EDGE, FillJob, Openness},
     pass::{Bindings, Kind, Pipeline, Sampler, shader},
+    population::CLASSES,
+    starlight::{StarListUniform, Starlight},
     streaming::{FrameProgress, Streamer},
     universe::Sky,
 };
@@ -83,6 +85,7 @@ enum Draw {
     /// For [`Mode::Normal`].
     InSteps {
         trace: Pipeline,
+        draw_stars: Pipeline,
         shade: Pipeline,
         find_edges: Pipeline,
         smooth_edges: Pipeline,
@@ -98,7 +101,8 @@ const SAMPLED_CUBES_BINDING: u32 = 2;
 const WRITTEN_CUBES_BINDING: u32 = 3;
 const BEAMS_BINDING: u32 = 4;
 const SMOOTHED_BINDING: u32 = 5;
-const _: () = assert!(openness::SCALES as u32 + 4 == STORAGE_IMAGES);
+const STARLIGHT_BINDING: u32 = 6;
+const _: () = assert!(openness::SCALES as u32 + 5 == STORAGE_IMAGES);
 
 /// Images and buffers that depend on the output's size.
 struct Targets {
@@ -109,6 +113,8 @@ struct Targets {
     smoothed: Image,
     hits: Image,
     beams: Image,
+    /// The light of all stars but that of the bodies around the camera.
+    starlight: Image,
     /// What passes leave for later ones, ending in lists of pixels on edges.
     results: Buffer,
 }
@@ -132,6 +138,7 @@ pub struct Renderer {
     slots: Vec<Slot>,
     /// A [`TableEntry`] for each slot of every level.
     table: Buffer,
+    starlight: Starlight,
     pool: vk::CommandPool,
     queries: vk::QueryPool,
     /// Counts finished frames.
@@ -194,6 +201,7 @@ impl Renderer {
                 (Kind::Storage, openness::SCALES as u32),
                 (Kind::Storage, 1),
                 (Kind::Storage, 1),
+                (Kind::Storage, 1),
             ],
             size_of::<Push>(),
         )?;
@@ -204,6 +212,7 @@ impl Renderer {
             draw: match mode {
                 Mode::Normal => Draw::InSteps {
                     trace: compute(shader!("trace.comp"))?,
+                    draw_stars: compute(shader!("draw_stars.comp"))?,
                     shade: compute(shader!("shade.comp"))?,
                     find_edges: compute(shader!("find_edges.comp"))?,
                     smooth_edges: compute(shader!("smooth_edges.comp"))?,
@@ -265,6 +274,7 @@ impl Renderer {
                 targets: None,
                 slots,
                 table,
+                starlight: Starlight::new(gpu.clone()),
                 pool,
                 queries,
                 timeline,
@@ -318,6 +328,10 @@ impl Renderer {
             smoothed: image(COLOUR_FORMAT, storage | vk::ImageUsageFlags::TRANSFER_SRC)?,
             hits: image(vk::Format::R32G32B32A32_UINT, storage)?,
             beams: Image::new(&self.gpu, beams.into(), vk::Format::R32G32_SFLOAT, storage)?,
+            starlight: image(
+                vk::Format::R32_UINT,
+                storage | vk::ImageUsageFlags::TRANSFER_DST,
+            )?,
             results: Buffer::new(
                 &self.gpu,
                 size_of_val(&NO_RESULTS) as u64 + 2 * pixels * size_of::<u32>() as u64,
@@ -329,6 +343,7 @@ impl Renderer {
             (HITS_BINDING, &targets.hits),
             (BEAMS_BINDING, &targets.beams),
             (SMOOTHED_BINDING, &targets.smoothed),
+            (STARLIGHT_BINDING, &targets.starlight),
         ];
         for (binding, image) in bindings {
             // SAFETY: the wait above means that no frame uses the set, and the images
@@ -368,6 +383,8 @@ impl Renderer {
         output: Output,
     ) -> Result<()> {
         self.wait_until_unfinished(FRAMES_IN_FLIGHT - 1)?;
+        let progress = self.progress()?;
+        let stars = self.starlight.update(&sky.stars, progress);
         let targets = (self.targets.as_ref()).ok_or("The renderer has no size yet")?;
         let position = streamer.camera();
         let visible = |level| streamer.visible(level);
@@ -379,6 +396,7 @@ impl Renderer {
             streamer,
             self.table.address,
             self.openness.uniform(position),
+            stars,
         );
         let index = (self.submitted % FRAMES_IN_FLIGHT) as usize;
         let slot = &mut self.slots[index];
@@ -412,6 +430,7 @@ impl Renderer {
                 targets,
                 commands,
                 frame,
+                stars,
                 first_timestamp: index as u32 * TIMESTAMPS,
             };
             recording.record(&update.patches, &jobs, output);
@@ -505,6 +524,7 @@ struct Recording<'a> {
     commands: vk::CommandBuffer,
     /// Address of what the shaders know about the frame.
     frame: u64,
+    stars: [StarListUniform; CLASSES],
     first_timestamp: u32,
 }
 impl Recording<'_> {
@@ -532,6 +552,7 @@ impl Recording<'_> {
         match &compute.draw {
             Draw::InSteps {
                 trace,
+                draw_stars,
                 shade,
                 find_edges,
                 smooth_edges,
@@ -539,6 +560,7 @@ impl Recording<'_> {
             } => {
                 self.over_image(trace);
                 self.timestamp(2, COMPUTE_WRITE.0);
+                self.over_stars(draw_stars);
                 self.over_image(shade);
                 self.timestamp(3, COMPUTE_WRITE.0);
                 self.over_image(find_edges);
@@ -597,8 +619,27 @@ impl Recording<'_> {
             ]
             .map(|(image, before)| image_barrier(image.handle, new, before, COMPUTE_WRITE)),
         );
+        self.empty_starlight();
         self.bind(&self.renderer.compute.trace_beams, 0, 0);
         self.dispatch(beams(self.targets.extent).map(|beams| beams.div_ceil(TILE)));
+    }
+
+    /// Leaves no light of the last frame's stars.
+    fn empty_starlight(&self) {
+        let starlight = self.targets.starlight.handle;
+        let new = [vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL];
+        self.images(&[image_barrier(starlight, new, COMPUTE_READ, COPY_WRITE)]);
+        // SAFETY: guaranteed by the maker.
+        unsafe {
+            self.renderer.gpu.device.cmd_clear_color_image(
+                self.commands,
+                starlight,
+                vk::ImageLayout::GENERAL,
+                &vk::ClearColorValue { uint32: [0; 4] },
+                &[COLOUR],
+            );
+        }
+        self.memory(&[COPY_WRITE], &[COMPUTE_READ, COMPUTE_WRITE]);
     }
 
     /// Runs a pass over the whole image, after all that came before.
@@ -606,6 +647,19 @@ impl Recording<'_> {
         self.memory(&[COMPUTE_WRITE], &[COMPUTE_READ]);
         self.bind(pass, 0, 0);
         self.dispatch(tiles(self.targets.extent));
+    }
+
+    /// Runs a pass over the stars of every class.
+    fn over_stars(&self, pass: &Pipeline) {
+        /// Stars in a group. Matches the shader.
+        const GROUP: u32 = 64;
+        self.memory(&[COMPUTE_WRITE], &[COMPUTE_READ]);
+        for (class, list) in self.stars.iter().enumerate() {
+            if list.count > 0 {
+                self.bind(pass, class, 0);
+                self.dispatch([list.count.div_ceil(GROUP), 1]);
+            }
+        }
     }
 
     /// Runs a pass over each of the two lists of pixels on edges, one after the other.

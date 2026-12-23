@@ -16,6 +16,7 @@ use jord::{
     gpu::{Buffer, Gpu, GpuBlocks, Image, Instance, Reader, Result},
     level::Update,
     renderer::{COLOUR_FORMAT, FRAMES_IN_FLIGHT, GpuTime, Mode, Output, Renderer},
+    stars::Stars,
     storage::SectorStorage,
     streaming::Streamer,
     universe::System,
@@ -87,6 +88,7 @@ struct Headless {
     system: System,
     /// The one that cameras are relative to.
     body: usize,
+    stars: Stars,
     streamer: Streamer,
     renderer: Renderer,
     gpu: Arc<Gpu>,
@@ -111,6 +113,7 @@ impl Headless {
         let world = World::new(system.bodies[body].terrain);
         let streamer = Streamer::new(world, storage, WORKERS, || {})?;
         Ok(Self {
+            stars: Stars::new(system.star, || {})?,
             system,
             body,
             streamer,
@@ -134,6 +137,7 @@ impl Headless {
     }
     fn settle(&mut self, camera: &Camera) -> Result<()> {
         let start = Instant::now();
+        (self.stars).complete(self.system.place(self.body, camera.position));
         loop {
             self.stream(camera)?;
             // Loading only needs frames to pass, not to be seen.
@@ -155,7 +159,7 @@ impl Headless {
             acquired: None,
             finished: None,
         };
-        let sky = self.system.sky(self.body, camera.position);
+        let sky = (self.system).sky(self.body, camera.position, &self.stars);
         let (streamer, update) = (&self.streamer, &mut self.update);
         // SAFETY: the target is dropped after the renderer, which waits for its frames.
         unsafe { (self.renderer).render(camera, &sky, streamer, update, output) }

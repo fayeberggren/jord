@@ -21,6 +21,7 @@ const int path_terms = 7;
 const float path_reach = 0.25;
 const int corner_terms = 8;
 const int most_balls = 16;
+const int star_classes = 14;
 const int slots = 64;            // Sectors along each edge of a level.
 const int groups = slots / 4;
 const int cell_limit = slots * 256;
@@ -105,6 +106,22 @@ struct Ball {
     float glow;              // One for a star.
     float roughness;         // As in `Plane`, for all of its hills.
 };
+// As in src/stars.rs.
+struct ListedStar {
+    ivec3 place;             // In units of its list.
+    float light;             // One unit away, relative to that of a star of magnitude zero.
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer ListedStars {
+    ListedStar at[];
+};
+// The stars of one class of brightness that can be seen, as in src/starlight.rs.
+struct StarList {
+    ListedStars stars;
+    ivec3 camera;            // Where the camera is in units of the list: whole ones,
+    uint count;
+    vec3 camera_fraction;    // and the rest.
+    uint own;                // The star of the bodies, which is one of the balls.
+};
 layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Frame {
     vec3 right;              // Scaled so that the image spans -1 to 1.
     float radius;            // Of the planet at sea level, in voxels as high as there.
@@ -132,6 +149,11 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Fra
     float cap_angle;         // and that as seen from the planet's centre.
     vec2 from_corner;        // The way from the closest corner to the camera, but for the cap.
     Ball balls[most_balls];  // Those further back come first.
+    StarList stars[star_classes];
+    // The camera's directions along the axes that count for stars: right, down, and forward. The
+    // first two are as long as something that is as far away as wide has pixels.
+    vec3 star_axes[3];
+    float least_light;       // That of the faintest stars to be shown, which is black.
     Level levels[level_count];
     Scale scales[scale_count];
     Contents groups[level_count * groups * groups * groups];
@@ -152,7 +174,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) buffer Results {
 layout(push_constant, scalar) uniform Push {
     Frame frame;
     Results results;
-    uint scale_index;
+    uint scale_index;        // Or that of a class of stars.
     uint first_job;
 };
 

@@ -103,6 +103,7 @@ On the graphics card, for each frame:
 | Light on ground with hidden hills, and on the smooth ball | O(16 slopes) | `relief_light` in [relief.glsl](../shaders/relief.glsl) |
 | Openness of a point | O(openness cubes), 14 | `openness_at` in [openness.glsl](../shaders/openness.glsl) |
 | Measuring openness | O(measurements that changed · 64 leaves) | [openness.comp](../shaders/openness.comp) |
+| Stars | O(1) for each listed star, about 90.000 | [draw_stars.comp](../shaders/draw_stars.comp) |
 | Finding edges | O(pixels · 4 neighbours) | [find_edges.comp](../shaders/find_edges.comp) |
 | Smoothing a pixel between near faces | O(16 places · 4 neighbours) | [smooth_edges.comp](../shaders/smooth_edges.comp) |
 | Tracing a pixel that this leaves | O(4 rays · steps), at most 64 steps each | [trace_edges.comp](../shaders/trace_edges.comp) |
@@ -118,6 +119,7 @@ On the processor, only when something changes:
 | Moving a level's box | O(64² sector columns · (16 groups + log waiting jobs)) | [level.rs](../src/level.rs) |
 | Adding or taking a job | O(log waiting jobs) | [workers.rs](../src/workers.rs) |
 | Choosing which openness to measure | O(blocks of the cubes that move or have changed), 16³ for each | [openness.rs](../src/openness.rs) |
+| Making a list of stars | O(stars in it) | [population.rs](../src/population.rs) |
 | Looking up a voxel in the world | O(log edited chunks) | [world.rs](../src/world.rs) |
 | Editing a voxel | O(log edited chunks + 64²) | [world.rs](../src/world.rs) |
 

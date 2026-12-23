@@ -8,7 +8,9 @@ use crate::{
     globe::{self, Chart},
     level::{Contents, Groups, LEVELS, LevelBox},
     openness::{FillJob, JOBS, SCALES, ScaleUniform},
+    population::CLASSES,
     sky::{self, BallUniform, Ground},
+    starlight::StarListUniform,
     streaming::Streamer,
     torus::slot,
     universe::{MOST_BODIES, Sky},
@@ -111,6 +113,9 @@ pub struct FrameUniform {
     cap_angle: f32,
     from_corner: [f32; 2],
     balls: [BallUniform; MOST_BODIES],
+    stars: [StarListUniform; CLASSES],
+    star_axes: [[f32; 3]; 3],
+    least_light: f32,
     levels: [LevelUniform; LEVELS],
     scales: [ScaleUniform; SCALES],
 }
@@ -130,6 +135,7 @@ impl FrameUniform {
         streamer: &Streamer,
         table: u64,
         scales: [ScaleUniform; SCALES],
+        stars: [StarListUniform; CLASSES],
     ) -> Self {
         let half_height = camera.half_height();
         let half_width = half_height * image[0] as f32 / image[1] as f32;
@@ -194,7 +200,8 @@ impl FrameUniform {
             right: right.map(|axis| axis * half_width),
             radius: (globe.radius / VOXEL_EDGE) as f32,
             up: above.map(|axis| axis * half_height),
-            distance: distance as f32,
+            // Beyond that, squares of it would not fit into 32 bits, and there is nothing to be seen.
+            distance: distance.min(1e18) as f32,
             forward: ahead,
             pixel: 2.0 * half_height / image[1] as f32,
             sun: on_map(sky.sun),
@@ -215,10 +222,25 @@ impl FrameUniform {
             cap_angle: globe::cap_angle() as f32,
             from_corner: single(corners[0].uncapped_way()),
             balls,
+            stars,
+            star_axes: star_axes(camera, image[1]),
+            least_light: sky.stars.least_light as f32,
             levels,
             scales,
         }
     }
+}
+
+/// The camera's directions to the right, down, and ahead. The first two are as long as something as
+/// far away as wide has pixels in an image of that height.
+fn star_axes(camera: &Camera, height: u32) -> [[f32; 3]; 3] {
+    let focal = 0.5 * f64::from(height) / f64::from(camera.half_height());
+    let [right, above, ahead] = [camera.right(), camera.above, camera.ahead];
+    [
+        right.map(|axis| (axis * focal) as f32),
+        above.map(|axis| (-axis * focal) as f32),
+        ahead.map(|axis| axis as f32),
+    ]
 }
 
 /// How much the grid itself bends rays at the ground, as the reciprocal of a radius in metres:
@@ -304,7 +326,8 @@ mod tests {
         let mut frame = fields!(
             FrameUniform: right, radius, up, distance, forward, pixel, sun, image, range,
             top, roughness, broadest_waves, axes, first_level, end_level, corner_count, ball_count,
-            table, chart, corners, cap, cap_angle, from_corner, balls, levels, scales
+            table, chart, corners, cap, cap_angle, from_corner, balls, stars, star_axes,
+            least_light, levels, scales
         );
         for (name, offset) in [("groups", GROUPS_OFFSET), ("jobs", JOBS_OFFSET)] {
             frame.push(Field {

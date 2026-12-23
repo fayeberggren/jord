@@ -30,6 +30,38 @@ stays where it is. They are all of the same white material, and each has hills o
 A sprint from one body to any other in sight takes less than a minute, because your
 [speed](movement.md#speed) grows with the distance to the closest surface.
 
+## Other stars
+
+Every dot of light in the sky is one of the galaxy's 30 thousand million stars, at its real
+distance. Like [terrain](world.md#terrain), they follow from fixed numbers.
+
+[population.rs](../src/population.rs) spreads the stars. The galaxy is a flat disc with a bulge in
+its middle, about as large as ours, and the first star stands 8.200 parsecs from its middle, as the
+sun does. One parsec is 3,26 light-years. How many stars there are of each brightness follows from
+counts of the stars around the sun, so the first sky holds about as many bright ones as the real
+one. There is no dust, so more faint ones are seen: 41.000 instead of 24.000.
+
+Stars of similar brightness form one of 14 classes. Each class doubles the distance from which the
+one before can be seen. It has its own lattice of cubic cells, and each cell holds stars by a
+random number that follows from its place. The brighter the class, the fewer its stars and the
+larger its cells, up to 4.800 parsecs wide. So all stars that can be seen are found in O(stars that
+can be seen), and none of the other 30 thousand million is ever looked at.
+
+[stars.rs](../src/stars.rs) keeps one list for each class. It reaches a quarter further than its
+stars can be seen, and a thread of its own makes a new one before you get to the end of that. The
+lists around the first star hold 90.000 stars, which take 1,4 megabytes.
+
+### How stars look
+
+[draw_stars.comp](../shaders/draw_stars.comp) adds the light of each star in the lists to the
+pixels around its place. A star's brightness follows from how much light it gives and from how far
+away it is. The eye sees stars that differ by a factor of thousands at once, and so does the image:
+the light of a star of magnitude 0 is nearly white, and one of magnitude 5 is a dark grey. Those of
+magnitude 7,5 are black, so no star ever appears or vanishes all at once.
+
+Where more than 40.000 stars would be brighter than that, such as in the middle of the galaxy, the
+limit is a lower magnitude, and dims all of them.
+
 ## Positions
 
 Each position in space is three whole numbers of 128 bits that count steps of 2⁻³² metres, a quarter
@@ -65,13 +97,14 @@ the distances of all bodies.
 [sky.glsl](../shaders/sky.glsl) draws all bodies as balls, those further away first, each lit by the
 star from its true side. They therefore show phases like the moon, and hide what is behind them. The
 body with voxels is one of them. Its ball lies behind the voxels, just below the lowest ground, and
-is black near the ground, so nothing in space shines through ground that has not loaded yet.
+is black near the ground, so nothing in space shines through ground that has not loaded yet. Behind
+all balls are the other stars.
 
 A ball with a radius of less than one pixel becomes a dot, and up to three pixels one turns into the
 other. A dot is never smaller than 1,6 pixels wide, so it neither flickers nor disappears while the
 view moves. It hides no more of what is behind it than the ball would. It is as bright as the side
-of the ball that you see is on average. Once the light of its whole lit side becomes weaker than
-that of a star of magnitude 0, it fades. That light follows from its size, its distance, and how far
-away the star is. The star's own disc is white.
+of the ball that you see is on average, but fades like a [star](#how-stars-look) that gives as much
+light. That light follows from its size, its distance, and how far away the star is. The star's own
+disc is white.
 
-Drawing the sky costs O(bodies) for each pixel that shows it.
+Drawing the sky costs O(bodies) for each pixel that shows it, and O(1) for each listed star.

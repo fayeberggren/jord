@@ -1,6 +1,7 @@
 //! Which bodies there are in space, where they are, and how bright.
 
 use crate::{
+    stars::{Stars, StarsInView},
     terrain::{DEFAULT_SEED, Terrain},
     vector::{Vector, cross, dot, length, sum, unit},
     view::loading_height,
@@ -187,8 +188,12 @@ impl System {
             .fold(f64::INFINITY, f64::min)
     }
 
-    /// What such a camera sees. O(bodies).
-    pub fn sky(&self, now: usize, position: Vector) -> Sky {
+    /// Where such a camera is.
+    pub fn place(&self, now: usize, position: Vector) -> Location {
+        self.bodies[now].location.beside(position)
+    }
+    /// What such a camera sees, with the stars around it. O(bodies).
+    pub fn sky(&self, now: usize, position: Vector, stars: &Stars) -> Sky {
         let star = self.star;
         let sunlight = |to: Location| unit(star.location.from(to));
         let ball = |body: &Body| {
@@ -213,6 +218,7 @@ impl System {
             sun: sunlight(self.bodies[now].location),
             ground: now,
             balls: self.bodies.iter().map(ball).chain([star]).collect(),
+            stars: stars.in_view(self.place(now, position), self.star.location),
         }
     }
 }
@@ -249,13 +255,14 @@ impl Ball {
 }
 
 /// What a camera sees in space.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Sky {
     /// The direction from the body that the camera is relative to to the star.
     pub sun: Vector,
     /// Which of the balls that is.
     pub ground: usize,
     pub balls: Vec<Ball>,
+    pub stars: StarsInView,
 }
 
 #[cfg(test)]
@@ -310,7 +317,8 @@ mod tests {
     #[test]
     fn the_sun_and_the_moon_are_as_bright_as_ours() {
         let system = System::home();
-        let sky = system.sky(0, START.map(|axis| axis * (EARTH_RADIUS + 2.0)));
+        let stars = Stars::new(system.star, || {}).unwrap();
+        let sky = system.sky(0, START.map(|axis| axis * (EARTH_RADIUS + 2.0)), &stars);
         assert!(length(sum([(1.0, sky.sun), (-1.0, unit(SUN))])) < 1e-9);
         let magnitude = |light: f64| -2.5 * light.log10();
         let star = sky.balls.last().unwrap();

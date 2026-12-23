@@ -1,4 +1,4 @@
-// What can be seen beyond the voxels: black space with a star and the bodies around it.
+// What can be seen beyond the voxels: black space with stars, and the bodies around one of them.
 #ifndef SKY_GLSL
 #define SKY_GLSL
 #include "lighting.glsl"
@@ -34,11 +34,28 @@ const vec2 dot_size = vec2(1.0, 3.0);
 // The radius of the smallest dot in pixels. Its light stays the same wherever it is among those.
 const float least_dot = 0.8;
 
+// The light of all listed stars in each pixel, in fractions of one.
+layout(set = 0, binding = 6, r32ui) uniform uimage2D starlight;
+const float starlight_scale = 131072.0;
+
+// How bright a dot is shown whose light is that many times as much as that of a star of magnitude
+// zero. Dim light grows this much, and bright light never quite reaches white, so the image shows
+// both at once.
+const float starlight_gain = 20.0;
+float shown(float light)
+{
+    return 1.0 - 1.0 / (1.0 + starlight_gain * light);
+}
+
+// How much of a pixel a dot covers. O(1).
+float dot_coverage(float radius, vec2 pixel, vec2 place)
+{
+    return clamp(radius - distance(pixel, place) + 0.5, 0.0, 1.0);
+}
 // The light at a pixel with a dot in front of what gives `behind`. O(1).
 float light_with_dot(Ball ball, vec2 pixel, float behind)
 {
-    float radius = max(ball.size, least_dot);
-    float coverage = clamp(radius - distance(pixel, ball.pixel) + 0.5, 0.0, 1.0);
+    float coverage = dot_coverage(max(ball.size, least_dot), pixel, ball.pixel);
     // A ball smaller than its dot hides only so much of what is behind it.
     float share = min(ball.size / least_dot, 1.0);
     float front = mix(max(behind, ball.dot_light), ball.dot_light, share * share);
@@ -81,7 +98,7 @@ vec3 sky_colour(vec3 direction)
     vec2 place = vec2(dot(direction, frame.right), -dot(direction, frame.up))
         / (depth * vec2(dot(frame.right, frame.right), dot(frame.up, frame.up)));
     vec2 pixel = (place * 0.5 + 0.5) * frame.image;
-    float light = 0.0;
+    float light = min(float(imageLoad(starlight, ivec2(pixel)).x) / starlight_scale, 1.0);
     for (uint i = 0u; i < frame.ball_count; ++i) {
         Ball ball = frame.balls[i];
         float roundness = smoothstep(dot_size.x, dot_size.y, ball.size);

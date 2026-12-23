@@ -1,0 +1,42 @@
+#version 460
+
+// Adds the light of the listed stars of one class to the pixels that show the sky. O(1) for each
+// star.
+
+#include "hit.glsl"
+#include "image.glsl"
+#include "sky.glsl"
+
+layout(local_size_x = 64) in;
+
+void main()
+{
+    StarList list = frame.stars[scale_index];
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= list.count || index == list.own) {
+        return;
+    }
+    ListedStar star = list.stars.at[index];
+    // In units of the list. The whole numbers leave out what is the same for the camera and the
+    // star, so the way is exact however far it leads.
+    vec3 way = vec3(star.place - list.camera) - list.camera_fraction;
+    float depth = dot(way, frame.star_axes[2]);
+    float light = star.light / dot(way, way) - frame.least_light;
+    if (depth <= 0.0 || light <= 0.0) {
+        return;
+    }
+    vec2 place = 0.5 * frame.image
+        + vec2(dot(way, frame.star_axes[0]), dot(way, frame.star_axes[1])) / depth;
+    if (any(lessThan(place, vec2(-2.0))) || any(greaterThan(place, frame.image + 2.0))) {
+        return;
+    }
+    float brightness = shown(light) * starlight_scale;
+    for (int i = 0; i < 9; ++i) {
+        ivec2 pixel = ivec2(floor(place)) + ivec2(i % 3, i / 3) - 1;
+        float coverage = dot_coverage(least_dot, vec2(pixel) + 0.5, place);
+        if (coverage > 0.0 && is_in_image(pixel) && all(greaterThanEqual(pixel, ivec2(0)))
+            && !is_hit(imageLoad(hits, pixel))) {
+            imageAtomicAdd(starlight, pixel, uint(coverage * brightness));
+        }
+    }
+}

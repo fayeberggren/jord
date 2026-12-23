@@ -11,7 +11,7 @@ size. A still camera therefore gives a still image.
 ```mermaid
 flowchart LR
     O[Openness] --> S
-    B[Beams] --> R[Rays] --> S[Shading] --> F[Finding edges] --> M[Smoothing edges] --> T[Tracing edges] --> C[Copy to the window]
+    B[Beams] --> R[Rays] --> D[Stars] --> S[Shading] --> F[Finding edges] --> M[Smoothing edges] --> T[Tracing edges] --> C[Copy to the window]
 ```
 
 | Step | Shader | What it does |
@@ -19,6 +19,7 @@ flowchart LR
 | Openness | [openness.comp](../shaders/openness.comp) | Measures how much of the space around the camera is solid, only where that has changed |
 | Beams | [trace_beams.comp](../shaders/trace_beams.comp) | Finds the stretch of each ray on which it could meet anything |
 | Rays | [trace.comp](../shaders/trace.comp) | Finds the voxel face behind each pixel |
+| Stars | [draw_stars.comp](../shaders/draw_stars.comp) | Adds up the light of the [stars](space.md#how-stars-look) in the pixels without a face |
 | Shading | [shade.comp](../shaders/shade.comp) | Turns that face into a colour |
 | Finding edges | [find_edges.comp](../shaders/find_edges.comp) | Lists the pixels that an edge crosses |
 | Smoothing edges | [smooth_edges.comp](../shaders/smooth_edges.comp) | Works out from the faces around such a pixel how much of it each one fills |
@@ -144,6 +145,7 @@ finds out from the voxels, so such a filter would only bend edges that are right
 Light is added up in linear units, which is how light behaves. Each step stores its colours as
 sRGB, the display's own scale, with 8 bits for each of red, green, and blue. Smoothing turns them
 back into linear units before it averages them. There is no fog, and distance changes no colour.
-The sky is black, and shows the star and all [bodies](space.md#bodies-from-afar) around it.
+The sky is black, and shows [stars](space.md#other-stars) and the closest one's
+[bodies](space.md#bodies-from-afar).
 
 The finished image then goes [to the window](window.md#sharing-images-with-the-compositor).

@@ -4,6 +4,7 @@
 
 use crate::{
     camera::Camera,
+    population::{FAINTEST, brighter},
     universe::{Ball, MOST_BODIES, Sky},
     vector::{Vector, dot, length},
 };
@@ -13,6 +14,8 @@ use crate::{
 const SUNLIGHT: f64 = 0.71;
 const SKYLIGHT: f64 = 0.35;
 const GRAIN_STRENGTH: f64 = 0.15;
+/// How much dim light grows. Matches the shaders.
+const STARLIGHT_GAIN: f64 = 20.0;
 /// Less light than this leaves a pixel black.
 const LEAST_LIGHT: f64 = 0.5 / 255.0 / 12.92;
 
@@ -62,7 +65,7 @@ pub fn balls(
             let tangent = ball.tangent()?;
             let distance = length(ball.way);
             let size = ball.radius / distance * focal;
-            let dot_light = dot_light(&ball, distance);
+            let dot_light = dot_light(&ball, distance, sky.stars.least_light);
             if size < 1.0 && dot_light < LEAST_LIGHT {
                 return None;
             }
@@ -97,11 +100,17 @@ pub fn balls(
     (seen.len() as u32, balls)
 }
 
+/// How bright a dot is shown that gives some light, relative to a star of magnitude zero, where the
+/// faintest dots give `least`. Matches the shaders.
+fn shown(light: f64, least: f64) -> f64 {
+    let light = STARLIGHT_GAIN * (light - least).max(0.0);
+    1.0 - 1.0 / (1.0 + light)
+}
 /// How bright the dot is that stands for a ball too small to be seen as one: as bright as the
-/// ball if its light allows for that. A dot of a star of magnitude zero is white.
-fn dot_light(ball: &Ball, distance: f64) -> f64 {
+/// ball if its light allows for that. Stars that give `least_light` are black.
+fn dot_light(ball: &Ball, distance: f64, least_light: f64) -> f64 {
     if ball.sun.is_none() {
-        return ball.light.min(1.0);
+        return shown(ball.light, least_light);
     }
     // Of a ball that scatters light evenly, and faces the camera with the side that is lit, the
     // middle is 3/2 times as bright as the mean.
@@ -110,13 +119,16 @@ fn dot_light(ball: &Ball, distance: f64) -> f64 {
     let relief = 1.0 - 0.35 * f64::from(ball.roughness);
     let mean = (1.0 - 0.5 * GRAIN_STRENGTH) * relief * (sunlight + SKYLIGHT);
     let share = ball.radius / distance;
-    mean * (ball.light * share * share).min(1.0)
+    mean * shown(ball.light * share * share, brighter(FAINTEST, 0.0))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::glsl::{self, fields};
+    use crate::{
+        glsl::{self, fields},
+        stars::StarsInView,
+    };
 
     /// Looks along z, with x to the right.
     fn camera() -> Camera {
@@ -132,6 +144,7 @@ mod tests {
             sun: [0.0, 1.0, 0.0],
             ground: 0,
             balls,
+            stars: StarsInView::none(),
         };
         let single = |way: Vector| way.map(|axis| axis as f32);
         let (count, balls) = super::balls(&sky, ground, &camera(), [200, 100], single);
@@ -163,6 +176,7 @@ mod tests {
             ("sunlight", SUNLIGHT),
             ("skylight", SKYLIGHT),
             ("grain_strength", GRAIN_STRENGTH),
+            ("starlight_gain", STARLIGHT_GAIN),
         ]);
     }
 
@@ -195,8 +209,10 @@ mod tests {
         // A quarter of the image above its middle.
         assert!((near.pixel[0] - 100.0).abs() < 1e-3 && (near.pixel[1] - 25.0).abs() < 1e-3);
         assert!((near.size - 50.0 / 1.25f32.sqrt() / 1e3).abs() < 1e-6);
-        let far = at(1e6, 1e10).unwrap();
-        assert!((f64::from(far.dot_light) - mean * 1e-2 / 1.25).abs() < 1e-5);
+        // As much light as from a star of magnitude 5.
+        let far = at(1e6, 1.25e10).unwrap();
+        let light = 20.0 * (1e-2 - 1e-3);
+        assert!((f64::from(far.dot_light) - mean * light / (1.0 + light)).abs() < 1e-5);
         // The black ground is all that is left.
         assert_eq!(at(1e8, 1e10).unwrap().radius, 9.0);
     }

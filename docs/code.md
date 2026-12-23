@@ -26,6 +26,7 @@
 | `src/workers.rs` | Building sectors in the background |
 | `src/bits.rs`, `src/vectorised.rs` | Masks of 64 bits, loops compiled for each kind of processor |
 | `src/frame.rs`, `src/sky.rs` | What the shaders know about a frame, and about the balls in the sky |
+| `src/starlight.rs` | The lists of stars that the shaders read |
 | `src/openness.rs` | Which parts of the openness cubes to measure |
 | `src/renderer.rs`, `src/pass.rs` | The steps of a frame, their pipelines and bindings |
 | `src/presentation.rs` | Images that the graphics card draws and the window shows |
@@ -63,6 +64,8 @@ flowchart LR
     view --> universe --> traveller --> app
     camera --> traveller
     universe --> sky --> frame
+    population --> stars --> traveller
+    stars --> starlight --> renderer
     globe --> placement --> sector
     globe --> view
     globe --> frame
@@ -79,6 +82,7 @@ Neither the world nor the loading knows about Vulkan: `storage` asks for memory,
 | --- | --- |
 | The main one | Window, input, camera, moving the boxes, and telling the graphics card what to draw |
 | `jord-world-0` and further | Building sectors, with lowered priority |
+| `jord-stars` | Making lists of stars |
 
 The main thread hands out jobs through a queue and gets finished sectors through a channel. It
 never waits for a sector. Before a thread builds one, it takes a snapshot of the edits there, so
