@@ -29,8 +29,9 @@ Minecraft at a sensitivity of 57 %.
 
 You fly. There is no gravity, and nothing stops you at a surface: you can pass through the ground
 and look out from inside it. Only the [core](limits.md#how-far-things-reach) of a planet and the
-star stop you, and there is an end to space 10¹⁴ metres from the star. While you are inside solid
-ground, a line of sight shows nothing until it reaches air, so the way through a surface is clear.
+stars stop you, and there is an end to space 10²⁷ metres from the first star. While you are inside
+solid ground, a line of sight shows nothing until it reaches air, so the way through a surface is
+clear.
 
 ### Speed
 
@@ -54,6 +55,24 @@ second. Hills that you fly over would shake your speed otherwise.
 The mouse wheel changes both of these speeds. Two notches up double them, and two notches down halve
 them, from a sixteenth to 64 times as fast. Each start begins with the usual speed. You still slow
 down in front of a surface, but the least speed grows as well, so a fast landing ends in the ground.
+
+### Between stars
+
+A flight to another star takes about half a minute, and about two minutes to the furthest ones that
+you can see. The rule is the same, but asks what lies ahead instead of what is close: you may pass
+beside a star much faster than fly to it. Your speed grows by the factor e, 2,7, in half a second of
+a sprint, or in 2 seconds without. In detail, the furthest that you can get in one second of a
+sprint is the least of these:
+
+- The way to each body and star, times (b/r)⁴ where the way ahead passes it by a distance b larger
+  than r. For a body, r is 1.000 times the distance between Earth and the sun, and 1,75 % of the way
+  to it. For a star, the 1,75 % count up to ten times as much the brighter it is.
+- 300 parsecs, and as much more as you are away from the galaxy's disc.
+
+So if you look at a star and hold `W` and `R`, you arrive there, and slow down on the way as you do
+near the ground. `Stars::ahead` in [stars.rs](../src/stars.rs) looks at all listed stars for this in
+every frame, which costs O(listed stars). Within 1.000 times the distance between Earth and the sun
+from any body, only the closest surface counts, which costs O(bodies).
 
 ### Up and ahead
 

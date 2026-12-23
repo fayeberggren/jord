@@ -8,17 +8,16 @@ The goal is one continuous space with planets, moons, and galaxies at their real
 distances. You could fly from the ground of one planet to that of another without
 loading screens or stand-ins.
 
-The [star and its bodies](space.md) that exist now are the first part of it. The rest builds on
+The [stars and their bodies](space.md) that exist now are the first part of it. The rest builds on
 that:
 
-**Stars and galaxies** follow from the seed, as terrain does. Bright ones are looked up in a large
-region and faint ones only near the camera, so their number stays bounded. Every star that you see
-is a place that you can fly to. The glow of a galaxy is computed from the same density as its stars.
+**Galaxies** follow from the seed, as stars do. The glow of a galaxy is computed from the same
+density as its stars, so its stars take the place of the glow as you fly into it.
 
 Undecided are:
 
 - how bright galaxies are. At their true brightness, the eye sees little more than their cores.
-- how you find a planet among thousands of points of light
+- how you find a planet among thousands of points of light, and the way back home
 
 ## Physics
 

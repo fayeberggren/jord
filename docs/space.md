@@ -1,13 +1,14 @@
 # Space
 
-The game has one star with ten solid bodies around it. All of them are real places at real
-distances: you can fly from the ground of one to that of any other without a loading screen, and
-each is made of [voxels](world.md#the-planet) all the way around.
+The game has a galaxy of 30 thousand million stars, and solid bodies around each of them. All
+of them are real places at real distances: you can fly from the ground of one body to that of any
+other without a loading screen, and each is made of [voxels](world.md#the-planet) all the way
+around.
 
-## Bodies
+## The first star
 
-`System::home` in [universe.rs](../src/universe.rs) lists them. Distances count from middle to
-middle:
+You start near a star like the sun, with ten bodies around it. `System::home` in
+[universe.rs](../src/universe.rs) lists them. Distances count from middle to middle:
 
 | Body | Radius | Place |
 | --- | --- | --- |
@@ -32,8 +33,9 @@ A sprint from one body to any other in sight takes less than a minute, because y
 
 ## Other stars
 
-Every dot of light in the sky is one of the galaxy's 30 thousand million stars, at its real
-distance. Like [terrain](world.md#terrain), they follow from fixed numbers.
+Every dot of light in the sky is a star that you can fly to, with one to eight planets around it.
+Some of the planets have up to three moons. Like [terrain](world.md#terrain), all stars and bodies
+follow from fixed numbers, so the same ones are there whenever you come back.
 
 [population.rs](../src/population.rs) spreads the stars. The galaxy is a flat disc with a bulge in
 its middle, about as large as ours, and the first star stands 8.200 parsecs from its middle, as the
@@ -50,6 +52,9 @@ can be seen), and none of the other 30 thousand million is ever looked at.
 [stars.rs](../src/stars.rs) keeps one list for each class. It reaches a quarter further than its
 stars can be seen, and a thread of its own makes a new one before you get to the end of that. The
 lists around the first star hold 90.000 stars, which take 1,4 megabytes.
+
+A star's planets appear once it is the closest one, and closer than 4.000 times the distance
+between Earth and the sun. From there, they are far too faint to be seen.
 
 ### How stars look
 

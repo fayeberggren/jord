@@ -2,22 +2,29 @@
 
 use crate::{
     camera::{Camera, Movement, Surroundings},
-    stars::Stars,
+    stars::{NEAR, Stars},
     terrain::Terrain,
-    universe::{Sky, System},
-    vector::{length, sum},
+    universe::{LEAD, Location, Sky, Star, System},
+    vector::{Vector, length, sum, unit},
     world::START,
 };
 use std::io;
 
-/// Metres from the star beyond which there is nothing to fly to.
-const FURTHEST: f64 = 1e14;
+/// Metres from a star beyond which there is nothing to fly to.
+const FURTHEST: f64 = 1e27;
+/// A fast way may lead e times as far at once after such a share of the time that it takes.
+const GROWTH: f64 = 0.5;
+/// Where less far is right all of a sudden, it leads e times less far after such a share of that
+/// time, or of a second if that is less.
+const DECLINE: f64 = 1.0 / 12.0;
 
 /// Seconds in which most of a change of the ground below the camera begins to count for its speed.
 const EVENING: f64 = 1.0;
 
-/// A camera among the bodies around a star.
+/// A camera among stars and the bodies around them.
 pub struct Traveller {
+    /// The star that is the closest one, and what belongs to it. Between stars, it is the last one
+    /// that was.
     system: System,
     /// The body that the camera's place is relative to.
     now: usize,
@@ -26,6 +33,8 @@ pub struct Traveller {
     /// in metres.
     ground: f64,
     stars: Stars,
+    /// How far the way that the camera is on leads at once, or 0 while it stands.
+    reach: f64,
 }
 impl Traveller {
     /// Two metres above the ground of the first body, looking slightly down. `notify` runs on
@@ -38,6 +47,7 @@ impl Traveller {
             camera: Camera::new(START, ground + 2.0, f64::to_radians(-15.0)),
             ground,
             stars: Stars::new(System::home().star, notify)?,
+            reach: 0.0,
         })
     }
     /// That of the body which the camera's place is relative to.
@@ -51,34 +61,36 @@ impl Traveller {
     /// Keeps the stars right for where the camera is. Returns whether there are other ones to be
     /// seen now. O(1).
     pub fn update_stars(&mut self) -> bool {
-        let place = self.system.place(self.now, self.camera.position);
-        self.stars.follow(place)
+        self.stars.follow(self.place())
+    }
+    fn place(&self) -> Location {
+        self.system.place(self.now, self.camera.position)
     }
     /// O(BLOCK_EDGE + bodies).
     fn surroundings(&self) -> Surroundings {
         let around = Surroundings::above(self.terrain(), self.camera.position);
         let clearance = self.system.clearance(self.now, self.camera.position);
         Surroundings {
-            clearance: around.clearance.min(clearance),
+            reach: around.reach.min(clearance),
             ..around
         }
     }
 
-    /// The same, but the clearance follows hills that pass below only slowly, or they would shake
+    /// The same, but the reach follows hills that pass below only slowly, or they would shake
     /// the speed. O(BLOCK_EDGE + bodies).
     fn even_surroundings(&mut self, elapsed: f64) -> Surroundings {
         let around = self.surroundings();
         self.ground += (around.ground - self.ground) * (1.0 - (-elapsed / EVENING).exp());
         let distance = length(self.camera.position);
         // In the ground, there is none.
-        let clearance = if distance > around.ground {
+        let reach = if distance > around.ground {
             (distance - self.ground).max(0.0)
         } else {
             0.0
         };
         let others = self.system.clearance(self.now, self.camera.position);
         Surroundings {
-            clearance: clearance.min(others),
+            reach: reach.min(others),
             ..around
         }
     }
@@ -91,15 +103,30 @@ impl Traveller {
         }
     }
     /// Moves for `elapsed` seconds. Returns whether the camera's place is relative to another body
-    /// now. O(BLOCK_EDGE + bodies).
+    /// now. O(BLOCK_EDGE + bodies), and O(stars) far away from any body.
     pub fn go(&mut self, movement: Movement, elapsed: f32) -> bool {
+        let mut around = self.even_surroundings(f64::from(elapsed));
         let place = self.camera.position;
-        let around = self.even_surroundings(f64::from(elapsed));
+        let way = self.camera.way(movement, &around);
+        let mut close = None;
+        if length(way) < 1e-6 {
+            self.reach = 0.0;
+        } else if around.reach <= NEAR {
+            self.reach = around.reach;
+        } else {
+            let elapsed = f64::from(elapsed);
+            close = self.go_faster(unit(way), elapsed, movement.seconds(), around.reach);
+            around.reach = self.reach;
+        }
         self.camera.update(movement, elapsed, &around);
         if self.camera.position == place {
             return false;
         }
         self.stay_around_the_star();
+        if let Some(star) = close {
+            self.enter(System::of(star));
+            return true;
+        }
         let before = self.system.bodies[self.now];
         let next = self.system.closest(self.now, self.camera.position);
         if next == self.now {
@@ -110,6 +137,39 @@ impl Traveller {
         self.now = next;
         self.ground = self.surroundings().ground;
         true
+    }
+    /// Finds out how far a way in some direction may lead at once that takes some `seconds`, when
+    /// the closest body is `clearance` metres away. Returns the star next to which the camera is,
+    /// if it is another one. O(stars).
+    fn go_faster(
+        &mut self,
+        direction: Vector,
+        elapsed: f64,
+        seconds: f64,
+        clearance: f64,
+    ) -> Option<Star> {
+        let ahead = self.stars.ahead(self.place(), direction);
+        let bodies = (self.system).reach(self.now, self.camera.position, direction);
+        let most = ahead.reach.min(bodies);
+        // Any way begins as if it led to the nearest thing.
+        let faster = (self.reach * (elapsed / (GROWTH * seconds)).exp())
+            .max(clearance.min(ahead.nearest))
+            .min(most);
+        self.reach = faster.max(self.reach * (-elapsed / (DECLINE * seconds.min(1.0))).exp());
+        let star = self.system.star;
+        let distance = length((self.system).way(self.now, self.camera.position, star.location));
+        (ahead.close).filter(|_| ahead.nearest < LEAD * distance)
+    }
+    /// Makes another star the one that the camera is next to.
+    fn enter(&mut self, system: System) {
+        let place = self.place();
+        self.system = system;
+        self.now = 0;
+        self.camera.position = place.from(self.system.bodies[0].location);
+        let next = self.system.closest(0, self.camera.position);
+        self.camera.position = place.from(self.system.bodies[next].location);
+        self.now = next;
+        self.ground = self.surroundings().ground;
     }
     /// There is nothing to be seen inside of it, nor far away from it.
     fn stay_around_the_star(&mut self) {
@@ -128,8 +188,8 @@ impl Traveller {
 mod tests {
     use super::*;
     use crate::{
-        universe::Location,
-        vector::{Vector, cross, dot, unit},
+        population::PARSEC,
+        vector::{cross, dot},
     };
 
     const ELAPSED: f32 = 1.0 / 16.0;
@@ -219,7 +279,7 @@ mod tests {
                     hidden += 1;
                     continue;
                 }
-                while traveller.now != index || traveller.surroundings().clearance > 20.0 {
+                while traveller.now != index || traveller.surroundings().reach > 20.0 {
                     let ahead = traveller.camera.ahead;
                     let (moved, _) = traveller.step(SPRINT);
                     // The camera is still where it was among the bodies.
@@ -230,6 +290,36 @@ mod tests {
             }
         }
         assert!(hidden <= 4, "{hidden}");
+    }
+
+    #[test]
+    fn a_sprint_leads_to_any_star_in_sight_and_on_to_its_planets() {
+        let mut traveller = new(System::home());
+        let start = traveller.camera;
+        traveller.stars.complete(traveller.place());
+        let seen = traveller.stars.seen_from(traveller.place());
+        for star in seen.iter().step_by(8000) {
+            traveller.system = System::home();
+            (traveller.now, traveller.camera) = (0, start);
+            traveller.camera.position = START.map(|axis| axis * 1e8);
+            traveller.face(traveller.way(star.location));
+            let parsecs = (length(traveller.way(star.location)) / PARSEC) as f32;
+            let mut seconds = 0.0;
+            while traveller.system.star.location != star.location {
+                traveller.stars.complete(traveller.place());
+                traveller.go(SPRINT, ELAPSED);
+                seconds += ELAPSED;
+                assert!(seconds < 35.0 + parsecs / 25.0, "{star:?}");
+            }
+            let planet = traveller.system.bodies[0].location;
+            let there = seconds;
+            traveller.face(traveller.way(planet));
+            while traveller.now != 0 || traveller.surroundings().reach > 20.0 {
+                traveller.go(SPRINT, ELAPSED);
+                seconds += ELAPSED;
+                assert!(seconds < there + 45.0, "{star:?}");
+            }
+        }
     }
 
     #[test]

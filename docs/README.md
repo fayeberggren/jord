@@ -5,7 +5,7 @@ These pages describe what Jord is and how it works. Each covers one subject.
 | Page | What it covers |
 | --- | --- |
 | [World](world.md) | The planet, its voxels, coordinates, terrain, and edits |
-| [Space](space.md) | The star and the bodies around it, their distances, and how they look from afar |
+| [Space](space.md) | The stars and the bodies around them, their distances, and how they look from afar |
 | [Levels and loading](loading.md) | What is loaded around the camera, in which order, and where it is stored |
 | [Rendering](rendering.md) | How a frame is drawn, from the first ray to the finished image |
 | [Light](light.md) | Where the brightness of a pixel comes from |

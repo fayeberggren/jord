@@ -6,7 +6,7 @@ use crate::{
 };
 use std::f64::consts::{FRAC_PI_2, PI};
 
-/// Metres per second, and seconds in which the camera would reach the closest surface: the
+/// Metres per second, and seconds that it takes to go as far as the surroundings allow for: the
 /// faster of the two counts. The time makes any way through space short, and slows down on
 /// arrival.
 struct Pace {
@@ -54,9 +54,22 @@ pub struct Movement {
     /// How many times to double the usual speed. Below 0, it is halved that often.
     pub haste: f32,
 }
+impl Movement {
+    fn pace(&self) -> Pace {
+        if self.sprinting { SPRINT } else { WALK }
+    }
+    /// How many times as fast as usual it is.
+    fn factor(&self) -> f64 {
+        f64::from(self.haste).exp2()
+    }
+    /// How long it takes to go as far as the surroundings allow for.
+    pub fn seconds(&self) -> f64 {
+        self.pace().seconds / self.factor()
+    }
+}
 
 /// What a camera's way depends on besides the player: the body that it is relative to, and how
-/// close the next surface is. All in metres.
+/// much space there is. All in metres.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Surroundings {
     /// Of the body at sea level.
@@ -65,9 +78,9 @@ pub struct Surroundings {
     pub core: f64,
     /// How far from its centre the ground above or below the camera is.
     pub ground: f64,
-    /// To the closest surface of any body, or 0 below the ground, so that nobody gets deep into it
-    /// by accident.
-    pub clearance: f64,
+    /// How far a fast way may lead at once: to the closest surface, or further through empty
+    /// space. It is 0 below the ground, so that nobody gets deep into it by accident.
+    pub reach: f64,
 }
 impl Surroundings {
     /// At some place around a body with nothing else near. O(BLOCK_EDGE).
@@ -78,7 +91,7 @@ impl Surroundings {
             radius: terrain.globe().radius,
             core: terrain.globe().core(),
             ground,
-            clearance: (distance - ground).max(0.0),
+            reach: (distance - ground).max(0.0),
         }
     }
     /// How much of the way up is the body's, from 0 to 1, at some distance from its centre. At 1,
@@ -165,10 +178,8 @@ impl Camera {
         dot(self.ahead, self.up()).clamp(-1.0, 1.0).asin()
     }
 
-    /// Moves and turns for `elapsed` seconds.
-    pub fn update(&mut self, m: Movement, elapsed: f32, around: &Surroundings) {
-        let pace = if m.sprinting { SPRINT } else { WALK };
-        let seconds = f64::from(elapsed);
+    /// Where a movement leads: to the right and up, and ahead.
+    fn ways(&self, m: Movement, around: &Surroundings) -> [Vector; 2] {
         let distance = length(self.position);
         let [rightward, upward, forward] = [m.rightward, m.upward, m.forward].map(f64::from);
         let hold = around.hold(distance);
@@ -178,15 +189,27 @@ impl Camera {
             (upward, between(self.above, self.up(), hold)),
         ]);
         let ahead = between(self.ahead, self.heading(), levelness).map(|axis| axis * forward);
-        let share = length(sum([(1.0, aside), (1.0, ahead)]));
+        [aside, ahead]
+    }
+    /// The direction in which a movement leads. Its length is of no use, but 0 leads nowhere.
+    pub fn way(&self, m: Movement, around: &Surroundings) -> Vector {
+        sum(self.ways(m, around).map(|way| (1.0, way)))
+    }
+    /// Moves and turns for `elapsed` seconds.
+    pub fn update(&mut self, m: Movement, elapsed: f32, around: &Surroundings) {
+        let pace = m.pace();
+        let seconds = f64::from(elapsed);
+        let share = length(self.way(m, around));
         if share > 1e-6 {
-            let seconds = seconds * f64::from(m.haste).exp2();
+            let distance = length(self.position);
+            let hold = around.hold(distance);
+            let levelness = around.levelness(distance, self.pitch());
             // However few frames there are, none leads as far as the closest surface.
-            let share_of_clearance = (seconds / pace.seconds).min(0.5);
-            let metres = (pace.speed * seconds).max(around.clearance * share_of_clearance);
+            let share_of_reach = (seconds / m.seconds()).min(0.5);
+            let metres = (pace.speed * m.factor() * seconds).max(around.reach * share_of_reach);
             // Two ways that nearly cancel each other out are slow, not one fast way to the side.
             let [aside, ahead] =
-                [aside, ahead].map(|way| way.map(|axis| axis * metres / share.max(1.0)));
+                (self.ways(m, around)).map(|way| way.map(|axis| axis * metres / share.max(1.0)));
             self.go(aside, hold, hold, around.core);
             // Where the way ahead leads along the view, turning the view would bend it.
             self.go(ahead, levelness, hold * levelness, around.core);
@@ -340,7 +363,7 @@ mod tests {
             radius,
             core: 0.0,
             ground: radius,
-            clearance: (length(camera.position) - radius).max(0.0),
+            reach: (length(camera.position) - radius).max(0.0),
         }
     }
     /// Lets time pass, in seconds.

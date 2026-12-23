@@ -12,7 +12,7 @@
 | `src/offers.rs` | Which images the compositor takes, and with which card it draws |
 | `src/system.rs` | Linux system calls |
 | `src/camera.rs` | Position, direction, field of view |
-| `src/universe.rs`, `src/traveller.rs` | The star and the bodies in space, the camera's way among them |
+| `src/universe.rs`, `src/traveller.rs` | A star and the bodies around it, the camera's way among them and to other stars |
 | `src/population.rs`, `src/stars.rs` | Which stars exist, and which of them can be seen |
 | `src/globe.rs`, `src/placement.rs` | The planet's grid and the flat map of it, which ground each part of the map shows |
 | `src/vector.rs` | Vectors in space, and complex numbers for points in a plane |
@@ -98,7 +98,7 @@ edits can go on meanwhile.
 | Terrain | Against a second, plain version of the same function with more exact numbers, on every level, on all faces, and close to corners. The roughness of each level against the slopes that it shows |
 | Sectors | Voxel by voxel against the world, with edits. The planes in the trees must never call air solid or solid air |
 | Loading | A camera flies through the world while every visible box has to be complete and correct. Memory runs out on purpose. Every frame is drawn as late as possible, and still has to find all that it was made for |
-| Stars | As many as in the real sky for each brightness. The same ones wherever a list begins |
+| Stars | As many as in the real sky for each brightness. The same ones wherever a list begins. Flights from the first planet to near and far ones, and on to their planets |
 | Openness cubes | Every block that claims to be measured has to hold the right place |
 | Shaders | Their source is read, and each structure and number that Rust shares with them is compared. Their 16 slopes for hidden hills against 641.601 |
 | Window and input | The test plays the compositor over a pair of sockets |

@@ -1,7 +1,8 @@
 //! Which bodies there are in space, where they are, and how bright.
 
 use crate::{
-    stars::{Stars, StarsInView},
+    population::Random,
+    stars::{NEAR, SPREAD, Stars, StarsInView, passing},
     terrain::{DEFAULT_SEED, Terrain},
     vector::{Vector, cross, dot, length, sum, unit},
     view::loading_height,
@@ -103,9 +104,9 @@ impl Body {
     }
 }
 
-/// By how much closer another body has to be before a camera is relative to that one, so that it
-/// does not go back and forth between two.
-const LEAD: f64 = 0.9;
+/// By how much closer another body or star has to be before a camera is relative to that one, so
+/// that it does not go back and forth between two.
+pub const LEAD: f64 = 0.9;
 
 /// A star with everything that belongs to it. Nothing in it moves.
 #[derive(Clone, Debug, PartialEq)]
@@ -154,6 +155,67 @@ impl System {
         }
     }
 
+    /// What belongs to a star: always the same for the same one.
+    pub fn of(star: Star) -> Self {
+        let home = Self::home();
+        if star.location == home.star.location {
+            return home;
+        }
+        let [x, y, z] = star.location.cell(32).map(|axis| axis as u64);
+        let mut random = Random::new(&[x, y, z]);
+        let direction = |random: &mut Random| {
+            let height = 2.0 * random.share() - 1.0;
+            let (sine, cosine) = (2.0 * PI * random.share()).sin_cos();
+            let side = (1.0 - height * height).sqrt();
+            [side * cosine, height, side * sine]
+        };
+        // Planets stand around the star in one plane.
+        let normal = direction(&mut random);
+        let side = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+            .map(|way| cross(normal, way))
+            .into_iter()
+            .find(|side| length(*side) > 0.1)
+            .map(unit)
+            .expect("no direction is parallel to both");
+        let body = |random: &mut Random, middle: Location, distance: f64, way, radius| Body {
+            location: middle.beside(unit(way).map(|axis: f64| axis * distance)),
+            terrain: Terrain::new(random.bits(32) as u32, radius),
+        };
+        let mut bodies = Vec::new();
+        // The first one gets about as much light as those of the sun do, and each further one is
+        // about as much further away as they are.
+        let mut distance = 0.3 * ASTRONOMICAL_UNIT * star.power.sqrt();
+        distance = distance.max(20.0 * star.radius).max(5e9) * (1.0 + random.share());
+        for _ in 0..1 + random.bits(3) {
+            let (sine, cosine) = (2.0 * PI * random.share()).sin_cos();
+            let way = sum([(cosine, side), (sine, cross(normal, side))]);
+            // From a third to a bit more than that of Earth.
+            let radius = 2e6 * 4f64.powf(random.share());
+            let planet = body(&mut random, star.location, distance, way, radius);
+            bodies.push(planet);
+            let mut height = 5e7;
+            for _ in 0..random.bits(2) {
+                if bodies.len() == MOST_BODIES - 1 {
+                    break;
+                }
+                height *= 1.0 + random.share();
+                // From some hundred metres to a quarter of the planet.
+                let radius = 300.0 * (0.25 * radius / 300.0).powf(random.share());
+                let way = direction(&mut random);
+                bodies.push(body(&mut random, planet.location, height, way, radius));
+                height *= 1.5;
+            }
+            if bodies.len() == MOST_BODIES - 1 {
+                break;
+            }
+            distance *= 1.4 + 0.8 * random.share();
+            if distance > NEAR {
+                break;
+            }
+        }
+        Self { star, bodies }
+    }
+
     /// The body that the camera should be relative to, if it is at a place relative to the body
     /// `now`: the first one to be seen in voxels. O(bodies).
     pub fn closest(&self, now: usize, position: Vector) -> usize {
@@ -185,6 +247,24 @@ impl System {
         bodies
             .chain([star])
             .map(|(location, radius)| length(self.way(now, position, location)) - radius)
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    /// How far a fast way may lead such a camera at once in a direction of length one, in metres:
+    /// to the closest thing, or further if it only passes that one. O(bodies).
+    pub fn reach(&self, now: usize, position: Vector, direction: Vector) -> f64 {
+        let star = (self.star.location, self.star.radius);
+        let bodies = (self.bodies.iter()).map(|body| (body.location, body.radius()));
+        let reach = |(location, radius)| {
+            let way = self.way(now, position, location);
+            let along = dot(way, direction).max(0.0);
+            let beside = length(sum([(1.0, way), (-along, direction)]));
+            let distance = length(way) - radius;
+            distance * passing(beside / (NEAR + SPREAD * distance))
+        };
+        bodies
+            .chain([star])
+            .map(reach)
             .fold(f64::INFINITY, f64::min)
     }
 
@@ -283,8 +363,17 @@ mod tests {
 
     #[test]
     fn never_more_than_one_body_is_seen_in_voxels() {
-        let system = System::home();
-        assert!(system.bodies.len() < MOST_BODIES);
+        // Of stars of every power.
+        let systems = (0..300).map(|index| {
+            let location = Location::default().beside([1e17, 1e16 * f64::from(index), 0.0]);
+            System::of(Star::new(location, 1e-4 * 1.07f64.powi(index)))
+        });
+        for system in systems.chain([System::home()]) {
+            is_far_apart(&system);
+        }
+    }
+    fn is_far_apart(system: &System) {
+        assert!((1..MOST_BODIES).contains(&system.bodies.len()));
         for (index, body) in system.bodies.iter().enumerate() {
             for other in &system.bodies[..index] {
                 let apart = length(body.location.from(other.location));

@@ -6,11 +6,12 @@ This page lists how far the present game goes. [Plans](plans.md) describes what 
 
 | Subject | Now |
 | --- | --- |
-| Moving | You fly. There is no gravity, and only the core of a planet and the star stop you |
+| Moving | You fly. There is no gravity, and only the core of a planet and the stars stop you |
 | Changing the world | No key digs or builds, although [edits](world.md#edits) work inside the game |
 | Ground | One material, and no caves, water, or plants |
-| Light | A star that stands still, no shadows, and a black sky |
-| Space | One star with ten bodies, which all stand still. All other stars are out of reach |
+| Light | One star that stands still, no shadows, and a black sky |
+| Space | One galaxy, in which everything stands still. Its stars are dots, without a glow of all that are too faint to be seen |
+| Finding your way | No map, and nothing that leads you back to a star you have left |
 | Saving | Nothing is written to disk. Each start shows the same world from the same place |
 | Other players | None |
 | Sound, menus, settings, text on the screen | None |
@@ -25,7 +26,7 @@ wide.
 | What | Limit | Reason |
 | --- | --- | --- |
 | Down | A quarter of the planet's radius from its centre | Voxels get ever smaller further down |
-| Out | 10¹⁴ m from the star | There is nothing further out |
+| Out | 10²⁷ m from the first star | There is nothing further out |
 | Generated ground | From -297 m to 585 m | The [layers](world.md#terrain) of the terrain |
 | Full-size voxels | 224 m from the camera | The box of level 0 |
 | Edits | 14 km from the camera | Only levels 0 to 6 hold them |

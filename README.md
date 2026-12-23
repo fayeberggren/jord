@@ -3,7 +3,8 @@
 Jord is a voxel game written in Rust and Vulkan. Its world is a planet of Earth's size, a solid ball
 of cubes 1/16 metre wide. Go straight on for long enough, and you come back to where you started.
 
-You fly through hills that a function computes from a seed, and see as far as the horizon.
+You fly through hills that a function computes from a seed, and see as far as the horizon. Every star
+in the sky is a place that you can fly to, with planets of its own.
 There is no gravity, digging, or building. [Limits](docs/limits.md) lists what the game lacks.
 
 | Input | Action |
