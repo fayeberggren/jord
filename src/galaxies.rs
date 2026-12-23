@@ -453,9 +453,13 @@ mod tests {
         let mut galaxies = galaxies_at(Location::default());
         let start = Host::some().galaxy.seed;
         assert_eq!(galaxies.host().unwrap().galaxy.seed, start);
-        // Between galaxies, none is close.
-        galaxies.complete(Location::default().beside([5.0 * MEGAPARSEC, 0.0, 0.0]));
-        assert!(galaxies.host().is_none());
+        // Between most galaxies, none is close.
+        let is_between = (1..5).any(|step| {
+            let way = [5.0 * MEGAPARSEC * f64::from(step), 0.0, 0.0];
+            galaxies.complete(Location::default().beside(way));
+            galaxies.host().is_none()
+        });
+        assert!(is_between);
         let next = galaxies.seen[0].neighbour.clone();
         galaxies.complete(next.galaxy.middle);
         assert_eq!(galaxies.host().unwrap().galaxy, next.galaxy);

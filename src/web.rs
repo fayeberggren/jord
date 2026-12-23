@@ -134,18 +134,46 @@ impl Palette {
     }
 }
 
-/// How many galaxies of each kind there are, by table 1 of Moffett and others (see [`Kind`]): the
-/// power of ten of the mass above which there are next to none, how many more there are below it, and
-/// how many in a cubic megaparsec.
-const COUNTED: [(Kind, [f64; 3]); 6] = [
-    (Kind::Elliptical, [11.02, -0.888, 0.865e-3]),
-    // They have counted those without arms together with spirals that have the largest bulges.
-    (Kind::Lenticular, [10.44, 0.127, 1.74e-3]),
-    (Kind::Spiral, [10.44, 0.127, 1.16e-3]),
-    (Kind::Spiral, [10.39, -0.734, 2.43e-3]),
-    (Kind::Irregular, [9.755, -1.69, 1.14e-3]),
-    (Kind::Compact, [9.30, -1.71, 0.738e-3]),
+/// How many galaxies there are, by table 1 of Moffett and others (see [`Kind`]): the power of ten of the
+/// mass above which there are next to none, how many more there are below it, and how many in a cubic
+/// megaparsec. They have counted those that look like a ball, those with large bulges, and those with
+/// small ones, and then irregular and compact ones.
+const COUNTED: [[f64; 3]; 5] = [
+    [11.02, -0.888, 0.865e-3],
+    [10.44, 0.127, 2.90e-3],
+    [10.39, -0.734, 2.43e-3],
+    [9.755, -1.69, 1.14e-3],
+    [9.30, -1.71, 0.738e-3],
 ];
+/// How many there are of each kind in a cubic megaparsec, for each power of ten of the mass, if they do
+/// not belong to a larger one.
+///
+/// From so far away, most discs without arms look like balls. Of all galaxies closer by with more than
+/// six billion solar masses, 8 % are elliptical ones, 22 % are lenticular ones, and 70 % others, by table
+/// 2 of Cappellari and others, "The ATLAS3D project - I", 2011. With those of [`companion_kind`], there
+/// are as many here. O(1).
+fn alone(log: f64) -> [(Kind, f64); 5] {
+    let [balls, early, late, irregular, compact] = COUNTED.map(|numbers| number(numbers, log));
+    // Small ones without gas have nearly all lost it to a larger one, by Geha and others, "A Stellar Mass
+    // Threshold for Quenching of Field Galaxies", 2012.
+    let balls = balls * (log - 9.5).clamp(0.0, 1.0);
+    let round = round_share(log);
+    [
+        (Kind::Elliptical, balls * round),
+        (Kind::Lenticular, balls * (1.0 - round)),
+        (Kind::Spiral, early + late),
+        (Kind::Irregular, irregular),
+        (Kind::Compact, compact),
+    ]
+    .map(|(kind, count)| (kind, ALONE * count))
+}
+/// How many of the galaxies without gas have no disc: the heaviest ones, which have come from others that
+/// fell together, and small ones. O(1).
+fn round_share(log: f64) -> f64 {
+    const LEAST: f64 = 0.2;
+    let more = (log - 10.6).max(9.8 - log) / 0.8;
+    LEAST + (1.0 - LEAST) * more.clamp(0.0, 1.0)
+}
 /// Those of one entry in a cubic megaparsec, for each power of ten of the mass. O(1).
 fn number([knee, slope, count]: [f64; 3], log: f64) -> f64 {
     let above = log - knee;
@@ -214,7 +242,7 @@ impl Class {
         let kinds: Vec<_> = (0..Self::PARTS)
             .flat_map(|step| {
                 let log = heaviest - part * (step as f64 + 0.5);
-                COUNTED.map(|(kind, numbers)| (kind, log, ALONE * part * number(numbers, log)))
+                alone(log).map(|(kind, count)| (kind, log, part * count))
             })
             .collect();
         let count = kinds.iter().map(|(_, _, count)| count).sum::<f64>();
@@ -494,17 +522,42 @@ fn companions(host: &Galaxy, [most, least]: [f64; 2], found: &mut impl FnMut(Gal
         });
     }
 }
-/// Within much matter, galaxies lose their gas, and small ones their shape. O(1).
+/// The kind of a galaxy that belongs to a larger one, which has so much matter. O(1).
 fn companion_kind(matter: f64, log: f64, random: &mut Random) -> Kind {
-    let old = (0.55 + 0.12 * (matter.log10() - 12.0)).clamp(0.3, 0.95);
+    /// Which share of them has lost its gas around a galaxy like ours, for powers of ten of their mass. The
+    /// first six are from table A.1 of Geha and others, "The SAGA Survey. IV.", 2024, and the others
+    /// from figure 3 of Wetzel, Tinker, and Conroy, "Galaxy evolution in groups and clusters: star
+    /// formation rates, red sequence fractions, and the persistent bimodality", 2012.
+    const OLD: [[f64; 2]; 10] = [
+        [6.95, 0.79],
+        [7.31, 0.56],
+        [7.57, 0.41],
+        [8.15, 0.26],
+        [8.62, 0.16],
+        [9.38, 0.14],
+        [9.9, 0.30],
+        [10.3, 0.41],
+        [10.7, 0.61],
+        [11.1, 0.85],
+    ];
+    /// By how much larger it is for ten times as much matter, by the same figure.
+    const LOST: f64 = 0.13;
+    let next = (OLD.iter().position(|[most, _]| log < *most)).unwrap_or(OLD.len() - 1);
+    let [from, to] = [OLD[next.max(1) - 1], OLD[next.max(1)]];
+    let way = ((log - from[0]) / (to[0] - from[0])).clamp(0.0, 1.0);
+    let old = from[1] + way * (to[1] - from[1]) + LOST * (matter.log10() - 12.0);
+    // Heavier ones may stop making stars long before their arms are gone. With this, there are as many
+    // without arms as [`alone`] tells.
+    let old = old * (1.0 - 0.4 * ((log - 9.0) / 0.7).clamp(0.0, 1.0));
     if random.share() < old {
-        return if log < 9.3 || random.share() < 0.2 {
+        return if random.share() < round_share(log) {
             Kind::Elliptical
         } else {
             Kind::Lenticular
         };
     }
-    let spirals = ((log - 8.6) / 1.2).clamp(0.0, 1.0);
+    // As many as among all others.
+    let spirals = ((log - 8.5) / 1.7).clamp(0.0, 1.0);
     if random.share() < spirals {
         Kind::Spiral
     } else {
@@ -618,6 +671,42 @@ mod tests {
     }
 
     #[test]
+    fn there_are_as_many_of_each_kind_as_close_to_us() {
+        // Each galaxy that does not belong to another stands for all of its class.
+        let universe = Universe::default();
+        let mut random = Random::new(&[6]);
+        let mut counts = [0.0; 3];
+        for class in &universe.classes {
+            for seed in 0..300 {
+                let (kind, log) = class.any(&mut random);
+                let host = Galaxy {
+                    seed,
+                    middle: Location::default(),
+                    kind,
+                    stars: 10f64.powf(log),
+                };
+                let mut count = |galaxy: &Galaxy| {
+                    if galaxy.stars > 6e9 {
+                        let kind = match galaxy.kind {
+                            Kind::Elliptical => 0,
+                            Kind::Lenticular => 1,
+                            _ => 2,
+                        };
+                        counts[kind] += class.count;
+                    }
+                };
+                count(&host);
+                companions(&host, [HEAVIEST, 9.7], &mut |galaxy| count(&galaxy));
+            }
+        }
+        let all: f64 = counts.iter().sum();
+        let shares = counts.map(|count| count / all);
+        for (share, counted) in shares.iter().zip([0.08, 0.22, 0.70]) {
+            assert!((share - counted).abs() < 0.03, "{shares:?}");
+        }
+    }
+
+    #[test]
     fn the_same_galaxies_are_there_from_wherever_anyone_looks() {
         let universe = Universe::default();
         let place = Location::any(&mut Random::new(&[2]));
@@ -675,7 +764,10 @@ mod tests {
 
     #[test]
     fn far_away_galaxies_are_younger_and_redder() {
-        let galaxy = Universe::default().any(&mut Random::new(&[5]));
+        let galaxy = Galaxy {
+            kind: Kind::Elliptical,
+            ..Universe::default().any(&mut Random::new(&[5]))
+        };
         let near = galaxy.light(1.0).unwrap();
         let far = galaxy.light(6000.0).unwrap();
         assert!(far[2] / far[0] < 0.6 * near[2] / near[0]);

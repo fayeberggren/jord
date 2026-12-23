@@ -25,8 +25,9 @@ called the Great Attractor. Here, there are places like it everywhere.
 
 **Companions.** Around each of these galaxies, smaller ones gather. The more matter a galaxy has,
 the more companions belong to it: a handful for one like ours, and hundreds for the heaviest ones,
-which makes clusters. Galaxies among many others have mostly lost their gas and their arms, as real
-ones have.
+which makes clusters. The more matter there is around a galaxy, the more likely it has lost its gas,
+as [surveys of groups and clusters](https://arxiv.org/abs/1107.5311) have found. [Small
+companions](https://arxiv.org/abs/2404.14499) lose theirs most easily.
 
 All galaxies of a class around a place are found in O(cells · waves + companions), and no others are
 looked at.
@@ -63,6 +64,11 @@ Time stands still in the game, so nothing of this changes while you watch.
 | Spiral | A disc with arms, mostly with a bulge, and often with a bar |
 | Irregular | A disc full of gas without any order |
 | Compact | A small and dense disc in which most stars are just being born |
+
+Of the galaxies with more than six billion solar masses of stars, 8 % are elliptical, 22 % are
+lenticular, and 70 % are of the other kinds, as [among those close to
+us](https://arxiv.org/abs/1012.1551). Most small ones are irregular, but those around a larger
+galaxy are often small ellipticals.
 
 [galaxy.rs](../src/galaxy.rs) turns the kind, the mass of the stars, and a few random numbers into
 all sizes and amounts of a galaxy. It uses relations that surveys have measured on many real
