@@ -5,43 +5,64 @@ of them are real places at real distances: you can fly from the ground of one bo
 other without a loading screen, and each is made of [voxels](world.md#the-planet) all the way
 around.
 
-## The first star
+## The solar system
 
-You start near a star like the sun, with ten bodies around it. `System::home` in
-[universe.rs](../src/universe.rs) lists them. Distances count from middle to middle:
+You start on Earth. The sun, the planets, and their moons have their real sizes, and stand at their
+real mean distances. `System::home` in [universe.rs](../src/universe.rs) lists them, with numbers
+from the [Jet Propulsion Laboratory](https://ssd.jpl.nasa.gov). An astronomical unit is the distance
+from Earth to the sun, 149,6 million km.
 
-| Body | Radius | Place |
-| --- | --- | --- |
-| Star | 695.700 km | 150 million km from the first planet |
-| First planet, where you start | 6.371 km | |
-| Its moon | 1.737 km | 120.000 km from the planet |
-| Two small bodies near the planet | 2 km and 300 m | 24.000 km and 20.000 km from it |
-| Second planet | 3.390 km | 111 million km from the first |
-| Its moon, a rock | 11 km | 26.000 km from the second planet |
-| Four further planets | 6.050 km | 152 million km from the first |
-| | 2.440 km | 192 million km |
-| | 5.000 km | 670 million km |
-| | 1.190 km | 4.644 million km |
+| Body | Radius in km | Distance from the sun | Moons: radius, distance from the planet's middle |
+| --- | --- | --- | --- |
+| Sun | 695.700 | | |
+| Mercury | 2.439 | 0,387 units | |
+| Venus | 6.052 | 0,723 | |
+| Earth | 6.371 | 1 | The moon: 1.737 km, 384.400 km |
+| Bennu, an asteroid | 0,242 | 1,13 | |
+| Mars | 3.390 | 1,524 | Deimos: 6 km, 23.457 km |
+| Vesta, an asteroid | 261 | 2,36 | |
+| Ceres, a dwarf planet | 470 | 2,77 | |
+| Jupiter | 69.911 | 5,203 | Io: 1.822 km, 421.800 km |
+| | | | Europa: 1.561 km, 671.100 km |
+| | | | Ganymede: 2.631 km, 1.070.400 km |
+| | | | Callisto: 2.410 km, 1.882.700 km |
+| Saturn | 58.232 | 9,537 | Enceladus: 252 km, 238.400 km |
+| | | | Titan: 2.575 km, 1.221.900 km |
+| Uranus | 25.362 | 19,19 | Titania: 789 km, 436.300 km |
+| Neptune | 24.622 | 30,07 | Triton: 1.353 km, 354.800 km |
+| Pluto, a dwarf planet | 1.188 | 39,48 | |
 
-When the game starts, the moon stands in front of you, to the north and a little to the right.
+So the sun and the moon are as large in the sky as the real ones, half a degree each, and the other
+planets are dots. When the game starts, the moon stands in front of you, to the north and a little
+to the right.
 
-Everything stands still. Bodies neither turn nor move around the star, so a place that you look at
-stays where it is. They are all of the same white material, and each has hills of its own.
+Not everything is as in the real solar system:
 
-A sprint from one body to any other in sight takes less than a minute, because your
+- Everything stands still. Bodies neither turn nor move around the sun, so a place that you look at
+  stays where it is. The planets stand around the sun as on 1 January 2000, in one plane. The
+  directions from planets to their moons are not the real ones.
+- All bodies are of the same white material, and each has hills made for the game. Jupiter, Saturn,
+  Uranus, and Neptune have solid ground too. Saturn has no rings.
+- Phobos and Charon are missing. They are so close to Mars and Pluto that you would see
+  [two bodies in voxels](#one-body-in-voxels-at-a-time) at once. So are most small moons.
+
+A sprint from one body to any other in sight takes little more than a minute at most, because your
 [speed](movement.md#speed) grows with the distance to the closest surface.
 
 ## Other stars
 
 Every dot of light in the sky is a star that you can fly to, with one to eight planets around it.
-Some of the planets have up to three moons. Like [terrain](world.md#terrain), all stars and bodies
+Their sizes and distances are like those in the solar system: solid planets of a third to 1,3 times
+the radius of Earth close to the star, and mostly giants where water freezes. Planets have up to one
+moon, and giants up to three. Like [terrain](world.md#terrain), all stars and bodies
 follow from fixed numbers, so the same ones are there whenever you come back.
 
 [population.rs](../src/population.rs) spreads the stars. The galaxy is a flat disc with a bulge in
-its middle, about as large as ours, and the first star stands 8.200 parsecs from its middle, as the
-sun does. One parsec is 3,26 light-years. How many stars there are of each brightness follows from
-counts of the stars around the sun, so the first sky holds about as many bright ones as the real
-one. There is no dust, so more faint ones are seen: 41.000 instead of 24.000.
+its middle, about as large as ours, and the sun stands 8.200 parsecs from its middle, as the real
+one does. One parsec is 3,26 light-years. How many stars there are of each brightness follows from
+counts of the stars around the sun, so the sky of Earth holds about as many bright ones as the real
+one, but not in the same places. There is no dust, so more faint ones are seen: 41.000 instead of
+24.000.
 
 Stars of similar brightness form one of 14 classes. Each class doubles the distance from which the
 one before can be seen. It has its own lattice of cubic cells, and each cell holds stars by a
@@ -51,7 +72,7 @@ can be seen), and none of the other 30 thousand million is ever looked at.
 
 [stars.rs](../src/stars.rs) keeps one list for each class. It reaches a quarter further than its
 stars can be seen, and a thread of its own makes a new one before you get to the end of that. The
-lists around the first star hold 90.000 stars, which take 1,4 megabytes.
+lists around the sun hold 90.000 stars, which take 1,4 megabytes.
 
 A star's planets appear once it is the closest one, and closer than 4.000 times the distance
 between Earth and the sun. From there, they are far too faint to be seen.
@@ -88,8 +109,8 @@ its hills, and it looks exactly like a smooth ball. How far its voxels are neede
 | Radius of the body | Its voxels are never needed from |
 | --- | --- |
 | 10 km or more | 9.830 km above the ground on |
-| 2 km | 1.229 km |
-| 300 m | 154 km |
+| 6 km | 4.915 km |
+| 242 m | 154 km |
 
 That holds for windows of any height. For one of 1.440 lines, half of these distances are enough.
 Any two bodies are further apart than these two distances together. So only one of them ever needs

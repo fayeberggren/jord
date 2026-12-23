@@ -15,7 +15,7 @@ pub const ASTRONOMICAL_UNIT: f64 = 149_597_870_700.0;
 /// The sun's light on Earth, of which the magnitude is -26,74, relative to a star of magnitude zero.
 pub const SUNLIGHT: f64 = 4.97e10;
 /// The most bodies around one star, itself included.
-pub const MOST_BODIES: usize = 16;
+pub const MOST_BODIES: usize = 24;
 
 /// A place in space, in steps of 2^-32 metres from a middle that all of space shares. The numbers
 /// reach 45 times as far as the universe that can be observed.
@@ -108,6 +108,74 @@ impl Body {
 /// that it does not go back and forth between two.
 pub const LEAD: f64 = 0.9;
 
+/// A planet of the sun and those of its moons that the game has.
+struct Planet {
+    /// Its mean distance from the sun, in astronomical units.
+    distance: f64,
+    /// Its mean longitude on 1 January 2000, in degrees.
+    longitude: f64,
+    /// The mean one, in kilometres.
+    radius: f64,
+    moons: &'static [Moon],
+}
+struct Moon {
+    /// The mean one from the planet, in kilometres.
+    distance: f64,
+    radius: f64,
+}
+const fn moon(distance: f64, radius: f64) -> Moon {
+    Moon { distance, radius }
+}
+/// Earth and its moon come first, and then everything else by its distance from the sun. All of it
+/// is from the Jet Propulsion Laboratory's pages at <https://ssd.jpl.nasa.gov>, but for the
+/// longitudes of the asteroids, which are any.
+const PLANETS: [Planet; 12] = [
+    planet(1.0, 100.46, 1e-3 * EARTH_RADIUS, &[moon(384_400.0, 1737.4)]),
+    // Mercury and Venus.
+    planet(0.387, 252.25, 2439.4, &[]),
+    planet(0.723, 181.98, 6051.8, &[]),
+    // The asteroid Bennu, which comes close to Earth.
+    planet(1.13, 0.0, 0.242, &[]),
+    // Mars with Deimos.
+    planet(1.524, 355.45, 3389.5, &[moon(23_457.0, 6.2)]),
+    // The asteroids Vesta and Ceres.
+    planet(2.36, 210.0, 261.4, &[]),
+    planet(2.77, 160.0, 469.7, &[]),
+    // Jupiter with Io, Europa, Ganymede, and Callisto.
+    planet(
+        5.203,
+        34.40,
+        69_911.0,
+        &[
+            moon(421_800.0, 1821.5),
+            moon(671_100.0, 1560.8),
+            moon(1_070_400.0, 2631.2),
+            moon(1_882_700.0, 2410.3),
+        ],
+    ),
+    // Saturn with Enceladus and Titan.
+    planet(
+        9.537,
+        49.94,
+        58_232.0,
+        &[moon(238_400.0, 252.1), moon(1_221_900.0, 2574.8)],
+    ),
+    // Uranus with Titania.
+    planet(19.19, 313.23, 25_362.0, &[moon(436_300.0, 788.9)]),
+    // Neptune with Triton.
+    planet(30.07, 304.88, 24_622.0, &[moon(354_800.0, 1352.6)]),
+    // Pluto.
+    planet(39.48, 238.93, 1188.3, &[]),
+];
+const fn planet(distance: f64, longitude: f64, radius: f64, moons: &'static [Moon]) -> Planet {
+    Planet {
+        distance,
+        longitude,
+        radius,
+        moons,
+    }
+}
+
 /// A star with everything that belongs to it. Nothing in it moves.
 #[derive(Clone, Debug, PartialEq)]
 pub struct System {
@@ -117,42 +185,46 @@ pub struct System {
     pub bodies: Vec<Body>,
 }
 impl System {
-    /// Where the game starts: on the first body.
+    /// Where the game starts: on the first body. All distances and sizes are those of the solar
+    /// system. O(bodies).
     pub fn home() -> Self {
+        /// From the planet to its moon: in sight from the start, to the north and a little to the
+        /// right.
+        const MOON: Vector = [-0.249, 0.961, -0.076];
         let star = Star::new(Location::default(), 1.0);
-        // Planets stand around it in one plane, some degrees from the first one.
+        // All planets stand in one plane, and the first one where the sun shines on the start.
         let beside = unit(cross(SUN, START));
-        let planet = |units: f64, degrees: f64, radius: f64, seed: u32| {
+        let around = |degrees: f64| {
             let (sine, cosine) = degrees.to_radians().sin_cos();
-            let way = sum([(-cosine, unit(SUN)), (sine, beside)]);
-            Body {
-                location: (star.location).beside(way.map(|axis| axis * units * ASTRONOMICAL_UNIT)),
-                terrain: Terrain::new(seed, radius),
+            sum([(-cosine, unit(SUN)), (sine, beside)])
+        };
+        let mut bodies = Vec::new();
+        let mut add = |middle: Location, way: Vector, metres: f64, radius: f64| {
+            let seed = match bodies.len() as u32 {
+                0 => DEFAULT_SEED,
+                index => index,
+            };
+            let location = middle.beside(way.map(|axis| axis * metres));
+            bodies.push(Body {
+                location,
+                terrain: Terrain::new(seed, 1e3 * radius),
+            });
+            location
+        };
+        for (number, planet) in PLANETS.iter().enumerate() {
+            let way = around(planet.longitude - PLANETS[0].longitude);
+            let metres = planet.distance * ASTRONOMICAL_UNIT;
+            let location = add(star.location, way, metres, planet.radius);
+            for (index, moon) in (0u32..).zip(planet.moons) {
+                // The others stand a third of a turn apart.
+                let way = match number {
+                    0 => unit(MOON),
+                    _ => around(120.0 * f64::from(index)),
+                };
+                add(location, way, 1e3 * moon.distance, moon.radius);
             }
-        };
-        let moon = |planet: Body, way: Vector, radius: f64, seed: u32| Body {
-            location: planet.location.beside(way),
-            terrain: Terrain::new(seed, radius),
-        };
-        let home = planet(1.0, 0.0, EARTH_RADIUS, DEFAULT_SEED);
-        let small = planet(1.52, 25.0, 3.39e6, 5);
-        Self {
-            star,
-            bodies: vec![
-                home,
-                // In sight from the start: to the north, a little to the right.
-                moon(home, [-3.0e7, 1.158e8, -9.1e6], 1.737e6, 1),
-                // Two that are nearly too small to walk on.
-                moon(home, [5.3e6, 2.0e7, 1.23e7], 2000.0, 2),
-                moon(home, [1.8e7, -5.0e6, 6.0e6], 300.0, 3),
-                planet(0.72, -70.0, 6.05e6, 4),
-                small,
-                moon(small, [1.6e7, 1.5e7, -1.4e7], 1.1e4, 6),
-                planet(0.39, 130.0, 2.44e6, 7),
-                planet(5.2, -40.0, 5.0e6, 8),
-                planet(30.1, 160.0, 1.19e6, 9),
-            ],
         }
+        Self { star, bodies }
     }
 
     /// What belongs to a star: always the same for the same one.
@@ -186,30 +258,36 @@ impl System {
         // about as much further away as they are.
         let mut distance = 0.3 * ASTRONOMICAL_UNIT * star.power.sqrt();
         distance = distance.max(20.0 * star.radius).max(5e9) * (1.0 + random.share());
+        // Where water freezes, planets grow large.
+        let cold = 2.7 * ASTRONOMICAL_UNIT * star.power.sqrt();
         for _ in 0..1 + random.bits(3) {
             let (sine, cosine) = (2.0 * PI * random.share()).sin_cos();
             let way = sum([(cosine, side), (sine, cross(normal, side))]);
-            // From a third to a bit more than that of Earth.
-            let radius = 2e6 * 4f64.powf(random.share());
+            let is_giant = distance > cold && random.share() < 0.7;
+            // From a third to a bit more than that of Earth, or from that of Neptune to that of
+            // Jupiter. The largest moons are like ours, or like those of Jupiter.
+            let [radius, largest] = if is_giant {
+                let radius = 2.4e7 * 3f64.powf(random.share());
+                [radius, 0.04 * radius]
+            } else {
+                let radius = 2e6 * 4f64.powf(random.share());
+                [radius, 0.27 * radius]
+            };
             let planet = body(&mut random, star.location, distance, way, radius);
             bodies.push(planet);
-            let mut height = 5e7;
-            for _ in 0..random.bits(2) {
+            let mut height = 6.0 * radius + 2e7;
+            for _ in 0..random.bits(if is_giant { 2 } else { 1 }) {
                 if bodies.len() == MOST_BODIES - 1 {
                     break;
                 }
                 height *= 1.0 + random.share();
-                // From some hundred metres to a quarter of the planet.
-                let radius = 300.0 * (0.25 * radius / 300.0).powf(random.share());
+                let radius = 1e3 * (1e-3 * largest).powf(random.share());
                 let way = direction(&mut random);
                 bodies.push(body(&mut random, planet.location, height, way, radius));
                 height *= 1.5;
             }
-            if bodies.len() == MOST_BODIES - 1 {
-                break;
-            }
             distance *= 1.4 + 0.8 * random.share();
-            if distance > NEAR {
+            if distance > NEAR || bodies.len() == MOST_BODIES - 1 {
                 break;
             }
         }
@@ -413,9 +491,9 @@ mod tests {
         let star = sky.balls.last().unwrap();
         assert!((magnitude(star.light) + 26.74).abs() < 0.01);
         assert_eq!(star.phase(), 1.0);
-        // Ours is a dark grey, and three times as far away.
+        // Ours is a dark grey.
         let moon = sky.balls[1];
-        let share = moon.radius / 3.844e8;
+        let share = moon.radius / length(moon.way);
         let full = magnitude(moon.light * share * share * 2.0 / 3.0 * 0.12);
         assert!((full + 12.7).abs() < 0.5, "{full}");
         assert!((0.5..1.0).contains(&moon.phase()));

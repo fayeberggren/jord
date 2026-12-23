@@ -29,7 +29,7 @@ Minecraft at a sensitivity of 57 %.
 
 You fly. There is no gravity, and nothing stops you at a surface: you can pass through the ground
 and look out from inside it. Only the [core](limits.md#how-far-things-reach) of a planet and the
-stars stop you, and there is an end to space 10²⁷ metres from the first star. While you are inside
+stars stop you, and there is an end to space 10²⁷ metres from the sun. While you are inside
 solid ground, a line of sight shows nothing until it reaches air, so the way through a surface is
 clear.
 

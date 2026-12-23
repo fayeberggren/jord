@@ -11,6 +11,10 @@ loading screens or stand-ins.
 The [stars and their bodies](space.md) that exist now are the first part of it. The rest builds on
 that:
 
+**Travel** between bodies takes real effort, because all distances are real. You begin with
+nothing that leaves the ground. Later in the game, you get engines that are faster than light, and
+later still wormholes between far places. Until then, flying at any speed is free.
+
 **Galaxies** follow from the seed, as stars do. The glow of a galaxy is computed from the same
 density as its stars, so its stars take the place of the glow as you fly into it.
 
