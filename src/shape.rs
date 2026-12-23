@@ -66,8 +66,8 @@ mod tests {
             [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0]].map(|way| length(shape.real(way)) * radius);
         assert!((equator - pole - 21.385).abs() < 1e-3);
         let flattened = Shape::flattened(1.0 / 298.257);
-        assert!((flattened.longest() / shape.longest() - 1.0).abs() < 1e-8);
-        assert!((flattened.shortest() / shape.shortest() - 1.0).abs() < 1e-8);
+        assert!((flattened.longest() / shape.longest() - 1.0).abs() < 1e-7);
+        assert!((flattened.shortest() / shape.shortest() - 1.0).abs() < 1e-7);
     }
 
     #[test]

@@ -10,8 +10,8 @@ around.
 You start on Earth. The sun, the planets, and their moons have their real sizes, and stand at their
 real mean distances. `System::home` in [universe.rs](../src/universe.rs) lists them, with numbers
 from the Jet Propulsion Laboratory: the [distances](https://ssd.jpl.nasa.gov) and the
-[sizes](https://naif.jpl.nasa.gov/pub/naif/generic_kernels/pck/pck00011.tpc). An astronomical unit is the distance
-from Earth to the sun, 149,6 million km.
+[sizes](https://naif.jpl.nasa.gov/pub/naif/generic_kernels/pck/pck00011.tpc). An astronomical unit
+is the distance from Earth to the sun, 149,6 million km.
 
 | Body | Half of its lengths in km | Distance from the sun | Moons, and their distance from its middle |
 | --- | --- | --- | --- |
@@ -59,8 +59,9 @@ Every dot of light in the sky is a star that you can fly to, with one to eight p
 Their sizes and distances are like those in the solar system: solid planets of a third to 1,3 times
 the radius of Earth close to the star, and mostly giants where water freezes. Planets have up to one
 moon, and giants up to three. The faster a planet turns, the more it bulges. Moons with a radius of
-less than 200 km are irregular, and the more so the smaller they are. Like [terrain](world.md#terrain), all stars and bodies
-follow from fixed numbers, so the same ones are there whenever you come back.
+less than 200 km are irregular, and the more so the smaller they are. Like
+[terrain](world.md#terrain), all stars and bodies follow from fixed numbers, so the same ones are
+there whenever you come back.
 
 [population.rs](../src/population.rs) spreads the stars. The galaxy is a flat disc with a bulge in
 its middle, about as large as ours, and the sun stands 8.200 parsecs from its middle, as the real
