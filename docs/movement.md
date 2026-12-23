@@ -48,6 +48,9 @@ sprint from the ground to a height of 6.000 km takes about 15 seconds. Moving in
 several directions at once is not faster. Speed changes at once, and the field of view follows
 within half a second.
 
+The surface below you is the ground right there, but its height counts as a mean over about the last
+second. Hills that you fly over would shake your speed otherwise.
+
 The mouse wheel changes both of these speeds. Two notches up double them, and two notches down halve
 them, from a sixteenth to 64 times as fast. Each start begins with the usual speed. You still slow
 down in front of a surface, but the least speed grows as well, so a fast landing ends in the ground.

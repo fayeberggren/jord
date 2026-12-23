@@ -11,21 +11,28 @@ use crate::{
 /// Metres from the star beyond which there is nothing to fly to.
 const FURTHEST: f64 = 1e14;
 
+/// Seconds in which most of a change of the ground below the camera begins to count for its speed.
+const EVENING: f64 = 1.0;
+
 /// A camera among the bodies around a star.
 pub struct Traveller {
     system: System,
     /// The body that the camera's place is relative to.
     now: usize,
     pub camera: Camera,
+    /// How far from the body's centre the ground below the camera has been over the last moments,
+    /// in metres.
+    ground: f64,
 }
 impl Traveller {
     /// Two metres above the ground of the first body, looking slightly down.
     pub fn new(system: System) -> Self {
-        let distance = system.bodies[0].terrain.ground(START) + 2.0;
+        let ground = system.bodies[0].terrain.ground(START);
         Self {
             system,
             now: 0,
-            camera: Camera::new(START, distance, f64::to_radians(-15.0)),
+            camera: Camera::new(START, ground + 2.0, f64::to_radians(-15.0)),
+            ground,
         }
     }
     /// That of the body which the camera's place is relative to.
@@ -46,6 +53,25 @@ impl Traveller {
         }
     }
 
+    /// The same, but the clearance follows hills that pass below only slowly, or they would shake
+    /// the speed. O(BLOCK_EDGE + bodies).
+    fn even_surroundings(&mut self, elapsed: f64) -> Surroundings {
+        let around = self.surroundings();
+        self.ground += (around.ground - self.ground) * (1.0 - (-elapsed / EVENING).exp());
+        let distance = length(self.camera.position);
+        // In the ground, there is none.
+        let clearance = if distance > around.ground {
+            (distance - self.ground).max(0.0)
+        } else {
+            0.0
+        };
+        let others = self.system.clearance(self.now, self.camera.position);
+        Surroundings {
+            clearance: clearance.min(others),
+            ..around
+        }
+    }
+
     /// Turns the view by counts of the mouse. O(BLOCK_EDGE + bodies).
     pub fn look(&mut self, right: f32, up: f32) {
         if right != 0.0 || up != 0.0 {
@@ -56,8 +82,8 @@ impl Traveller {
     /// Moves for `elapsed` seconds. Returns whether the camera's place is relative to another body
     /// now. O(BLOCK_EDGE + bodies).
     pub fn go(&mut self, movement: Movement, elapsed: f32) -> bool {
-        let around = self.surroundings();
         let place = self.camera.position;
+        let around = self.even_surroundings(f64::from(elapsed));
         self.camera.update(movement, elapsed, &around);
         if self.camera.position == place {
             return false;
@@ -71,6 +97,7 @@ impl Traveller {
         let way = before.location.from(self.system.bodies[next].location);
         self.camera.position = sum([(1.0, self.camera.position), (1.0, way)]);
         self.now = next;
+        self.ground = self.surroundings().ground;
         true
     }
     /// There is nothing to be seen inside of it, nor far away from it.
@@ -129,6 +156,7 @@ mod tests {
             let up = unit(sum([(1.0, up), (0.5, unit(cross(up, [0.0, 1.0, 0.0])))]));
             self.now = on;
             self.camera = Camera::new(up, body.terrain.ground(up) + 2.0, 0.0);
+            self.ground = self.surroundings().ground;
         }
         /// Moves on, and returns the way that this has led, and whether the body has changed.
         fn step(&mut self, movement: Movement) -> (Vector, bool) {
@@ -253,6 +281,29 @@ mod tests {
             let settled = traveller.camera;
             traveller.go(Movement::default(), ELAPSED);
             assert_eq!(traveller.camera, settled);
+        }
+    }
+
+    #[test]
+    fn hills_that_pass_quickly_do_not_shake_the_speed() {
+        // One kilometre up and eight times as fast as usual, four broad hills pass each second.
+        let mut traveller = Traveller::new(System::home());
+        let height = traveller.terrain().globe().radius + 1000.0;
+        traveller.camera = Camera::new(START, height, 0.0);
+        let movement = Movement {
+            haste: 3.0,
+            ..SPRINT
+        };
+        let mut speeds = Vec::new();
+        for step in 0..(6.0 / ELAPSED) as u32 {
+            let (moved, _) = traveller.step(movement);
+            if f64::from(step) * f64::from(ELAPSED) > 2.0 {
+                speeds.push(length(moved));
+            }
+        }
+        let mean = speeds.iter().sum::<f64>() / speeds.len() as f64;
+        for speed in speeds {
+            assert!((speed / mean - 1.0).abs() < 0.1, "{speed} {mean}");
         }
     }
 }
