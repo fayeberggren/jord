@@ -411,7 +411,6 @@ mod tests {
     fn somewhere() -> Camera {
         Camera::new(
             Shape::ROUND,
-            Shape::ROUND,
             unit([0.3, 0.8, -0.4]),
             EARTH_RADIUS + 2.0,
             -0.5,
@@ -547,7 +546,6 @@ mod tests {
         for pitch in (-6..=6).map(|step| f64::from(step) * PI / 12.0) {
             for lean in 0..8 {
                 let mut camera = Camera::new(
-                    Shape::ROUND,
                     Shape::ROUND,
                     unit([0.3, 0.8, -0.4]),
                     EARTH_RADIUS + 2.0,
