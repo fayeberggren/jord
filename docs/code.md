@@ -12,8 +12,15 @@
 | `src/offers.rs` | Which images the compositor takes, and with which card it draws |
 | `src/system.rs` | Linux system calls |
 | `src/camera.rs`, `src/pace.rs` | Position, direction, field of view, and how fast they change |
-| `src/universe.rs`, `src/traveller.rs` | A star and the bodies around it, the camera's way among them and to other stars |
-| `src/population.rs`, `src/stars.rs` | Which stars exist, and which of them can be seen |
+| `src/random.rs` | Random numbers that are the same for the same place |
+| `src/web.rs`, `src/cosmos.rs` | Which galaxies exist and where, and how far and how long ago something is |
+| `src/galaxy.rs` | The sizes and amounts of everything in a galaxy |
+| `src/groups.rs`, `src/swirls.rs`, `src/anatomy.rs` | Arms and clouds, the ways in which clouds are ragged, and the map of a galaxy made of these |
+| `src/stellar.rs` | How many stars there are of each kind, with their sizes, temperatures, and colours |
+| `src/spread.rs`, `src/population.rs` | Where a galaxy's stars are, and which of them are close enough to be seen |
+| `src/dots.rs`, `src/stars.rs`, `src/galaxies.rs` | Lists of what is seen as dots: those of stars and those of galaxies, with the maps of these |
+| `src/universe.rs`, `src/traveller.rs` | A star and the bodies around it, the camera's way among them, to other stars, and to other galaxies |
+| `src/start.rs` | Where a game starts |
 | `src/globe.rs`, `src/placement.rs` | The planet's grid and the flat map of it, which ground each part of the map shows |
 | `src/vector.rs` | Vectors in space, and complex numbers for points in a plane |
 | `src/world.rs`, `src/terrain.rs` | Voxels, edits, generated heights |
@@ -26,7 +33,7 @@
 | `src/workers.rs` | Building sectors in the background |
 | `src/bits.rs`, `src/vectorised.rs` | Masks of 64 bits, loops compiled for each kind of processor |
 | `src/frame.rs`, `src/sky.rs` | What the shaders know about a frame, and about the balls in the sky |
-| `src/starlight.rs` | The lists of stars that the shaders read |
+| `src/starlight.rs`, `src/glow.rs`, `src/textures.rs` | What the shaders read of the dots, of each galaxy, and of the maps |
 | `src/openness.rs` | Which parts of the openness cubes to measure |
 | `src/renderer.rs`, `src/pass.rs` | The steps of a frame, their pipelines and bindings |
 | `src/presentation.rs` | Images that the graphics card draws and the window shows |
@@ -36,12 +43,13 @@
 | `shaders/*.comp` | The [steps of a frame](rendering.md#the-steps-of-a-frame), and `inspect.comp` for the [other modes](building.md#render-without-a-window) |
 | `shaders/world.glsl` | Looking up voxels |
 | `shaders/rays.glsl`, `shaders/search.glsl`, `shaders/trace.glsl` | The way of a ray, searching a line for voxels, following a ray |
-| `shaders/hit.glsl`, `shaders/beams.glsl`, `shaders/edges.glsl`, `shaders/image.glsl` | What the steps of a frame leave for each other |
+| `shaders/hit.glsl`, `shaders/beams.glsl`, `shaders/lists.glsl`, `shaders/image.glsl` | What the steps of a frame leave for each other |
 | `shaders/borders.glsl` | What lies between the faces behind two neighbouring pixels |
 | `shaders/material.glsl`, `shaders/lighting.glsl`, `shaders/openness.glsl` | Colour of voxels, light on their faces |
 | `shaders/relief.glsl` | Light on ground whose hills are smaller than its voxels |
 | `shaders/shading.glsl` | What a pixel sees of them |
 | `shaders/sky.glsl` | What a pixel sees beyond all voxels |
+| `shaders/galaxy.glsl`, `shaders/glow.glsl` | What there is at a place in a galaxy, and the light along a line through it |
 | `examples/headless.rs` | Images and benchmarks without a window |
 | `build.rs`, `build.sh` | Compiling the shaders, [commands](building.md#commands) |
 
@@ -64,8 +72,15 @@ flowchart LR
     view --> universe --> traveller --> app
     camera --> traveller
     universe --> sky --> frame
-    population --> stars --> traveller
+    galaxy --> anatomy --> spread --> population --> stars --> traveller
+    cosmos --> web --> galaxies --> traveller
+    galaxy --> web --> population
+    anatomy --> galaxies
+    population --> start --> traveller
     stars --> starlight --> renderer
+    galaxies --> starlight
+    galaxies --> glow --> renderer
+    galaxies --> textures --> renderer
     globe --> placement --> sector
     globe --> view
     globe --> frame
@@ -83,6 +98,7 @@ Neither the world nor the loading knows about Vulkan: `storage` asks for memory,
 | The main one | Window, input, camera, moving the boxes, and telling the graphics card what to draw |
 | `jord-world-0` and further | Building sectors, with lowered priority |
 | `jord-stars` | Making lists of stars |
+| `jord-galaxies` | Making lists and maps of galaxies. Large maps and the swirls take up to four more threads for a moment |
 
 The main thread hands out jobs through a queue and gets finished sectors through a channel. It
 never waits for a sector. Before a thread builds one, it takes a snapshot of the edits there, so
@@ -98,7 +114,8 @@ edits can go on meanwhile.
 | Terrain | Against a second, plain version of the same function with more exact numbers, on every level, on all faces, and close to corners. The roughness of each level against the slopes that it shows |
 | Sectors | Voxel by voxel against the world, with edits. The planes in the trees must never call air solid or solid air |
 | Loading | A camera flies through the world while every visible box has to be complete and correct. Memory runs out on purpose. Every frame is drawn as late as possible, and still has to find all that it was made for |
-| Stars | As many as in the real sky for each brightness. The same ones wherever a list begins. Flights from Earth to near and far ones, and on to their planets |
+| Stars | As many as in the real sky for each brightness. The same ones wherever a list begins. Flights to near and far ones, and on to their planets |
+| Galaxies | As many of each kind and mass as were counted. Distances, times, and redshifts against published ones. Stars, gas, and light in the map, in the rings, and in the stars themselves have to agree with what the galaxy should have. A flight around the universe ends where it began |
 | Openness cubes | Every block that claims to be measured has to hold the right place |
 | Shaders | Their source is read, and each structure and number that Rust shares with them is compared. Their 16 slopes for hidden hills against 641.601 |
 | Window and input | The test plays the compositor over a pair of sockets |

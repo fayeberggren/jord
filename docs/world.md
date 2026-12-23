@@ -2,10 +2,11 @@
 
 ## The planet
 
-You are on a planet of Earth's size: a solid ball with Earth's mean radius, 6.371 kilometres.
-All of its ground consists of voxels, and straight on leads around it, 40.030 kilometres back to
-where you started. Nothing about it is a stand-in: the ball that you see from space is the ground
-that you stand on.
+A game starts on [a planet](space.md#where-a-game-starts) with a radius between 3.300 and 8.000
+kilometres. It is a solid ball, and all of its ground consists of voxels. Straight on leads around
+it and back to where you started, which is 40.030 kilometres on a planet of Earth's size. The
+numbers on this page hold for such a one. Nothing about it is a stand-in: the ball that you see from
+space is the ground that you stand on.
 
 Voxels are cubes about 1/16 metre wide, each either solid or air. Their tops lie level
 everywhere on the planet, and gravity's direction, straight to the centre, runs along their
@@ -60,8 +61,9 @@ loaded anew before it comes into view.
 
 ## Terrain
 
-A function computes the height of the ground at every column of voxels from the world's
-seed. The same seed always gives the same world, bit for bit, on every processor.
+A function computes the height of the ground at every column of voxels from the planet's seed, a
+number that follows from where its star is. The same seed always gives the same planet, bit for bit,
+on every processor.
 
 `Terrain::heights` in [terrain.rs](../src/terrain.rs) adds up layers of gradient noise, which is
 smooth random relief of one typical width:
@@ -109,11 +111,11 @@ has. All three give the same bits.
 
 ### Planets of other sizes
 
-`Terrain::new` takes any radius from 2 metres on. The game has [ten bodies](space.md#bodies), from
-300 metres to the 6.371 kilometres of the planet above. Every planet with a radius of 10 kilometres
-or more has hills as described. For smaller ones, all widths and heights are halved until the hills
-fit a planet of at least that size. A planet with a radius of 2 kilometres has hills an eighth as
-large, up to 73 metres high, and three levels fewer.
+`Terrain::new` takes any radius from 2 metres on. [Space](space.md#stars-and-their-planets) has
+bodies from 1 kilometre to 72.000. Every planet with a radius of 10 kilometres or more has hills as
+described. For smaller ones, all widths and heights are halved until the hills fit a planet of at
+least that size. A planet with a radius of 2 kilometres has hills an eighth as large, up to 73
+metres high, and three levels fewer.
 
 ## Edits
 

@@ -5,18 +5,20 @@
 //! headless benchmark [name=value]...
 //! ```
 //!
-//! Names: `width`, `height`, `mode` (normal, reference, steps), `body` (its number around the
-//! first star, from 0), `latitude`, `longitude` (degrees), `north`, `east` (metres from there),
+//! Names: `width`, `height`, `mode` (normal, reference, steps), `seed` (of the place where a game
+//! starts), `latitude`, `longitude` (degrees on that planet), `north`, `east` (metres from there),
 //! `above` (metres above the ground), `yaw` (degrees to the right of north), `pitch`, `fov`,
 //! `frames`.
 
 use ash::vk;
 use jord::{
     camera::Camera,
+    galaxies::Galaxies,
     gpu::{Buffer, Gpu, GpuBlocks, Image, Instance, Reader, Result},
     level::Update,
     renderer::{COLOUR_FORMAT, FRAMES_IN_FLIGHT, GpuTime, Mode, Output, Renderer},
     stars::Stars,
+    start::Start,
     storage::SectorStorage,
     streaming::Streamer,
     universe::System,
@@ -35,7 +37,7 @@ const NAMES: [&str; 13] = [
     "width",
     "height",
     "mode",
-    "body",
+    "seed",
     "latitude",
     "longitude",
     "north",
@@ -89,6 +91,7 @@ struct Headless {
     /// The one that cameras are relative to.
     body: usize,
     stars: Stars,
+    galaxies: Galaxies,
     streamer: Streamer,
     renderer: Renderer,
     gpu: Arc<Gpu>,
@@ -108,12 +111,13 @@ impl Headless {
         let target = Image::new(&gpu, extent.into(), COLOUR_FORMAT, usage)?;
         let renderer = Renderer::new(gpu.clone(), settings.mode())?;
         let storage = SectorStorage::new(Box::new(GpuBlocks::new(gpu.clone())));
-        let system = System::home();
-        let body = settings.number("body", 0.0) as usize;
+        let start = Start::new(settings.number("seed", 0.0) as u64);
+        let (system, body) = (start.system, start.body);
         let world = World::new(system.bodies[body].terrain);
         let streamer = Streamer::new(world, storage, WORKERS, || {})?;
         Ok(Self {
-            stars: Stars::new(system.star, || {})?,
+            stars: Stars::new(|| {})?,
+            galaxies: Galaxies::new(start.universe, start.host, || {})?,
             system,
             body,
             streamer,
@@ -137,7 +141,9 @@ impl Headless {
     }
     fn settle(&mut self, camera: &Camera) -> Result<()> {
         let start = Instant::now();
-        (self.stars).complete(self.system.place(self.body, camera.position));
+        let place = self.system.place(self.body, camera.position);
+        self.galaxies.complete(place);
+        self.stars.complete(self.galaxies.host(), place);
         loop {
             self.stream(camera)?;
             // Loading only needs frames to pass, not to be seen.
@@ -159,7 +165,8 @@ impl Headless {
             acquired: None,
             finished: None,
         };
-        let sky = (self.system).sky(self.body, camera.position, &self.stars);
+        let (stars, galaxies) = (self.stars.in_view(), self.galaxies.in_view());
+        let sky = (self.system).sky(self.body, camera.position, stars, galaxies);
         let (streamer, update) = (&self.streamer, &mut self.update);
         // SAFETY: the target is dropped after the renderer, which waits for its frames.
         unsafe { (self.renderer).render(camera, &sky, streamer, update, output) }

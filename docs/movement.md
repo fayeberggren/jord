@@ -28,9 +28,9 @@ Minecraft at a sensitivity of 57 %.
 ## Physics
 
 You fly. There is no gravity, and nothing slows you down or stops you: you can pass through the
-ground and look out from inside it, and through whole planets and stars. There is an end to space
-10²⁷ metres from the sun. While you are inside solid ground, a line of sight shows nothing until it
-reaches air, so the way through a surface is clear.
+ground and look out from inside it, and through whole planets and stars. Space has no end: the
+universe [closes on itself](galaxies.md#how-far-you-can-see). While you are inside solid ground, a
+line of sight shows nothing until it reaches air, so the way through a surface is clear.
 
 ### Speed
 
@@ -43,8 +43,9 @@ stars. Only the mouse wheel changes it. You start with 10 metres per second.
 | Turning the wheel quickly | Each notch counts more, up to three times |
 | `R` | Twice as fast while you hold it |
 
-The range goes from 0,5 metres per second to 1.000 parsecs per second, which takes you through the
-galaxy in half a minute. These speeds suit different places:
+The range goes from 0,5 metres per second to 10 billion parsecs per second, which takes you around
+the universe in about four minutes. A parsec is 3,26 light-years. These speeds suit different
+places:
 
 | Speed | Notches from the start, one by one | Good for |
 | --- | --- | --- |
@@ -53,6 +54,8 @@ galaxy in half a minute. These speeds suit different places:
 | 100 km/s | 23 | Getting around a planet |
 | 0,1 times the way from Earth to the sun, per second | 52 | Flying between planets |
 | 1 parsec per second | 88 | Flying between stars |
+| 1.000 parsecs per second | 105 | Flying through a galaxy |
+| 1 million parsecs per second | 122 | Flying between galaxies |
 
 If you turn the wheel quickly, little more than a third of the notches does it.
 
@@ -62,10 +65,11 @@ grows from 85° to 90° within half a second.
 
 `Pace` in [pace.rs](../src/pace.rs) holds the speed.
 
-### Between stars
+### Between stars and galaxies
 
 Nothing guides you: you fly where you look. A star's planets are there once you are closer to it
-than [4.000 times the distance between Earth and the sun](space.md#other-stars).
+than [4.000 times the distance between Earth and the sun](space.md#stars-and-their-planets), and a
+galaxy's stars once you are [in it or close to it](galaxies.md#its-stars).
 
 `Stars::nearest` in [stars.rs](../src/stars.rs) finds out when that is. It looks at all listed
 stars, which costs O(listed stars), and then not again before you have flown far enough to have come
@@ -80,15 +84,15 @@ step:
 - Up to 8 m above the ground, and slower than 25 m/s, `W` moves you level if you look ahead or down,
   so you do not end up in the ground by accident. If you look up by 10° or more, or fly faster than
   50 m/s, it moves you where you look.
-- Higher up, up to about a thirtieth of the planet's radius, 200 km for Earth, `W` leads around the
-  planet if you look to the horizon, or level, or up to 5° beside these. If you look 15° or more
-  above or below, it moves you where you look, in a straight line: away from the planet, or to the
-  ground.
+- Higher up, up to about a thirtieth of the planet's radius, 200 km for one as large as Earth, `W`
+  leads around the planet if you look to the horizon, or level, or up to 5° beside these. If you
+  look 15° or more above or below, it moves you where you look, in a straight line: away from the
+  planet, or to the ground.
 - From a tenth of the radius on, `W` always leads exactly where you look. `A` and `D` lead around
   the planet for as long as the view stays upright.
 - The view stays upright, and at most 89° up or down, up to a fifth of the planet's radius above sea
-  level, which is 1.270 km for Earth. From half of the radius on, it turns and leans every way, and
-  all ways are straight.
+  level, which is 1.270 km for one as large as Earth. From half of the radius on, it turns and leans
+  every way, and all ways are straight.
 - `Space` moves you away from the planet's centre as long as the view stays upright. From where it
   turns every way, `Space` moves you to what is up in the image.
 
@@ -102,8 +106,8 @@ and 8 m above it, and `Shift` takes you the rest of the way.
 
 ### The start
 
-You start 20° north of the planet's equator, 2 metres above the ground. You look north and 15° down,
-with the sun behind you.
+You start 2 metres above the ground of [another planet each time](space.md#where-a-game-starts), and
+look 10° down. Its sun stands behind you and to one side.
 
 ## Smooth motion
 

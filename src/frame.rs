@@ -6,11 +6,11 @@
 use crate::{
     camera::Camera,
     globe::{self, Chart},
+    glow::{GalaxyUniform, Glow, MOST_GALAXIES},
     level::{Contents, Groups, LEVELS, LevelBox},
     openness::{FillJob, JOBS, SCALES, ScaleUniform},
-    population::CLASSES,
     sky::{self, BallUniform, Ground},
-    starlight::StarListUniform,
+    starlight::{DotListUniform, LISTS},
     streaming::Streamer,
     torus::slot,
     universe::{MOST_BODIES, Sky},
@@ -113,13 +113,12 @@ pub struct FrameUniform {
     cap_angle: f32,
     from_corner: [f32; 2],
     balls: [BallUniform; MOST_BODIES],
-    stars: [StarListUniform; CLASSES],
+    dots: [DotListUniform; LISTS],
     star_axes: [[f32; 3]; 3],
-    least_light: f32,
-    galaxy_axes: [[f32; 3]; 3],
-    galaxy_place: [f32; 3],
-    glow: f32,
-    resolved: f32,
+    galaxy_count: u32,
+    host: u32,
+    smallest_galaxy: f32,
+    galaxies: [GalaxyUniform; MOST_GALAXIES],
     levels: [LevelUniform; LEVELS],
     scales: [ScaleUniform; SCALES],
 }
@@ -129,9 +128,15 @@ pub const GROUPS_OFFSET: usize = size_of::<FrameUniform>();
 pub const JOBS_OFFSET: usize = GROUPS_OFFSET + LEVELS * size_of::<Groups>();
 pub const FRAME_BYTES: usize = JOBS_OFFSET + JOBS * size_of::<FillJob>();
 
+/// Everything further away than the bodies around the camera.
+pub struct Beyond {
+    pub dots: [DotListUniform; LISTS],
+    pub glow: Glow,
+}
+
 impl FrameUniform {
     /// Describes the camera, which is where the streamer's last update has seen it, and the
-    /// boxes that are visible now. O(LEVELS + PATH_TERMS^2 + balls * log balls).
+    /// boxes that are visible now. O(LEVELS + PATH_TERMS^2 + balls * log balls + galaxies).
     pub fn new(
         camera: &Camera,
         sky: &Sky,
@@ -139,7 +144,7 @@ impl FrameUniform {
         streamer: &Streamer,
         table: u64,
         scales: [ScaleUniform; SCALES],
-        stars: [StarListUniform; CLASSES],
+        Beyond { dots, glow }: Beyond,
     ) -> Self {
         let half_height = camera.half_height();
         let half_width = half_height * image[0] as f32 / image[1] as f32;
@@ -226,13 +231,12 @@ impl FrameUniform {
             cap_angle: globe::cap_angle() as f32,
             from_corner: single(corners[0].uncapped_way()),
             balls,
-            stars,
+            dots,
             star_axes: star_axes(camera, image[1]),
-            least_light: sky.stars.least_light as f32,
-            galaxy_axes: (sky.stars.glow.axes).map(|axis| axis.map(|part| part as f32)),
-            galaxy_place: sky.stars.glow.place.map(|axis| axis as f32),
-            glow: sky.stars.glow.strength as f32,
-            resolved: sky.stars.glow.resolved as f32,
+            galaxy_count: glow.count,
+            host: glow.host,
+            smallest_galaxy: glow.smallest,
+            galaxies: *glow.galaxies,
             levels,
             scales,
         }
@@ -334,8 +338,8 @@ mod tests {
         let mut frame = fields!(
             FrameUniform: right, radius, up, distance, forward, pixel, sun, image, range,
             top, roughness, broadest_waves, axes, first_level, end_level, corner_count, ball_count,
-            table, chart, corners, cap, cap_angle, from_corner, balls, stars, star_axes,
-            least_light, galaxy_axes, galaxy_place, glow, resolved, levels, scales
+            table, chart, corners, cap, cap_angle, from_corner, balls, dots, star_axes,
+            galaxy_count, host, smallest_galaxy, galaxies, levels, scales
         );
         for (name, offset) in [("groups", GROUPS_OFFSET), ("jobs", JOBS_OFFSET)] {
             frame.push(Field {

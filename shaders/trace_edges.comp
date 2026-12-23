@@ -3,7 +3,7 @@
 // Smooths the listed pixels that other passes cannot, with several rays spread over each. Every
 // invocation traces one ray, so that long ones do not add up. O(rays * steps) for each pixel.
 
-#include "edges.glsl"
+#include "lists.glsl"
 #include "image.glsl"
 #include "shading.glsl"
 #include "trace.glsl"
@@ -12,9 +12,9 @@
 const uint sample_count = 4u;
 const vec2 offsets[sample_count] = vec2[](
     vec2(0.2, 0.4), vec2(0.4, -0.2), vec2(-0.2, -0.4), vec2(-0.4, 0.2));
-layout(local_size_x = sample_count * edges_per_group) in;
+layout(local_size_x = sample_count * listed_per_group) in;
 // The light that each ray found, and one if it did not give up.
-shared vec4 lights[sample_count * edges_per_group];
+shared vec4 lights[sample_count * listed_per_group];
 
 // Steps for one ray. The few that need more would keep the whole image waiting.
 const uint sample_steps = 64u;
@@ -49,9 +49,9 @@ void main()
 {
     uint invocation = gl_LocalInvocationIndex;
     uint edge;
-    bool is_listed = is_edge_listed(unclear_edges, invocation / sample_count, edge);
+    bool is_there = is_listed(unclear_edges, invocation / sample_count, edge);
     ivec2 pixel = edge_pixel(edge);
-    if (is_listed) {
+    if (is_there) {
         ivec2 furthest_pixel;
         vec2 range = range_around(pixel, furthest_pixel);
         vec3 direction = view_ray(vec2(pixel) + 0.5 + offsets[invocation % sample_count]);
@@ -64,7 +64,7 @@ void main()
             : vec4(decoded(imageLoad(colours, furthest_pixel).rgb), 0.0);
     }
     barrier();
-    if (is_listed && invocation % sample_count == 0u) {
+    if (is_there && invocation % sample_count == 0u) {
         vec4 colour = imageLoad(colours, pixel);
         vec3 centre = decoded(colour.rgb);
         vec4 light = vec4(centre, 0.0);

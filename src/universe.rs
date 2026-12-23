@@ -1,12 +1,13 @@
 //! Which bodies there are in space, where they are, and how bright.
 
 use crate::{
-    population::Random,
-    stars::{NEAR, Stars, StarsInView},
-    terrain::{DEFAULT_SEED, Terrain},
+    galaxies::GalaxiesInView,
+    random::Random,
+    stars::{NEAR, StarsInView},
+    stellar::{self, SUN_MAGNITUDE, brighter},
+    terrain::Terrain,
     vector::{Vector, cross, dot, length, sum, unit},
     view::loading_height,
-    world::{EARTH_RADIUS, START, SUN},
 };
 use std::f64::consts::PI;
 
@@ -17,22 +18,30 @@ pub const SUNLIGHT: f64 = 4.97e10;
 /// The most bodies around one star, itself included.
 pub const MOST_BODIES: usize = 24;
 
-/// A place in space, in steps of 2^-32 metres from a middle that all of space shares. The numbers
-/// reach 45 times as far as the universe that can be observed.
+/// A place in space, in steps of 2^-32 metres. The universe is 2^96 metres wide, which is 90 times as
+/// wide as what can be observed from one place, and has no edge: beyond the largest number is the
+/// smallest one again.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Location([i128; 3]);
 const STEPS: f64 = (1u64 << 32) as f64;
 impl Location {
-    /// Some metres away from here.
+    /// Any place in the universe.
+    pub fn any(random: &mut Random) -> Self {
+        Self([(); 3].map(|()| i128::from(random.bits(64)) << 64 | i128::from(random.bits(64))))
+    }
+    /// Some metres away from here, which may lead around the universe.
     pub fn beside(self, way: Vector) -> Self {
+        const AROUND: f64 = (1u128 << 127) as f64 * 2.0;
         Self(std::array::from_fn(|i| {
-            self.0[i] + (way[i] * STEPS).round() as i128
+            let steps = (way[i] * STEPS).round();
+            let left = steps - (steps / AROUND).round() * AROUND;
+            self.0[i].wrapping_add(left as i128)
         }))
     }
     /// Some units of 2^`unit` steps further along each axis.
     pub fn further(self, unit: u32, way: [i64; 3]) -> Self {
         Self(std::array::from_fn(|i| {
-            self.0[i] + (i128::from(way[i]) << unit)
+            self.0[i].wrapping_add(i128::from(way[i]) << unit)
         }))
     }
     /// The cell around it in a lattice of cells that are 2^`shift` steps wide.
@@ -47,13 +56,13 @@ impl Location {
     /// of 32 bits reach.
     pub fn units_from(self, other: Self, unit: u32) -> [i32; 3] {
         std::array::from_fn(|i| {
-            let units = (self.0[i] - other.0[i]) >> unit;
+            let units = self.0[i].wrapping_sub(other.0[i]) >> unit;
             units.clamp(i32::MIN.into(), i32::MAX.into()) as i32
         })
     }
-    /// The way from another place to this one, in metres.
+    /// The shortest way from another place to this one, in metres.
     pub fn from(self, other: Self) -> Vector {
-        std::array::from_fn(|i| (self.0[i] - other.0[i]) as f64 / STEPS)
+        std::array::from_fn(|i| self.0[i].wrapping_sub(other.0[i]) as f64 / STEPS)
     }
 }
 
@@ -65,15 +74,17 @@ pub struct Star {
     pub radius: f64,
     /// How much light it gives, relative to the sun.
     pub power: f64,
+    /// In kelvins.
+    pub temperature: f64,
 }
 impl Star {
-    /// With a radius that suits its power.
-    pub fn new(location: Location, power: f64) -> Self {
-        const SUN_RADIUS: f64 = 6.957e8;
+    /// By its absolute magnitude and its temperature. O(1).
+    pub fn new(location: Location, magnitude: f64, temperature: f64) -> Self {
         Self {
             location,
-            radius: SUN_RADIUS * power.powf(0.22),
-            power,
+            radius: stellar::radius(magnitude, temperature),
+            power: brighter(magnitude, SUN_MAGNITUDE),
+            temperature,
         }
     }
     /// From how many metres away it gives that much light.
@@ -99,7 +110,7 @@ impl Body {
     fn loading_height(&self) -> f64 {
         loading_height(self.terrain)
     }
-    fn radius(&self) -> f64 {
+    pub fn radius(&self) -> f64 {
         self.terrain.globe().radius
     }
 }
@@ -107,74 +118,6 @@ impl Body {
 /// By how much closer another body or star has to be before a camera is relative to that one, so
 /// that it does not go back and forth between two.
 pub const LEAD: f64 = 0.9;
-
-/// A planet of the sun and those of its moons that the game has.
-struct Planet {
-    /// Its mean distance from the sun, in astronomical units.
-    distance: f64,
-    /// Its mean longitude on 1 January 2000, in degrees.
-    longitude: f64,
-    /// The mean one, in kilometres.
-    radius: f64,
-    moons: &'static [Moon],
-}
-struct Moon {
-    /// The mean one from the planet, in kilometres.
-    distance: f64,
-    radius: f64,
-}
-const fn moon(distance: f64, radius: f64) -> Moon {
-    Moon { distance, radius }
-}
-/// Earth and its moon come first, and then everything else by its distance from the sun. All of it
-/// is from the Jet Propulsion Laboratory's pages at <https://ssd.jpl.nasa.gov>, but for the
-/// longitudes of the asteroids, which are any.
-const PLANETS: [Planet; 12] = [
-    planet(1.0, 100.46, 1e-3 * EARTH_RADIUS, &[moon(384_400.0, 1737.4)]),
-    // Mercury and Venus.
-    planet(0.387, 252.25, 2439.4, &[]),
-    planet(0.723, 181.98, 6051.8, &[]),
-    // The asteroid Bennu, which comes close to Earth.
-    planet(1.13, 0.0, 0.242, &[]),
-    // Mars with Deimos.
-    planet(1.524, 355.45, 3389.5, &[moon(23_457.0, 6.2)]),
-    // The asteroids Vesta and Ceres.
-    planet(2.36, 210.0, 261.4, &[]),
-    planet(2.77, 160.0, 469.7, &[]),
-    // Jupiter with Io, Europa, Ganymede, and Callisto.
-    planet(
-        5.203,
-        34.40,
-        69_911.0,
-        &[
-            moon(421_800.0, 1821.5),
-            moon(671_100.0, 1560.8),
-            moon(1_070_400.0, 2631.2),
-            moon(1_882_700.0, 2410.3),
-        ],
-    ),
-    // Saturn with Enceladus and Titan.
-    planet(
-        9.537,
-        49.94,
-        58_232.0,
-        &[moon(238_400.0, 252.1), moon(1_221_900.0, 2574.8)],
-    ),
-    // Uranus with Titania.
-    planet(19.19, 313.23, 25_362.0, &[moon(436_300.0, 788.9)]),
-    // Neptune with Triton.
-    planet(30.07, 304.88, 24_622.0, &[moon(354_800.0, 1352.6)]),
-    // Pluto.
-    planet(39.48, 238.93, 1188.3, &[]),
-];
-const fn planet(distance: f64, longitude: f64, radius: f64, moons: &'static [Moon]) -> Planet {
-    Planet {
-        distance,
-        longitude,
-        radius,
-        moons,
-    }
-}
 
 /// A star with everything that belongs to it. Nothing in it moves.
 #[derive(Clone, Debug, PartialEq)]
@@ -185,64 +128,12 @@ pub struct System {
     pub bodies: Vec<Body>,
 }
 impl System {
-    /// Where the game starts: on the first body. All distances and sizes are those of the solar
-    /// system. O(bodies).
-    pub fn home() -> Self {
-        /// From the planet to its moon: in sight from the start, to the north and a little to the
-        /// right.
-        const MOON: Vector = [-0.249, 0.961, -0.076];
-        let star = Star::new(Location::default(), 1.0);
-        // All planets stand in one plane, and the first one where the sun shines on the start.
-        let beside = unit(cross(SUN, START));
-        let around = |degrees: f64| {
-            let (sine, cosine) = degrees.to_radians().sin_cos();
-            sum([(-cosine, unit(SUN)), (sine, beside)])
-        };
-        let mut bodies = Vec::new();
-        let mut add = |middle: Location, way: Vector, metres: f64, radius: f64| {
-            let seed = match bodies.len() as u32 {
-                0 => DEFAULT_SEED,
-                index => index,
-            };
-            let location = middle.beside(way.map(|axis| axis * metres));
-            bodies.push(Body {
-                location,
-                terrain: Terrain::new(seed, 1e3 * radius),
-            });
-            location
-        };
-        for (number, planet) in PLANETS.iter().enumerate() {
-            let way = around(planet.longitude - PLANETS[0].longitude);
-            let metres = planet.distance * ASTRONOMICAL_UNIT;
-            let location = add(star.location, way, metres, planet.radius);
-            for (index, moon) in (0u32..).zip(planet.moons) {
-                // The others stand a third of a turn apart.
-                let way = match number {
-                    0 => unit(MOON),
-                    _ => around(120.0 * f64::from(index)),
-                };
-                add(location, way, 1e3 * moon.distance, moon.radius);
-            }
-        }
-        Self { star, bodies }
-    }
-
     /// What belongs to a star: always the same for the same one.
     pub fn of(star: Star) -> Self {
-        let home = Self::home();
-        if star.location == home.star.location {
-            return home;
-        }
         let [x, y, z] = star.location.cell(32).map(|axis| axis as u64);
         let mut random = Random::new(&[x, y, z]);
-        let direction = |random: &mut Random| {
-            let height = 2.0 * random.share() - 1.0;
-            let (sine, cosine) = (2.0 * PI * random.share()).sin_cos();
-            let side = (1.0 - height * height).sqrt();
-            [side * cosine, height, side * sine]
-        };
         // Planets stand around the star in one plane.
-        let normal = direction(&mut random);
+        let normal = random.direction();
         let side = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
             .map(|way| cross(normal, way))
             .into_iter()
@@ -282,7 +173,7 @@ impl System {
                 }
                 height *= 1.0 + random.share();
                 let radius = 1e3 * (1e-3 * largest).powf(random.share());
-                let way = direction(&mut random);
+                let way = random.direction();
                 bodies.push(body(&mut random, planet.location, height, way, radius));
                 height *= 1.5;
             }
@@ -319,8 +210,14 @@ impl System {
     pub fn place(&self, now: usize, position: Vector) -> Location {
         self.bodies[now].location.beside(position)
     }
-    /// What such a camera sees, with the stars around it. O(bodies).
-    pub fn sky(&self, now: usize, position: Vector, stars: &Stars) -> Sky {
+    /// What such a camera sees, with the stars and the galaxies around it. O(bodies).
+    pub fn sky(
+        &self,
+        now: usize,
+        position: Vector,
+        stars: StarsInView,
+        galaxies: GalaxiesInView,
+    ) -> Sky {
         let star = self.star;
         let sunlight = |to: Location| unit(star.location.from(to));
         let ball = |body: &Body| {
@@ -330,6 +227,7 @@ impl System {
                 radius: body.radius(),
                 sun: Some(sunlight(body.location)),
                 light: star.light(to_star),
+                colour: [1.0; 3],
                 roughness: body.terrain.whole_roughness(),
             }
         };
@@ -339,13 +237,18 @@ impl System {
             radius: star.radius,
             sun: None,
             light: star.light(length(way)),
+            colour: stellar::screen_colour(star.temperature),
             roughness: 0.0,
         };
         Sky {
             sun: sunlight(self.bodies[now].location),
             ground: now,
             balls: self.bodies.iter().map(ball).chain([star]).collect(),
-            stars: stars.in_view(self.place(now, position), self.star.location),
+            place: self.place(now, position),
+            motion: Vector::default(),
+            star: self.star.location,
+            stars,
+            galaxies,
         }
     }
 }
@@ -360,6 +263,8 @@ pub struct Ball {
     pub sun: Option<Vector>,
     /// The light that a star gives to the camera, or that falls on a body: as [`Star::light`].
     pub light: f64,
+    /// Of the light that it gives or sends back, as [`stellar::screen_colour`].
+    pub colour: [f64; 3],
     /// That of all hills on it, as [`Terrain::whole_roughness`].
     pub roughness: f32,
 }
@@ -389,12 +294,29 @@ pub struct Sky {
     /// Which of the balls that is.
     pub ground: usize,
     pub balls: Vec<Ball>,
+    /// That of the camera.
+    pub place: Location,
+    /// Its way since the last image, in metres.
+    pub motion: Vector,
+    /// That of the star of the bodies, which is one of the balls and not one of the stars.
+    pub star: Location,
     pub stars: StarsInView,
+    pub galaxies: GalaxiesInView,
+}
+
+#[cfg(test)]
+impl System {
+    /// That of a star like the sun, for tests.
+    pub fn some() -> Self {
+        let sun = (SUN_MAGNITUDE, stellar::SUN_TEMPERATURE);
+        Self::of(Star::new(Location::default(), sun.0, sun.1))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::world::START;
 
     #[test]
     fn locations_are_exact_across_the_universe() {
@@ -406,6 +328,13 @@ mod tests {
         assert!((way[0] - 0.001).abs() < 1e-9);
         assert_eq!(way[1..], [0.0, 1e7]);
         assert_eq!(far.from(start)[1], -4.0);
+        // Once around it, and a bit more.
+        assert_eq!(
+            start
+                .beside([2f64.powi(96), 0.0, -(2f64.powi(96) + 2f64.powi(50))])
+                .from(start),
+            [0.0, 0.0, -(2f64.powi(50))]
+        );
     }
 
     #[test]
@@ -413,9 +342,14 @@ mod tests {
         // Of stars of every power.
         let systems = (0..300).map(|index| {
             let location = Location::default().beside([1e17, 1e16 * f64::from(index), 0.0]);
-            System::of(Star::new(location, 1e-4 * 1.07f64.powi(index)))
+            let share = f64::from(index) / 300.0;
+            System::of(Star::new(
+                location,
+                14.0 - 20.0 * share,
+                3000.0 * 10f64.powf(share),
+            ))
         });
-        for system in systems.chain([System::home()]) {
+        for system in systems.chain([System::some()]) {
             is_far_apart(&system);
         }
     }
@@ -435,7 +369,7 @@ mod tests {
 
     #[test]
     fn a_camera_belongs_to_the_body_whose_voxels_it_sees() {
-        let system = System::home();
+        let system = System::some();
         for (index, body) in system.bodies.iter().enumerate() {
             for (now, other) in system.bodies.iter().enumerate() {
                 let height = body.radius() + LEAD * body.loading_height();
@@ -451,21 +385,23 @@ mod tests {
     }
 
     #[test]
-    fn the_sun_and_the_moon_are_as_bright_as_ours() {
-        let system = System::home();
-        let stars = Stars::new(system.star, || {}).unwrap();
-        let sky = system.sky(0, START.map(|axis| axis * (EARTH_RADIUS + 2.0)), &stars);
-        assert!(length(sum([(1.0, sky.sun), (-1.0, unit(SUN))])) < 1e-9);
+    fn a_planet_is_as_bright_in_the_sky_as_its_star_makes_it() {
+        let system = System::some();
+        let planet = system.bodies[0];
+        let position = START.map(|axis| axis * (planet.radius() + 2.0));
+        let sky = system.sky(0, position, StarsInView::none(), GalaxiesInView::none());
+        let to_star = system.star.location.from(planet.location);
+        assert!(length(sum([(1.0, sky.sun), (-1.0, unit(to_star))])) < 1e-9);
         let magnitude = |light: f64| -2.5 * light.log10();
         let star = sky.balls.last().unwrap();
-        assert!((magnitude(star.light) + 26.74).abs() < 0.01);
         assert_eq!(star.phase(), 1.0);
-        // Ours is a dark grey.
-        let moon = sky.balls[1];
-        let share = moon.radius / length(moon.way);
-        let full = magnitude(moon.light * share * share * 2.0 / 3.0 * 0.12);
-        assert!((full + 12.7).abs() < 0.5, "{full}");
-        assert!((0.5..1.0).contains(&moon.phase()));
+        // The sun has a magnitude of -26,74 from as far away as Earth is.
+        let away = length(star.way) / ASTRONOMICAL_UNIT;
+        let expected = -26.74 + 5.0 * away.log10();
+        assert!((magnitude(star.light) - expected).abs() < 0.01);
+        for ball in &sky.balls[1..system.bodies.len()] {
+            assert!((0.0..1.0).contains(&ball.phase()));
+        }
     }
 
     #[test]
@@ -475,6 +411,7 @@ mod tests {
             radius: 1.0,
             sun: Some(sun),
             light: 1.0,
+            colour: [1.0; 3],
             roughness: 0.0,
         };
         assert_eq!(ball([0.0, 0.0, -1.0]).phase(), 1.0);

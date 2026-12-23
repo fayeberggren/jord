@@ -128,9 +128,13 @@ impl Camera {
             .into_iter()
             .find(|north| length(*north) > 1e-6)
             .expect("no direction is parallel to both");
+        Self::towards(north, up, distance, pitch)
+    }
+    /// The same, but it faces in the direction `ahead`, which is at right angles to `up`.
+    pub fn towards(ahead: Vector, up: Vector, distance: f64, pitch: f64) -> Self {
         let mut camera = Self {
             position: up.map(|axis| axis * distance),
-            ahead: unit(north),
+            ahead: unit(ahead),
             above: up,
             fov: FOV[0],
         };

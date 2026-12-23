@@ -43,7 +43,7 @@ impl Drop for Instance {
 }
 
 /// Storage images that the compute passes use at once.
-pub const STORAGE_IMAGES: u32 = 19;
+pub const STORAGE_IMAGES: u32 = 24;
 
 /// What showing images in a window takes: sharing them and their fences as files.
 const WINDOW_EXTENSIONS: [&CStr; 5] = [
@@ -117,7 +117,7 @@ impl Gpu {
                 })
                 .ok_or(
                     "No graphics card supports Vulkan 1.3 with 64-bit shader integers, scalar \
-                     block layout, 18 storage images of 8-bit and other formats, compute \
+                     block layout, anisotropic filtering, 24 storage images, compute \
                      groups of 512, and, for a window, sharing images with other programs",
                 )?;
 
@@ -145,6 +145,7 @@ impl Gpu {
             let mut features = vk::PhysicalDeviceFeatures2::default()
                 .features(
                     vk::PhysicalDeviceFeatures::default()
+                        .sampler_anisotropy(true)
                         .shader_int64(true)
                         .shader_storage_image_extended_formats(true)
                         .shader_storage_image_array_dynamic_indexing(true)
@@ -315,6 +316,7 @@ unsafe fn suitable_queue_family(
         instance.get_physical_device_features2(physical, &mut features);
         let features = features.features;
         let needed = [
+            features.sampler_anisotropy,
             features.shader_int64,
             features.shader_storage_image_extended_formats,
             features.shader_storage_image_array_dynamic_indexing,
@@ -540,8 +542,21 @@ impl Image {
         format: vk::Format,
         usage: vk::ImageUsageFlags,
     ) -> Result<Self> {
+        Self::with_levels(gpu, extent, format, usage, [1, 1])
+    }
+    /// One that is there several times, each half as wide as the one before. Of a flat one, there may
+    /// be several layers with all of that.
+    pub fn with_levels(
+        gpu: &Arc<Gpu>,
+        extent: vk::Extent3D,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+        [levels, layers]: [u32; 2],
+    ) -> Result<Self> {
         let (image_type, view_type) = if extent.depth > 1 {
             (vk::ImageType::TYPE_3D, vk::ImageViewType::TYPE_3D)
+        } else if layers > 1 {
+            (vk::ImageType::TYPE_2D, vk::ImageViewType::TYPE_2D_ARRAY)
         } else {
             (vk::ImageType::TYPE_2D, vk::ImageViewType::TYPE_2D)
         };
@@ -553,8 +568,8 @@ impl Image {
                     .image_type(image_type)
                     .format(format)
                     .extent(extent)
-                    .mip_levels(1)
-                    .array_layers(1)
+                    .mip_levels(levels)
+                    .array_layers(layers)
                     .samples(vk::SampleCountFlags::TYPE_1)
                     .tiling(vk::ImageTiling::OPTIMAL)
                     .usage(usage),
@@ -608,9 +623,9 @@ impl Drop for Image {
 pub const COLOUR: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
     aspect_mask: vk::ImageAspectFlags::COLOR,
     base_mip_level: 0,
-    level_count: 1,
+    level_count: vk::REMAINING_MIP_LEVELS,
     base_array_layer: 0,
-    layer_count: 1,
+    layer_count: vk::REMAINING_ARRAY_LAYERS,
 };
 
 #[cfg(test)]

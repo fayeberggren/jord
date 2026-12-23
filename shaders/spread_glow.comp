@@ -1,0 +1,60 @@
+#version 460
+
+// Gives everything in the squares of one size its part of the glow of galaxies, between those of the
+// squares around it: the smaller squares in large ones, and the pixels in small ones. Lists the squares
+// where that is not enough. O(1).
+
+#include "image.glsl"
+layout(local_size_x = tile, local_size_y = tile) in;
+
+#include "glow.glsl"
+#include "lists.glsl"
+#include "sky.glsl"
+
+// By how much the encoded light of a square may differ from the mean of those on two sides of it.
+const float least_bend = 2.5 / 255.0;
+
+// The encoded light of the squares that the group is in, and of those around them.
+const int edge = tile / 2 + 2;
+shared vec4 squares[edge * edge];
+
+// Whether a square differs from what is between two others. Those that show no sky do not count.
+bool is_bent(int index, int step)
+{
+    vec4 before = squares[index - step];
+    vec4 after = squares[index + step];
+    vec3 bend = abs(0.5 * (before.rgb + after.rgb) - squares[index].rgb);
+    return min(before.a, after.a) > 0.99 && max(bend.r, max(bend.g, bend.b)) > least_bend;
+}
+
+void main()
+{
+    int index = int(gl_LocalInvocationIndex);
+    ivec2 size = textureSize(glow[scale_index], 0);
+    ivec2 first = ivec2(gl_WorkGroupID.xy) * tile / 2 - 1;
+    if (index < edge * edge) {
+        ivec2 square = clamp(first + ivec2(index % edge, index / edge), ivec2(0), size - 1);
+        vec4 light = texelFetch(glow[scale_index], square, 0);
+        squares[index] = vec4(encoded(light.rgb), light.a);
+    }
+    barrier();
+    bool is_last = scale_index == 1u;
+    ivec2 part = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(part, is_last ? ivec2(frame.image) : imageSize(written_glow[1])))) {
+        return;
+    }
+    vec4 light = texture(glow[scale_index], (vec2(part) + 0.5) / (2.0 * vec2(size)));
+    if (is_last) {
+        show_glow(part, light.rgb);
+    } else {
+        imageStore(written_glow[1], part, light);
+    }
+    // The first part of each square takes care of the latter.
+    if (all(equal(part & 1, ivec2(0)))) {
+        ivec2 square = part / 2 - first;
+        int here = square.y * edge + square.x;
+        if (squares[here].a > 0.0 && (is_bent(here, 1) || is_bent(here, edge))) {
+            add_to_list(uneven_glow + scale_index, packed_edge(part / 2, false));
+        }
+    }
+}

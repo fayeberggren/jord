@@ -1,0 +1,154 @@
+#version 460
+
+// Adds the light of the dots of one list to the pixels that show the sky. O(1) for each dot, and
+// O(pixels that it has passed since the last image), at most `most_steps`.
+
+#include "galaxy.glsl"
+#include "hit.glsl"
+#include "image.glsl"
+#include "sky.glsl"
+
+layout(local_size_x = 64) in;
+
+const int most_steps = 128;
+// Less light than this leaves a pixel black.
+const float least_shown = 1e-4;
+
+vec2 place_in_image(vec3 way)
+{
+    return 0.5 * frame.image
+        + vec2(dot(way, frame.star_axes[0]), dot(way, frame.star_axes[1]))
+            / dot(way, frame.star_axes[2]);
+}
+void add_dot(vec2 place, float width, vec3 brightness)
+{
+    ivec2 first = ivec2(floor(place - 0.5 * width));
+    ivec2 last = ivec2(floor(place + 0.5 * width));
+    for (int y = first.y; y <= last.y; ++y) {
+        for (int x = first.x; x <= last.x; ++x) {
+            ivec2 pixel = ivec2(x, y);
+            uvec3 light = uvec3(brightness * dot_coverage(width, vec2(pixel) + 0.5 - place));
+            if (light != uvec3(0u) && all(greaterThanEqual(pixel, ivec2(0))) && is_in_image(pixel)
+                && !is_hit(imageLoad(hits, pixel))) {
+                imageAtomicAdd(starlight[0], pixel, light.r);
+                imageAtomicAdd(starlight[1], pixel, light.g);
+                imageAtomicAdd(starlight[2], pixel, light.b);
+            }
+        }
+    }
+}
+// How much red, green, and blue light the dust on the way to a dot leaves, which is so many parsecs
+// away in the direction `ray`. O(dust_steps).
+const int dust_steps = 14;
+vec3 light_through_dust(vec3 ray, float distance)
+{
+    // All dust there is on the way to closer ones makes no difference.
+    uint host = frame.host;
+    if (host >= frame.galaxy_count || distance < 20.0 || frame.galaxies[host].reach == 0.0) {
+        return vec3(1.0);
+    }
+    vec3 direction = vec3(dot(ray, frame.galaxies[host].axes[0]),
+        dot(ray, frame.galaxies[host].axes[1]), dot(ray, frame.galaxies[host].axes[2]));
+    vec3 closest;
+    float to_closest;
+    float half_way;
+    if (!passes(host, direction, closest, to_closest, half_way)) {
+        return vec3(1.0);
+    }
+    float at = max(-half_way, -to_closest);
+    float end = min(half_way, distance - to_closest);
+    float taken = 0.0;
+    for (int i = 0; i < dust_steps && at < end; ++i) {
+        vec3 place = closest + at * direction;
+        vec2 middle = middle_at(host, place.xy);
+        // Longer ones than those of the glow.
+        float way = 2.0 * disc_step(host, place, middle, direction, at + to_closest);
+        way = min(way, end - at);
+        place += 0.5 * way * direction;
+        middle = middle_at(host, place.xy);
+        float level = (place.z - middle.x) / middle.y;
+        float rise = 0.5 * way * direction.z / middle.y;
+        vec2 patch_way = way * direction.xy;
+        float column = columns_at(host, place.xy, patch_way,
+            0.05 * vec2(-patch_way.y, patch_way.x)).z;
+        taken += way * dust_between(column / middle.y, level - rise, level + rise);
+        at += way;
+    }
+    return exp(-taken * dimming);
+}
+// The colour of a dot, of which the strongest part is one. O(1).
+vec3 colour_of(Dot seen, bool is_star)
+{
+    if (is_star) {
+        return vec3(seen.light >> 16 & 31u, seen.light >> 21 & 63u, seen.light >> 27)
+            / vec3(31.0, 63.0, 31.0);
+    }
+    // Binary logarithms, from -1 to 1 and from -3 to 1.
+    vec2 logs = vec2(seen.light >> 16 & 15u, seen.light >> 20 & 15u) / 15.0 * vec2(2.0, 4.0)
+        - vec2(1.0, 3.0);
+    vec3 colour = vec3(exp2(logs.x), 1.0, exp2(logs.y));
+    return colour / max(colour.r, max(colour.g, colour.b));
+}
+// How much of the light of a galaxy is not that of a dot, for so many parsecs of distance. O(1).
+float extended_share(Dot seen, float distance)
+{
+    float half_light = exp2(5.0 + float(seen.light >> 24) / 255.0 * 13.0);
+    float size = half_light / (distance + 0.3 * half_light);
+    return smoothstep(frame.smallest_galaxy, 2.0 * frame.smallest_galaxy, size);
+}
+
+void main()
+{
+    DotList list = frame.dots[scale_index];
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= list.count || index == list.own) {
+        return;
+    }
+    Dot seen = list.dots.at[index];
+    bool is_star = scale_index < star_classes;
+    // In units of the list. The whole numbers leave out what is the same for the camera and the
+    // dot, so the way is exact however far it leads.
+    vec3 way = vec3(seen.place - list.camera) - list.camera_fraction;
+    float depth = dot(way, frame.star_axes[2]);
+    float light = exp2(float(seen.light & 0xffffu) / 1024.0) / (dot(way, way) * list.least_light)
+        - 1.0;
+    if (depth <= 0.0 || light <= 0.0) {
+        return;
+    }
+    // A dot that passes quickly shows the line that it has drawn since the last image, or its
+    // places would stand apart. A line has the light of a dot, so a longer one is darker. What was
+    // behind the camera counts from where it came into view.
+    float nearer = max(-dot(list.motion, frame.star_axes[2]), 1e-30);
+    vec2 place = place_in_image(way);
+    vec2 streak = place_in_image(way + min(0.9 * depth / nearer, 1.0) * list.motion) - place;
+    vec2 ends[2] = vec2[](min(place, place + streak), max(place, place + streak));
+    if (any(lessThan(ends[1], vec2(-2.0))) || any(greaterThan(ends[0], frame.image + 2.0))) {
+        return;
+    }
+    float distance = length(way);
+    float share = list.share;
+    if (!is_star) {
+        share *= 1.0 - extended_share(seen, distance * list.unit);
+        if (share <= 0.0) {
+            return;
+        }
+    }
+    vec3 left = light_through_dust(way / distance, distance * list.unit);
+    vec3 colour = colour_of(seen, is_star) * left / left.r;
+    light = (light + 1.0) * left.g - 1.0;
+    if (light <= 0.0) {
+        return;
+    }
+    float passed = length(streak);
+    vec2 shown = shown_dot(light / (1.0 + passed));
+    int steps = min(int(ceil(1.0 + passed)), most_steps);
+    // Dots on a line overlap.
+    float brightness = share * shown.x * (1.0 + passed / shown.y) / float(steps);
+    if (brightness < least_shown) {
+        return;
+    }
+    for (int i = 0; i < steps; ++i) {
+        vec2 step_place = place + streak * (float(i) + 0.5) / float(steps);
+        add_dot(step_place, shown.y, brightness * starlight_scale * colour);
+    }
+}

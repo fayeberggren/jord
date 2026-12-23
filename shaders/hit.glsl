@@ -59,6 +59,9 @@ Plane hit_plane(Hit hit)
 // lowest bit of the second word for a ray that ends in solid ground.
 layout(set = 0, binding = 1, rgba32ui) uniform uimage2D hits;
 
+// Whether any pixel of a tile shows no voxel: one or zero.
+layout(set = 0, binding = 12, r32ui) uniform uimage2D open_tiles;
+
 uvec4 packed_hit(Hit hit)
 {
     if (!hit.is_found) {

@@ -16,7 +16,8 @@ use crate::{
 };
 use std::ops::Range;
 
-/// The seed of the world that a new game shows.
+/// The seed of some planet for tests.
+#[cfg(test)]
 pub const DEFAULT_SEED: u32 = 0x4a6f_7264;
 
 // Each noise mixes its own number into the seed.

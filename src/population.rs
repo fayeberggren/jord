@@ -1,87 +1,46 @@
 //! Which stars exist.
 //!
-//! Like terrain, they follow from the seed, wherever anyone looks. Stars of similar brightness form
-//! a class. Each class has its own cubic lattice of cells, and the stars of a cell follow from the
-//! cell alone. Brighter classes have fewer stars and wider cells, so that looking up all stars that
-//! can be seen from a place takes about as long for one class as for any other.
+//! Like terrain, they follow from the seed of their galaxy, wherever anyone looks. Stars of similar
+//! brightness form a class. For each class, the galaxy is cut into pieces that have a few of its stars
+//! each, as [`crate::spread`] says, and the stars of a piece follow from the piece alone. Brighter classes
+//! have fewer stars and larger pieces, so that looking up all stars that can be seen from a place takes
+//! as long as there are such stars.
 
 use crate::{
-    universe::Location,
-    vector::{Vector, cross, dot, length, sum, unit},
+    anatomy::{Anatomy, MAP_EDGE, Middle},
+    galaxy::Build,
+    random::Random,
+    spread::{Component, Piece, Spread},
+    stellar::{self, BRIGHTEST, Population, bins, brightness},
+    universe::{Location, Star},
+    vector::{Vector, dot, length, sum},
+    web::{Galaxy, PALETTE},
 };
-use std::f64::consts::PI;
+use std::{
+    array,
+    f64::consts::{LOG2_10, PI},
+};
 
 /// In metres.
 pub const PARSEC: f64 = 3.085_677_581_491_367e16;
 pub const CLASSES: usize = 14;
-/// The absolute magnitude of a star with the sun's power.
-pub const SUN_MAGNITUDE: f64 = 4.83;
 /// The faintest stars that can be seen around the sun, in magnitudes.
 pub const FAINTEST: f64 = 7.5;
 /// The faintest ones that can be seen where it is darkest.
-const DARKEST: f64 = 11.0;
-/// A place in a class's cell takes that many bits along each axis.
-const PLACE_BITS: u32 = 26;
+const DARKEST: f64 = 15.0;
+/// A place in a cell of a class's lattice takes that many bits along each axis.
+const PLACE_BITS: u32 = 21;
 /// Binary logarithm of steps along a cell of the brightest class. The cells of each further class
 /// are half as wide.
 const WIDEST_CELL: u32 = 99;
-/// Cells with more stars than that are divided.
-const MOST_STARS: f64 = 32.0;
+/// Pieces of a galaxy that have more stars of a part of a class than that on average are cut in two.
+const MOST_STARS: f64 = 24.0;
+/// Stars of a class are looked for in so many parts, the brightest ones first.
+const PARTS: usize = 6;
 
-/// Stars in 10.000 cubic parsecs around the sun, for absolute magnitudes from -6 on, each up to
-/// half a magnitude brighter or fainter. From LeDrew, "The Real Starry Sky", 2001, table 1.
-const LUMINOSITIES: [f64; 21] = [
-    1e-4, 6e-4, 0.0029, 0.013, 0.05, 0.25, 1.0, 3.0, 5.0, 12.0, 17.0, 29.0, 30.0, 32.0, 33.0, 42.0,
-    70.0, 90.0, 127.0, 102.0, 102.0,
-];
-/// The brightest absolute magnitude there.
-const BRIGHTEST: f64 = -6.5;
-
-/// How many times brighter one magnitude is than another.
-pub fn brighter(magnitude: f64, than: f64) -> f64 {
-    10f64.powf(0.4 * (than - magnitude))
-}
 /// From how many parsecs a star of an absolute magnitude has some other magnitude.
-fn visibility(absolute: f64, apparent: f64) -> f64 {
+pub fn visibility(absolute: f64, apparent: f64) -> f64 {
     10f64.powf(0.2 * (apparent - absolute) + 1.0)
-}
-
-/// Numbers that look random, all of which follow from the first ones.
-pub struct Random(u64);
-impl Random {
-    /// O(sources).
-    pub fn new(sources: &[u64]) -> Self {
-        let mut random = Self(0);
-        for source in sources {
-            random.0 = random.next() ^ source;
-        }
-        random
-    }
-    fn next(&mut self) -> u64 {
-        // SplitMix64.
-        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut mixed = self.0;
-        mixed = (mixed ^ mixed >> 30).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        mixed = (mixed ^ mixed >> 27).wrapping_mul(0x94d0_49bb_1331_11eb);
-        mixed ^ mixed >> 31
-    }
-    /// A whole number of that many bits.
-    pub fn bits(&mut self, count: u32) -> u64 {
-        self.next() >> (64 - count)
-    }
-    /// From 0 up to but without 1.
-    pub fn share(&mut self) -> f64 {
-        self.bits(53) as f64 / (1u64 << 53) as f64
-    }
-    /// How often something happens that happens `mean` times on average. O(mean).
-    fn count(&mut self, mean: f64) -> u32 {
-        let (least, mut product, mut count) = ((-mean).exp(), self.share(), 0);
-        while product > least {
-            product *= self.share();
-            count += 1;
-        }
-        count
-    }
 }
 
 /// Stars of similar brightness.
@@ -90,25 +49,35 @@ pub struct Class {
     index: usize,
     /// Absolute, from the brightest star to the faintest.
     magnitudes: [f64; 2],
-    /// In a cubic parsec around the sun.
-    density: f64,
+    /// Those of each part and of each population in a cubic parsec around the sun.
+    densities: [[f64; 2]; PARTS],
 }
 impl Class {
     /// Each is as much brighter than the next as doubles the distance from which it can be seen.
     pub fn all() -> [Self; CLASSES] {
-        std::array::from_fn(|index| {
+        array::from_fn(|index| {
             // The brightest stars can be seen from two cells away.
             let brightest = |index: usize| {
                 let distance = 2.0 * edge(WIDEST_CELL - index as u32);
                 (FAINTEST + 5.0 - 5.0 * distance.log10()).max(BRIGHTEST)
             };
             let magnitudes = [index, index + 1].map(brightest);
-            Self {
+            let mut class = Self {
                 index,
                 magnitudes,
-                density: stars_between(magnitudes),
-            }
+                densities: Default::default(),
+            };
+            class.densities = array::from_fn(|part| {
+                let part = class.part(part);
+                Population::ALL.map(|population| bins(population, part).map(|bin| bin[2]).sum())
+            });
+            class
         })
+    }
+    /// The magnitudes of the stars of one part, from the brightest to the faintest.
+    fn part(&self, index: usize) -> [f64; 2] {
+        let [first, last] = self.magnitudes;
+        [index, index + 1].map(|end| first + (last - first) * end as f64 / PARTS as f64)
     }
     /// Binary logarithm of steps along a cell.
     fn shift(&self) -> u32 {
@@ -118,6 +87,10 @@ impl Class {
     pub fn unit(&self) -> u32 {
         self.shift() - PLACE_BITS
     }
+    /// The width of its cells in parsecs.
+    pub fn width(&self) -> f64 {
+        edge(self.shift())
+    }
     /// From how many parsecs its brightest star has a magnitude.
     pub fn visibility(&self, apparent: f64) -> f64 {
         visibility(self.magnitudes[0], apparent)
@@ -126,236 +99,124 @@ impl Class {
     pub fn has(&self, magnitude: f64) -> bool {
         (self.magnitudes[0]..self.magnitudes[1]).contains(&magnitude)
     }
-    /// The absolute magnitude of one of its stars. O(entries of [`LUMINOSITIES`]).
-    fn magnitude(&self, random: &mut Random) -> f64 {
-        let mut left = random.share() * self.density;
-        for [brightest, faintest, stars] in bins(self.magnitudes) {
-            if left < stars {
-                return brightest + (faintest - brightest) * left / stars;
-            }
-            left -= stars;
-        }
-        self.magnitudes[1]
-    }
 }
 /// The width of a cell in parsecs, from the binary logarithm of its steps.
 fn edge(shift: u32) -> f64 {
     2f64.powi(shift as i32 - 32) / PARSEC
 }
-/// The parts of a range of magnitudes that lie in different entries of [`LUMINOSITIES`]: from
-/// where to where, and stars in a cubic parsec. O(entries).
-fn bins([first, last]: [f64; 2]) -> impl Iterator<Item = [f64; 3]> {
-    (0..).zip(LUMINOSITIES).filter_map(move |(index, stars)| {
-        let brightest = BRIGHTEST + f64::from(index);
-        let (from, to) = (first.max(brightest), last.min(brightest + 1.0));
-        (from < to).then_some([from, to, stars * 1e-4 * (to - from)])
-    })
+/// A galaxy whose stars can be told apart.
+#[derive(Debug)]
+pub struct Host {
+    pub galaxy: Galaxy,
+    axes: [Vector; 3],
+    pub anatomy: Anatomy,
+    pub spread: Spread,
 }
-fn stars_between(magnitudes: [f64; 2]) -> f64 {
-    bins(magnitudes).map(|[_, _, stars]| stars).sum()
+/// How bright it is somewhere in a galaxy.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Night {
+    /// The magnitude of the faintest stars to be shown there: as eyes get used to the dark, so many can
+    /// be seen anywhere, unless that takes more than [`DARKEST`].
+    pub faintest: f64,
+    /// The mean light of all stars in a square radian of the sky, relative to a star of magnitude zero,
+    /// if no dust were in front of them.
+    pub glow: f64,
 }
-/// How much light all stars give that stand in one cubic parsec around the sun, seen from one
-/// parsec away, relative to a star of magnitude zero. O(entries of [`LUMINOSITIES`]).
-pub fn light_around_home() -> f64 {
-    let whole = [BRIGHTEST, BRIGHTEST + LUMINOSITIES.len() as f64];
-    bins(whole)
-        .map(|[first, last, stars]| {
-            // The mean of all magnitudes between the two.
-            let steepness = 0.4 * std::f64::consts::LN_10;
-            let ends = brighter(first, 5.0) - brighter(last, 5.0);
-            stars * ends / (steepness * (last - first))
-        })
-        .sum()
+impl Night {
+    /// Far away from every galaxy.
+    pub const DARKEST: Self = Self {
+        faintest: DARKEST,
+        glow: 0.0,
+    };
 }
-
-/// A flat disc of stars with spiral arms and a bulge in its middle.
-#[derive(Clone, Copy, Debug)]
-pub struct Galaxy {
-    pub seed: u64,
-    pub middle: Location,
-    /// Of length one and at right angles: from the middle to the home star, beside that in the
-    /// disc, and out of the disc.
-    pub axes: [Vector; 3],
-}
-/// How far the home star is from the middle, in parsecs.
-const HOME_RADIUS: f64 = 8200.0;
-/// Within how many parsecs the home star is alone.
-const HOME_SPACE: f64 = 0.3;
-
-/// The disc has e times fewer stars this many parsecs further out, or above it. For the length, see
-/// Juric and others, "The Milky Way Tomography with SDSS", 2008. The height is that of all light,
-/// from Flynn and others, "On the mass-to-light ratio of the local Galactic disc", 2006.
-const DISC_LENGTH: f64 = 2600.0;
-const DISC_HEIGHT: f64 = 230.0;
-/// The bulge, by the shape in McMillan, "The mass distribution and gravitational potential of the
-/// Milky Way", 2017, and about as bright as ours: stars in its middle, relative to around the sun,
-/// how many parsecs they reach out, and how much flatter than a ball it is.
-const BULGE: f64 = 1240.0;
-const BULGE_CORE: f64 = 75.0;
-const BULGE_END: f64 = 2100.0;
-const BULGE_FLATNESS: f64 = 0.5;
-/// The two arms of the disc: how many more stars than the mean they have at most, how steeply they
-/// lead outwards, as a tangent, and between how many parsecs from the middle they rise to that. All
-/// around the middle, there are as many stars as without them. The home star is between two.
-const ARMS: f64 = 0.6;
-const ARMS_STEEPNESS: f64 = 0.25;
-const ARMS_BEGIN: f64 = 1000.0;
-const ARMS_END: f64 = 4000.0;
-impl Galaxy {
-    /// The one with the first planet, whose star stands in the disc.
-    pub fn home() -> Self {
-        // From where the game starts, its middle is ahead, a little to the left and above the
-        // hills, and the disc rises to the right.
-        let middle = unit([0.401729, 0.901387, -0.161604]);
-        let normal = unit([0.471867, -0.052513, 0.880104]);
-        let beside = unit(cross(middle, normal));
+impl Host {
+    /// O(texels).
+    pub fn new(galaxy: Galaxy, build: Build) -> Self {
+        let anatomy = Anatomy::new(build, MAP_EDGE);
         Self {
-            seed: 1,
-            middle: Location::default().beside(middle.map(|axis| axis * HOME_RADIUS * PARSEC)),
-            axes: [cross(beside, normal), beside, normal],
+            axes: galaxy.axes(),
+            galaxy,
+            spread: Spread::new(&anatomy),
+            anatomy,
         }
-    }
-
-    /// Stars of the disc in the same space as one around the sun, but for its arms, by the distance
-    /// from the galaxy's axis and that from the disc, in parsecs. It never grows with either.
-    fn disc([radius, height]: [f64; 2]) -> f64 {
-        ((HOME_RADIUS - radius) / DISC_LENGTH - height / DISC_HEIGHT).exp()
-    }
-    /// The same for the bulge, by the distance from the middle where it is widest.
-    fn bulge(distance: f64) -> f64 {
-        let share = distance / BULGE_END;
-        BULGE * (-share * share).exp() / (1.0 + distance / BULGE_CORE).powf(1.8)
-    }
-    /// Stars in the same space as one around the sun, at a place as [`Self::place`] returns it.
-    /// Matches the shaders.
-    fn density([x, y, z]: Vector) -> f64 {
-        let (radius, height) = (x.hypot(y), z.abs());
-        let share = ((radius - ARMS_BEGIN) / (ARMS_END - ARMS_BEGIN)).clamp(0.0, 1.0);
-        let strength = ARMS * share * share * (3.0 - 2.0 * share);
-        let turn = y.atan2(x) - (radius.max(1.0) / HOME_RADIUS).ln() / ARMS_STEEPNESS;
-        let arms = 1.0 - strength * (2.0 * turn).sin();
-        Self::disc([radius, height]) * arms + Self::bulge(radius.hypot(height / BULGE_FLATNESS))
-    }
-    /// No place that is as far from the axis and the disc, or further, has more.
-    fn highest_density([radius, height]: [f64; 2]) -> f64 {
-        let bulge = Self::bulge(radius.hypot(height / BULGE_FLATNESS));
-        Self::disc([radius, height]) * (1.0 + ARMS) + bulge
     }
     /// In parsecs from the middle, along the galaxy's axes.
     pub fn place(&self, location: Location) -> Vector {
-        let way = location.from(self.middle).map(|axis| axis / PARSEC);
+        let way = location.from(self.galaxy.middle).map(|axis| axis / PARSEC);
         self.axes.map(|axis| dot(way, axis))
     }
+    /// The other way around.
+    pub fn location(&self, [x, y, z]: Vector) -> Location {
+        let [along, beside, normal] = self.axes;
+        let way = sum([(x, along), (y, beside), (z, normal)]);
+        self.galaxy.middle.beside(way.map(|axis| axis * PARSEC))
+    }
 
-    /// Calls `found` with the place and the absolute magnitude of every star of a class within
-    /// `reach` parsecs, and of some further away. O(stars), as long as cells around there have
-    /// some.
+    /// Any place, with more of them where there are more stars. O(log texels).
+    pub fn any_place(&self, random: &mut Random) -> Vector {
+        self.spread.any_place(random)
+    }
+    /// Calls `found` with every star of a class that is at least as bright as `faintest` as seen from
+    /// anywhere within `spare` parsecs. O(stars + pieces that may have any).
     pub fn stars(
         &self,
         class: &Class,
         location: Location,
-        reach: f64,
-        found: &mut impl FnMut(Location, f64),
+        faintest: f64,
+        spare: f64,
+        found: &mut impl FnMut(Star),
     ) {
-        let search = Search {
-            galaxy: self,
-            class,
-            place: self.place(location),
-            reach,
-        };
-        let shift = class.shift();
-        let cells = (reach / edge(shift)) as i64 + 1;
-        let middle = location.cell(shift);
-        for x in -cells..=cells {
-            for y in -cells..=cells {
-                for z in -cells..=cells {
-                    let cell = [middle[0] + x, middle[1] + y, middle[2] + z];
-                    search.visit(shift, cell, found);
+        for (index, component) in self.spread.components.iter().enumerate() {
+            for part in 0..PARTS {
+                let magnitudes = class.part(part);
+                let kind = ((class.index * PARTS + part) << 8) | index;
+                let search = Search {
+                    host: self,
+                    component,
+                    density: class.densities[part][component.population as usize],
+                    magnitudes,
+                    unit: class.unit(),
+                    seed: Random::new(&[self.galaxy.seed, kind as u64]).bits(63),
+                    place: self.place(location),
+                    reach: visibility(magnitudes[0], faintest) + spare,
+                    faintest,
+                    spare,
+                };
+                if search.density > 0.0 {
+                    search.visit(&Piece::WHOLE, found);
                 }
             }
         }
     }
 
-    /// The magnitude of the faintest stars to be shown somewhere: as eyes get used to the dark, so
-    /// many can be seen anywhere, unless that takes more than [`DARKEST`]. O(1).
-    pub fn faintest(&self, classes: &[Class; CLASSES], location: Location) -> f64 {
+    /// How bright it is somewhere. O(1).
+    pub fn night(&self, location: Location) -> Night {
         /// Stars that can be seen at once.
         const MOST: f64 = 150_000.0;
-        /// Balls around the place, each twice as large on the outside as the second one before.
-        const BALLS: usize = 39;
-        const SMALLEST: f64 = 0.0625;
-        /// Places on each ball: heights above the disc, and turns around its axis.
-        const HEIGHTS: usize = 12;
-        const TURNS: usize = 6;
-        /// Shells of the bulge.
-        const SHELLS: usize = 24;
-        let [x, y, z] = self.place(location);
-        let (radius, height) = (x.hypot(y), z.abs());
-        let edge = |ball: usize| SMALLEST * (0.5 * ball as f64).exp2();
-        // The mean density of the disc between a ball and the one before. Equal steps in height
-        // are equal parts of a ball. Closer to the disc, they are smaller.
-        let mean = |distance: f64| -> f64 {
-            let ends = [-distance, distance].map(|way| ((height + way) / DISC_HEIGHT).asinh());
-            let step = (ends[1] - ends[0]) / HEIGHTS as f64;
-            let at_height = |index: usize| {
-                let place = ends[0] + (index as f64 + 0.5) * step;
-                let level = DISC_HEIGHT * place.sinh();
-                let aside = (distance * distance - (level - height).powi(2))
-                    .max(0.0)
-                    .sqrt();
-                let at_turn = |index: usize| {
-                    // Closer to the galaxy's axis, they are smaller as well.
-                    let share = (index as f64 + 0.5) / TURNS as f64;
-                    let across = 2.0 * radius * aside * (PI * share * share).cos();
-                    let square = radius * radius + aside * aside - across;
-                    let density = Self::disc([square.max(0.0).sqrt(), level.abs()]);
-                    2.0 * share / TURNS as f64 * density
-                };
-                let mean: f64 = (0..TURNS).map(at_turn).sum();
-                mean * DISC_HEIGHT * place.cosh() * step / (2.0 * distance)
-            };
-            (0..HEIGHTS).map(at_height).sum()
-        };
-        // Balls as large as the shells of the flat bulge.
-        const ROUND: f64 = 1.26;
-        let step = (2.0 * BULGE_END / BULGE_FLATNESS / SMALLEST).ln() / SHELLS as f64;
-        let shells: [_; SHELLS] = std::array::from_fn(|index| {
-            let distance = SMALLEST * ((index as f64 + 0.5) * step).exp();
-            let space = 4.0 * PI * distance.powi(3) * step;
-            (distance, space * Self::bulge(ROUND * distance))
-        });
-        let away = radius.hypot(height).max(1e-3);
-        // Stars in each ball, relative to one cubic parsec around the sun.
-        let mut disc = 0.0;
-        let inside: [f64; BALLS] = std::array::from_fn(|ball| {
-            let ends = [ball.checked_sub(1).map_or(0.0, edge), edge(ball)].map(|end| end.powi(3));
-            // Half of the space between the two lies within that.
-            let middle = (0.5 * (ends[0] + ends[1])).cbrt();
-            disc += mean(middle) * 4.0 / 3.0 * PI * (ends[1] - ends[0]);
-            let within = |(distance, stars): &(f64, f64)| {
-                let square = edge(ball).powi(2) - (away - distance).powi(2);
-                stars * (square / (4.0 * away * distance)).clamp(0.0, 1.0)
-            };
-            disc + shells.iter().map(within).sum::<f64>()
-        });
-        let within = |distance: f64| {
-            let ball = (2.0 * (distance / SMALLEST).log2()).clamp(0.0, BALLS as f64 - 1.001);
-            let share = ball.fract();
-            let [less, more] = [0, 1].map(|next| inside[ball as usize + next].max(1e-300).ln());
-            (less + (more - less) * share).exp()
-        };
+        let place = self.place(location);
+        let around = Population::ALL.map(|population| Balls::new(&self.anatomy, population, place));
+        let light = PALETTE.light(self.anatomy.build.warmth).map(brightness);
+        let glow = around[0].light() * light[0] + around[1].light() * light[1];
+        let night = |faintest: f64| Night { faintest, glow };
+        let kinds: Vec<_> = (Population::ALL.into_iter())
+            .flat_map(|population| {
+                bins(population, [BRIGHTEST, DARKEST + 4.0])
+                    .map(move |[first, last, stars]| (population, 0.5 * (first + last), stars))
+            })
+            .collect();
         let visible = |faintest: f64| -> f64 {
-            let stars = |[first, last, stars]: [f64; 3]| {
-                stars * within(visibility(0.5 * (first + last), faintest))
+            let stars = |(population, magnitude, stars): &(Population, f64, f64)| {
+                // Five magnitudes are ten times the distance.
+                let distance = (0.2 * (faintest - magnitude) + 1.0) * LOG2_10;
+                stars * around[*population as usize].within(distance)
             };
-            let all = |class: &Class| bins(class.magnitudes).map(stars).sum::<f64>();
-            classes.iter().map(all).sum()
+            kinds.iter().map(stars).sum()
         };
         if visible(DARKEST) <= MOST {
-            return DARKEST;
+            return night(DARKEST);
         }
         let (mut brighter, mut fainter) = (DARKEST - 16.0, DARKEST);
-        for _ in 0..16 {
+        for _ in 0..14 {
             let middle = 0.5 * (brighter + fainter);
             if visible(middle) <= MOST {
                 brighter = middle;
@@ -363,102 +224,244 @@ impl Galaxy {
                 fainter = middle;
             }
         }
-        brighter
+        night(brighter)
     }
 }
 
-/// For the stars of a class around some place.
+/// How many stars of a population there are within any distance from a place.
+struct Balls {
+    /// Binary logarithms of how many there are in balls around it, relative to one cubic parsec
+    /// around the sun. Each ball is twice as wide as the one before.
+    inside: [f64; Self::COUNT],
+}
+impl Balls {
+    const COUNT: usize = 21;
+    /// Binary logarithm of the smallest one's radius in parsecs.
+    const SMALLEST: i32 = -1;
+
+    /// O(swarms).
+    fn new(anatomy: &Anatomy, population: Population, place: Vector) -> Self {
+        let radii: [f64; Self::COUNT] =
+            array::from_fn(|ball| 2f64.powi(Self::SMALLEST + ball as i32));
+        let mut inside = [0.0; Self::COUNT];
+        if population == Population::Old {
+            let mut bar = [0.0; Self::COUNT];
+            for swarm in &anatomy.swarms {
+                let way: [f32; 3] = array::from_fn(|axis| swarm.place[axis] - place[axis] as f32);
+                let away = way.iter().map(|axis| axis * axis).sum::<f32>().sqrt();
+                let nearest = (away - swarm.radius).max(0.0);
+                let across = 1.0 / (away + swarm.radius - nearest);
+                // How far from the swarm's middle the place is, and how far outside.
+                let aside = (away / swarm.radius).min(1.0);
+                let outside = (away / swarm.radius - 1.0).clamp(0.0, 1.0);
+                for (stars, radius) in bar.iter_mut().zip(radii) {
+                    // How much of the swarm is in the ball, by how far the ball reaches across it:
+                    // like a smaller ball within it, and like a piece cut off from outside.
+                    let depth = ((radius as f32 - nearest) * across).clamp(0.0, 1.0);
+                    let around = depth * (1.0 + 3.0 * aside * (1.0 - depth));
+                    let cut = 3.0 - 2.0 * depth;
+                    let share = depth * depth * (around + (cut - around) * outside);
+                    *stars += swarm.stars * share;
+                }
+            }
+            // Balls far smaller than swarms are filled as evenly as the space around the place.
+            let even = anatomy.build.round(place);
+            let swarm = 0.2 * length(place);
+            for ((stars, bar), radius) in inside.iter_mut().zip(bar).zip(radii) {
+                let share = (swarm / radius).log2().clamp(0.0, 1.0);
+                let evenly = even * 4.0 / 3.0 * PI * radius.powi(3);
+                *stars = f64::from(bar) + (evenly - f64::from(bar)) * share;
+            }
+        }
+        let mut disc = 0.0;
+        for (ball, stars) in inside.iter_mut().enumerate() {
+            let within = ball.checked_sub(1).map_or(0.0, |ball| radii[ball]);
+            let ends = [within, radii[ball]].map(|end| end.powi(3));
+            // Half of the space between the two lies within that.
+            let middle = (0.5 * (ends[0] + ends[1])).cbrt();
+            let space = 4.0 / 3.0 * PI * (ends[1] - ends[0]);
+            disc += space * Self::mean(anatomy, population, place, middle);
+            *stars = (*stars + disc).max(1e-300).log2();
+        }
+        Self { inside }
+    }
+    /// The mean density of the disc at some distance from the place. O(1).
+    fn mean(anatomy: &Anatomy, population: Population, [x, y, z]: Vector, distance: f64) -> f64 {
+        /// Places on the ball: heights above the disc, and turns around its axis.
+        const HEIGHTS: usize = 8;
+        const TURNS: usize = 6;
+        let Middle { height, thickness } = anatomy.middle([x, y]);
+        let thickness = population.height() * thickness;
+        if distance < 0.1 * thickness {
+            return anatomy.mean_disc(population, [x, y, z], distance);
+        }
+        // Equal steps in height are equal parts of a ball. Closer to the disc, they are smaller.
+        let ends = [-distance, distance].map(|way| ((z - height + way) / thickness).asinh());
+        let step = (ends[1] - ends[0]) / HEIGHTS as f64;
+        let at_height = |index: usize| {
+            let place = ends[0] + (index as f64 + 0.5) * step;
+            let level = height + thickness * place.sinh();
+            let aside = (distance * distance - (level - z).powi(2)).max(0.0).sqrt();
+            let at_turn = |turn: usize| {
+                // Those at the next height are between them.
+                let turn = turn as f64 + 0.5 * (index % 2) as f64;
+                let (sine, cosine) = (2.0 * PI / TURNS as f64 * turn).sin_cos();
+                let place = [x + aside * cosine, y + aside * sine, level];
+                anatomy.mean_disc(population, place, 0.5 * distance)
+            };
+            let mean = (0..TURNS).map(at_turn).sum::<f64>() / TURNS as f64;
+            mean * thickness * place.cosh() * step / (2.0 * distance)
+        };
+        (0..HEIGHTS).map(at_height).sum()
+    }
+    /// The mean light of all of them in a square radian, if each gives one unit one parsec away. O(1).
+    fn light(&self) -> f64 {
+        let shell = |ball: usize| {
+            let within = ball
+                .checked_sub(1)
+                .map_or(0.0, |ball| self.inside[ball].exp2());
+            let distance = 0.75 * 2f64.powi(Self::SMALLEST + ball as i32);
+            (self.inside[ball].exp2() - within) / (distance * distance)
+        };
+        (0..Self::COUNT).map(shell).sum::<f64>() / (4.0 * PI)
+    }
+    /// The distance is a binary logarithm of parsecs. O(1).
+    fn within(&self, distance: f64) -> f64 {
+        let ball = distance - f64::from(Self::SMALLEST);
+        if ball < 0.0 {
+            return (self.inside[0] + 3.0 * ball).exp2();
+        }
+        let ball = ball.min(Self::COUNT as f64 - 1.001);
+        let [less, more] = [0, 1].map(|next| self.inside[ball as usize + next]);
+        (less + (more - less) * ball.fract()).exp2()
+    }
+}
+
+/// For the stars of one part of a class in one component of a galaxy, around some place.
 struct Search<'a> {
-    galaxy: &'a Galaxy,
-    class: &'a Class,
+    host: &'a Host,
+    component: &'a Component,
+    /// How many there are in a cubic parsec around the sun.
+    density: f64,
+    magnitudes: [f64; 2],
+    /// Places are a whole number of 2^`unit` steps apart.
+    unit: u32,
+    seed: u64,
     /// In parsecs from the galaxy's middle.
     place: Vector,
+    /// No star of them can be seen that is further away.
     reach: f64,
+    faintest: f64,
+    spare: f64,
 }
 impl Search<'_> {
-    /// Goes through a cell with an edge of 2^`shift` steps. O(stars).
-    fn visit(&self, shift: u32, cell: [i64; 3], found: &mut impl FnMut(Location, f64)) {
-        let corner = Location::of_cell(shift, cell);
-        let edge = edge(shift);
-        let middle = self.galaxy.place(corner.further(shift - 1, [1; 3]));
-        // Of a ball around the cell.
-        let radius = 0.5 * 3f64.sqrt() * edge;
-        if length(sum([(1.0, middle), (-1.0, self.place)])) > self.reach + radius {
+    /// Goes through a piece of the component. O(stars + pieces that may have any).
+    fn visit(&self, piece: &Piece, found: &mut impl FnMut(Star)) {
+        let spread = &self.host.spread;
+        let stars = self.density * spread.stars(self.component, piece);
+        if stars == 0.0 || spread.nearest(self.component, piece, self.place) > self.reach {
             return;
         }
-        // There is no place in the cell with a higher density.
-        let [x, y, z] = middle;
-        let most = [x.hypot(y), z.abs()].map(|axis| (axis - radius).max(0.0));
-        let most = Galaxy::highest_density(most);
-        let mean = most * self.class.density * edge.powi(3);
-        // One star in a billion of such cells makes no difference.
-        if mean < 1e-9 {
-            return;
-        }
-        let unit = self.class.unit();
-        if mean > MOST_STARS && shift > unit + 9 {
-            for half in 0..8 {
-                let cell = std::array::from_fn(|axis| 2 * cell[axis] + (half >> axis & 1));
-                self.visit(shift - 1, cell, found);
+        // Whether a piece is cut depends on nothing but the piece, as its stars do.
+        if stars > MOST_STARS
+            && let Some(halves) = spread.halves(self.component, piece)
+        {
+            for half in &halves {
+                self.visit(half, found);
             }
             return;
         }
-        let [x, y, z] = cell.map(|axis| axis as u64);
-        let kind = u64::from(shift) << 8 | self.class.index as u64;
-        let mut random = Random::new(&[self.galaxy.seed, kind, x, y, z]);
-        for _ in 0..random.count(mean) {
-            let place = [(); 3].map(|()| random.bits(shift - unit));
-            let location = corner.further(unit, place.map(|axis| axis as i64));
-            let density = Galaxy::density(self.galaxy.place(location));
-            let is_kept = random.share() * most < density;
-            let magnitude = self.class.magnitude(&mut random);
-            let from_home = length(location.from(Location::default()));
-            if is_kept && from_home > HOME_SPACE * PARSEC {
-                found(location, magnitude);
+        let mut random = Random::new(&[self.seed, piece.path]);
+        for _ in 0..random.count(stars) {
+            let place = spread.place(self.component, piece, &mut random);
+            let [first, last] = self.magnitudes;
+            let magnitude = first + (last - first) * random.share();
+            let traits = random.bits(63);
+            let distance = length(sum([(1.0, place), (-1.0, self.place)]));
+            if distance > visibility(magnitude, self.faintest) + self.spare {
+                continue;
             }
+            let exactly = self.host.location(place);
+            let location = Location::of_cell(self.unit, exactly.cell(self.unit));
+            let mut traits = Random::new(&[traits]);
+            let population = self.component.population;
+            let temperature = stellar::temperature(population, magnitude, &mut traits);
+            found(Star::new(location, magnitude, temperature));
         }
     }
 }
 
 #[cfg(test)]
+impl Host {
+    /// A spiral galaxy with a star like the sun in its disc at [`Location::default`], for all tests.
+    pub fn some() -> std::sync::Arc<Self> {
+        use std::sync::{Arc, LazyLock};
+        static SOME: LazyLock<Arc<Host>> = LazyLock::new(|| {
+            let mut galaxy = Galaxy {
+                seed: 12,
+                middle: Location::default(),
+                kind: crate::galaxy::Kind::Spiral,
+                stars: 5e10,
+            };
+            let build = galaxy.build();
+            let radius = 3.0 * build.disc.length * PARSEC;
+            galaxy.middle = Location::default().beside(galaxy.axes()[0].map(|axis| axis * -radius));
+            Arc::new(Host::new(galaxy, build))
+        });
+        SOME.clone()
+    }
+}
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::glsl;
 
     #[test]
-    fn the_galaxy_matches_the_shaders() {
-        glsl::assert_constants(&[
-            ("home_radius", HOME_RADIUS),
-            ("disc_length", DISC_LENGTH),
-            ("disc_height", DISC_HEIGHT),
-            ("bulge", BULGE),
-            ("bulge_core", BULGE_CORE),
-            ("bulge_end", BULGE_END),
-            ("bulge_flatness", BULGE_FLATNESS),
-            ("arms", ARMS),
-            ("arms_steepness", ARMS_STEEPNESS),
-            ("arms_begin", ARMS_BEGIN),
-            ("arms_end", ARMS_END),
-        ]);
-    }
-
-    #[test]
-    fn no_place_is_as_full_as_the_bound_says() {
-        let mut random = Random::new(&[7]);
-        for _ in 0..10_000 {
-            let place = [(); 3].map(|()| 20_000.0 * (random.share() - 0.5));
-            let [x, y, z] = place;
-            let nearest = [0.9 * x.hypot(y), 0.7 * z.abs()];
-            assert!(Galaxy::density(place) <= Galaxy::highest_density(nearest));
+    fn a_galaxy_without_a_disc_has_stars_all_the_same() {
+        let galaxy = Galaxy {
+            kind: crate::galaxy::Kind::Elliptical,
+            ..Host::some().galaxy
+        };
+        let host = Host::new(galaxy, galaxy.build());
+        let class = &Class::all()[6];
+        for away in [0.0, 1.0, 100.0] {
+            let place = host.location([away * galaxy.half(), 0.0, 0.0]);
+            let mut count = 0;
+            host.stars(class, place, FAINTEST, 1.0, &mut |_| count += 1);
+            assert!((count > 0) == (away < 50.0), "{away}: {count}");
+            assert!(host.night(place).glow.is_finite());
         }
-        // The space around the sun counts as one.
-        assert!((Galaxy::density([HOME_RADIUS, 0.0, 0.0]) - 1.0).abs() < 1e-3);
     }
 
     #[test]
-    fn stars_around_the_sun_give_as_much_light_as_in_truth() {
-        // 0,067 times the sun's light in a cubic parsec, from Flynn and others, 2006.
-        let suns = light_around_home() / brighter(SUN_MAGNITUDE - 5.0, 0.0);
-        assert!((0.04..0.07).contains(&suns), "{suns}");
+    fn as_many_stars_are_around_a_place_as_the_estimate_says() {
+        let anatomy = &Host::some().anatomy;
+        let length_of_disc = anatomy.build.disc.length;
+        for place in [
+            [3.2 * length_of_disc, 0.0, 25.0],
+            [1.7 * length_of_disc, 0.8 * length_of_disc, 0.0],
+            [300.0, 100.0, 50.0],
+            [50.0, -30.0, 5.0],
+        ] {
+            for population in Population::ALL {
+                let balls = Balls::new(anatomy, population, place);
+                for distance in [20.0, 200.0, 2000.0] {
+                    let mut random = Random::new(&[distance as u64]);
+                    let (mut sum, count) = (0.0, 200_000);
+                    for _ in 0..count {
+                        let way = [(); 3].map(|()| distance * (2.0 * random.share() - 1.0));
+                        if length(way) < distance {
+                            let at = array::from_fn(|axis| place[axis] + way[axis]);
+                            sum += anatomy.density(population, at);
+                        }
+                    }
+                    let stars = sum / f64::from(count) * (2.0 * distance).powi(3);
+                    let found = balls.within(distance.log2()) / stars;
+                    assert!(
+                        (0.7..1.3).contains(&found),
+                        "{place:?} {population:?} {distance}: {found}"
+                    );
+                }
+            }
+        }
     }
 }

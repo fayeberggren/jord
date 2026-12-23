@@ -1,127 +1,95 @@
 # Space
 
-The game has a galaxy of 30 billion stars, and solid bodies around each of them. All
-of them are real places at real distances: you can fly from the ground of one body to that of any
-other without a loading screen, and each is made of [voxels](world.md#the-planet) all the way
-around.
+You can fly from the ground of one planet to that of any other, to any star, and into any galaxy,
+without a loading screen. All of them are real places at real distances. Planets, moons, and
+asteroids are solid, and made of [voxels](world.md#the-planet) all the way around.
 
-## The solar system
+Nothing in space is placed by hand. Like [terrain](world.md#terrain), everything follows from fixed
+numbers by the same rules, so there is one universe, and the same things are there whenever you come
+back. [Galaxies](galaxies.md) describes its largest parts, and this page what is inside them.
 
-You start on Earth. The sun, the planets, and their moons have their real sizes, and stand at their
-real mean distances. `System::home` in [universe.rs](../src/universe.rs) lists them, with numbers
-from the [Jet Propulsion Laboratory](https://ssd.jpl.nasa.gov). An astronomical unit is the distance
-from Earth to the sun, 149,6 million km.
+## Where a game starts
 
-| Body | Radius in km | Distance from the sun | Moons: radius, distance from the planet's middle |
-| --- | --- | --- | --- |
-| Sun | 695.700 | | |
-| Mercury | 2.439 | 0,387 units | |
-| Venus | 6.052 | 0,723 | |
-| Earth | 6.371 | 1 | The moon: 1.737 km, 384.400 km |
-| Bennu, an asteroid | 0,242 | 1,13 | |
-| Mars | 3.390 | 1,524 | Deimos: 6 km, 23.457 km |
-| Vesta, an asteroid | 261 | 2,36 | |
-| Ceres, a dwarf planet | 470 | 2,77 | |
-| Jupiter | 69.911 | 5,203 | Io: 1.822 km, 421.800 km |
-| | | | Europa: 1.561 km, 671.100 km |
-| | | | Ganymede: 2.631 km, 1.070.400 km |
-| | | | Callisto: 2.410 km, 1.882.700 km |
-| Saturn | 58.232 | 9,537 | Enceladus: 252 km, 238.400 km |
-| | | | Titan: 2.575 km, 1.221.900 km |
-| Uranus | 25.362 | 19,19 | Titania: 789 km, 436.300 km |
-| Neptune | 24.622 | 30,07 | Triton: 1.353 km, 354.800 km |
-| Pluto, a dwarf planet | 1.188 | 39,48 | |
+Each game starts on another planet, somewhere in the universe. [start.rs](../src/start.rs) chooses
+it by chance:
 
-So the sun and the moon are as large in the sky as the real ones, half a degree each, and the other
-planets are dots. When the game starts, the moon stands in front of you, to the north and a little
-to the right.
+1. A galaxy. The more stars one has, the better are its chances.
+2. A star in it that gives a twentieth of the sun's light to eight times as much, and is neither a
+   giant nor the ember of one.
+3. A planet or a moon of that star with a radius between 3.300 and 8.000 km. Mars has 3.390 km, and
+   Earth 6.371 km. If there is none, the search goes on with another star.
+4. A place on it where the star stands 30° to 55° above the ground, behind you and to one side.
 
-Not everything is as in the real solar system:
+`is_good` in that file says which bodies are good enough to start on.
 
-- Everything stands still. Bodies neither turn nor move around the sun, so a place that you look at
-  stays where it is. The planets stand around the sun as on 1 January 2000, in one plane. The
-  directions from planets to their moons are not the real ones.
-- All bodies are of the same white material, and each has hills made for the game. Jupiter, Saturn,
-  Uranus, and Neptune have solid ground too. Saturn has no rings.
-- Phobos and Charon are missing. They are so close to Mars and Pluto that you would see
-  [two bodies in voxels](#one-body-in-voxels-at-a-time) at once. So are most small moons.
+## Stars and their planets
+
+Every star has one to eight planets. [universe.rs](../src/universe.rs) derives them from the star's
+place. Their sizes and distances are like those of the solar system:
+
+| | Radius | Moons |
+| --- | --- | --- |
+| Solid planets, close to the star | 2.000 to 8.000 km | Up to one, with up to 0,27 times the planet's radius |
+| Giants, mostly where water freezes | 24.000 to 72.000 km | Up to three, with up to 0,04 times the planet's radius |
+
+The first planet gets about as much light as Mercury or Venus do from the sun, so it is further away
+from a brighter star. Each further one is 1,4 to 2,2 times as far away as the one before.
+
+Not everything is as around real stars:
+
+- Everything stands still. Bodies neither turn nor move around their star.
+- The planets of a star stand in one plane, and moons anywhere around their planet.
+- All bodies are of the same white material, and have the same kind of hills. Giants have solid
+  ground too, and there are no rings.
+- Stars are smooth, evenly bright balls in their true size and colour.
 
 Your [speed](movement.md#speed) is the same here as everywhere, so turn the mouse wheel up for the
 way, and down before you arrive.
 
-## Other stars
-
-Every dot of light in the sky is a star that you can fly to, with one to eight planets around it.
-Their sizes and distances are like those in the solar system: solid planets of a third to 1,3 times
-the radius of Earth close to the star, and mostly giants where water freezes. Planets have up to one
-moon, and giants up to three. Like [terrain](world.md#terrain), all stars and bodies
-follow from fixed numbers, so the same ones are there whenever you come back.
-
-[population.rs](../src/population.rs) spreads the stars. The galaxy is a flat disc with two spiral
-arms and a bulge in its middle, about as large as ours, and the sun stands 8.200 parsecs from its
-middle, as the real one does. One parsec is 3,26 light-years. How many stars there are of each
-brightness follows from counts of the stars around the sun, so the sky of Earth holds about as many
-bright ones as the real one, but not in the same places.
-
-Stars of similar brightness form one of 14 classes. Each class doubles the distance from which the
-one before can be seen. It has its own lattice of cubic cells, and each cell holds stars by a
-random number that follows from its place. The brighter the class, the fewer its stars and the
-larger its cells, up to 4.800 parsecs wide. So all stars that can be seen are found in O(stars that
-can be seen), and none of the other 30 billion is ever looked at.
-
-[stars.rs](../src/stars.rs) keeps one list for each class. It reaches a quarter further than its
-stars can be seen, and a thread of its own makes a new one before you get to the end of that. The
-lists around the sun hold 324.000 stars, which take 5,2 megabytes. Classes whose stars you would
-pass in less than a quarter of a second fade out, and have no list while you are that fast.
-
 A star's planets appear once you are closer to it than 4.000 times the distance between Earth and
 the sun, and it is the closest one. From there, they are far too faint to be seen.
 
+## Which stars there are
+
+How many stars there are of each brightness follows from counts of the real ones around the sun, and
+where they are follows from the [galaxy](galaxies.md#its-stars) that they belong to.
+[stellar.rs](../src/stellar.rs), which names the sources, gives each star a temperature that real
+ones of its brightness have. Its size and colour follow from both. There are small red stars, stars
+like the sun, hot blue ones, giants, supergiants, and white dwarfs.
+
+Stars of similar brightness form one of 14 classes. Each class doubles the distance from which the
+one before can be seen. [stars.rs](../src/stars.rs) keeps one list for each class. It reaches a
+quarter further than its stars can be seen, and a thread of its own makes a new one before you get
+to the end of that. The lists around a planet in a disc hold about 400.000 stars, and those above
+the middle of a galaxy up to 2 million, with 16 bytes for each. Classes whose stars you would pass
+in less than a quarter of a second fade out, and have no list while you are that fast.
+
 ### How stars look
 
-[draw_stars.comp](../shaders/draw_stars.comp) adds the light of each star in the lists to the
-pixels at its place. Faint stars are dots as large as one pixel, and the brightest ones grow to
-three. A dot that lies on two pixels shares its light between them, so it is equally bright
+[draw_dots.comp](../shaders/draw_dots.comp) adds the light of each star in the lists to the pixels
+at its place, and does the same with each galaxy that is too small to show more. Faint stars are
+dots as large as one pixel, and the brightest ones grow to three. No light surrounds a dot, so stars
+stay sharp. A dot that lies on two pixels shares its light between them, so it is equally bright
 wherever it stands, and moves without steps.
 
-A star's brightness follows from how much light it gives and from how far away it is. The eye sees
-stars that differ by a factor of thousands at once, and so does the image: the brightest ones are
-nearly white, and the faintest ones that are shown are black, so no star ever appears or vanishes
-all at once.
+A star's brightness follows from how much light it gives, from how far away it is, and from the
+galaxy's dust on the way, which also makes it redder. The eye sees stars that differ by a factor of
+thousands at once, and so does the image: the brightest ones are nearly as bright as a pixel can be,
+and the faintest ones that are shown are black, so no star ever appears or vanishes all at once.
 
 How faint the faintest ones are depends on where you are, as eyes get used to the dark: about
-150.000 stars are brighter than them everywhere, unless that takes more than magnitude 11. Around
-the sun, they have magnitude 8,7. Where the limit is higher, all stars and the glow of the galaxy
-are brighter.
+150.000 stars are brighter than them everywhere, unless that takes more than magnitude 15. People
+see stars down to magnitude 6 or so without a telescope.
 
 While you fly past stars, each one shows the line that it has drawn since the last image, with the
 light of one dot spread over it. So a fast flight shows lines and not single dots that jump.
 
-### The glow of the galaxy
-
-Stars that are too faint to be seen one by one still add up to a glow: the band of the Milky Way in
-the sky of a planet, and a spiral from outside. [draw_glow.comp](../shaders/draw_glow.comp) adds up
-the light along the line of sight through each pixel. It uses the same density by which
-[population.rs](../src/population.rs) spreads the stars, so the glow is where they are, and as
-bright as all of them together. Light from as close as stars are drawn one by one counts only as far
-as it comes from fainter ones.
-
-Dust in the galaxy's disc hides part of what is behind it. It lies in a thin layer around the middle
-of the disc, and leaves the dark line that splits the band. It dims the glow only, not the stars
-that are drawn.
-
-The light along a line has no simple formula, so the shader takes 28 steps, short ones where the
-line comes close to the middle of the galaxy. The dust in each step follows from a formula. Compared
-with 512 steps, no part of an image is off by more than 1,5 of 255 steps of brightness. The glow is
-smooth, so nine lines are enough for a tile of 8×8 pixels, unless they differ by more than their
-neighbours explain. Then every pixel of the tile has its own line. That costs O(28 steps) for each
-line, wherever you are.
-
 ## Positions
 
 Each position in space is three whole numbers of 128 bits that count steps of 2⁻³² metres, a quarter
-of a nanometre. They reach 45 times as far as the universe that can be observed, and are equally
-precise everywhere.
+of a nanometre. That is equally precise everywhere, and reaches once around
+[the universe](galaxies.md#how-far-you-can-see): the number after the highest one is the lowest one,
+so there is no place where space ends.
 
 The camera's own position is relative to the middle of one body, in metres, as 64-bit
 floating-point numbers. That makes it most precise where something is close. The body is the one
@@ -153,14 +121,15 @@ the distances of all bodies.
 star from its true side. They therefore show phases like the moon, and hide what is behind them. The
 body with voxels is one of them. Its ball lies behind the voxels, just below the lowest ground, and
 is black near the ground, so nothing in space shines through ground that has not loaded yet. Behind
-all balls are the other stars.
+all balls are the other stars and the galaxies.
 
 A ball with a radius of less than one pixel becomes a dot, and up to three pixels one turns into the
 other. A dot is never smaller than one pixel wide, so it neither flickers nor disappears while the
 view moves. It hides no more of what is behind it than the ball would. It is as bright as the side
 of the ball that you see is on average, but fades like a [star](#how-stars-look) that gives as much
-light. That light follows from its size, its distance, and how far away the star is. The star's own
-disc is white.
+light. That light follows from its size, its distance, and how far away the star is. The star itself
+is a ball of one colour, the one that follows from its temperature.
 
-Drawing the sky costs O(bodies) for each pixel that shows it, O(1) for each listed star, and O(28
-steps) for each line through the glow.
+Drawing the sky costs O(bodies) for each pixel that shows it, and O(steps through the dust) for each
+listed dot, which are at most 14. The [glow of galaxies](galaxies.md#the-light-of-a-galaxy) comes on
+top of that.

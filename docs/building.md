@@ -16,8 +16,8 @@
 
 The graphics card has to support:
 
-- 64-bit integers in shaders, and scalar block layout
-- 18 storage images at once, chosen by index, in formats such as one with 8 bits for each pixel
+- 64-bit integers in shaders, scalar block layout, and anisotropic filtering
+- 24 storage images at once, chosen by index, in formats such as one with 8 bits for each pixel
 - 512 invocations in a compute group
 - images shared as dma-bufs with format modifiers, and fences shared as files
 
@@ -69,8 +69,8 @@ cargo run --release --example headless -- image view.ppm above=30 pitch=-20
 | Setting | Meaning | Without it |
 | --- | --- | --- |
 | `width`, `height` | Size in pixels | 2560, 1440 |
-| `body` | Number of the [body](space.md#bodies) in the list of `System::home`, from 0 | 0 |
-| `latitude`, `longitude` | Place on the body in degrees, as on a globe | 20, 90 |
+| `seed` | A whole number that chooses [where the game starts](space.md#where-a-game-starts) | 0 |
+| `latitude`, `longitude` | Place on that planet in degrees, as on a globe | 20, 90 |
 | `north`, `east` | Metres from there | 0 |
 | `above` | Metres above the ground | 2 |
 | `yaw`, `pitch` | Degrees to the right of north, and above the horizon | 0, -15 |

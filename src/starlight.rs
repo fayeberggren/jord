@@ -1,39 +1,47 @@
-//! Star lists in memory that the graphics card reads.
+//! Lists of dots in memory that the graphics card reads.
 //!
 //! The layout matches `shaders/world.glsl`.
 
 use crate::{
+    dots::{Dot, Dots},
+    glow,
     gpu::{Gpu, GpuBlocks},
-    population::CLASSES,
-    stars::{ListedStar, StarList, StarsInView},
+    population::{self, PARSEC},
     storage::{Allocation, Retired, SectorStorage},
     streaming::FrameProgress,
-    universe::Location,
+    universe::{Location, Sky},
+    web,
 };
-use std::sync::Arc;
+use std::{array, sync::Arc};
+
+/// Those of all classes of stars, and then those of all classes of galaxies.
+pub const LISTS: usize = population::CLASSES + web::CLASSES;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct StarListUniform {
+pub struct DotListUniform {
     /// Address of the list.
-    stars: u64,
+    dots: u64,
     camera: [i32; 3],
     pub count: u32,
     camera_fraction: [f32; 3],
     own: u32,
     motion: [f32; 3],
     share: f32,
+    /// In parsecs.
+    unit: f32,
+    least_light: f32,
 }
 
 /// The lists that frames read.
 pub struct Starlight {
     storage: SectorStorage,
-    lists: [Option<Stored>; CLASSES],
+    lists: [Option<Stored>; LISTS],
     retired: Retired,
 }
 struct Stored {
-    list: Arc<StarList>,
-    /// Unless it is empty.
+    dots: Arc<Dots>,
+    /// Unless there are none.
     allocation: Option<Allocation>,
     /// The star of the bodies around the camera, and where it is in the list, if it is there.
     star: Location,
@@ -43,72 +51,80 @@ impl Starlight {
     pub fn new(gpu: Arc<Gpu>) -> Self {
         Self {
             storage: SectorStorage::new(Box::new(GpuBlocks::new(gpu))),
-            lists: Default::default(),
+            lists: [const { None }; LISTS],
             retired: Retired::default(),
         }
     }
     /// Stores lists that have changed, and describes all of them for the next frame.
-    /// O(stars of those).
-    pub fn update(
-        &mut self,
-        view: &StarsInView,
-        frames: FrameProgress,
-    ) -> [StarListUniform; CLASSES] {
+    /// O(dots of those).
+    pub fn update(&mut self, sky: &Sky, frames: FrameProgress) -> [DotListUniform; LISTS] {
         self.retired
             .advance(frames.submitted, frames.completed, &self.storage);
-        std::array::from_fn(|class| {
-            self.replace(class, &view.lists[class]);
-            let stored = self.lists[class].as_mut();
-            let is_shown = |stored: &&mut Stored| {
-                view.shares[class] > 0.0 && stored.list.is_usable(view.place)
+        let (stars, galaxies) = (&sky.stars, &sky.galaxies);
+        let least_light = [stars.least_light(), glow::least_light(stars.night.glow)];
+        array::from_fn(|index| {
+            let (dots, share, least_light) = match index.checked_sub(population::CLASSES) {
+                None => (
+                    &stars.lists[index].dots,
+                    stars.shares[index],
+                    least_light[0],
+                ),
+                Some(class) => {
+                    let (list, share) = (&galaxies.lists[class], galaxies.shares[class]);
+                    (&list.dots, share, least_light[1])
+                }
             };
-            let Some(stored) = stored.filter(is_shown) else {
-                return StarListUniform::default();
+            self.replace(index, dots);
+            let stored = (self.lists[index].as_mut())
+                .filter(|stored| share > 0.0 && stored.dots.is_usable(sky.place));
+            let Some(stored) = stored else {
+                return DotListUniform::default();
             };
-            if stored.star != view.star {
-                stored.own = stored.list.find(view.star);
-                stored.star = view.star;
+            if stored.star != sky.star {
+                stored.own = stored.dots.find(sky.star);
+                stored.star = sky.star;
             }
-            let (camera, camera_fraction) = stored.list.place(view.place);
-            let unit = stored.list.unit();
-            StarListUniform {
-                stars: stored.allocation.as_ref().map_or(0, Allocation::address),
+            let (camera, camera_fraction) = stored.dots.place(sky.place);
+            let unit = stored.dots.unit();
+            DotListUniform {
+                dots: stored.allocation.as_ref().map_or(0, Allocation::address),
                 camera,
-                count: stored.list.stars.len() as u32,
+                count: stored.dots.list.len() as u32,
                 camera_fraction,
                 own: stored.own.map_or(u32::MAX, |own| own as u32),
-                motion: view.motion.map(|axis| (axis / unit) as f32),
-                share: view.shares[class],
+                motion: sky.motion.map(|axis| (axis / unit) as f32),
+                share,
+                unit: (unit / PARSEC) as f32,
+                least_light: least_light as f32,
             }
         })
     }
-    /// Stores a list of a class unless it is there. If there is no memory for it, the old one
-    /// remains.
-    fn replace(&mut self, class: usize, list: &Arc<StarList>) {
-        let place = &mut self.lists[class];
-        if (place.as_ref()).is_some_and(|stored| Arc::ptr_eq(&stored.list, list)) {
+    /// Stores a list unless it is there. If there is no memory for it, the old one remains.
+    fn replace(&mut self, index: usize, dots: &Arc<Dots>) {
+        let place = &mut self.lists[index];
+        if (place.as_ref()).is_some_and(|stored| Arc::ptr_eq(&stored.dots, dots)) {
             return;
         }
-        let words = words(&list.stars);
+        let words = words(&dots.list);
         let allocation = (!words.is_empty()).then(|| self.storage.store(words));
         if let Some(None) = allocation {
             return;
         }
         let star = Location::default();
         let new = Stored {
-            list: list.clone(),
+            dots: dots.clone(),
             allocation: allocation.flatten(),
             star,
-            own: list.find(star),
+            own: dots.find(star),
         };
         let old = place.replace(new).and_then(|old| old.allocation);
         self.retired.extend(old.into_iter());
     }
 }
-fn words(stars: &[ListedStar]) -> &[u64] {
-    const _: () = assert!(size_of::<ListedStar>() == 16 && align_of::<ListedStar>() == 8);
-    // SAFETY: a star is as large as two words and as strictly aligned, and holds no padding.
-    unsafe { std::slice::from_raw_parts(stars.as_ptr().cast(), 2 * stars.len()) }
+fn words(dots: &[Dot]) -> &[u64] {
+    const _: () = assert!(size_of::<Dot>() == 16 && align_of::<Dot>() == 8);
+    // SAFETY: a dot is as large as two words and as strictly aligned, and holds no padding.
+    unsafe { std::slice::from_raw_parts(dots.as_ptr().cast(), 2 * dots.len()) }
 }
 
 #[cfg(test)]
@@ -118,14 +134,14 @@ mod tests {
 
     #[test]
     fn the_uniform_matches_the_shaders() {
-        let list = fields!(StarListUniform: stars, camera, count, camera_fraction, own, motion,
-            share);
-        assert_eq!(
-            glsl::layout("StarList"),
-            (list, size_of::<StarListUniform>())
-        );
-        let star = fields!(ListedStar: place, light);
-        assert_eq!(glsl::layout("ListedStar"), (star, size_of::<ListedStar>()));
-        glsl::assert_constants(&[("star_classes", CLASSES as f64)]);
+        let list = fields!(DotListUniform: dots, camera, count, camera_fraction, own, motion,
+            share, unit, least_light);
+        assert_eq!(glsl::layout("DotList"), (list, size_of::<DotListUniform>()));
+        let dot = fields!(Dot: place, light);
+        assert_eq!(glsl::layout("Dot"), (dot, size_of::<Dot>()));
+        glsl::assert_constants(&[
+            ("star_classes", population::CLASSES as f64),
+            ("dot_lists", LISTS as f64),
+        ]);
     }
 }

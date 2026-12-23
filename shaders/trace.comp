@@ -25,17 +25,28 @@ vec2 group_range()
     return range;
 }
 
+shared uint is_open;
+
 void main()
 {
+    if (gl_LocalInvocationIndex == 0u) {
+        is_open = 0u;
+    }
     vec2 range = group_range();
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
-    if (!is_in_image(pixel)) {
-        return;
+    if (is_in_image(pixel)) {
+        Hit hit = no_hit(range == buried_range);
+        if (range.x < range.y) {
+            uint steps_left = ample_steps;
+            hit = trace(view_ray(vec2(pixel) + 0.5), range.x, range.y, steps_left);
+        }
+        imageStore(hits, pixel, packed_hit(hit));
+        if (!hit.is_found) {
+            atomicOr(is_open, 1u);
+        }
     }
-    Hit hit = no_hit(range == buried_range);
-    if (range.x < range.y) {
-        uint steps_left = ample_steps;
-        hit = trace(view_ray(vec2(pixel) + 0.5), range.x, range.y, steps_left);
+    barrier();
+    if (gl_LocalInvocationIndex == 0u) {
+        imageStore(open_tiles, ivec2(gl_WorkGroupID.xy), uvec4(is_open));
     }
-    imageStore(hits, pixel, packed_hit(hit));
 }

@@ -15,33 +15,31 @@ random but always the same for the same voxel. This is its *grain*.
 
 ## Direct and indirect light
 
-Direct light comes from the [star](space.md#bodies), the sun of all bodies around it. It stands
-still, in the same direction from everywhere on a planet, and is equally strong on all of them. The
-planet therefore has a day side and a night side, and around it you pass from one to the other. A
-face gets 0,71 times the cosine of the angle between the way it looks and the way to the sun, and
-nothing if it looks away from it. This never depends on what stands around the face: nothing casts a
-shadow except the planet, whose horizon takes the light away while the sun sinks from 1,7° above it
-to 0,6° below.
+Direct light comes from the [star](space.md#stars-and-their-planets), the sun of all bodies around
+it. It is white, whatever colour the star itself has. The star stands still, in the same direction
+from everywhere on a planet, and is equally strong on all of them. The planet therefore has a day
+side and a night side, and around it you pass from one to the other. A face gets 0,71 times the
+cosine of the angle between the way it looks and the way to the sun, and nothing if it looks away
+from it. This never depends on what stands around the face: nothing casts a shadow except the
+planet, whose horizon takes the light away while the sun sinks from 1,7° above it to 0,6° below.
 
 Indirect light comes from all around, by day and by night. It is weaker where the surroundings
 block it, so caves and hollows are darker while a sunlit wall next to them keeps its full
 brightness. A face that looks up gets 0,35 and one that looks down 0,14. Sides get between 0,26,
 where the sun is at a right angle to them, and 0,14, where they look straight at it or away from it.
 
-Where you start, the sun stands 25° high behind you and to your left:
+An example is a sun that stands 45° above the horizon, straight in the south:
 
 | Face looks to | Direct | Indirect |
 | --- | --- | --- |
-| up | 0,30 | 0,35 |
+| up | 0,50 | 0,35 |
 | down | 0 | 0,14 |
-| the north | 0 | 0,18 |
-| the south | 0,58 | 0,18 |
-| the east | 0 | 0,24 |
-| the west | 0,28 | 0,24 |
+| the north | 0 | 0,20 |
+| the south | 0,50 | 0,20 |
+| the east or the west | 0 | 0,26 |
 
-A face that looks up from open, flat ground there gets up to 0,65, where 1 is the brightest white,
-and one by night 0,35. The numbers are in [lighting.glsl](../shaders/lighting.glsl), and the sun's
-direction is `SUN` in [world.rs](../src/world.rs).
+A face that looks up from open, flat ground there gets up to 0,85, where 1 is the brightest white,
+and one by night 0,35. The numbers are in [lighting.glsl](../shaders/lighting.glsl).
 
 ## Openness
 
@@ -140,8 +138,8 @@ around the plane's. The [terrain](world.md#terrain) knows this from which layers
 `relief_light` in [relief.glsl](../shaders/relief.glsl) averages the light of 16 slopes that are
 spread as far, four along x times four along z. Each counts as much as you see of it, so slopes that
 face you count more, and those hidden behind a hill count nothing. The 16 have the same mean, the
-same mean size, and the same mean square as all slopes of such ground. Their average is mostly within
-0,5 % of that of all where you look down by 45° or more, and within 1 % at 20°.
+same mean size, and the same mean square as all slopes of such ground. Their average is mostly
+within 0,5 % of that of all where you look down by 45° or more, and within 1 % at 20°.
 
 Planes on levels 0 to 5 have no roughness. The smooth ball beyond the last level has that of the
 whole planet, so it is as bright as the voxels next to it. Its slopes lie along the grid as well,

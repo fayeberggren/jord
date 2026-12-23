@@ -32,9 +32,17 @@ vec3 grid_way(vec3 up)
 // they are balls, and one turns into the other between them.
 const vec2 dot_size = vec2(1.0, 3.0);
 
-// The light of all listed stars in each pixel, in fractions of one.
-layout(set = 0, binding = 6, r32ui) uniform uimage2D starlight;
+// The red, green, and blue light of all galaxies and listed stars in each pixel, in fractions of one.
+layout(set = 0, binding = 6, r32ui) uniform uimage2D starlight[3];
 const float starlight_scale = 131072.0;
+// Leaves a pixel with nothing but the light of galaxies.
+void show_glow(ivec2 pixel, vec3 light)
+{
+    uvec3 amount = uvec3(light * starlight_scale);
+    for (int part = 0; part < 3; ++part) {
+        imageStore(starlight[part], pixel, uvec4(amount[part]));
+    }
+}
 
 // How a dot is shown that gives `light` times as much light as the faintest stars to be shown: how
 // bright, and how many pixels wide. Bright light never quite reaches white, but makes the dot
@@ -48,7 +56,6 @@ vec2 shown_dot(float light)
     return vec2(1.0 - 1.0 / (1.0 + light),
         widest_dot - (widest_dot - 1.0) / (1.0 + light / half_widened));
 }
-
 // How much of a pixel a dot covers that is at least one pixel wide, and that far from the pixel's
 // middle. All pixels together get the same wherever it is among them, and most of them nothing, so
 // it neither flickers nor blurs. O(1).
@@ -58,12 +65,13 @@ float dot_coverage(float width, vec2 way)
     return overlap.x * overlap.y;
 }
 // The light at a pixel with a dot in front of what gives `behind`. O(1).
-float light_with_dot(Ball ball, vec2 pixel, float behind)
+vec3 light_with_dot(Ball ball, vec2 pixel, vec3 behind)
 {
     float coverage = dot_coverage(ball.dot_width, pixel - ball.pixel);
     // A ball smaller than its dot hides only so much of what is behind it.
     float share = min(2.0 * ball.size / ball.dot_width, 1.0);
-    float front = mix(max(behind, ball.dot_light), ball.dot_light, share * share);
+    vec3 light = ball.dot_light * ball.colour;
+    vec3 front = mix(max(behind, light), light, share * share);
     return mix(behind, front, coverage);
 }
 
@@ -96,6 +104,24 @@ vec2 ball_light(Ball ball, vec3 direction, float depth)
     return coverage * vec2(max(ball.glow, ball.is_lit * mean_grain * light), 1.0);
 }
 
+// A number from 0 to 1 for each pixel, such that those of any few next to each other are spread
+// evenly. From Jimenez, "Next Generation Post Processing in Call of Duty: Advanced Warfare", 2014.
+float scattered(vec2 pixel)
+{
+    return fract(52.9829189 * fract(dot(floor(pixel), vec2(0.06711056, 0.00583715))));
+}
+
+// The light of everything but the balls at a pixel. O(1).
+vec3 light_of_stars(vec2 pixel)
+{
+    ivec2 place = ivec2(pixel);
+    vec3 light = vec3(imageLoad(starlight[0], place).x, imageLoad(starlight[1], place).x,
+        imageLoad(starlight[2], place).x) / starlight_scale;
+    // By less than one step of a colour, so that slow changes do not show as bands.
+    light = encoded(min(light, 1.0)) + (scattered(pixel) - 0.5) / 255.0;
+    return decoded(clamp(light, 0.0, 1.0));
+}
+
 // The colour of the sky in the `direction` of a view ray. O(balls).
 vec3 sky_colour(vec3 direction)
 {
@@ -103,17 +129,17 @@ vec3 sky_colour(vec3 direction)
     vec2 place = vec2(dot(direction, frame.right), -dot(direction, frame.up))
         / (depth * vec2(dot(frame.right, frame.right), dot(frame.up, frame.up)));
     vec2 pixel = (place * 0.5 + 0.5) * frame.image;
-    float light = min(float(imageLoad(starlight, ivec2(pixel)).x) / starlight_scale, 1.0);
+    vec3 light = light_of_stars(pixel);
     for (uint i = 0u; i < frame.ball_count; ++i) {
         Ball ball = frame.balls[i];
         float roundness = smoothstep(dot_size.x, dot_size.y, ball.size);
-        float behind = light;
+        vec3 behind = light;
         if (roundness < 1.0) {
             light = light_with_dot(ball, pixel, behind);
         }
         if (roundness > 0.0) {
             vec2 seen = ball_light(ball, direction, depth);
-            light = mix(light, behind * (1.0 - seen.y) + seen.x, roundness);
+            light = mix(light, behind * (1.0 - seen.y) + seen.x * ball.colour, roundness);
         }
     }
     return light * base_colour();

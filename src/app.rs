@@ -7,11 +7,11 @@ use crate::{
     level::Update,
     presentation::Presenter,
     renderer::{FRAMES_IN_FLIGHT, Mode, Renderer},
+    start::Start,
     storage::SectorStorage,
     streaming::Streamer,
     system::processor_time,
     traveller::Traveller,
-    universe::System,
     view::View,
     window::Window,
     world::{VOXEL_EDGE, World},
@@ -125,7 +125,7 @@ pub fn run() -> Result<()> {
     };
     let mut traveller = {
         let waker = waker.clone();
-        Traveller::new(System::home(), move || waker.wake())?
+        Traveller::new(Start::anywhere(), move || waker.wake())?
     };
     let mut streamer = stream(traveller.terrain())?;
 
@@ -188,7 +188,7 @@ pub fn run() -> Result<()> {
         };
         update.merge(streamer.update(view, renderer.progress()?));
         let is_changed = traveller.update_stars()
-            || traveller.is_blurred()
+            || traveller.is_passing()
             || update.changed
             || renderer.is_unfinished();
         if !is_changed && drawn == Some((traveller.camera, size)) {

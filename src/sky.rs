@@ -33,6 +33,7 @@ pub struct BallUniform {
     dot_width: f32,
     is_lit: f32,
     glow: f32,
+    colour: [f32; 3],
     roughness: f32,
 }
 
@@ -69,7 +70,7 @@ pub fn balls(
             let tangent = ball.tangent()?;
             let distance = length(ball.way);
             let size = ball.radius / distance * focal;
-            let [dot_light, dot_width] = shown_dot(&ball, distance, sky.stars.least_light);
+            let [dot_light, dot_width] = shown_dot(&ball, distance, sky.stars.least_light());
             if size < 1.0 && dot_light < LEAST_LIGHT {
                 return None;
             }
@@ -96,6 +97,7 @@ pub fn balls(
                 dot_width: dot_width as f32,
                 is_lit: f32::from(is_lit && ball.sun.is_some()),
                 glow: f32::from(ball.sun.is_none()),
+                colour: ball.colour.map(|part| part as f32),
                 roughness: ball.roughness,
             };
             Some((tangent, uniform))
@@ -138,8 +140,11 @@ fn shown_dot(ball: &Ball, distance: f64, least_light: f64) -> [f64; 2] {
 mod tests {
     use super::*;
     use crate::{
+        galaxies::GalaxiesInView,
         glsl::{self, fields},
+        population::Night,
         stars::StarsInView,
+        universe::Location,
     };
 
     /// Looks along z, with x to the right.
@@ -156,7 +161,17 @@ mod tests {
             sun: [0.0, 1.0, 0.0],
             ground: 0,
             balls,
-            stars: StarsInView::none(),
+            place: Location::default(),
+            motion: [0.0; 3],
+            star: Location::default(),
+            stars: StarsInView {
+                night: Night {
+                    faintest: 7.5,
+                    glow: 0.0,
+                },
+                ..StarsInView::none()
+            },
+            galaxies: GalaxiesInView::none(),
         };
         let single = |way: Vector| way.map(|axis| axis as f32);
         let (count, balls) = super::balls(&sky, ground, &camera(), [200, 100], single);
@@ -168,6 +183,7 @@ mod tests {
             radius,
             sun: Some([0.0, 0.0, -1.0]),
             light,
+            colour: [1.0; 3],
             roughness: 0.0,
         }
     }
@@ -180,7 +196,7 @@ mod tests {
     fn the_uniform_matches_the_shaders() {
         let ball = fields!(
             BallUniform: way, radius, sun, tangent, pixel, size, dot_light, dot_width, is_lit,
-            glow, roughness
+            glow, colour, roughness
         );
         assert_eq!(glsl::layout("Ball"), (ball, size_of::<BallUniform>()));
         glsl::assert_constants(&[

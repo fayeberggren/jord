@@ -4,7 +4,7 @@
 // O(neighbours) for each pixel.
 
 #include "borders.glsl"
-#include "edges.glsl"
+#include "lists.glsl"
 #include "hit.glsl"
 #include "image.glsl"
 
@@ -63,8 +63,8 @@ void main()
     // The driver lists pixels in the order of the image, which keeps their rays alike, only
     // if it knows the list while it compiles.
     if (is_edge && is_clear) {
-        list_edge(clear_edges, packed_edge(pixel, has_gap));
+        add_to_list(clear_edges, packed_edge(pixel, has_gap));
     } else if (is_edge) {
-        list_edge(unclear_edges, packed_edge(pixel, has_gap));
+        add_to_list(unclear_edges, packed_edge(pixel, has_gap));
     }
 }

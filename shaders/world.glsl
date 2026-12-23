@@ -1,6 +1,6 @@
 // The loaded world as the GPU sees it, and lookups into it. The layouts match
-// src/frame.rs, src/openness.rs, src/renderer.rs, src/streaming.rs, src/sector.rs, and
-// src/surface.rs.
+// src/frame.rs, src/openness.rs, src/renderer.rs, src/streaming.rs, src/sector.rs, src/surface.rs,
+// src/starlight.rs, and src/glow.rs.
 //
 // The planet lies in memory as a flat map, on which full-size voxels are cubes of size one.
 // Positions there count from the camera, along x and z of the map and upwards along y. The
@@ -22,6 +22,9 @@ const float path_reach = 0.25;
 const int corner_terms = 8;
 const int most_balls = 24;
 const int star_classes = 14;
+const int dot_lists = 24;        // Those of the classes of stars, and then of galaxies.
+const int most_galaxies = 128;
+const int profile_steps = 16;
 const int slots = 64;            // Sectors along each edge of a level.
 const int groups = slots / 4;
 const int cell_limit = slots * 256;
@@ -105,25 +108,59 @@ struct Ball {
     float dot_width;         // and its width in pixels.
     float is_lit;            // Zero for a ball that only hides what is behind it.
     float glow;              // One for a star.
+    vec3 colour;             // Of its light.
     float roughness;         // As in `Plane`, for all of its hills.
 };
-// As in src/stars.rs.
-struct ListedStar {
+// As in src/dots.rs.
+struct Dot {
     ivec3 place;             // In units of its list.
-    float light;             // One unit away, relative to that of a star of magnitude zero.
+    // Its light one unit away, relative to that of a star of magnitude zero, as 1024 times the binary
+    // logarithm in 16 bits, and then what depends on whether it is a star or a galaxy.
+    uint light;
 };
-layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer ListedStars {
-    ListedStar at[];
-};
-// The stars of one class of brightness that can be seen, as in src/starlight.rs.
-struct StarList {
-    ListedStars stars;
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Dots { Dot at[]; };
+// The stars or the galaxies of one class that can be seen, as in src/starlight.rs.
+struct DotList {
+    Dots dots;
     ivec3 camera;            // Where the camera is in units of the list: whole ones,
     uint count;
     vec3 camera_fraction;    // and the rest.
     uint own;                // The star of the bodies, which is one of the balls.
     vec3 motion;             // The camera's way since the last image, in the same units.
-    float share;             // How much of their light the stars show.
+    float share;             // How much of their light the dots show.
+    float unit;              // In parsecs.
+    float least_light;       // That of the faintest dots to be shown, which are black.
+};
+// A galaxy that is more than a dot, as in src/glow.rs and src/galaxy.rs. Lengths are in parsecs, along
+// its own axes from its middle.
+struct Galaxy {
+    vec3 axes[3];            // Along those that count for stars.
+    float bounds;            // Nothing that can be seen is further from its middle.
+    vec3 camera;
+    float share;             // How much of its light it gives. The rest is that of a dot.
+    // How much light a pixel shows for each parsec that is as full of old stars, of young ones, and
+    // of shining hydrogen as the space around the sun, and from how many parsecs away half of that of
+    // stars comes from those that are drawn as dots.
+    vec3 light[3];
+    vec2 resolved;
+    float reach;             // Of its map, or zero without a disc.
+    float disc_length;
+    float thickness;
+    vec4 warp;
+    float bulge_density;
+    vec3 bulge_size;
+    float bulge_cusp;
+    float bulge_bend;
+    float bulge_power;
+    float bar_density;
+    vec3 bar_size;
+    vec2 bar_end;
+    vec2 bar_turn;
+    float halo_density;
+    float halo_size;
+    vec2 small_map;          // The layer that holds the map, and how much of it shows.
+    vec2 large_map;
+    uint profile[2 * profile_steps];
 };
 layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Frame {
     vec3 right;              // Scaled so that the image spans -1 to 1.
@@ -152,17 +189,14 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Fra
     float cap_angle;         // and that as seen from the planet's centre.
     vec2 from_corner;        // The way from the closest corner to the camera, but for the cap.
     Ball balls[most_balls];  // Those further back come first.
-    StarList stars[star_classes];
+    DotList dots[dot_lists];
     // The camera's directions along the axes that count for stars: right, down, and forward. The
     // first two are as long as something that is as far away as wide has pixels.
     vec3 star_axes[3];
-    float least_light;       // That of the faintest stars to be shown, which is black.
-    // The galaxy, and where the camera is along its axes from its middle, in parsecs.
-    vec3 galaxy_axes[3];
-    vec3 galaxy_place;
-    float glow;              // How much light a parsec of stars as around the sun gives, relative
-                             // to the faintest ones.
-    float resolved;          // Parsecs away, half of it comes from stars that are drawn.
+    uint galaxy_count;
+    uint host;               // Which galaxy the stars belong to, or no number of one.
+    float smallest_galaxy;   // Those that look no larger than so many radians are dots.
+    Galaxy galaxies[most_galaxies]; // The closest one comes first.
     Level levels[level_count];
     Scale scales[scale_count];
     Contents groups[level_count * groups * groups * groups];
@@ -175,7 +209,7 @@ struct PixelList {
 };
 // What passes leave for later ones of the same frame.
 layout(buffer_reference, scalar, buffer_reference_align = 8) buffer Results {
-    PixelList lists[2];
+    PixelList lists[4];
     uint is_camera_inside;   // Solid ground.
     uint listed[];           // One list after the other, as `packed_edge` stores pixels.
 };
@@ -183,7 +217,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) buffer Results {
 layout(push_constant, scalar) uniform Push {
     Frame frame;
     Results results;
-    uint scale_index;        // Or that of a class of stars.
+    uint scale_index;        // Or that of a list of dots, or of a size of squares of the glow.
     uint first_job;
 };
 

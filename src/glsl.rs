@@ -5,14 +5,15 @@ const SOURCES: &[&str] = &[
     include_str!("../shaders/world.glsl"),
     include_str!("../shaders/rays.glsl"),
     include_str!("../shaders/beams.glsl"),
-    include_str!("../shaders/edges.glsl"),
+    include_str!("../shaders/lists.glsl"),
     include_str!("../shaders/image.glsl"),
     include_str!("../shaders/openness.glsl"),
     include_str!("../shaders/lighting.glsl"),
     include_str!("../shaders/material.glsl"),
     include_str!("../shaders/relief.glsl"),
     include_str!("../shaders/sky.glsl"),
-    include_str!("../shaders/draw_glow.comp"),
+    include_str!("../shaders/galaxy.glsl"),
+    include_str!("../shaders/glow.glsl"),
     include_str!("../shaders/inspect.comp"),
 ];
 
@@ -29,9 +30,17 @@ pub fn constant_array(name: &str) -> Vec<f64> {
     constant_list(&format!("\nconst float {name}["), "](")
 }
 
-/// The components of a constant `vec4`.
+/// The components of a constant vector or matrix.
 pub fn constant_vector(name: &str) -> Vec<f64> {
-    constant_list(&format!("\nconst vec4 {name} = "), "vec4(")
+    let starts = |kind: &&str| {
+        let start = format!("\nconst {kind} {name} = ");
+        SOURCES.iter().any(|source| source.contains(&start))
+    };
+    let kind = (["vec2", "vec3", "vec4", "mat3"]
+        .iter()
+        .find(|kind| starts(kind)))
+    .unwrap_or_else(|| panic!("no constant vector is called {name}"));
+    constant_list(&format!("\nconst {kind} {name} = "), &format!("{kind}("))
 }
 
 fn constant_list(start: &str, opening: &str) -> Vec<f64> {
@@ -140,7 +149,8 @@ fn size_alignment_and_element(kind: &str) -> (usize, usize, &'static str) {
         "ivec3" => (12, 4, "i32"),
         "uvec3" => (12, 4, "u32"),
         "vec3" => (12, 4, "f32"),
-        "uint64_t" | "Frame" | "Results" | "Table" | "ListedStars" => (8, 8, "u64"),
+        "vec4" => (16, 4, "f32"),
+        "uint64_t" | "Frame" | "Results" | "Table" | "Dots" => (8, 8, "u64"),
         name => {
             let (_, size, alignment) = measured(name);
             (size, alignment, "struct")

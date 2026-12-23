@@ -5,8 +5,8 @@ use std::time::Instant;
 
 /// Metres per second at the start.
 const USUAL: f64 = 10.0;
-/// The ends of what the wheel can choose.
-const RANGE: [f64; 2] = [0.5, 1000.0 * PARSEC];
+/// The ends of what the wheel can choose. The fastest flight leads around the universe in some minutes.
+const RANGE: [f64; 2] = [0.5, 1e10 * PARSEC];
 /// How many times faster one notch of the wheel makes a flight.
 const NOTCH: f64 = 1.5;
 /// How many times as fast a sprint is.
@@ -33,7 +33,7 @@ impl Pace {
     }
     /// Takes in how far up the wheel has turned until some moment. The faster it turns, the more
     /// each notch counts, up to three times: there are 19 powers of ten between a walk and a flight
-    /// through the galaxy.
+    /// through a galaxy, and 7 more to other ones and around the universe.
     pub fn turn(&mut self, notches: f64, at: Instant) {
         /// Seconds in which most of what the wheel has done is forgotten.
         const MEMORY: f64 = 0.5;

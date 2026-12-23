@@ -10,12 +10,12 @@ This page lists how far the present game goes. [Plans](plans.md) describes what 
 | Changing the world | No key digs or builds, although [edits](world.md#edits) work inside the game |
 | Ground | One material, and no caves, water, or plants |
 | Light | One star that stands still, no shadows, and a black sky |
-| Space | One galaxy, in which everything stands still. Giant planets are solid. Everything in it is without colour, and there are no nebulae |
-| Finding your way | No map, and nothing that leads you back to a star you have left |
-| Saving | Nothing is written to disk. Each start shows the same world from the same place |
+| Space | Everything stands still. Giant planets are solid, and all bodies are white. Galaxies do not collide, and have no black holes, nebulae, or star clusters |
+| Finding your way | No map, no display of your speed, and nothing that leads you back to a star you have left |
+| Saving | Nothing is written to disk. Each game starts [somewhere else](space.md#where-a-game-starts) |
 | Other players | None |
 | Sound, menus, settings, text on the screen | None |
-| Choice of keys and seed | Only in the source: [app.rs](../src/app.rs) and [terrain.rs](../src/terrain.rs) |
+| Choice of keys and of where to start | Only in the source: [app.rs](../src/app.rs) and [start.rs](../src/start.rs) |
 | Systems | Only Linux with a Wayland compositor |
 
 ## How far things reach
@@ -26,13 +26,22 @@ wide.
 | What | Limit | Reason |
 | --- | --- | --- |
 | Voxels | From a quarter of the planet's radius on | They get ever smaller further down |
-| Out | 10²⁷ m from the sun | There is nothing further out |
+| Out | None | The universe [closes on itself](galaxies.md#how-far-you-can-see) after 8,4 trillion light-years |
+| What you see of the universe | 46 billion light-years | Light from further away has not arrived yet |
 | Generated ground | From -297 m to 585 m | The [layers](world.md#terrain) of the terrain |
 | Full-size voxels | 224 m from the camera | The box of level 0 |
 | Edits | 14 km from the camera | Only levels 0 to 6 hold them |
-| Stars | 150.000 at once, or magnitude 11 | More would cost more and look like noise |
+| Stars as dots | About 150.000 at once, or magnitude 15 | More would cost more and look like noise |
+| Galaxies as dots | Magnitude 14 | More would cost more, and fainter ones are hardly visible |
+| Clouds in a galaxy around you | No sharper than a few dozen light-years | The maps, and the steps of a line of sight |
 | Smallest planet | A radius of 2 m | The generator |
 | Sharpness of far levels | Up to 3.170 lines at 85° | Boxes of at most 60 sectors |
+
+## What is there only as a sum
+
+A galaxy has up to a trillion stars. The brightest ones around you are single stars that you can fly
+to. The light of all others is added up for each stretch of space, from the number of stars there
+and from how bright stars of each age are. They turn into single stars when you come closer.
 
 ## Where voxels are not cubes
 

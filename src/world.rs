@@ -3,7 +3,7 @@
 use crate::{
     bits::low_bits,
     globe::{Face, Globe},
-    terrain::{BLOCK_EDGE, Block, DEFAULT_SEED, Terrain, solid_top, solid_tops},
+    terrain::{BLOCK_EDGE, Block, Terrain, solid_top, solid_tops},
     vector::{Vector, length, unit},
 };
 use std::{
@@ -15,14 +15,13 @@ use std::{
 
 /// Edge of a full-size voxel in metres.
 pub const VOXEL_EDGE: f64 = 1.0 / 16.0;
-/// Earth's mean radius in metres.
+/// Earth's mean radius in metres, for tests.
+#[cfg(test)]
 pub const EARTH_RADIUS: f64 = 6_371_000.0;
-/// The direction in which a new game starts from the planet's centre: on the line from pole to
-/// pole through the middle of a face, where the grid runs from south to north.
+/// A direction from a planet's centre for tests: on the line from pole to pole through the middle of a
+/// face, where the grid runs from south to north.
+#[cfg(test)]
 pub const START: Vector = [0.0, 0.342_020_143_325_668_7, 0.939_692_620_785_908_4];
-/// The direction to the sun. It stands 25 degrees high at the start, behind someone who looks
-/// north.
-pub const SUN: Vector = [0.394_163, -0.622_713, 0.675_917];
 /// Edge of a logical chunk in voxels.
 pub const CHUNK_EDGE: usize = 64;
 /// Edge of a sector in voxels of its level.
@@ -162,9 +161,11 @@ pub struct World {
     /// The same to the bottom of the lowest one ever changed.
     lowest_edit: i64,
 }
+#[cfg(test)]
 impl Default for World {
+    /// Some planet as large as Earth.
     fn default() -> Self {
-        Self::new(Terrain::new(DEFAULT_SEED, EARTH_RADIUS))
+        Self::new(Terrain::new(crate::terrain::DEFAULT_SEED, EARTH_RADIUS))
     }
 }
 impl World {
@@ -373,14 +374,6 @@ mod tests {
         assert_eq!(world.range(), ground);
         world.set_voxel(at(0, SKY, 0), Voxel::Solid);
         assert_eq!(world.range(), [ground[0], (SKY + 1) as f64]);
-    }
-
-    #[test]
-    fn directions_have_length_one() {
-        for direction in [START, SUN] {
-            assert!((length(direction) - 1.0).abs() < 1e-6);
-        }
-        assert!((length(START) - 1.0).abs() < 1e-15);
     }
 
     #[test]

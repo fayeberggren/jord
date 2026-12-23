@@ -11,7 +11,7 @@ size. A still camera therefore gives a still image.
 ```mermaid
 flowchart LR
     O[Openness] --> S
-    B[Beams] --> R[Rays] --> G[Glow] --> D[Stars] --> S[Shading] --> F[Finding edges] --> M[Smoothing edges] --> T[Tracing edges] --> C[Copy to the window]
+    B[Beams] --> R[Rays] --> G[Glow] --> D[Dots] --> S[Shading] --> F[Finding edges] --> M[Smoothing edges] --> T[Tracing edges] --> C[Copy to the window]
 ```
 
 | Step | Shader | What it does |
@@ -19,12 +19,18 @@ flowchart LR
 | Openness | [openness.comp](../shaders/openness.comp) | Measures how much of the space around the camera is solid, only where that has changed |
 | Beams | [trace_beams.comp](../shaders/trace_beams.comp) | Finds the stretch of each ray on which it could meet anything |
 | Rays | [trace.comp](../shaders/trace.comp) | Finds the voxel face behind each pixel |
-| Glow | [draw_glow.comp](../shaders/draw_glow.comp) | Adds the light of all stars that are [too faint to be seen](space.md#the-glow-of-the-galaxy) |
-| Stars | [draw_stars.comp](../shaders/draw_stars.comp) | Adds up the light of the [stars](space.md#how-stars-look) in the pixels without a face |
+| Glow | [draw_glow.comp](../shaders/draw_glow.comp), [spread_glow.comp](../shaders/spread_glow.comp), [refine_glow.comp](../shaders/refine_glow.comp) | Adds up the [light of galaxies](galaxies.md#the-light-of-a-galaxy) for the pixels without a face |
+| Dots | [draw_dots.comp](../shaders/draw_dots.comp) | Adds up the light of single [stars](space.md#how-stars-look), and of galaxies too small to show more, in the same pixels |
 | Shading | [shade.comp](../shaders/shade.comp) | Turns that face into a colour |
 | Finding edges | [find_edges.comp](../shaders/find_edges.comp) | Lists the pixels that an edge crosses |
 | Smoothing edges | [smooth_edges.comp](../shaders/smooth_edges.comp) | Works out from the faces around such a pixel how much of it each one fills |
 | Tracing edges | [trace_edges.comp](../shaders/trace_edges.comp) | Follows four more rays for each pixel that the faces do not explain |
+
+The first glow shader runs once for each image, and the other two twice: from squares of 4×4 pixels
+to squares of 2×2, and from those to single pixels. The dots come in 24 lists, one after the other:
+14 of stars and 10 of galaxies. The rays note for each tile of 8×8 pixels whether any of them has
+met nothing. In a tile where all have met ground, neither glow nor dots cost more than a look at
+that.
 
 The steps only meet in the images and lists they hand on. The rays leave behind which voxel
 face each pixel shows, and nothing in that step knows about light. Shadows, reflections, or
@@ -146,8 +152,8 @@ finds out from the voxels, so such a filter would only bend edges that are right
 Light is added up in linear units, which is how light behaves. Each step stores its colours as
 sRGB, the display's own scale, with 8 bits for each of red, green, and blue. Smoothing turns them
 back into linear units before it averages them. There is no fog, and distance changes no colour.
-The sky is black, and shows [stars](space.md#other-stars), the
-[glow](space.md#the-glow-of-the-galaxy) of the galaxy, and the closest star's
-[bodies](space.md#bodies-from-afar).
+The sky is black where nothing shines, and shows [stars](space.md#how-stars-look),
+[galaxies](galaxies.md#the-light-of-a-galaxy), and the closest star's
+[bodies](space.md#bodies-from-afar), all in their colours.
 
 The finished image then goes [to the window](window.md#sharing-images-with-the-compositor).

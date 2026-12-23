@@ -2,18 +2,17 @@
 
 use crate::{
     camera::{Camera, Movement, Surroundings},
+    galaxies::Galaxies,
     pace::Pace,
     population::PARSEC,
     stars::{NEAR, Stars},
+    start::Start,
     terrain::Terrain,
     universe::{LEAD, Location, Sky, Star, System},
     vector::{length, sum},
-    world::START,
 };
 use std::{io, time::Instant};
 
-/// Metres from a star beyond which there is nothing to fly to.
-const FURTHEST: f64 = 1e27;
 /// A camera among stars and the bodies around them.
 pub struct Traveller {
     /// The star that is the closest one, and what belongs to it. Between stars, it is the last one
@@ -23,6 +22,7 @@ pub struct Traveller {
     now: usize,
     pub camera: Camera,
     stars: Stars,
+    galaxies: Galaxies,
     /// How many metres the camera can go before it may have come close to another star.
     clear: f64,
     pace: Pace,
@@ -32,15 +32,24 @@ pub struct Traveller {
     seen: (Location, bool),
 }
 impl Traveller {
-    /// Two metres above the ground of the first body, looking slightly down. `notify` runs on
-    /// another thread whenever there are other stars to be seen.
-    pub fn new(system: System, notify: impl Fn() + Send + 'static) -> io::Result<Self> {
-        let ground = system.bodies[0].terrain.ground(START);
+    /// Two metres above the ground where a game starts, looking slightly down. `notify` runs on other
+    /// threads whenever there are other stars or galaxies to be seen.
+    pub fn new(start: Start, notify: impl Fn() + Send + Clone + 'static) -> io::Result<Self> {
+        let Start {
+            universe,
+            host,
+            system,
+            body,
+            up,
+            ahead,
+        } = start;
+        let ground = system.bodies[body].terrain.ground(up);
         Ok(Self {
             system,
-            now: 0,
-            camera: Camera::new(START, ground + 2.0, f64::to_radians(-15.0)),
-            stars: Stars::new(System::home().star, notify)?,
+            now: body,
+            camera: Camera::towards(ahead, up, ground + 2.0, f64::to_radians(-10.0)),
+            stars: Stars::new(notify.clone())?,
+            galaxies: Galaxies::new(universe, host, notify)?,
             clear: 0.0,
             pace: Pace::new(),
             speed: 0.0,
@@ -65,27 +74,31 @@ impl Traveller {
     pub fn sky(&mut self) -> Sky {
         /// Metres that are too few to be seen between stars.
         const LEAST: f64 = 1e-6 * PARSEC;
-        let mut sky = (self.system).sky(self.now, self.camera.position, &self.stars);
-        let motion = sky.stars.place.from(self.seen.0);
+        let (stars, galaxies) = (self.stars.in_view(), self.galaxies.in_view());
+        let mut sky = (self.system).sky(self.now, self.camera.position, stars, galaxies);
+        let motion = sky.place.from(self.seen.0);
         let is_moving = length(motion) > LEAST && self.seen.0 != Location::default();
         if is_moving {
-            sky.stars.motion = motion;
+            sky.motion = motion;
         }
-        self.seen = (sky.stars.place, is_moving);
+        self.seen = (sky.place, is_moving);
         sky
     }
-    /// Whether stars moved in the last image, which is no longer right once the camera stands.
-    pub fn is_blurred(&self) -> bool {
-        self.seen.1
+    /// Whether the last image is no longer right even if the camera stands: stars moved in it, or they
+    /// are still getting brighter.
+    pub fn is_passing(&self) -> bool {
+        self.seen.1 || self.stars.is_fading()
     }
-    /// Keeps the stars right for where the camera is. Returns whether there are other ones to be
-    /// seen now. O(1).
+    /// Keeps the stars and the galaxies right for where the camera is. Returns whether there are other
+    /// ones to be seen now. O(neighbours).
     pub fn update_stars(&mut self) -> bool {
-        let is_changed = self.stars.follow(self.place(), self.speed);
-        if is_changed {
+        let place = self.place();
+        let has_galaxies = self.galaxies.follow(place, self.speed);
+        let has_stars = (self.stars).follow(self.galaxies.host(), place, self.speed);
+        if has_stars {
             self.clear = 0.0;
         }
-        is_changed
+        has_galaxies || has_stars
     }
     fn place(&self) -> Location {
         self.system.place(self.now, self.camera.position)
@@ -119,7 +132,6 @@ impl Traveller {
         let (place, around) = (self.camera.position, self.surroundings());
         let speed = self.pace.speed(movement.sprinting);
         self.camera.update(movement, speed, elapsed, &around);
-        self.stay_in_space();
         self.clear -= length(sum([(1.0, self.camera.position), (-1.0, place)]));
         // New stars can have come up around a camera that stands, too.
         if self.clear <= 0.0
@@ -164,21 +176,18 @@ impl Traveller {
         self.camera.position = place.from(self.system.bodies[next].location);
         self.now = next;
     }
-    /// Far away from everything, there is nothing to be seen.
-    fn stay_in_space(&mut self) {
-        let star = self.system.star.location;
-        let way = (self.system).way(self.now, self.camera.position, star);
-        let share = 1.0 - FURTHEST / length(way);
-        if share > 0.0 {
-            self.camera.position = sum([(1.0, self.camera.position), (share, way)]);
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vector::{Vector, cross, dot, unit};
+    use crate::{
+        population::Host,
+        vector::{Vector, cross, dot, unit},
+        web::Universe,
+        world::START,
+    };
+    use std::sync::Arc;
 
     const ELAPSED: f32 = 1.0 / 64.0;
     const AHEAD: Movement = Movement {
@@ -194,10 +203,25 @@ mod tests {
         ..AHEAD
     };
 
+    /// On the first body of a system, in the galaxy that all tests share.
     fn new(system: System) -> Traveller {
-        Traveller::new(system, || {}).unwrap()
+        let start = Start {
+            universe: Arc::new(Universe::default()),
+            host: Host::some(),
+            system,
+            body: 0,
+            up: START,
+            ahead: unit(cross(START, [1.0, 0.0, 0.0])),
+        };
+        Traveller::new(start, || {}).unwrap()
     }
     impl Traveller {
+        /// Waits until all stars and galaxies around are known.
+        fn complete(&mut self) {
+            let place = self.place();
+            self.galaxies.complete(place);
+            self.stars.complete(self.galaxies.host(), place);
+        }
         /// Turns the camera to look along a direction.
         fn face(&mut self, ahead: Vector) {
             let camera = &mut self.camera;
@@ -242,7 +266,7 @@ mod tests {
     #[test]
     fn a_flight_is_as_fast_as_the_player_says_wherever_it_leads() {
         // Around the planet, over all of its hills.
-        let mut traveller = new(System::home());
+        let mut traveller = new(System::some());
         let height = traveller.terrain().globe().radius + 1000.0;
         traveller.camera = Camera::new(START, height, 0.0);
         for speed in [1.0, 300.0, 1e5] {
@@ -265,7 +289,7 @@ mod tests {
 
     #[test]
     fn nothing_that_a_flight_leads_through_slows_it_down() {
-        let system = System::home();
+        let system = System::some();
         for (index, body) in system.bodies.iter().enumerate() {
             let radius = body.terrain.globe().radius;
             let mut traveller = new(system.clone());
@@ -274,7 +298,8 @@ mod tests {
             let ahead = sum([(-1.0, start.position), (0.1 * radius, start.right())]);
             traveller.face(ahead);
             traveller.fly(AHEAD, 10.0, 2.0 * radius);
-            let way = sum([(1.0, traveller.camera.position), (-1.0, start.position)]);
+            // It may be relative to a moon by now.
+            let way = (traveller.place()).from(system.place(index, start.position));
             assert!(dot(unit(way), unit(ahead)) > 1.0 - 1e-9, "{index}");
         }
         let mut traveller = new(system.clone());
@@ -287,9 +312,9 @@ mod tests {
 
     #[test]
     fn a_flight_leads_to_another_star_and_on_to_its_planets() {
-        let mut traveller = new(System::home());
+        let mut traveller = new(System::some());
         traveller.camera.position = START.map(|axis| axis * 1e8);
-        traveller.stars.complete(traveller.place());
+        traveller.complete();
         let seen = traveller.stars.seen_from(traveller.place());
         for star in seen.iter().step_by(60_000) {
             // As a player who slows down on the way.
@@ -301,7 +326,7 @@ mod tests {
                 traveller.go(AHEAD, ELAPSED);
             }
             // It may take the thread that lists the stars until now to know this one again.
-            traveller.stars.complete(traveller.place());
+            traveller.complete();
             traveller.clear = 0.0;
             traveller.go(Movement::default(), ELAPSED);
             assert_eq!(traveller.system.star.location, star.location);
@@ -318,7 +343,7 @@ mod tests {
 
     #[test]
     fn nothing_turns_around_where_another_body_becomes_the_closest() {
-        let system = System::home();
+        let system = System::some();
         for start in 0..system.bodies.len() {
             for (index, above) in system.bodies.iter().enumerate() {
                 if index == start || (start + index) % 5 != 0 {
@@ -344,7 +369,7 @@ mod tests {
 
     #[test]
     fn a_view_is_free_wherever_another_body_can_become_the_closest() {
-        let system = System::home();
+        let system = System::some();
         for (index, body) in system.bodies.iter().enumerate() {
             let radius = body.terrain.globe().radius;
             for step in 0..200 {
@@ -363,17 +388,22 @@ mod tests {
     }
 
     #[test]
-    fn space_ends_somewhere_and_a_camera_comes_to_rest() {
-        let mut traveller = new(System::home());
-        traveller.pace = Pace::of(0.1 * FURTHEST);
-        for _ in 0..(30.0 / ELAPSED) as u32 {
-            traveller.go(RISE, ELAPSED);
+    fn a_camera_goes_around_the_universe_and_comes_to_rest() {
+        let mut traveller = new(System::some());
+        // From where nothing holds the view, and by so much that it is back where it was along any
+        // axis that this follows.
+        traveller.camera.position = START.map(|axis| axis * 1e8);
+        let around = 2f64.powi(96);
+        let way = traveller.camera.above.map(|axis| axis * around);
+        let end = traveller.place().beside(way);
+        const LONG: f32 = 100.0;
+        traveller.pace = Pace::of(around / 8.0 / f64::from(LONG));
+        for _ in 0..8 {
+            traveller.go(RISE, LONG);
         }
-        let way = traveller.way(traveller.system.star.location);
-        assert!((length(way) / FURTHEST - 1.0).abs() < 1e-3);
-        for _ in 0..(3.0 / ELAPSED) as u32 {
-            traveller.go(Movement::default(), ELAPSED);
-        }
+        let way = length(traveller.place().from(end));
+        assert!(way < 1e-6 * around, "{way}");
+        traveller.go(Movement::default(), ELAPSED);
         let settled = traveller.camera;
         traveller.go(Movement::default(), ELAPSED);
         assert_eq!(traveller.camera, settled);

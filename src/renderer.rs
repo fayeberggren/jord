@@ -3,14 +3,15 @@
 
 use crate::{
     camera::Camera,
-    frame::{FRAME_BYTES, FrameUniform, GROUPS_OFFSET, JOBS_OFFSET},
+    frame::{Beyond, FRAME_BYTES, FrameUniform, GROUPS_OFFSET, JOBS_OFFSET},
+    glow::Glow,
     gpu::{Buffer, COLOUR, Gpu, Image, Reader, Result, STORAGE_IMAGES},
     level::{LEVELS, Patches, TABLE_ENTRIES, TableEntry, Update},
     openness::{self, CUBE_EDGE, FillJob, Openness},
     pass::{Bindings, Kind, Pipeline, Sampler, shader},
-    population::CLASSES,
-    starlight::{StarListUniform, Starlight},
+    starlight::{DotListUniform, LISTS, Starlight},
     streaming::{FrameProgress, Streamer},
+    textures::{Copies, Textures},
     universe::Sky,
 };
 use ash::vk;
@@ -86,7 +87,9 @@ enum Draw {
     InSteps {
         trace: Pipeline,
         draw_glow: Pipeline,
-        draw_stars: Pipeline,
+        spread_glow: Pipeline,
+        refine_glow: Pipeline,
+        draw_dots: Pipeline,
         shade: Pipeline,
         find_edges: Pipeline,
         smooth_edges: Pipeline,
@@ -103,7 +106,13 @@ const WRITTEN_CUBES_BINDING: u32 = 3;
 const BEAMS_BINDING: u32 = 4;
 const SMOOTHED_BINDING: u32 = 5;
 const STARLIGHT_BINDING: u32 = 6;
-const _: () = assert!(openness::SCALES as u32 + 5 == STORAGE_IMAGES);
+const WRITTEN_GLOW_BINDING: u32 = 7;
+const GLOW_BINDING: u32 = 8;
+const SMALL_MAPS_BINDING: u32 = 9;
+const LARGE_MAPS_BINDING: u32 = 10;
+const SWIRLS_BINDING: u32 = 11;
+const OPEN_TILES_BINDING: u32 = 12;
+const _: () = assert!(openness::SCALES as u32 + 10 == STORAGE_IMAGES);
 
 /// Images and buffers that depend on the output's size.
 struct Targets {
@@ -114,8 +123,12 @@ struct Targets {
     smoothed: Image,
     hits: Image,
     beams: Image,
-    /// The light of all stars but that of the bodies around the camera.
-    starlight: Image,
+    /// One where any pixel of a tile shows no voxel.
+    open_tiles: Image,
+    /// The light of everything beyond the bodies around the camera: red, green, and blue.
+    starlight: [Image; 3],
+    /// That of galaxies that are more than dots, for squares of 4 and of 2 pixels along each edge.
+    glow: [Image; 2],
     /// What passes leave for later ones, ending in lists of pixels on edges.
     results: Buffer,
 }
@@ -126,12 +139,14 @@ struct Slot {
     frame: Buffer,
     /// Versions of the levels' groups in it.
     written: [u64; LEVELS],
+    /// What the frame copies to the maps of galaxies.
+    pieces: Buffer,
     commands: vk::CommandBuffer,
 }
 
 pub struct Renderer {
     compute: Compute,
-    _sampler: Sampler,
+    _samplers: [Sampler; 3],
     /// Shares of solid space around the camera, one image per scale.
     _cubes: Vec<Image>,
     openness: Openness,
@@ -140,6 +155,8 @@ pub struct Renderer {
     /// A [`TableEntry`] for each slot of every level.
     table: Buffer,
     starlight: Starlight,
+    /// Those of galaxies.
+    textures: Textures,
     pool: vk::CommandPool,
     queries: vk::QueryPool,
     /// Counts finished frames.
@@ -175,15 +192,20 @@ const COPY_READ: Use = (
 pub const COLOUR_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
 /// Pixels per side of a group of the passes that cover the image. Matches the shaders.
 const TILE: u32 = 8;
-/// The results of a frame that has found nothing yet: for each of two lists of pixels the
+/// The results of a frame that has found nothing yet: for each of the lists of pixels the
 /// dispatch of the pass that goes through it and its length, and then no camera in the
 /// ground. The lists follow.
-const NO_RESULTS: [u32; 9] = [0, 1, 1, 0, 0, 1, 1, 0, 0];
+const NO_RESULTS: [u32; 17] = [0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0];
 const LIST_BYTES: u64 = 16;
 
 /// Groups of a pass that covers an image.
 fn tiles(image: vk::Extent2D) -> [u32; 2] {
     [image.width, image.height].map(|size| size.div_ceil(TILE))
+}
+/// The size of an image with half as many pixels along each edge.
+fn half(image: vk::Extent2D) -> vk::Extent2D {
+    let [width, height] = [image.width, image.height].map(|size| size.div_ceil(2));
+    vk::Extent2D { width, height }
 }
 /// Beams through the corners of an image's tiles and one more on every side.
 fn beams(image: vk::Extent2D) -> [u32; 2] {
@@ -192,16 +214,28 @@ fn beams(image: vk::Extent2D) -> [u32; 2] {
 
 impl Renderer {
     pub fn new(gpu: Arc<Gpu>, mode: Mode) -> Result<Self> {
-        let sampler = Sampler::new(&gpu)?;
+        let samplers = [
+            Sampler::new(&gpu, vk::SamplerAddressMode::REPEAT, false)?,
+            Sampler::new(&gpu, vk::SamplerAddressMode::CLAMP_TO_EDGE, false)?,
+            Sampler::new(&gpu, vk::SamplerAddressMode::CLAMP_TO_EDGE, true)?,
+        ];
+        let [repeated, ending, exact] =
+            [0, 1, 2].map(|index| Kind::Sampled(samplers[index].handle));
         let bindings = Bindings::new(
             &gpu,
             &[
                 (Kind::Storage, 1),
                 (Kind::Storage, 1),
-                (Kind::Sampled(sampler.handle), openness::SCALES as u32),
+                (repeated, openness::SCALES as u32),
                 (Kind::Storage, openness::SCALES as u32),
                 (Kind::Storage, 1),
                 (Kind::Storage, 1),
+                (Kind::Storage, 3),
+                (Kind::Storage, 2),
+                (ending, 2),
+                (exact, 1),
+                (exact, 1),
+                (repeated, 1),
                 (Kind::Storage, 1),
             ],
             size_of::<Push>(),
@@ -214,7 +248,9 @@ impl Renderer {
                 Mode::Normal => Draw::InSteps {
                     trace: compute(shader!("trace.comp"))?,
                     draw_glow: compute(shader!("draw_glow.comp"))?,
-                    draw_stars: compute(shader!("draw_stars.comp"))?,
+                    spread_glow: compute(shader!("spread_glow.comp"))?,
+                    refine_glow: compute(shader!("refine_glow.comp"))?,
+                    draw_dots: compute(shader!("draw_dots.comp"))?,
                     shade: compute(shader!("shade.comp"))?,
                     find_edges: compute(shader!("find_edges.comp"))?,
                     smooth_edges: compute(shader!("smooth_edges.comp"))?,
@@ -257,11 +293,20 @@ impl Renderer {
             for binding in [SAMPLED_CUBES_BINDING, WRITTEN_CUBES_BINDING] {
                 (compute.bindings).write(binding, &views);
             }
+            let textures = Textures::new(&gpu)?;
+            for (binding, image) in [
+                (SMALL_MAPS_BINDING, &textures.small.image),
+                (LARGE_MAPS_BINDING, &textures.large.image),
+                (SWIRLS_BINDING, &textures.swirls),
+            ] {
+                (compute.bindings).write(binding, &[image.view]);
+            }
             let slots = (commands.into_iter())
                 .map(|commands| {
                     Ok(Slot {
                         frame: Buffer::zeroed(&gpu, FRAME_BYTES as u64)?,
                         written: Default::default(),
+                        pieces: Textures::buffer(&gpu)?,
                         commands,
                     })
                 })
@@ -270,13 +315,14 @@ impl Renderer {
             let table = Buffer::zeroed(&gpu, bytes as u64)?;
             Ok(Self {
                 compute,
-                _sampler: sampler,
+                _samplers: samplers,
                 _cubes: cubes,
                 openness: Openness::default(),
                 targets: None,
                 slots,
                 table,
                 starlight: Starlight::new(gpu.clone()),
+                textures,
                 pool,
                 queries,
                 timeline,
@@ -297,7 +343,7 @@ impl Renderer {
 
     /// Whether another frame would look different even if nothing changes.
     pub fn is_unfinished(&self) -> bool {
-        self.openness.is_unfinished()
+        self.openness.is_unfinished() || self.textures.is_changing()
     }
 
     /// Waits until at most `count` submitted frames are unfinished.
@@ -320,37 +366,53 @@ impl Renderer {
         self.targets = None;
         let storage = vk::ImageUsageFlags::STORAGE;
         let image = |format, usage| Image::new(&self.gpu, extent.into(), format, usage);
-        let [width, height] = beams(extent);
-        let beams = vk::Extent2D { width, height };
-        let pixels = u64::from(extent.width * extent.height);
+        let small = |[width, height]: [u32; 2], format| {
+            let extent = vk::Extent2D { width, height };
+            Image::new(&self.gpu, extent.into(), format, storage)
+        };
+        let cleared = storage | vk::ImageUsageFlags::TRANSFER_DST;
+        let starlight = || image(vk::Format::R32_UINT, cleared);
+        let squares = [half(half(extent)), half(extent)];
+        let glow = |extent: vk::Extent2D| {
+            let format = vk::Format::R16G16B16A16_SFLOAT;
+            let usage = cleared | vk::ImageUsageFlags::SAMPLED;
+            Image::new(&self.gpu, extent.into(), format, usage)
+        };
+        // Two lists of pixels, and two of squares of the glow.
+        let count = |extent: vk::Extent2D| u64::from(extent.width * extent.height);
+        let listed = 2 * count(extent) + squares.map(count).iter().sum::<u64>();
         // In the formats that the shaders declare.
         let targets = Targets {
             extent,
             colour: image(COLOUR_FORMAT, storage)?,
             smoothed: image(COLOUR_FORMAT, storage | vk::ImageUsageFlags::TRANSFER_SRC)?,
             hits: image(vk::Format::R32G32B32A32_UINT, storage)?,
-            beams: Image::new(&self.gpu, beams.into(), vk::Format::R32G32_SFLOAT, storage)?,
-            starlight: image(
-                vk::Format::R32_UINT,
-                storage | vk::ImageUsageFlags::TRANSFER_DST,
-            )?,
+            beams: small(beams(extent), vk::Format::R32G32_SFLOAT)?,
+            open_tiles: small(tiles(extent), vk::Format::R32_UINT)?,
+            starlight: [starlight()?, starlight()?, starlight()?],
+            glow: [glow(squares[0])?, glow(squares[1])?],
             results: Buffer::new(
                 &self.gpu,
-                size_of_val(&NO_RESULTS) as u64 + 2 * pixels * size_of::<u32>() as u64,
+                size_of_val(&NO_RESULTS) as u64 + listed * size_of::<u32>() as u64,
                 Reader::Gpu,
             )?,
         };
+        let starlight = targets.starlight.each_ref().map(|image| image.view);
+        let glow = targets.glow.each_ref().map(|image| image.view);
         let bindings = [
-            (COLOUR_BINDING, &targets.colour),
-            (HITS_BINDING, &targets.hits),
-            (BEAMS_BINDING, &targets.beams),
-            (SMOOTHED_BINDING, &targets.smoothed),
-            (STARLIGHT_BINDING, &targets.starlight),
+            (COLOUR_BINDING, &[targets.colour.view][..]),
+            (HITS_BINDING, &[targets.hits.view]),
+            (BEAMS_BINDING, &[targets.beams.view]),
+            (OPEN_TILES_BINDING, &[targets.open_tiles.view]),
+            (SMOOTHED_BINDING, &[targets.smoothed.view]),
+            (STARLIGHT_BINDING, &starlight),
+            (WRITTEN_GLOW_BINDING, &glow),
+            (GLOW_BINDING, &glow),
         ];
-        for (binding, image) in bindings {
+        for (binding, images) in bindings {
             // SAFETY: the wait above means that no frame uses the set, and the images
             // live until the next resize.
-            unsafe { (self.compute.bindings).write(binding, &[image.view]) };
+            unsafe { (self.compute.bindings).write(binding, images) };
         }
         self.targets = Some(targets);
         Ok(())
@@ -386,21 +448,28 @@ impl Renderer {
     ) -> Result<()> {
         self.wait_until_unfinished(FRAMES_IN_FLIGHT - 1)?;
         let progress = self.progress()?;
-        let stars = self.starlight.update(&sky.stars, progress);
+        let dots = self.starlight.update(sky, progress);
+        let index = (self.submitted % FRAMES_IN_FLIGHT) as usize;
+        // SAFETY: the wait above means that no frame reads this slot's buffer.
+        let copies = unsafe {
+            let pieces = &self.slots[index].pieces;
+            self.textures.copy(&sky.galaxies.maps, progress, pieces)
+        };
         let targets = (self.targets.as_ref()).ok_or("The renderer has no size yet")?;
         let position = streamer.camera();
         let visible = |level| streamer.visible(level);
         let jobs = self.openness.advance(position, visible, &update.replaced);
+        let image = [targets.extent.width, targets.extent.height];
+        let glow = Glow::new(camera, sky, image, |galaxy| self.textures.shown(galaxy));
         let uniform = FrameUniform::new(
             camera,
             sky,
-            [targets.extent.width, targets.extent.height],
+            image,
             streamer,
             self.table.address,
             self.openness.uniform(position),
-            stars,
+            Beyond { dots, glow },
         );
-        let index = (self.submitted % FRAMES_IN_FLIGHT) as usize;
         let slot = &mut self.slots[index];
         // SAFETY: the wait above means that no frame reads this slot's buffer.
         unsafe {
@@ -417,6 +486,7 @@ impl Renderer {
             slot.frame.write(JOBS_OFFSET, &list);
         }
         let (commands, frame) = (slot.commands, slot.frame.address);
+        let pieces = slot.pieces.handle;
         // SAFETY: the slot's command buffer and timestamps are idle, the renderer's handles are
         // live until this frame has finished, and only this thread uses the queue. The caller
         // guarantees the rest.
@@ -432,10 +502,11 @@ impl Renderer {
                 targets,
                 commands,
                 frame,
-                stars,
+                pieces,
+                dots,
                 first_timestamp: index as u32 * TIMESTAMPS,
             };
-            recording.record(&update.patches, &jobs, output);
+            recording.record(&update.patches, &copies, &jobs, output);
             device.end_command_buffer(commands)?;
 
             let all = vk::PipelineStageFlags2::ALL_COMMANDS;
@@ -526,12 +597,20 @@ struct Recording<'a> {
     commands: vk::CommandBuffer,
     /// Address of what the shaders know about the frame.
     frame: u64,
-    stars: [StarListUniform; CLASSES],
+    /// The buffer that maps of galaxies are copied from.
+    pieces: vk::Buffer,
+    dots: [DotListUniform; LISTS],
     first_timestamp: u32,
 }
 impl Recording<'_> {
-    /// O(patches + jobs).
-    fn record(&self, patches: &Patches, jobs: &[(usize, FillJob)], output: Output) {
+    /// O(patches + copies + jobs).
+    fn record(
+        &self,
+        patches: &Patches,
+        copies: &Copies,
+        jobs: &[(usize, FillJob)],
+        output: Output,
+    ) {
         let Renderer {
             gpu,
             queries,
@@ -547,7 +626,7 @@ impl Recording<'_> {
             device.cmd_bind_descriptor_sets(self.commands, point, layout, 0, &[set], &[]);
         }
         self.timestamp(0, vk::PipelineStageFlags2::TOP_OF_PIPE);
-        self.prepare(patches);
+        self.prepare(patches, copies);
         self.fill_openness(jobs);
         self.timestamp(1, COMPUTE_WRITE.0);
         self.find_ranges();
@@ -555,7 +634,9 @@ impl Recording<'_> {
             Draw::InSteps {
                 trace,
                 draw_glow,
-                draw_stars,
+                spread_glow,
+                refine_glow,
+                draw_dots,
                 shade,
                 find_edges,
                 smooth_edges,
@@ -563,12 +644,19 @@ impl Recording<'_> {
             } => {
                 self.over_image(trace);
                 self.timestamp(2, COMPUTE_WRITE.0);
-                self.over_image(draw_glow);
-                self.over_stars(draw_stars);
+                let small = half(self.targets.extent);
+                self.over(draw_glow, tiles(half(small)), 0);
+                // First those for small squares, and then those for pixels.
+                self.over(spread_glow, tiles(small), 0);
+                self.over_list(2, refine_glow, 0);
+                self.over(spread_glow, tiles(self.targets.extent), 1);
+                self.over_list(3, refine_glow, 1);
+                self.over_dots(draw_dots);
                 self.over_image(shade);
                 self.timestamp(3, COMPUTE_WRITE.0);
                 self.over_image(find_edges);
-                self.over_edges([smooth_edges, trace_edges]);
+                self.over_list(0, smooth_edges, 0);
+                self.over_list(1, trace_edges, 0);
             }
             Draw::AtOnce(inspect) => {
                 self.over_image(inspect);
@@ -581,8 +669,9 @@ impl Recording<'_> {
         self.timestamp(5, vk::PipelineStageFlags2::ALL_COMMANDS);
     }
 
-    /// Changes entries of the sector table, and empties the results of the last frame.
-    fn prepare(&self, patches: &Patches) {
+    /// Changes entries of the sector table and maps of galaxies, and empties the results of the last
+    /// frame.
+    fn prepare(&self, patches: &Patches, copies: &Copies) {
         self.memory(&[COMPUTE_WRITE, DISPATCH_READ], &[COPY_WRITE]);
         let write = |buffer: &Buffer, offset: u64, bytes: &[u8]| {
             let device = &self.renderer.gpu.device;
@@ -593,6 +682,18 @@ impl Recording<'_> {
             let offset = u64::from(*index) * size_of::<TableEntry>() as u64;
             let words = [entry.tree, entry.slab].map(u64::to_ne_bytes);
             write(&self.renderer.table, offset, words.as_flattened());
+        }
+        for (image, region) in &copies.regions {
+            // SAFETY: guaranteed by the maker.
+            unsafe {
+                self.renderer.gpu.device.cmd_copy_buffer_to_image(
+                    self.commands,
+                    self.pieces,
+                    *image,
+                    vk::ImageLayout::GENERAL,
+                    &[*region],
+                );
+            }
         }
         let nothing = NO_RESULTS.map(u32::to_ne_bytes);
         write(&self.targets.results, 0, nothing.as_flattened());
@@ -620,6 +721,7 @@ impl Recording<'_> {
                 (&targets.colour, COMPUTE_READ),
                 (&targets.hits, COMPUTE_READ),
                 (&targets.beams, COMPUTE_READ),
+                (&targets.open_tiles, COMPUTE_READ),
             ]
             .map(|(image, before)| image_barrier(image.handle, new, before, COMPUTE_WRITE)),
         );
@@ -628,57 +730,63 @@ impl Recording<'_> {
         self.dispatch(beams(self.targets.extent).map(|beams| beams.div_ceil(TILE)));
     }
 
-    /// Leaves no light of the last frame's stars.
+    /// Leaves none of the light that the last frame has seen beyond the bodies.
     fn empty_starlight(&self) {
-        let starlight = self.targets.starlight.handle;
+        let [red, green, blue] = &self.targets.starlight;
+        let [large, small] = &self.targets.glow;
+        let images = [red, green, blue, large, small].map(|image| image.handle);
         let new = [vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL];
-        self.images(&[image_barrier(starlight, new, COMPUTE_READ, COPY_WRITE)]);
-        // SAFETY: guaranteed by the maker.
-        unsafe {
-            self.renderer.gpu.device.cmd_clear_color_image(
-                self.commands,
-                starlight,
-                vk::ImageLayout::GENERAL,
-                &vk::ClearColorValue { uint32: [0; 4] },
-                &[COLOUR],
-            );
+        self.images(&images.map(|image| image_barrier(image, new, COMPUTE_READ, COPY_WRITE)));
+        for image in images {
+            // SAFETY: guaranteed by the maker. All bits are zero for numbers of both kinds.
+            unsafe {
+                self.renderer.gpu.device.cmd_clear_color_image(
+                    self.commands,
+                    image,
+                    vk::ImageLayout::GENERAL,
+                    &vk::ClearColorValue { uint32: [0; 4] },
+                    &[COLOUR],
+                );
+            }
         }
         self.memory(&[COPY_WRITE], &[COMPUTE_READ, COMPUTE_WRITE]);
     }
 
     /// Runs a pass over the whole image, after all that came before.
     fn over_image(&self, pass: &Pipeline) {
+        self.over(pass, tiles(self.targets.extent), 0);
+    }
+    /// Runs some groups of a pass with some scale, after all that came before.
+    fn over(&self, pass: &Pipeline, groups: [u32; 2], scale: usize) {
         self.memory(&[COMPUTE_WRITE], &[COMPUTE_READ]);
-        self.bind(pass, 0, 0);
-        self.dispatch(tiles(self.targets.extent));
+        self.bind(pass, scale, 0);
+        self.dispatch(groups);
     }
 
-    /// Runs a pass over the stars of every class.
-    fn over_stars(&self, pass: &Pipeline) {
-        /// Stars in a group. Matches the shader.
+    /// Runs a pass over every list of dots.
+    fn over_dots(&self, pass: &Pipeline) {
+        /// Dots in a group. Matches the shader.
         const GROUP: u32 = 64;
         self.memory(&[COMPUTE_WRITE], &[COMPUTE_READ]);
-        for (class, list) in self.stars.iter().enumerate() {
+        for (index, list) in self.dots.iter().enumerate() {
             if list.count > 0 {
-                self.bind(pass, class, 0);
+                self.bind(pass, index, 0);
                 self.dispatch([list.count.div_ceil(GROUP), 1]);
             }
         }
     }
 
-    /// Runs a pass over each of the two lists of pixels on edges, one after the other.
-    fn over_edges(&self, passes: [&Pipeline; 2]) {
-        for (list, pass) in (0..).zip(passes) {
-            self.memory(
-                &[COMPUTE_WRITE],
-                &[COMPUTE_READ, COMPUTE_WRITE, DISPATCH_READ],
-            );
-            self.bind(pass, 0, 0);
-            let (device, results) = (&self.renderer.gpu.device, &self.targets.results);
-            // SAFETY: guaranteed by the maker. Each list begins with its dispatch.
-            unsafe {
-                device.cmd_dispatch_indirect(self.commands, results.handle, list * LIST_BYTES);
-            }
+    /// Runs a pass over one of the lists of pixels, after all that came before.
+    fn over_list(&self, list: u64, pass: &Pipeline, scale: usize) {
+        self.memory(
+            &[COMPUTE_WRITE],
+            &[COMPUTE_READ, COMPUTE_WRITE, DISPATCH_READ],
+        );
+        self.bind(pass, scale, 0);
+        let (device, results) = (&self.renderer.gpu.device, &self.targets.results);
+        // SAFETY: guaranteed by the maker. Each list begins with its dispatch.
+        unsafe {
+            device.cmd_dispatch_indirect(self.commands, results.handle, list * LIST_BYTES);
         }
     }
 

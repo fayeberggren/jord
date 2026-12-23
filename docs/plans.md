@@ -4,28 +4,43 @@ This page lists what does not exist yet. Everything here can still change.
 
 ## World space
 
-The goal is one continuous space with planets, moons, and galaxies at their real
-distances. You could fly from the ground of one planet to that of another without
-loading screens or stand-ins.
-
-The [stars and their bodies](space.md) that exist now are the first part of it. The rest builds on
-that:
+One continuous space holds [planets, moons, stars](space.md), and [galaxies](galaxies.md) at their
+real distances. The rest builds on that.
 
 **Travel** between bodies takes real effort, because all distances are real. You begin with
 nothing that leaves the ground. Later in the game, you get engines that are faster than light, and
 later still wormholes between far places. Until then, flying at any speed is free.
 
-**Galaxies** follow from the seed, as stars do. There are others besides the one you start in, each
-with a [glow](space.md#the-glow-of-the-galaxy) of its own that its stars take the place of as you
-fly into it.
+**Time** stands still now. Once it runs, planets turn and move, stars and galaxies grow older, space
+expands, and light from further away arrives. So everything that is added to space follows one rule:
+its state comes from its age by a formula. Nothing has to be simulated from the beginning, and any
+moment can be looked up.
 
-**Gas and colour** make up the rest of a galaxy: clouds that stars light up, dark ones that hide
-what is behind them, and stars and glow in the colours of their temperatures.
+**A start** needs a planet that you can live on. Now, any one of about the right size will do.
 
-Undecided are:
+Undecided is how you find a planet among thousands of points of light, and the way back home.
 
-- how bright galaxies are. At their true brightness, the eye sees little more than their cores.
-- how you find a planet among thousands of points of light, and the way back home
+### What space still lacks
+
+Each of these is to be generated like everything else, in all of its states, and where real ones
+are. Only what looks large is drawn in detail. The rest is a dot, or part of the glow. They come
+roughly in this order:
+
+| What | How it could look and work |
+| --- | --- |
+| Black holes in the middle of galaxies | Real masses and sizes, a black disc, bent light around it. Those with gas have a glowing disc and jets, and the brightest of these are quasars |
+| Galaxies that collide | Tails, bridges, rings, and bent discs, by a formula for how each one pulls at the other's stars, and many new stars |
+| Nebulae | Clouds with detail up close: pink ones around hot stars, blue ones that reflect light, dark ones, and shells around dying stars |
+| Star clusters | Young ones in the arms, and old ones with up to a million stars all around a galaxy |
+| Stars being born | Dense clouds, discs of gas around young stars, and jets |
+| Stars as voxels | Surfaces, spots, and layers inside, for every type |
+| Remains of stars | Neutron stars, pulsars, small black holes, exploding stars, and what these leave behind |
+| Pairs of stars | Most stars have partners. Some take gas from each other |
+| Smaller bodies | Lumpy moons and asteroids, belts, comets, rings, and brown dwarfs |
+| Other planets | Air, oceans, and ground of their own materials |
+
+Black holes and shapes that change quickly are the hardest to draw exactly in so little time for
+each image. Where something cannot be done well, it stays out, and this page will say so.
 
 ## Physics
 
@@ -88,8 +103,8 @@ Small programs outside the game have tried these. None is decided.
 
 ## Networking
 
-Terrain is the same on every computer that knows the seed. A server therefore needs to send
-only the seed, the edits, and what moves. A chunk with edits is at most 33 kilobytes: 64³
+The universe is the same on every computer. A server therefore needs to send only the edits and what
+moves. A chunk with edits is at most 33 kilobytes: 64³
 voxels of one bit each.
 
 Undecided are:

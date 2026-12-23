@@ -4,12 +4,12 @@
 // the others again. O(places · neighbours) for each pixel.
 
 #include "borders.glsl"
-#include "edges.glsl"
+#include "lists.glsl"
 #include "hit.glsl"
 #include "image.glsl"
 #include "shading.glsl"
 
-layout(local_size_x = edges_per_group) in;
+layout(local_size_x = listed_per_group) in;
 
 // Places all over a pixel, of which no two share a row or a column.
 const int place_count = 16;
@@ -30,7 +30,7 @@ vec3 wall_colour(Border border, vec3 direction, float distance)
 void main()
 {
     uint edge;
-    if (!is_edge_listed(clear_edges, gl_LocalInvocationIndex, edge)) {
+    if (!is_listed(clear_edges, gl_LocalInvocationIndex, edge)) {
         return;
     }
     ivec2 pixel = edge_pixel(edge);
@@ -65,7 +65,7 @@ void main()
         beyond[side] = decoded(next_colour.rgb);
     }
     if (!is_clear) {
-        list_edge(unclear_edges, edge);
+        add_to_list(unclear_edges, edge);
         return;
     }
 

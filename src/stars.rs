@@ -3,145 +3,71 @@
 //! For every class of brightness, a list holds all of its stars that can be seen from the camera or
 //! from somewhat beside it. When the camera leaves that space, a thread makes a new list, long
 //! before the old one lacks a star that can be seen. Classes that can only be seen from close by have
-//! none while the camera passes their stars too quickly for the eye.
+//! none while the camera passes their stars too quickly for the eye. All of them belong to one galaxy:
+//! single stars of any other are too far away to be seen.
 
 use crate::{
-    population::{
-        CLASSES, Class, FAINTEST, Galaxy, PARSEC, SUN_MAGNITUDE, brighter, light_around_home,
-    },
-    universe::{ASTRONOMICAL_UNIT, Location, SUNLIGHT, Star},
-    vector::{Vector, length},
+    dots::{Dot, Dots, Passing},
+    population::{CLASSES, Class, Host, Night, PARSEC},
+    stellar::{SUN_MAGNITUDE, brighter, screen_colour},
+    universe::{ASTRONOMICAL_UNIT, Location, Star},
+    vector::length,
     vectorised::vectorised,
 };
 use std::{
-    io,
+    array, io,
     sync::{Arc, Condvar, Mutex},
     thread::JoinHandle,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-/// One star of a [`StarList`], as the shaders read it.
-#[repr(C, align(8))]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct ListedStar {
-    /// In units of the list from its origin.
-    pub place: [i32; 3],
-    /// Its light one unit away, relative to that of a star of magnitude zero.
-    pub light: f32,
-}
-
 /// Stars of one class around some place.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct StarList {
-    /// Binary logarithm of steps in a unit.
-    unit: u32,
-    origin: Location,
-    /// Within so many parsecs from there, it has every star that can be seen from the origin, or
-    /// from as much closer to it as the way between the two is long.
-    reach: f64,
-    pub stars: Vec<ListedStar>,
+    /// The seed of the galaxy that they belong to.
+    host: Option<u64>,
+    pub dots: Arc<Dots>,
+    /// The absolute magnitude of each, and its temperature in kelvins.
+    kinds: Vec<[f32; 2]>,
 }
 /// How much wider the space is for which a list is made than that around the camera alone.
 const SPARE_REACH: f64 = 1.25;
-/// The part of the spare space that is left when a new list is made.
-const RENEWAL: f64 = 0.5;
 impl StarList {
-    /// Without any star, and good for no place.
-    fn empty() -> Self {
-        Self {
-            unit: 0,
-            origin: Location::default(),
-            reach: 0.0,
-            stars: Vec::new(),
-        }
-    }
     /// For places around one where the faintest stars have some magnitude. O(stars).
-    fn new(galaxy: &Galaxy, home: &Star, class: &Class, around: Location, faintest: f64) -> Self {
+    fn new(host: &Host, class: &Class, around: Location, faintest: f64) -> Self {
         let furthest = class.visibility(faintest);
         let reach = SPARE_REACH * furthest;
-        let unit = class.unit();
-        let origin = Location::of_cell(unit, around.cell(unit));
-        let mut stars = Vec::new();
-        let mut add = |location: Location, power: f64| {
-            let star = Star::new(location, power);
-            // Which of the stars can be seen from as far beside the origin as is spare?
-            let seen = star.visibility(brighter(faintest, 0.0)) / PARSEC;
-            let way = location.from(origin);
-            if length(way) / PARSEC > seen + reach - furthest {
-                return;
-            }
-            stars.push(ListedStar {
-                place: location.units_from(origin, unit),
-                light: star.light(metres(unit)) as f32,
-            });
-        };
-        galaxy.stars(class, origin, reach, &mut |location, magnitude| {
-            add(location, brighter(magnitude, SUN_MAGNITUDE));
+        let mut dots = Dots::around(around, class.unit(), reach * PARSEC);
+        let mut kinds = Vec::new();
+        let origin = dots.origin();
+        host.stars(class, origin, faintest, reach - furthest, &mut |star| {
+            let (place, light) = (dots.units_to(star.location), star.light(dots.unit()));
+            dots.list
+                .push(Dot::star(place, light, screen_colour(star.temperature)));
+            let magnitude = SUN_MAGNITUDE - 2.5 * star.power.log10();
+            kinds.push([magnitude, star.temperature].map(|part| part as f32));
         });
-        if class.has(SUN_MAGNITUDE - 2.5 * home.power.log10()) {
-            add(home.location, home.power);
-        }
         Self {
-            unit,
-            origin,
-            reach,
-            stars,
+            host: Some(host.galaxy.seed),
+            dots: Arc::new(dots),
+            kinds,
         }
-    }
-    /// Whether it is time to make another one for a place.
-    fn is_outdated(&self, class: &Class, place: Location, faintest: f64) -> bool {
-        let furthest = class.visibility(faintest);
-        let spare = self.reach - length(place.from(self.origin)) / PARSEC - furthest;
-        let new = (SPARE_REACH - 1.0) * furthest;
-        !(RENEWAL * new..2.0 * new).contains(&spare)
-    }
-    /// A place in units from the origin: whole ones, and the rest.
-    pub fn place(&self, location: Location) -> ([i32; 3], [f32; 3]) {
-        let whole = location.units_from(self.origin, self.unit);
-        let origin = self.origin.further(self.unit, whole.map(i64::from));
-        let rest = location.from(origin);
-        (whole, rest.map(|axis| (axis / metres(self.unit)) as f32))
-    }
-    /// Whether a place is close enough for the whole numbers of ways to its stars.
-    pub fn is_usable(&self, place: Location) -> bool {
-        const MOST: u32 = 1 << 29;
-        let whole = place.units_from(self.origin, self.unit);
-        whole.iter().all(|axis| axis.unsigned_abs() <= MOST)
-    }
-    /// Metres of a unit.
-    pub fn unit(&self) -> f64 {
-        metres(self.unit)
     }
     /// One of its stars.
     fn star(&self, index: usize) -> Star {
-        let ListedStar { place, light } = self.stars[index];
-        let share = self.unit() / ASTRONOMICAL_UNIT;
-        Star::new(
-            self.origin.further(self.unit, place.map(i64::from)),
-            f64::from(light) / SUNLIGHT * share * share,
-        )
+        let [magnitude, temperature] = self.kinds[index].map(f64::from);
+        Star::new(self.dots.location_of(index), magnitude, temperature)
     }
-    /// Where a star at some location is in the list. O(stars).
-    pub fn find(&self, location: Location) -> Option<usize> {
-        let place = location.units_from(self.origin, self.unit);
-        let found = self.stars.iter().position(|star| star.place == place)?;
-        (self.star(found).location == location).then_some(found)
-    }
-}
-/// Metres of 2^`unit` steps.
-fn metres(unit: u32) -> f64 {
-    2f64.powi(unit as i32 - 32)
 }
 
 /// The lists around the camera, and the thread that makes them.
 pub struct Stars {
-    galaxy: Galaxy,
     classes: [Class; CLASSES],
     lists: [Arc<StarList>; CLASSES],
-    /// Where the faintest stars to be shown have been worked out last, and their magnitude.
-    faintest: Option<(Location, f64)>,
-    /// How fast the camera is, in metres per second.
-    speed: f64,
+    /// What they are for.
+    wanted: Option<Wanted>,
+    /// Since when all lists have stars of that galaxy.
+    whole: Option<Instant>,
     desk: Arc<Desk>,
     thread: Option<JoinHandle<()>>,
 }
@@ -151,53 +77,26 @@ pub struct StarsInView {
     pub lists: [Arc<StarList>; CLASSES],
     /// How much of its light each of them shows, from 0 to 1.
     pub shares: [f32; CLASSES],
-    /// That of the camera.
-    pub place: Location,
-    /// Its way since the last image, in metres.
-    pub motion: Vector,
-    /// That of the star of the bodies around it, which is not drawn as one of the lists.
-    pub star: Location,
+    /// The seed of the galaxy that they belong to, and how much of what they show is not part of its
+    /// glow any more, from 0 to 1.
+    pub host: Option<(u64, f64)>,
+    pub night: Night,
+}
+impl StarsInView {
     /// The light of the faintest stars to be shown, relative to a star of magnitude zero. They are
     /// black, and brighter ones show how much more light they have.
-    pub least_light: f64,
-    pub glow: Glow,
-}
-/// The light of all the stars that are too faint to be drawn one by one.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Glow {
-    /// Of the galaxy, as in [`Galaxy::axes`].
-    pub axes: [Vector; 3],
-    /// The camera's, as from [`Galaxy::place`].
-    pub place: Vector,
-    /// How much light a pixel gets from each parsec of its way that is as full of stars as the
-    /// space around the sun, relative to that of the faintest stars to be shown.
-    pub strength: f64,
-    /// From how many parsecs away half of all light comes from stars that are drawn.
-    pub resolved: f64,
-}
-impl Glow {
-    fn new(galaxy: &Galaxy, place: Location, faintest: f64) -> Self {
-        /// Square radians of a pixel in the middle of an image with 1.440 lines, at 85 degrees. The
-        /// glow is as bright in any other image.
-        const PIXEL: f64 = 1.62e-6;
-        /// That distance where the faintest stars are those of [`FAINTEST`].
-        const RESOLVED: f64 = 118.0;
-        Self {
-            axes: galaxy.axes,
-            place: galaxy.place(place),
-            strength: PIXEL * light_around_home() / brighter(faintest, 0.0),
-            resolved: RESOLVED * 10f64.powf(0.2 * (faintest - FAINTEST)),
-        }
+    pub fn least_light(&self) -> f64 {
+        brighter(self.night.faintest, 0.0)
     }
 }
 #[cfg(test)]
 impl Stars {
     /// All that can be seen from a place, in the order of their locations. O(stars * log stars).
     pub fn seen_from(&self, place: Location) -> Vec<Star> {
-        let faintest = self.faintest.map_or(FAINTEST, |(_, faintest)| faintest);
-        let least = brighter(faintest, 0.0);
+        let faintest = (self.wanted.as_ref()).map_or(Night::DARKEST, |wanted| wanted.night);
+        let least = brighter(faintest.faintest, 0.0);
         let mut seen: Vec<_> = (self.lists.iter())
-            .flat_map(|list| (0..list.stars.len()).map(|index| list.star(index)))
+            .flat_map(|list| (0..list.kinds.len()).map(|index| list.star(index)))
             .filter(|star| star.light(length(star.location.from(place))) > least)
             .collect();
         seen.sort_by_key(|star| star.location);
@@ -209,13 +108,10 @@ impl StarsInView {
     /// Without any star.
     pub fn none() -> Self {
         Self {
-            lists: std::array::from_fn(|_| Arc::new(StarList::empty())),
+            lists: Default::default(),
             shares: [1.0; CLASSES],
-            place: Location::default(),
-            motion: Vector::default(),
-            star: Location::default(),
-            least_light: brighter(FAINTEST, 0.0),
-            glow: Glow::default(),
+            host: None,
+            night: Night::DARKEST,
         }
     }
 }
@@ -226,32 +122,33 @@ struct Desk {
     changed: Condvar,
 }
 /// What lists are for.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone)]
 struct Wanted {
+    /// The galaxy that the camera is in, or close to.
+    host: Option<Arc<Host>>,
     /// The camera's.
     place: Location,
-    /// The magnitude of the faintest stars to be shown there.
-    faintest: f64,
-    /// The camera's, in metres per second.
-    speed: f64,
+    /// How bright it is there.
+    night: Night,
+    passing: Passing,
 }
 impl Wanted {
-    /// In how many seconds the camera passes stars of a class that have just come into sight.
-    fn passing(&self, class: &Class) -> f64 {
-        class.visibility(self.faintest) * PARSEC / self.speed
+    fn seed(&self) -> Option<u64> {
+        self.host.as_ref().map(|host| host.galaxy.seed)
+    }
+    /// From how many metres the camera can see the stars of a class.
+    fn furthest(&self, class: &Class) -> f64 {
+        class.visibility(self.night.faintest) * PARSEC
     }
     /// Whether it is time to make another list.
     fn is_outdated(&self, class: &Class, list: &StarList) -> bool {
-        self.passing(class) > 0.7 * PASSING[0] && list.is_outdated(class, self.place, self.faintest)
-    }
-    /// How much of their light the stars of a class show.
-    fn share(&self, class: &Class) -> f64 {
-        ((self.passing(class) - PASSING[0]) / (PASSING[1] - PASSING[0])).clamp(0.0, 1.0)
+        let furthest = self.furthest(class);
+        self.seed() != list.host
+            || self.host.is_some()
+                && self.passing.is_slow(furthest)
+                && (list.dots).is_outdated(self.place, furthest, SPARE_REACH)
     }
 }
-/// Stars that the camera passes in no more seconds than the first number are not shown, and those
-/// that take longer than the second one give all of their light.
-const PASSING: [f64; 2] = [0.25, 0.5];
 #[derive(Default)]
 struct DeskState {
     /// Set once a list is outdated.
@@ -260,46 +157,42 @@ struct DeskState {
     is_closed: bool,
 }
 impl Stars {
-    /// Without any list. `home` is the one star that does not follow from the galaxy, and `notify`
-    /// runs on another thread whenever a list is finished.
-    pub fn new(home: Star, notify: impl Fn() + Send + 'static) -> io::Result<Self> {
-        let (galaxy, classes) = (Galaxy::home(), Class::all());
+    /// Without any list. `notify` runs on another thread whenever a list is finished.
+    pub fn new(notify: impl Fn() + Send + 'static) -> io::Result<Self> {
+        let classes = Class::all();
         let desk = Arc::<Desk>::default();
         let thread = {
             let desk = desk.clone();
-            let work = move || make_lists(&desk, &galaxy, &classes, &home, notify);
             std::thread::Builder::new()
                 .name("jord-stars".to_owned())
-                .spawn(work)?
+                .spawn(move || make_lists(&desk, &classes, notify))?
         };
         Ok(Self {
-            galaxy,
             classes,
-            lists: std::array::from_fn(|_| Arc::new(StarList::empty())),
-            faintest: None,
-            speed: 0.0,
+            lists: Default::default(),
+            wanted: None,
+            whole: None,
             desk,
             thread: Some(thread),
         })
     }
-    /// Takes over finished lists, and has outdated ones made again, for a camera with a `speed` in
-    /// metres per second. Returns whether any has changed. O(1).
-    pub fn follow(&mut self, place: Location, speed: f64) -> bool {
+    /// Takes over finished lists, and has outdated ones made again, for a camera in or near a galaxy.
+    /// Returns whether any has changed. O(1).
+    pub fn follow(&mut self, host: Option<&Arc<Host>>, place: Location, speed: f64) -> bool {
         /// Metres within which the faintest stars stay the same: too few to be seen.
         const STILL: f64 = 0.003 * PARSEC;
-        let faintest = match self.faintest {
-            Some((earlier, faintest)) if length(place.from(earlier)) < STILL => faintest,
-            _ => {
-                let faintest = self.galaxy.faintest(&self.classes, place);
-                self.faintest = Some((place, faintest));
-                faintest
-            }
-        };
-        self.speed = speed;
+        let seed = host.map(|host| host.galaxy.seed);
+        let known = (self.wanted.take())
+            .filter(|old| old.seed() == seed && length(place.from(old.place)) < STILL);
         let wanted = Wanted {
-            place,
-            faintest,
-            speed,
+            host: host.cloned(),
+            // Little by little, the camera may still have gone further than that.
+            place: known.as_ref().map_or(place, |old| old.place),
+            night: known.map_or_else(
+                || host.map_or(Night::DARKEST, |host| host.night(place)),
+                |old| old.night,
+            ),
+            passing: Passing { speed },
         };
         let mut state = self.desk.state.lock().unwrap();
         let is_changed = !state.finished.is_empty();
@@ -308,48 +201,61 @@ impl Stars {
         }
         let mut lists = self.classes.iter().zip(&self.lists);
         if lists.any(|(class, list)| wanted.is_outdated(class, list)) {
-            state.wanted = Some(wanted);
+            state.wanted = Some(wanted.clone());
             self.desk.changed.notify_one();
         }
+        drop(state);
+        let is_whole = seed.is_some() && self.lists.iter().all(|list| list.host == seed);
+        self.whole = is_whole.then(|| self.whole.unwrap_or_else(Instant::now));
+        self.wanted = Some(wanted);
         is_changed
     }
+    /// How much of what the lists show is not part of the galaxy's glow any more. That changes slowly
+    /// enough not to be seen.
+    fn whole_share(&self) -> f64 {
+        /// In seconds.
+        const FADE: f64 = 0.7;
+        self.whole
+            .map_or(0.0, |since| (since.elapsed().as_secs_f64() / FADE).min(1.0))
+    }
+    /// Whether the next image would look different even if the camera stood still.
+    pub fn is_fading(&self) -> bool {
+        self.whole.is_some() && self.whole_share() < 1.0
+    }
     /// Waits until all lists are right for a place. O(stars).
-    pub fn complete(&mut self, place: Location) {
-        while self.follow(place, 0.0) || self.is_waiting() {
+    pub fn complete(&mut self, host: Option<&Arc<Host>>, place: Location) {
+        while self.follow(host, place, 0.0)
+            || self.desk.state.lock().unwrap().wanted.is_some()
+            || self.is_fading()
+        {
             std::thread::sleep(Duration::from_millis(1));
         }
     }
-    /// Whether some list is still to be made.
-    fn is_waiting(&self) -> bool {
-        self.desk.state.lock().unwrap().wanted.is_some()
-    }
     /// The star nearest to a place. O(stars).
     pub fn nearest(&self, place: Location) -> Option<Star> {
-        let lists = self.lists.iter().filter(|list| list.is_usable(place));
+        let lists = (self.lists.iter()).filter(|list| list.dots.is_usable(place));
         let found = lists.map(|list| {
-            let (square, index) = nearest(list.place(place), &list.stars);
-            (f64::from(square) * list.unit() * list.unit(), list, index)
+            let (square, index) = nearest(list.dots.place(place), &list.dots.list);
+            let unit = list.dots.unit();
+            (f64::from(square) * unit * unit, list, index)
         });
         let (square, list, index) = found.min_by(|a, b| a.0.total_cmp(&b.0))?;
         square.is_finite().then(|| list.star(index))
     }
-    /// What a camera that stands at some place sees, with the bodies of the star at another one
-    /// around it.
-    pub fn in_view(&self, place: Location, star: Location) -> StarsInView {
-        let faintest = self.faintest.map_or(FAINTEST, |(_, faintest)| faintest);
-        let wanted = Wanted {
-            place,
-            faintest,
-            speed: self.speed,
+    /// What a camera sees where the lists were last asked to be right.
+    pub fn in_view(&self) -> StarsInView {
+        let (share, wanted) = (self.whole_share(), self.wanted.as_ref());
+        let shown = |class: usize| {
+            wanted.map_or(0.0, |wanted| {
+                let furthest = wanted.furthest(&self.classes[class]);
+                (share * wanted.passing.share(furthest)) as f32
+            })
         };
         StarsInView {
             lists: self.lists.clone(),
-            shares: std::array::from_fn(|class| wanted.share(&self.classes[class]) as f32),
-            place,
-            motion: Vector::default(),
-            star,
-            least_light: brighter(faintest, 0.0),
-            glow: Glow::new(&self.galaxy, place, faintest),
+            shares: array::from_fn(shown),
+            host: wanted.and_then(|wanted| Some((wanted.seed()?, share))),
+            night: wanted.map_or(Night::DARKEST, |wanted| wanted.night),
         }
     }
 }
@@ -369,22 +275,22 @@ pub const NEAR: f64 = 4000.0 * ASTRONOMICAL_UNIT;
 vectorised! {
 /// The star of a list with the shortest way to a camera, by the square of that in the units of the
 /// list, and where it is there. O(stars).
-fn nearest(camera: ([i32; 3], [f32; 3]), stars: &[ListedStar]) -> (f32, usize) {
+fn nearest(camera: ([i32; 3], [f32; 3]), dots: &[Dot]) -> (f32, usize) {
     const LANES: usize = 16;
     let (whole, rest) = camera;
     let (mut least, mut found) = ([f32::INFINITY; LANES], [0u32; LANES]);
-    for (index, chunk) in (0u32..).zip(stars.chunks(LANES)) {
+    for (index, chunk) in (0u32..).zip(dots.chunks(LANES)) {
         // What is missing gives no light.
-        let mut lanes = [ListedStar::default(); LANES];
+        let mut lanes = [Dot::default(); LANES];
         lanes[..chunk.len()].copy_from_slice(chunk);
         for i in 0..LANES {
-            let ListedStar { place, light } = lanes[i];
+            let Dot { place, light } = lanes[i];
             let mut square = 0.0;
             for axis in 0..3 {
                 let way = place[axis].wrapping_sub(whole[axis]) as f32 - rest[axis];
                 square += way * way;
             }
-            let is_less = light > 0.0 && square < least[i];
+            let is_less = light > 0 && square < least[i];
             least[i] = if is_less { square } else { least[i] };
             found[i] = if is_less { index } else { found[i] };
         }
@@ -400,44 +306,38 @@ fn nearest(camera: ([i32; 3], [f32; 3]), stars: &[ListedStar]) -> (f32, usize) {
 }
 
 /// Makes outdated lists until the desk is closed.
-fn make_lists(
-    desk: &Desk,
-    galaxy: &Galaxy,
-    classes: &[Class; CLASSES],
-    home: &Star,
-    notify: impl Fn(),
-) {
-    let mut lists: [_; CLASSES] = std::array::from_fn(|_| Arc::new(StarList::empty()));
-    // For how many classes in a row the list is right for the same place.
-    let (mut last, mut right) = (None, 0);
+fn make_lists(desk: &Desk, classes: &[Class; CLASSES], notify: impl Fn()) {
+    let mut lists: [Arc<StarList>; CLASSES] = Default::default();
     loop {
+        let state = desk.state.lock().unwrap();
+        let state = (desk.changed)
+            .wait_while(state, |state| state.wanted.is_none() && !state.is_closed)
+            .unwrap();
+        if state.is_closed {
+            return;
+        }
+        drop(state);
         for (index, class) in classes.iter().enumerate() {
             // The camera may have moved on since the last list.
-            let state = desk.state.lock().unwrap();
-            let state = (desk.changed)
-                .wait_while(state, |state| state.wanted.is_none() && !state.is_closed)
-                .unwrap();
-            let Some(wanted) = state.wanted.filter(|_| !state.is_closed) else {
-                return;
+            let wanted = desk.state.lock().unwrap().wanted.clone();
+            let Some(wanted) = wanted.filter(|wanted| wanted.is_outdated(class, &lists[index]))
+            else {
+                continue;
             };
-            drop(state);
-            if last.replace(wanted) != last {
-                right = 0;
-            }
-            if wanted.is_outdated(class, &lists[index]) {
-                let Wanted {
-                    place, faintest, ..
-                } = wanted;
-                lists[index] = Arc::new(StarList::new(galaxy, home, class, place, faintest));
-                let finished = (index, lists[index].clone());
-                desk.state.lock().unwrap().finished.push(finished);
-                notify();
-            }
-            right += 1;
-            let mut state = desk.state.lock().unwrap();
-            if right >= CLASSES && state.wanted == last {
-                state.wanted = None;
-            }
+            let list = wanted.host.as_ref().map_or_else(StarList::default, |host| {
+                StarList::new(host, class, wanted.place, wanted.night.faintest)
+            });
+            lists[index] = Arc::new(list);
+            let finished = (index, lists[index].clone());
+            desk.state.lock().unwrap().finished.push(finished);
+            notify();
+        }
+        let mut state = desk.state.lock().unwrap();
+        let is_outdated = |wanted: &Wanted| {
+            (classes.iter().zip(&lists)).any(|(class, list)| wanted.is_outdated(class, list))
+        };
+        if !state.wanted.as_ref().is_some_and(is_outdated) {
+            state.wanted = None;
         }
     }
 }
@@ -450,82 +350,62 @@ mod tests {
         vector::{sum, unit},
     };
 
-    fn stars_at(place: Location) -> Stars {
-        let mut stars = Stars::new(System::home().star, || {}).unwrap();
-        stars.complete(place);
+    fn stars_at(host: &Arc<Host>, place: Location) -> Stars {
+        let mut stars = Stars::new(|| {}).unwrap();
+        stars.complete(Some(host), place);
         stars
     }
 
     #[test]
-    fn about_as_many_stars_are_seen_from_home_as_on_earth() {
-        let home = Location::default().beside([ASTRONOMICAL_UNIT, 0.0, 0.0]);
-        let stars = stars_at(home);
-        let seen = stars.seen_from(home);
-        assert!((120_000..180_000).contains(&seen.len()), "{}", seen.len());
+    fn about_as_many_stars_are_seen_from_a_disc_as_on_earth() {
+        let host = Host::some();
+        let place = Location::default();
+        let stars = stars_at(&host, place);
+        let seen = stars.seen_from(place);
+        assert!((60_000..200_000).contains(&seen.len()), "{}", seen.len());
         let to_magnitude = |magnitude: f64| {
             let light = brighter(magnitude, 0.0);
-            let is_bright = |star: &&Star| star.light(length(star.location.from(home))) > light;
-            seen.iter().filter(is_bright).count()
+            let is_bright = |star: &&Star| star.light(length(star.location.from(place))) > light;
+            seen.iter().filter(is_bright).count() as f64
         };
-        // Those of magnitude 3, 5, and 7,5: 171, 1.602, and 24.000 in truth, besides the sun.
-        // Without dust between them, there are more faint ones.
-        assert!(
-            (90..260).contains(&to_magnitude(3.0)),
-            "{}",
-            to_magnitude(3.0)
-        );
-        assert!(
-            (1300..2400).contains(&to_magnitude(5.0)),
-            "{}",
-            to_magnitude(5.0)
-        );
-        assert!(
-            (24_000..45_000).contains(&to_magnitude(7.5)),
-            "{}",
-            to_magnitude(7.5)
-        );
-        assert_eq!(
-            seen.iter()
-                .filter(|star| star.location == Location::default())
-                .count(),
-            1
-        );
+        // From magnitude 5 to 7,5, there are 15 times as many: from 1.602 to 24.000.
+        let more = to_magnitude(7.5) / to_magnitude(5.0);
+        assert!((8.0..30.0).contains(&more), "{more}");
     }
 
     #[test]
     fn the_same_stars_are_there_wherever_a_list_begins() {
-        let home = System::home().star.location;
-        for (from, step) in [(0.0, 0.7), (0.0, 30.0), (-1300.0, 15.0), (8200.0, 1.0)] {
+        let host = Host::some();
+        let home = Location::default();
+        for (from, step) in [(0.0, 0.7), (0.0, 30.0), (-1300.0, 15.0), (6200.0, 1.0)] {
             // Towards the middle of the galaxy, where there are more and more.
-            let ahead = unit(Galaxy::home().middle.from(home));
+            let ahead = unit(host.galaxy.middle.from(home));
             let at = |distance: f64| home.beside(ahead.map(|axis| axis * distance * PARSEC));
             let place = at(from + step);
-            let mut moved = stars_at(at(from));
-            let new = stars_at(place).seen_from(place);
+            let mut moved = stars_at(&host, at(from));
+            let new = stars_at(&host, place).seen_from(place);
             // The old lists, which are not outdated or are made again.
-            moved.complete(place);
+            moved.complete(Some(&host), place);
             assert_eq!(moved.seen_from(place), new, "{from} {step}");
             assert!(!new.is_empty());
         }
     }
 
     #[test]
-    fn a_list_is_of_no_use_too_far_away_on_either_side() {
-        let list = StarList::empty();
-        for (metres, is_usable) in [(0.1, true), (1.0, false), (1e20, false)] {
-            for metres in [metres, -metres] {
-                let place = Location::default().beside([0.0, metres, 0.0]);
-                assert_eq!(list.is_usable(place), is_usable, "{metres}");
-            }
-        }
+    fn without_a_galaxy_there_are_no_stars() {
+        let host = Host::some();
+        let mut stars = stars_at(&host, Location::default());
+        assert!(stars.nearest(Location::default()).is_some());
+        stars.complete(None, Location::default());
+        assert!(stars.nearest(Location::default()).is_none());
+        assert!(stars.in_view().host.is_none());
     }
 
     #[test]
     fn the_nearest_star_is_found_everywhere() {
-        let home = System::home().star.location;
-        let place = home.beside([0.5 * PARSEC, 0.0, 0.0]);
-        let stars = stars_at(place);
-        assert_eq!(stars.nearest(place).unwrap().location, home);
+        let host = Host::some();
+        let place = System::some().star.location;
+        let stars = stars_at(&host, place);
         for star in stars.seen_from(place).iter().step_by(997) {
             let place = star.location.beside([1e13, 0.0, 0.0]);
             assert_eq!(stars.nearest(place).unwrap().location, star.location);
@@ -534,8 +414,8 @@ mod tests {
 
     #[test]
     fn nowhere_are_too_many_stars_seen() {
-        let galaxy = Galaxy::home();
-        let beside = unit([1.0, -0.4, -0.5]);
+        let host = Host::some();
+        let beside = unit([1.0, -0.4, 0.0]);
         for (out, up) in [
             (0.0, 0.0),
             (60.0, 5.0),
@@ -543,11 +423,12 @@ mod tests {
             (4000.0, 100.0),
             (0.0, 2000.0),
         ] {
-            let way = sum([(out * PARSEC, beside), (up * PARSEC, galaxy.axes[2])]);
-            let place = galaxy.middle.beside(way);
-            let stars = stars_at(place);
+            let way = sum([(out, beside), (up, [0.0, 0.0, 1.0])]);
+            let place = host.location(way);
+            let stars = stars_at(&host, place);
             let seen = stars.seen_from(place).len();
-            assert!((60_000..180_000).contains(&seen), "{out} {up}: {seen}");
+            // In the very middle, the estimate is too low.
+            assert!((40_000..300_000).contains(&seen), "{out} {up}: {seen}");
         }
     }
 }

@@ -189,20 +189,27 @@ impl Drop for Pipeline {
     }
 }
 
-/// A sampler that blends neighbouring texels and wraps around.
+/// Texels along the longer side of what a sampler takes the mean of, for each along the shorter one.
+const LONGEST: f32 = 8.0;
+/// A sampler that blends neighbouring texels, and those of two levels.
 pub struct Sampler {
     gpu: Arc<Gpu>,
     pub handle: vk::Sampler,
 }
 impl Sampler {
-    pub fn new(gpu: &Arc<Gpu>) -> Result<Self> {
-        let at_border = vk::SamplerAddressMode::REPEAT;
+    /// `beyond` says what is beside the image. If a shader asks for the mean of a long and narrow part
+    /// of it, `is_exact` says whether it gets that, and not the mean of something as wide as long.
+    pub fn new(gpu: &Arc<Gpu>, beyond: vk::SamplerAddressMode, is_exact: bool) -> Result<Self> {
         let info = vk::SamplerCreateInfo::default()
             .mag_filter(vk::Filter::LINEAR)
             .min_filter(vk::Filter::LINEAR)
-            .address_mode_u(at_border)
-            .address_mode_v(at_border)
-            .address_mode_w(at_border);
+            .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
+            .max_lod(vk::LOD_CLAMP_NONE)
+            .anisotropy_enable(is_exact)
+            .max_anisotropy(LONGEST)
+            .address_mode_u(beyond)
+            .address_mode_v(beyond)
+            .address_mode_w(beyond);
         Ok(Self {
             // SAFETY: the create info is valid.
             handle: unsafe { gpu.device.create_sampler(&info, None)? },

@@ -11,42 +11,50 @@
 
 ## Time per frame
 
-Milliseconds on the reference card, with everything loaded and a camera that stands still:
+Milliseconds on the reference card, with everything loaded and a camera that stands still. The
+desktop kept the card about 40 % busy with other things meanwhile, which makes all of these times
+longer. With the card to itself, the game takes about three quarters of them, which is an estimate.
 
-| View | Rays | Shading | Edges | Copy | Total |
+| View | Rays | Sky and shading | Edges | Copy | Total |
 | --- | --- | --- | --- | --- | --- |
-| Standing, looking level | 1,54 | 0,38 | 0,58 | 0,04 | 2,54 |
-| Standing, looking 15° down | 1,67 | 0,47 | 0,61 | 0,04 | 2,79 |
-| Standing, looking 30° down | 1,85 | 0,57 | 0,60 | 0,04 | 3,06 |
-| 150 m up, looking 15° down | 1,96 | 0,34 | 0,39 | 0,04 | 2,73 |
-| 100 km up, looking 60° down | 2,41 | 0,57 | 0,19 | 0,04 | 3,21 |
-| 10 m underground, looking level | 2,10 | 0,12 | 0,70 | 0,04 | 2,96 |
-| Standing at a corner of the grid, looking level | 3,34 | 0,63 | 1,61 | 0,04 | 5,62 |
-| 10 m underground at a corner, looking level | 9,22 | 0,10 | 0,91 | 0,04 | 10,27 |
+| Standing, looking level | 1,85 | 1,09 | 0,85 | 0,04 | 3,83 |
+| Standing, looking 15° down | 1,95 | 1,09 | 0,92 | 0,07 | 4,03 |
+| Standing, looking 30° down | 2,25 | 1,03 | 0,90 | 0,09 | 4,27 |
+| 150 m up, looking 15° down | 2,18 | 0,96 | 0,84 | 0,04 | 4,02 |
+| 100 km up, looking 60° down | 2,81 | 0,88 | 0,35 | 0,08 | 4,12 |
+| 10 m underground, looking level | 3,04 | 0,96 | 1,62 | 0,05 | 5,67 |
+| Standing at a corner of the grid, looking level | 3,54 | 1,14 | 1,18 | 0,10 | 5,96 |
+| 10 m underground at a corner, looking level | 6,63 | 0,92 | 1,58 | 0,05 | 9,18 |
+| Standing, looking 60° up | 0,53 | 0,89 | 0,20 | 0,04 | 1,66 |
+| In space between planets | 0,20 | 0,83 | 0,07 | 0,04 | 1,14 |
+| Above a galaxy that fills the image | 0,27 | 1,33 | 0,07 | 0,04 | 1,71 |
 
-*Rays* includes the [beams](rendering.md#following-a-ray), and *Edges* all three steps that
+*Rays* includes the [beams](rendering.md#following-a-ray), *Sky and shading* the
+[glow and the dots](rendering.md#the-steps-of-a-frame), and *Edges* all three steps that
 [find and smooth them](rendering.md#edges). Measuring openness costs nothing while the camera
 stands still. The table leaves out the processor. For each frame it only moves the
 camera, decides what to load, and tells the graphics card what to do, which takes about 0,15
 milliseconds.
 
-The card only runs as fast as its work calls for. All times here are at about 1,5 GHz, where it
-mostly stays while the game keeps up with a 300 Hz screen. When it speeds up to between 3,0 and
-3,1 GHz, the same work takes about 54 % of the time.
+The card only runs as fast as its work calls for: at about 1,5 GHz while the game keeps up with a
+300 Hz screen. When it speeds up to between 3,0 and 3,1 GHz, the same work takes about 54 % of the
+time.
 
-The [benchmark](building.md#run-the-benchmark) moves the camera along eight paths, for 600 frames
-each, while the world loads around it:
+The [benchmark](building.md#run-the-benchmark) moves the camera along eight paths, while the world
+loads around it:
 
 | Path | Median | 99,5 % take less than |
 | --- | --- | --- |
-| Standing, turning, looking level | 2,72 | 2,96 |
-| Standing, turning, looking down | 3,12 | 3,49 |
-| Sprinting | 2,31 | 2,84 |
-| Flying 30 m above the ground | 2,53 | 2,83 |
-| Flying 300 m above the ground | 1,89 | 3,13 |
-| 100 m up, looking straight down | 2,22 | 2,34 |
-| Inside solid ground, 10 m deep | 3,29 | 4,68 |
-| In a cave, 10 m deep | 2,76 | 4,25 |
+| Standing, turning, looking level | 3,73 | 4,46 |
+| Standing, turning, looking down | 2,31 | 3,13 |
+| Sprinting | 2,07 | 2,43 |
+| Flying 30 m above the ground | 3,51 | 4,15 |
+| Flying 300 m above the ground | 4,36 | 5,11 |
+| 100 m up, looking straight down | 3,06 | 3,72 |
+| Inside solid ground, 10 m deep | 4,49 | 6,25 |
+| In a cave, 10 m deep | 2,91 | 3,57 |
+
+These times are from the same busy card, with `seed=1` and `frames=150`.
 
 Inside solid ground is the slowest place: you see through it, and rays pass close under the surface
 for kilometres before they come out of it. Rays also take long where they pass close above the
@@ -72,16 +80,19 @@ Where a card has only queues that also draw, the compositor has to wait for whol
 ## Loading
 
 The whole view at the start takes about 5 seconds of processor time to generate, spread over a
-[quarter of the processor's threads](loading.md#what-happens-when-you-move).
+[quarter of the processor's threads](loading.md#what-happens-when-you-move). Choosing where to
+start, with the map of the galaxy there, takes about one second before that.
 
 ## Memory
 
-At the reference settings the game uses about 1,1 gigabytes of graphics memory at the start:
+At the reference settings the game uses about 1,5 gigabytes of graphics memory at the start:
 
 | What | Megabytes | Grows with |
 | --- | --- | --- |
 | Sectors | 872, in blocks of 67 | The area of ground in the boxes |
-| Images and lists between the steps of a frame | 118 | Pixels, 32 bytes for each |
+| Maps of galaxies, and swirls | 220 | 24 small maps, 3 large ones, and 128³ places of swirls, with 8 bytes for each place |
+| Images and lists between the steps of a frame | 176 | Pixels, 48 bytes for each |
+| Lists of stars and galaxies | 67, in blocks of that size | Stars around you, 16 bytes for each |
 | Up to four images shared with the compositor | 59 | Pixels, 4 bytes for each in each image |
 | Table of sectors | 59 | Levels, 64³ entries of 16 bytes for each |
 | Openness cubes | 29 | Cubes, 128³ measurements of one byte for each |
@@ -103,8 +114,8 @@ On the graphics card, for each frame:
 | Light on ground with hidden hills, and on the smooth ball | O(16 slopes) | `relief_light` in [relief.glsl](../shaders/relief.glsl) |
 | Openness of a point | O(openness cubes), 14 | `openness_at` in [openness.glsl](../shaders/openness.glsl) |
 | Measuring openness | O(measurements that changed · 64 leaves) | [openness.comp](../shaders/openness.comp) |
-| Stars | O(1) for each listed star, about 324.000 | [draw_stars.comp](../shaders/draw_stars.comp) |
-| Glow of the galaxy | O(28 steps) for each of 9 lines through a tile of 8×8 pixels, or for each pixel where it is not smooth | [draw_glow.comp](../shaders/draw_glow.comp) |
+| Stars and small galaxies | O(14 steps through dust) for each listed one, about 400.000 | [draw_dots.comp](../shaders/draw_dots.comp) |
+| Glow of galaxies | O(steps), at most 80 for each galaxy behind a pixel, for each square of 4×4 pixels that shows sky, and again for each smaller square or pixel where the glow is not smooth | `add_galaxy` in [glow.glsl](../shaders/glow.glsl) |
 | Finding edges | O(pixels · 4 neighbours) | [find_edges.comp](../shaders/find_edges.comp) |
 | Smoothing a pixel between near faces | O(16 places · 4 neighbours) | [smooth_edges.comp](../shaders/smooth_edges.comp) |
 | Tracing a pixel that this leaves | O(4 rays · steps), at most 64 steps each | [trace_edges.comp](../shaders/trace_edges.comp) |
@@ -121,14 +132,18 @@ On the processor, only when something changes:
 | Adding the jobs of a level | O(jobs · log jobs) | [workers.rs](../src/workers.rs) |
 | Taking a job | O(levels), 14 | [workers.rs](../src/workers.rs) |
 | Choosing which openness to measure | O(blocks of the cubes that move or have changed), 16³ for each | [openness.rs](../src/openness.rs) |
-| Making a list of stars | O(stars in it) | [population.rs](../src/population.rs) |
+| Making a list of stars | O(stars in it + pieces that may have any) | [population.rs](../src/population.rs), [spread.rs](../src/spread.rs) |
+| Making a list of galaxies | O(galaxies in it · 192 waves) | [web.rs](../src/web.rs), [galaxies.rs](../src/galaxies.rs) |
+| Making the map of a galaxy | O(places on it · arms + groups of young stars) | [anatomy.rs](../src/anatomy.rs), [groups.rs](../src/groups.rs) |
+| Making the swirls, once | O(places in them), 128³ | [swirls.rs](../src/swirls.rs) |
+| Copying maps to the graphics card | O(bytes), at most half a megabyte for each frame | [textures.rs](../src/textures.rs) |
 | Finding out whether another star is close | O(listed stars), once for about every star that you pass | `nearest` in [stars.rs](../src/stars.rs) |
 | Looking up a voxel in the world | O(log edited chunks) | [world.rs](../src/world.rs) |
 | Editing a voxel | O(log edited chunks + 64²) | [world.rs](../src/world.rs) |
 
-The number of levels grows with the logarithm of the viewing distance, so seeing twice as far
-costs one more level. A ray
-pays only for what it crosses, not for how much of the world is loaded.
+The number of levels grows with the logarithm of the viewing distance, so seeing twice as far costs
+one more level. A ray pays only for what it crosses, not for how much of the world is loaded. In the
+same way, a list pays only for the stars or galaxies that it gets, not for how many there are.
 
 ## Measure it yourself
 

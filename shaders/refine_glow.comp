@@ -1,0 +1,39 @@
+#version 460
+
+// Works out the glow of galaxies again for each of the four parts of the squares in which it is uneven:
+// for small squares in large ones, and for pixels in these. O(galaxies * steps) for each of them.
+
+#include "lists.glsl"
+layout(local_size_x = 4 * listed_per_group) in;
+
+#include "glow.glsl"
+#include "hit.glsl"
+#include "image.glsl"
+#include "sky.glsl"
+
+void main()
+{
+    uint square;
+    if (!is_listed(uneven_glow + scale_index, gl_LocalInvocationIndex / 4u, square)) {
+        return;
+    }
+    bool is_last = scale_index == 1u;
+    ivec2 part = 2 * edge_pixel(square)
+        + ivec2(gl_LocalInvocationIndex & 1u, gl_LocalInvocationIndex >> 1 & 1u);
+    ivec2 size = is_last ? ivec2(frame.image) : imageSize(written_glow[1]);
+    if (any(greaterThanEqual(part, size)) || is_last && is_hit(imageLoad(hits, part))) {
+        return;
+    }
+    float width = is_last ? 1.0 : float(square_width[1]);
+    vec3 ray = star_ray((vec2(part) + 0.5) * width);
+    vec3 light = vec3(0.0);
+    float taken = 0.0;
+    for (uint galaxy = 0u; galaxy < frame.galaxy_count && taken < most_taken; ++galaxy) {
+        add_galaxy(galaxy, ray, width * frame.pixel, light, taken);
+    }
+    if (is_last) {
+        show_glow(part, shown_glow(light));
+    } else {
+        imageStore(written_glow[1], part, vec4(shown_glow(light), 1.0));
+    }
+}
