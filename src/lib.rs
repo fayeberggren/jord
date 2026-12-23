@@ -4,7 +4,7 @@ pub mod camera;
 mod clock;
 mod fences;
 mod frame;
-mod globe;
+pub mod globe;
 #[cfg(test)]
 mod glsl;
 pub mod gpu;
@@ -27,7 +27,7 @@ pub mod storage;
 pub mod streaming;
 mod surface;
 mod system;
-mod terrain;
+pub mod terrain;
 mod torus;
 pub mod traveller;
 mod tree;

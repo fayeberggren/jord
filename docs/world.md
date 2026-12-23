@@ -30,7 +30,7 @@ Asteroids and small moons are therefore longer one way than the others, and have
 | Layer | Width | Height |
 | --- | --- | --- |
 | The stretched ball | All of the body | Up to a third of the radius up or down |
-| Lumps, one layer for each doubling of the width | From 4 kilometres to about the body's radius | Up to an eighth of their width. On bodies with a radius of 60 km half of that, and even less on larger ones |
+| Lumps, one layer for each doubling of the width | From 4 kilometres to about the body's radius | Up to an eighth of their width, and somewhat less on heavier bodies |
 
 There, the grid remains that of a perfect ball, and the shape is a part of the
 [terrain](#terrain): ground that slopes for kilometres. The ways up and down lead from and to the

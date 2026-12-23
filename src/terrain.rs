@@ -130,7 +130,7 @@ const MOST_LUMPS: usize = 8;
 /// How high lumps are compared with their wavelength, on bodies much smaller than the radius after
 /// it, in metres. The heavier a body is, the more it has flattened its lumps.
 const LUMP_STEEPNESS: f64 = 0.12;
-const LUMP_RADIUS: f64 = 60_000.0;
+const LUMP_RADIUS: f64 = 600_000.0;
 
 /// Planets with a smaller radius than this, in metres, have smaller hills too.
 const LARGE_RADIUS: f64 = 10_000.0;
@@ -162,6 +162,18 @@ pub struct Terrain {
     large: Globe,
     bulk: Option<Bulk>,
 }
+/// The inverse hyperbolic tangent of x is x times these times powers of its square, the last one
+/// without any. That of (a - b) / (a + b) is half the logarithm of a / b.
+const SERIES: [f64; 8] = [
+    1.0 / 15.0,
+    1.0 / 13.0,
+    1.0 / 11.0,
+    1.0 / 9.0,
+    1.0 / 7.0,
+    1.0 / 5.0,
+    1.0 / 3.0,
+    1.0,
+];
 /// What the hills stand on where that is no ball.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Bulk {
@@ -186,6 +198,34 @@ impl Bulk {
     /// The height of the shape alone in a direction.
     fn height(self, direction: Vector) -> f64 {
         self.radius * self.shape.reach(direction).ln()
+    }
+    /// The same relative to some `middle` for many directions, which are `centre` and as much as
+    /// each lane adds to that. None of them is far from it.
+    #[inline(always)]
+    fn heights(self, centre: Vector, middle: f64, places: [&[f32; LANES]; 3]) -> [f32; LANES] {
+        // The square of the reach is the ratio of two sums of squares. Next to that of the
+        // centre, its logarithm is a short series.
+        let per_axis = self.shape.round([1.0; 3]).map(|axis| axis * axis);
+        let reach = self.shape.reach(centre);
+        let (square, base) = (reach * reach, self.height(centre) - middle);
+        let mut heights = [0.0; LANES];
+        for i in 0..LANES {
+            let (mut real, mut round) = (0.0, 0.0);
+            for axis in 0..3 {
+                let along = centre[axis] + f64::from(places[axis][i]);
+                real += along * along;
+                round += along * along * per_axis[axis];
+            }
+            let round = round * square;
+            let share = (real - round) / (real + round);
+            let next = share * share;
+            let mut series = 0.0;
+            for term in SERIES {
+                series = series * next + term;
+            }
+            heights[i] = (base + self.radius * share * series) as f32;
+        }
+        heights
     }
 }
 impl Terrain {
@@ -879,14 +919,8 @@ impl<const N: usize> Noise<N> {
     fn push(&mut self, places: &Places<N>) {
         let mut known = [0.0; N];
         for start in (0..self.curved.points.size).step_by(LANES) {
-            let lanes = start..start + LANES;
-            let [xs, ys, zs] = (places.each_ref())
-                .map(|axis| <&[f32; LANES]>::try_from(&axis[lanes.clone()]).unwrap());
-            let mut values = [0.0; LANES];
-            for i in 0..LANES {
-                values[i] = self.lattice.noise(xs[i], ys[i], zs[i]);
-            }
-            known[lanes].copy_from_slice(&values);
+            let values = self.lattice.noises(lanes(places, start));
+            known[start..start + LANES].copy_from_slice(&values);
         }
         self.curved.push(known);
     }
@@ -929,8 +963,9 @@ impl<'a, const N: usize> Base<'a, N> {
             let points = self.curved.points;
             let places = self.patch.places::<N>(points, self.curved.count);
             let mut known = [0.0; N];
-            for (i, known) in known.iter_mut().enumerate().take(points.size) {
-                *known = self.height(places.map(|axis| axis[i]));
+            for start in (0..points.size).step_by(LANES) {
+                let values = self.heights(lanes(&places, start));
+                known[start..start + LANES].copy_from_slice(&values);
             }
             self.curved.push(known);
         }
@@ -940,20 +975,28 @@ impl<'a, const N: usize> Base<'a, N> {
             *height += self.middle + value;
         }
     }
-    /// Above the middle, at a place in voxels from the centre of the patch. O(lumps).
-    fn height(&self, place: [f32; 3]) -> f32 {
-        let [x, y, z] = place;
-        let direction = std::array::from_fn(|i| self.patch.centre[i] + f64::from(place[i]));
-        let mut height = (self.bulk.height(direction) - f64::from(self.middle)) as f32;
+    /// Above the middle, at places in voxels from the centre of the patch. O(lumps).
+    #[inline(always)]
+    fn heights(&self, places: [&[f32; LANES]; 3]) -> [f32; LANES] {
+        let middle = f64::from(self.middle);
+        let mut heights = self.bulk.heights(self.patch.centre, middle, places);
         let mut highest = self.bulk.lump;
-        for lattice in self.lumps.iter().take(self.bulk.lumps) {
+        for lattice in &self.lumps {
             if let Some(lattice) = lattice {
-                height += highest * lattice.noise(x, y, z);
+                for (height, value) in heights.iter_mut().zip(lattice.noises(places)) {
+                    *height += highest * value;
+                }
             }
             highest *= 2.0;
         }
-        height
+        heights
     }
+}
+/// Some of the places of a row.
+#[inline(always)]
+fn lanes<const N: usize>(places: &Places<N>, start: usize) -> [&[f32; LANES]; 3] {
+    let lanes = start..start + LANES;
+    (places.each_ref()).map(|axis| axis[lanes.clone()].try_into().unwrap())
 }
 
 /// Weights of four points in a row for a place between the middle two. The curve is a
@@ -1057,6 +1100,15 @@ impl Lattice {
         }
     }
 
+    /// The noise at some places.
+    #[inline(always)]
+    fn noises(&self, [xs, ys, zs]: [&[f32; LANES]; 3]) -> [f32; LANES] {
+        let mut values = [0.0; LANES];
+        for i in 0..LANES {
+            values[i] = self.noise(xs[i], ys[i], zs[i]);
+        }
+        values
+    }
     /// Three-dimensional gradient noise at a place in voxels from the centre, up to
     /// [`HIGHEST_NOISE`] and down to its opposite. Without closures and loops, so that it
     /// vectorises.
