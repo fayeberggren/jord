@@ -7,6 +7,7 @@ use crate::{
     camera::Camera,
     globe::{self, Chart},
     glow::{GalaxyUniform, Glow, MOST_GALAXIES},
+    lens::HoleUniform,
     level::{Contents, Groups, LEVELS, LevelBox},
     openness::{FillJob, JOBS, SCALES, ScaleUniform},
     sky::{self, BallUniform, Ground},
@@ -118,6 +119,7 @@ pub struct FrameUniform {
     galaxy_count: u32,
     host: u32,
     smallest_galaxy: f32,
+    hole: HoleUniform,
     galaxies: [GalaxyUniform; MOST_GALAXIES],
     levels: [LevelUniform; LEVELS],
     scales: [ScaleUniform; SCALES],
@@ -236,6 +238,7 @@ impl FrameUniform {
             galaxy_count: glow.count,
             host: glow.host,
             smallest_galaxy: glow.smallest,
+            hole: *glow.hole,
             galaxies: *glow.galaxies,
             levels,
             scales,
@@ -339,7 +342,7 @@ mod tests {
             FrameUniform: right, radius, up, distance, forward, pixel, sun, image, range,
             top, roughness, broadest_waves, axes, first_level, end_level, corner_count, ball_count,
             table, chart, corners, cap, cap_angle, from_corner, balls, dots, star_axes,
-            galaxy_count, host, smallest_galaxy, galaxies, levels, scales
+            galaxy_count, host, smallest_galaxy, hole, galaxies, levels, scales
         );
         for (name, offset) in [("groups", GROUPS_OFFSET), ("jobs", JOBS_OFFSET)] {
             frame.push(Field {

@@ -20,6 +20,8 @@ void find_galaxies(vec3 middle, vec2 angle)
         near[gl_LocalInvocationIndex] = 0u;
     }
     barrier();
+    // Next to a black hole, light comes from anywhere.
+    bool is_everywhere = is_bent_by(middle, 0.2 * angle.y);
     for (uint i = 0u; i < each; ++i) {
         uint galaxy = gl_LocalInvocationIndex * each + i;
         if (galaxy >= frame.galaxy_count) {
@@ -32,7 +34,8 @@ void find_galaxies(vec3 middle, vec2 angle)
         float along = dot(way, direction);
         float aside = length(way - along * direction);
         // How far the middle of the galaxy is from the cone around the group.
-        if (dot(way, way) < bounds * bounds || aside * angle.x - along * angle.y < bounds) {
+        if (is_everywhere || dot(way, way) < bounds * bounds
+            || aside * angle.x - along * angle.y < bounds) {
             atomicOr(near[galaxy / 32u], 1u << (galaxy & 31u));
         }
     }
@@ -65,7 +68,7 @@ void main()
     if (any(greaterThanEqual(square, imageSize(written_glow[0]))) || !is_seen(square)) {
         return;
     }
-    vec3 ray = star_ray((vec2(square) + 0.5) * width);
+    vec3 ray = bent(star_ray((vec2(square) + 0.5) * width), width * frame.pixel);
     vec3 light = vec3(0.0);
     float taken = 0.0;
     for (int word = 0; word < near.length(); ++word) {

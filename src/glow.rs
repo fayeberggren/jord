@@ -7,13 +7,14 @@ use crate::{
     camera::Camera,
     galaxies::{FAINTEST, SMALLEST, Seen},
     galaxy::Build,
+    lens::HoleUniform,
     population::{PARSEC, visibility},
     stellar::{Population, brighter, brightness, middle_magnitude},
     universe::Sky,
     vector::{dot, length},
     web::PALETTE,
 };
-use std::sync::LazyLock;
+use std::{f64::consts::PI, sync::LazyLock};
 
 /// The most galaxies that an image shows as more than dots.
 pub const MOST_GALAXIES: usize = 128;
@@ -76,6 +77,8 @@ pub struct Glow {
     pub host: u32,
     /// Those that look no larger than so many radians are dots.
     pub smallest: f32,
+    /// The black hole of the host.
+    pub hole: Box<HoleUniform>,
 }
 /// Galaxies are dots if half of their light is within so many pixels.
 const DOT: f64 = 1.3;
@@ -108,8 +111,19 @@ impl Glow {
     pub fn new(camera: &Camera, sky: &Sky, image: [u32; 2], maps: impl Fn(u64) -> Shown) -> Self {
         let [width, height] = image.map(f64::from);
         let half_height = f64::from(camera.half_height());
+        let pixel = 2.0 * half_height / height;
+        let host = sky.stars.host.map(|(host, _)| host);
+        let is_host = |seen: &&Seen| Some(seen.neighbour.galaxy.seed) == host;
+        let least = least_light(sky.stars.night.glow);
+        let hole = (sky.galaxies.seen.iter().find(is_host))
+            .map(|seen| HoleUniform::new(seen, camera, sky, least, pixel))
+            .unwrap_or_default();
         // All of the image lies within this angle around its middle.
-        let reach = (half_height * width.hypot(height) / height).atan() + 0.01;
+        let reach = if hole.is_close() {
+            PI
+        } else {
+            (half_height * width.hypot(height) / height).atan() + 0.01
+        };
         let is_in_view = |seen: &&Seen| {
             let way = seen.neighbour.galaxy.middle.from(sky.place);
             let bounds = seen.neighbour.build.bounds() * PARSEC;
@@ -126,13 +140,10 @@ impl Glow {
             .take(MOST_GALAXIES + 1)
             .collect();
         let more = seen.get(MOST_GALAXIES).map_or(0.0, |seen| seen.size());
-        let pixel = 2.0 * half_height / height;
         let smallest = SMALLEST.max(DOT * pixel).max(more);
         seen.retain(|seen| seen.size() > smallest);
         seen.sort_by(|a, b| a.distance.total_cmp(&b.distance));
         let exposure = exposure(sky.stars.night.glow);
-        let host = sky.stars.host.map(|(host, _)| host);
-        let is_host = |seen: &&Seen| Some(seen.neighbour.galaxy.seed) == host;
         let mut galaxies = Box::new([GalaxyUniform::default(); MOST_GALAXIES]);
         for (uniform, seen) in galaxies.iter_mut().zip(&seen) {
             let size = seen.size() / smallest - 1.0;
@@ -150,6 +161,7 @@ impl Glow {
                 .position(is_host)
                 .map_or(u32::MAX, |host| host as u32),
             smallest: smallest as f32,
+            hole: Box::new(hole),
         }
     }
 }

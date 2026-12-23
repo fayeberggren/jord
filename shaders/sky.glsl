@@ -1,6 +1,7 @@
 // What can be seen beyond the voxels: black space with stars, and the bodies around one of them.
 #ifndef SKY_GLSL
 #define SKY_GLSL
+#include "hole.glsl"
 #include "lighting.glsl"
 #include "material.glsl"
 #include "rays.glsl"
@@ -104,6 +105,22 @@ vec2 ball_light(Ball ball, vec3 direction, float depth)
     return coverage * vec2(max(ball.glow, ball.is_lit * mean_grain * light), 1.0);
 }
 
+// Which pixel shows a direction, for those that are not behind the camera. O(1).
+vec2 pixel_of(vec3 direction)
+{
+    float depth = dot(direction, frame.forward);
+    vec2 place = vec2(dot(direction, frame.right), -dot(direction, frame.up))
+        / (depth * vec2(dot(frame.right, frame.right), dot(frame.up, frame.up)));
+    return depth > 0.0 ? (place * 0.5 + 0.5) * frame.image : vec2(-1e6);
+}
+// Turns a direction along the axes that count for stars to those of the map. O(1).
+vec3 along_map(vec3 ray)
+{
+    return dot(ray, normalize(frame.star_axes[0])) * normalize(frame.right)
+        - dot(ray, normalize(frame.star_axes[1])) * normalize(frame.up)
+        + dot(ray, frame.star_axes[2]) * frame.forward;
+}
+
 // A number from 0 to 1 for each pixel, such that those of any few next to each other are spread
 // evenly. From Jimenez, "Next Generation Post Processing in Call of Duty: Advanced Warfare", 2014.
 float scattered(vec2 pixel)
@@ -122,16 +139,56 @@ vec3 light_of_stars(vec2 pixel)
     return decoded(clamp(light, 0.0, 1.0));
 }
 
-// The colour of the sky in the `direction` of a view ray. O(balls).
+// The light at a pixel with the black hole and its disc in front of what gives `behind`. O(steps).
+vec3 light_with_hole(vec2 pixel, vec3 behind)
+{
+    // Half of the light of a disc comes from closer than a tenth of its edge, but none is wider.
+    float rim = max(frame.hole.shown > 0.0 ? frame.hole.outer : 0.0, 5.0);
+    vec3 middle = star_ray(pixel);
+    vec3 to_hole = frame.hole.way;
+    float distance = frame.hole.distance;
+    if (distance > 1.5 * rim && (dot(middle, to_hole) < 0.0
+        || length(cross(middle, to_hole)) * distance > 1.2 * rim)) {
+        return behind;
+    }
+    // Four places in the pixel, no two in the same row or column.
+    const vec2 places[4] = vec2[](vec2(-0.125, -0.375), vec2(0.375, -0.125), vec2(-0.375, 0.125),
+        vec2(0.125, 0.375));
+    float left = 0.0;
+    vec3 light = vec3(0.0);
+    for (int i = 0; i < 4; ++i) {
+        Passage passage = pass_hole(star_ray(pixel + places[i]), frame.hole.shown > 0.0);
+        light += 0.25 * passage.light;
+        left += 0.25 * passage.left;
+    }
+    return mix(behind * left, behind * left + light, frame.hole.shown);
+}
+
+// The colour of the sky in the `direction` of a view ray. O(balls + steps past the black hole).
 vec3 sky_colour(vec3 direction)
 {
-    float depth = dot(direction, frame.forward);
-    vec2 place = vec2(dot(direction, frame.right), -dot(direction, frame.up))
-        / (depth * vec2(dot(frame.right, frame.right), dot(frame.up, frame.up)));
-    vec2 pixel = (place * 0.5 + 0.5) * frame.image;
+    vec2 pixel = pixel_of(direction);
     vec3 light = light_of_stars(pixel);
+    // The hole stands between those balls that are further away and those that are closer.
+    bool has_hole = frame.hole.distance > 0.0
+        && (frame.hole.ring > 0.0 || frame.hole.distance <= 1.0);
+    float to_hole = has_hole ? frame.hole.distance * frame.hole.radius : -1.0;
+    vec3 straight = direction;
+    vec2 straight_pixel = pixel;
+    if (has_hole) {
+        vec3 beyond = bent(star_ray(pixel), frame.pixel);
+        direction = along_map(beyond);
+        pixel = pixel_of(direction);
+    }
     for (uint i = 0u; i < frame.ball_count; ++i) {
         Ball ball = frame.balls[i];
+        if (to_hole > ball.tangent) {
+            light = light_with_hole(straight_pixel, light);
+            to_hole = -1.0;
+            direction = straight;
+            pixel = straight_pixel;
+        }
+        float depth = dot(direction, frame.forward);
         float roundness = smoothstep(dot_size.x, dot_size.y, ball.size);
         vec3 behind = light;
         if (roundness < 1.0) {
@@ -141,6 +198,9 @@ vec3 sky_colour(vec3 direction)
             vec2 seen = ball_light(ball, direction, depth);
             light = mix(light, behind * (1.0 - seen.y) + seen.x * ball.colour, roundness);
         }
+    }
+    if (to_hole > 0.0) {
+        light = light_with_hole(straight_pixel, light);
     }
     return light * base_colour();
 }

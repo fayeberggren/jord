@@ -112,18 +112,26 @@ impl GalaxyList {
             // As close as it can be to a camera for which the list is good.
             let nearest = (distance - spare).max(0.0);
             let closer = nearest / distance;
-            if brightness(light) < least * closer * closer {
+            let is_seen = |light: &[f64; 3]| brightness(*light) >= least * closer * closer;
+            let mut add = |light: [f64; 3], half: f64| {
+                // As it would be one unit away.
+                let units = distance * MEGAPARSEC / dots.unit();
+                let light = light.map(|part| part * units * units);
+                let place = dots.units_to(galaxy.middle);
+                dots.list.push(Dot::galaxy(place, light, half));
+            };
+            let of_hole = galaxy.light_of_hole(galaxy.middle.from(origin));
+            if let Some(light) = of_hole.filter(is_seen) {
+                add(light, 1.0);
+            }
+            if !is_seen(&light) {
                 return;
             }
             let half = galaxy.half();
+            add(light, half);
             if half > SMALLEST * 1e6 * nearest {
                 neighbours.push(Arc::new(Neighbour::new(galaxy)));
             }
-            // As it would be one unit away.
-            let units = distance * MEGAPARSEC / dots.unit();
-            let light = light.map(|part| part * units * units);
-            let place = dots.units_to(galaxy.middle);
-            dots.list.push(Dot::galaxy(place, light, half));
         });
         Self {
             dots: Arc::new(dots),

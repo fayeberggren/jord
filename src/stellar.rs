@@ -226,9 +226,13 @@ pub fn colour(temperature: f64) -> [f64; 3] {
 /// How much of the light that can be seen of something as hot as that is left once its waves are
 /// `stretch` times as long. O(1).
 pub fn reddened(temperature: f64, stretch: f64) -> f64 {
+    surface(temperature / stretch) / surface(temperature)
+}
+/// How bright a surface looks that glows at a temperature in kelvins, relative to that of the sun. O(1).
+pub fn surface(temperature: f64) -> f64 {
     // What the eye sees best is 550 nanometres long.
     let glow = |temperature: f64| ((1.438_777e7 / (550.0 * temperature)).exp() - 1.0).recip();
-    glow(temperature / stretch) / glow(temperature)
+    glow(temperature) / glow(SUN_TEMPERATURE)
 }
 /// The brightest part of a colour gives one, so that nothing is brighter than a screen can show.
 pub fn screen_colour(temperature: f64) -> [f64; 3] {

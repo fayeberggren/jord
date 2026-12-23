@@ -5,6 +5,7 @@
 
 #include "galaxy.glsl"
 #include "hit.glsl"
+#include "hole.glsl"
 #include "image.glsl"
 #include "sky.glsl"
 
@@ -89,52 +90,38 @@ vec3 colour_of(Dot seen, bool is_star)
     vec3 colour = vec3(exp2(logs.x), 1.0, exp2(logs.y));
     return colour / max(colour.r, max(colour.g, colour.b));
 }
-// How much of the light of a galaxy is not that of a dot, for so many parsecs of distance. O(1).
-float extended_share(Dot seen, float distance)
+// How much of the light of a galaxy is not that of a dot, for so many parsecs of distance. The
+// `size_code` goes from 0 to 1. O(1).
+float extended_share(float size_code, float distance)
 {
-    float half_light = exp2(5.0 + float(seen.light >> 24) / 255.0 * 13.0);
+    float half_light = exp2(5.0 + size_code * 13.0);
     float size = half_light / (distance + 0.3 * half_light);
     return smoothstep(frame.smallest_galaxy, 2.0 * frame.smallest_galaxy, size);
 }
 
-void main()
+// Shows a dot that gives `light` times as much light as the faintest ones, as far as `share` says.
+// `way` leads to it, and `motion` says how that has changed since the last image, both in units of so
+// many parsecs. O(dust_steps + pixels that it has passed).
+void draw_dot(vec3 way, vec3 motion, float unit, float light, vec3 colour, float share)
 {
-    DotList list = frame.dots[scale_index];
-    uint index = gl_GlobalInvocationID.x;
-    if (index >= list.count || index == list.own) {
-        return;
-    }
-    Dot seen = list.dots.at[index];
-    bool is_star = scale_index < star_classes;
-    // In units of the list. The whole numbers leave out what is the same for the camera and the
-    // dot, so the way is exact however far it leads.
-    vec3 way = vec3(seen.place - list.camera) - list.camera_fraction;
     float depth = dot(way, frame.star_axes[2]);
-    float light = exp2(float(seen.light & 0xffffu) / 1024.0) / (dot(way, way) * list.least_light)
-        - 1.0;
+    light -= 1.0;
     if (depth <= 0.0 || light <= 0.0) {
         return;
     }
     // A dot that passes quickly shows the line that it has drawn since the last image, or its
     // places would stand apart. A line has the light of a dot, so a longer one is darker. What was
     // behind the camera counts from where it came into view.
-    float nearer = max(-dot(list.motion, frame.star_axes[2]), 1e-30);
+    float nearer = max(-dot(motion, frame.star_axes[2]), 1e-30);
     vec2 place = place_in_image(way);
-    vec2 streak = place_in_image(way + min(0.9 * depth / nearer, 1.0) * list.motion) - place;
+    vec2 streak = place_in_image(way + min(0.9 * depth / nearer, 1.0) * motion) - place;
     vec2 ends[2] = vec2[](min(place, place + streak), max(place, place + streak));
     if (any(lessThan(ends[1], vec2(-2.0))) || any(greaterThan(ends[0], frame.image + 2.0))) {
         return;
     }
     float distance = length(way);
-    float share = list.share;
-    if (!is_star) {
-        share *= 1.0 - extended_share(seen, distance * list.unit);
-        if (share <= 0.0) {
-            return;
-        }
-    }
-    vec3 left = light_through_dust(way / distance, distance * list.unit);
-    vec3 colour = colour_of(seen, is_star) * left / left.r;
+    vec3 left = light_through_dust(way / distance, distance * unit);
+    colour *= left / left.r;
     light = (light + 1.0) * left.g - 1.0;
     if (light <= 0.0) {
         return;
@@ -150,5 +137,46 @@ void main()
     for (int i = 0; i < steps; ++i) {
         vec2 step_place = place + streak * (float(i) + 0.5) / float(steps);
         add_dot(step_place, shown.y, brightness * starlight_scale * colour);
+    }
+}
+
+void main()
+{
+    DotList list = frame.dots[scale_index];
+    uint index = gl_GlobalInvocationID.x;
+    bool is_star = scale_index < star_classes;
+    // After the first galaxies comes the gas around the black hole, unless it is large enough to be seen
+    // as more than a dot.
+    if (scale_index == star_classes && index == list.count && frame.hole.shown < 1.0) {
+        float parsecs = frame.hole.distance * frame.hole.radius / parsec;
+        float share = (1.0 - frame.hole.shown) * extended_share(0.0, parsecs);
+        draw_dot(parsecs * frame.hole.way, list.motion * list.unit, 1.0, frame.hole.dot_light,
+            frame.hole.dot_colour, share);
+        return;
+    }
+    if (index >= list.count || index == list.own) {
+        return;
+    }
+    Dot seen = list.dots.at[index];
+    // In units of the list. The whole numbers leave out what is the same for the camera and the
+    // dot, so the way is exact however far it leads.
+    vec3 way = vec3(seen.place - list.camera) - list.camera_fraction;
+    float light = exp2(float(seen.light & 0xffffu) / 1024.0) / (dot(way, way) * list.least_light);
+    float parsecs = length(way) * list.unit;
+    vec3 colour = colour_of(seen, is_star);
+    float share = list.share;
+    if (!is_star) {
+        share *= 1.0 - extended_share(float(seen.light >> 24) / 255.0, parsecs);
+        if (share <= 0.0) {
+            return;
+        }
+    }
+    // Next to a black hole, light arrives from two sides.
+    for (int image = 0; image < 2; ++image) {
+        float gain;
+        vec3 seen_way = image_of(way, parsecs, image == 1, gain);
+        if (gain * light > 1.0) {
+            draw_dot(seen_way, list.motion, list.unit, gain * light, colour, share);
+        }
     }
 }

@@ -24,6 +24,7 @@ const int most_balls = 24;
 const int star_classes = 14;
 const int dot_lists = 24;        // Those of the classes of stars, and then of galaxies.
 const int most_galaxies = 128;
+const int image_count = 128;         // Places in the table for light that a black hole bends.
 const int profile_steps = 16;
 const int slots = 64;            // Sectors along each edge of a level.
 const int groups = slots / 4;
@@ -162,6 +163,23 @@ struct Galaxy {
     vec2 large_map;
     uint profile[2 * profile_steps];
 };
+// The black hole of the galaxy that has the stars, as in src/lens.rs. Lengths are in its radii.
+struct Hole {
+    vec3 way;                // The direction to it along the axes that count for stars.
+    float distance;          // Zero without a hole.
+    vec3 axis;               // Out of the disc of gas around it.
+    float radius;            // In metres.
+    float heat;              // Kelvins, from which the temperature follows everywhere in the disc.
+    float inner;             // Where that begins, and where it ends.
+    float outer;
+    float brightest;         // The light of its hottest part.
+    float shown;             // How much of the disc shows. The rest of its light is that of a dot:
+    float dot_light;         // how much light, relative to the faintest dots to be shown,
+    vec3 dot_colour;         // and in which colour.
+    float ring;              // Radians beside it from where light comes from straight behind it.
+    float last_image;        // The last place in the table of images, which begins at minus that.
+    float images[image_count];
+};
 layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Frame {
     vec3 right;              // Scaled so that the image spans -1 to 1.
     float radius;            // Of the planet at sea level, in voxels as high as there.
@@ -196,6 +214,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Fra
     uint galaxy_count;
     uint host;               // Which galaxy the stars belong to, or no number of one.
     float smallest_galaxy;   // Those that look no larger than so many radians are dots.
+    Hole hole;
     Galaxy galaxies[most_galaxies]; // The closest one comes first.
     Level levels[level_count];
     Scale scales[scale_count];

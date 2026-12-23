@@ -9,6 +9,7 @@ use crate::{
     level::{LEVELS, Patches, TABLE_ENTRIES, TableEntry, Update},
     openness::{self, CUBE_EDGE, FillJob, Openness},
     pass::{Bindings, Kind, Pipeline, Sampler, shader},
+    population,
     starlight::{DotListUniform, LISTS, Starlight},
     streaming::{FrameProgress, Streamer},
     textures::{Copies, Textures},
@@ -769,9 +770,11 @@ impl Recording<'_> {
         const GROUP: u32 = 64;
         self.memory(&[COMPUTE_WRITE], &[COMPUTE_READ]);
         for (index, list) in self.dots.iter().enumerate() {
-            if list.count > 0 {
+            // The gas around the black hole comes after the first galaxies.
+            let count = list.count + u32::from(index == population::CLASSES);
+            if count > 0 {
                 self.bind(pass, index, 0);
-                self.dispatch([list.count.div_ceil(GROUP), 1]);
+                self.dispatch([count.div_ceil(GROUP), 1]);
             }
         }
     }

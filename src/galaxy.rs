@@ -9,6 +9,7 @@
 
 use crate::{
     groups::smoothstep,
+    hole::Hole,
     random::Random,
     vector::{Vector, length},
 };
@@ -339,6 +340,8 @@ pub struct Build {
     /// Closer to the middle than that, gas does not go around it in arms.
     pub swept: [f64; 2],
     pub warp: Warp,
+    /// In its very middle.
+    pub hole: Option<Hole>,
 }
 
 /// Parsecs in a million years for each kilometre per second.
@@ -472,8 +475,10 @@ impl Build {
             ],
             swept: [0.0, 1.0],
             warp: Warp::NONE,
+            hole: None,
         };
         if kind == Kind::Elliptical {
+            build.hole = Hole::of(stars, seed);
             build.bulge = elliptical(stars, traits.half, random);
             build.halo = halo(0.05 * stars, 3.0 * build.bulge.size[0]);
         } else {
@@ -529,6 +534,7 @@ impl Build {
         let left = over_disc(length, |radius| disc(1.0).at(radius));
         let in_bar = (1.0 - bulge) * (1.0 - left / (2.0 * PI * length * length));
         self.disc = disc(stars * (1.0 - bulge - in_bar) / left / COLUMN);
+        self.hole = Hole::of(bulge * stars, self.seed);
         if bulge > 0.0 {
             // By Graham and Worley as well.
             let size = 0.22 * length * 10f64.powf(0.2 * random.normal());

@@ -3,6 +3,7 @@
 #ifndef GLOW_GLSL
 #define GLOW_GLSL
 #include "galaxy.glsl"
+#include "hole.glsl"
 
 const int most_steps = 80;
 // How long steps are in galaxies without a disc, relative to how far away their middle is.
@@ -110,12 +111,4 @@ layout(set = 0, binding = 7, rgba16f) uniform writeonly image2D written_glow[2];
 layout(set = 0, binding = 8) uniform sampler2D glow[2];
 // How many pixels wide they are.
 const int square_width[2] = int[](4, 2);
-
-// The direction of a view ray along the axes that count for stars, of length one. O(1).
-vec3 star_ray(vec2 place)
-{
-    vec2 aside = (place - 0.5 * frame.image) * frame.pixel * frame.pixel;
-    return normalize(frame.star_axes[2] + aside.x * frame.star_axes[0]
-        + aside.y * frame.star_axes[1]);
-}
 #endif

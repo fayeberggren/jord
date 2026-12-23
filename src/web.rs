@@ -14,11 +14,12 @@ use crate::{
     cosmos::{Past, horizon, past},
     galaxy::{Build, COLUMN, Kind, SUN_HEIGHT, Traits},
     groups::SUN_BIRTHS,
+    hole,
     population::{PARSEC, visibility},
     random::Random,
     stellar::{Population, brightness, light_around_sun, reddened},
     universe::Location,
-    vector::{Vector, cross, length, sum, unit},
+    vector::{Vector, cross, dot, length, sum, unit},
     vectorised::vectorised,
 };
 use std::{array, f64::consts::PI, sync::LazyLock};
@@ -87,6 +88,26 @@ impl Galaxy {
         Some(array::from_fn(|part| {
             light[0][part] * near[0] + light[1][part] * near[1]
         }))
+    }
+    /// The same for the gas around its black hole, for a place that lies some way from its middle. There
+    /// is none if that is too faint to be told from the galaxy itself. O(1).
+    pub fn light_of_hole(&self, way: Vector) -> Option<[f64; 3]> {
+        /// Of all the light that gas can give.
+        const LEAST: f64 = 1e-3;
+        let distance = length(way);
+        let Past { stretch, .. } = past(distance / MEGAPARSEC)?;
+        if hole::feeding_of(self.seed, stretch) < LEAST {
+            return None;
+        }
+        let hole = self.build().hole?;
+        let (light, _) = hole.disc(stretch)?.light(hole.radius());
+        let axes = self.axes();
+        let axis = sum(array::from_fn::<_, 3, _>(|index| {
+            (hole.axis[index], axes[index])
+        }));
+        let tilt = (dot(axis, way) / distance).abs().max(0.1);
+        let away = distance / PARSEC * stretch;
+        Some(light.map(|part| part * tilt / (away * away)))
     }
 }
 /// The share of all stars that were there so many billion years ago, and how many times as many as now

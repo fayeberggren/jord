@@ -25,7 +25,7 @@ void main()
         return;
     }
     float width = is_last ? 1.0 : float(square_width[1]);
-    vec3 ray = star_ray((vec2(part) + 0.5) * width);
+    vec3 ray = bent(star_ray((vec2(part) + 0.5) * width), width * frame.pixel);
     vec3 light = vec3(0.0);
     float taken = 0.0;
     for (uint galaxy = 0u; galaxy < frame.galaxy_count && taken < most_taken; ++galaxy) {
