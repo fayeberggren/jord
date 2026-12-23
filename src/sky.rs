@@ -54,6 +54,8 @@ pub fn balls(
     let [width, height] = image.map(f64::from);
     // Pixels covered by something as large as it is far away.
     let focal = 0.5 * height / f64::from(camera.half_height());
+    // All of the image lies within this angle around its middle, with some pixels to spare.
+    let reach = (0.5 * width.hypot(height) / focal).atan() + 3.0 / focal;
     let mut seen: Vec<_> = (sky.balls.iter().enumerate())
         .filter_map(|(index, ball)| {
             let (ball, is_lit) = if index == sky.ground {
@@ -71,6 +73,10 @@ pub fn balls(
             }
             let [right, above, ahead] =
                 [camera.right(), camera.above, camera.ahead].map(|axis| dot(ball.way, axis));
+            let middle = (ahead / distance).clamp(-1.0, 1.0).acos();
+            if middle - (ball.radius / distance).asin() > reach {
+                return None;
+            }
             let pixel = if ahead > 0.0 {
                 let [x, y] = [right, -above].map(|side| side / ahead * focal);
                 [(0.5 * width + x) as f32, (0.5 * height + y) as f32]
@@ -215,5 +221,19 @@ mod tests {
         assert!((f64::from(far.dot_light) - mean * light / (1.0 + light)).abs() < 1e-5);
         // The black ground is all that is left.
         assert_eq!(at(1e8, 1e10).unwrap().radius, 9.0);
+    }
+
+    #[test]
+    fn balls_beside_the_image_are_left_out() {
+        let here = body([0.0, -10.0, 0.0], 9.5, 1.0);
+        let count = |way: Vector, radius: f64| {
+            let balls = vec![here, body(way, radius, 1e12)];
+            seen(balls, GROUND).len() - 1
+        };
+        // The right edge of the image is twice as far aside as ahead.
+        assert_eq!(count([190.0, 0.0, 100.0], 1.0), 1);
+        assert_eq!(count([300.0, 0.0, 100.0], 1.0), 0);
+        assert_eq!(count([300.0, 0.0, 100.0], 100.0), 1);
+        assert_eq!(count([0.0, 0.0, -100.0], 90.0), 0);
     }
 }
