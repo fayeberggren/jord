@@ -315,19 +315,6 @@ impl System {
         let way = to.from(self.bodies[now].location);
         sum([(1.0, way), (-1.0, position)])
     }
-    /// How far such a camera is from the closest surface of the star or of any body but `now`, in
-    /// metres, if it is outside of them. O(bodies).
-    pub fn clearance(&self, now: usize, position: Vector) -> f64 {
-        let star = (self.star.location, self.star.radius);
-        let bodies = (self.bodies.iter().enumerate())
-            .filter(|(index, _)| *index != now)
-            .map(|(_, body)| (body.location, body.radius()));
-        bodies
-            .chain([star])
-            .map(|(location, radius)| length(self.way(now, position, location)) - radius)
-            .fold(f64::INFINITY, f64::min)
-    }
-
     /// Where such a camera is.
     pub fn place(&self, now: usize, position: Vector) -> Location {
         self.bodies[now].location.beside(position)

@@ -35,11 +35,7 @@ mod key {
     pub const SPACE: u32 = 57;
 }
 
-/// How many times the wheel can halve and double the speed, and how often one notch does.
-const HASTE: [f32; 2] = [-4.0, 6.0];
-const HASTE_OF_NOTCH: f32 = 0.5;
-
-fn movement(window: &Window, haste: f32) -> Movement {
+fn movement(window: &Window) -> Movement {
     let is_down = |key| window.input.is_down(key);
     let axis = |positive, negative| f32::from(i8::from(positive) - i8::from(negative));
     Movement {
@@ -50,8 +46,7 @@ fn movement(window: &Window, haste: f32) -> Movement {
         ),
         forward: axis(is_down(key::W), is_down(key::S)),
         roll: axis(is_down(key::E), is_down(key::Q)),
-        sprint: if is_down(key::R) { 1.0 } else { 0.0 },
-        haste,
+        sprinting: is_down(key::R),
     }
 }
 
@@ -142,7 +137,6 @@ pub fn run() -> Result<()> {
     let mut drawn = None;
     // The movement and window size for which that frame remains right.
     let mut settled = None;
-    let mut haste = 0.0;
     loop {
         // Let earlier frames go first, so that this one answers to the latest input.
         renderer.wait_until_unfinished(FRAMES_IN_FLIGHT - 1)?;
@@ -154,8 +148,8 @@ pub fn run() -> Result<()> {
 
         window.receive(Some(Duration::ZERO))?;
         window.wait_while(streamer.next_update(), |window| {
-            settled == Some((movement(window, haste), window.size()))
-                && !(window.input.has_look() || window.is_woken || window.is_closing)
+            settled == Some((movement(window), window.size()))
+                && !(window.input.has_moved() || window.is_woken || window.is_closing)
         })?;
         let was_hidden = window.is_hidden;
         window.wait_while(None, |window| window.is_hidden && !window.is_closing)?;
@@ -163,9 +157,8 @@ pub fn run() -> Result<()> {
             return Ok(());
         }
         window.is_woken = false;
-        let scroll = HASTE_OF_NOTCH * window.input.take_scroll();
-        haste = (haste + scroll).clamp(HASTE[0], HASTE[1]);
-        let (movement, size) = (movement(&window, haste), window.size());
+        traveller.hurry(window.input.take_scroll(), Instant::now());
+        let (movement, size) = (movement(&window), window.size());
         if settled.take().is_some() || was_hidden {
             clock.resume();
         }
@@ -187,7 +180,7 @@ pub fn run() -> Result<()> {
         let view = View {
             speed: traveller.speed() / VOXEL_EDGE,
             ..View::new(
-                &traveller.camera,
+                &traveller.eye(),
                 traveller.terrain().globe(),
                 streamer.range(),
                 extent.height,
@@ -215,13 +208,7 @@ pub fn run() -> Result<()> {
         // SAFETY: the presenter made the image and its semaphores, and waits for the graphics
         // card before it releases them.
         unsafe {
-            renderer.render(
-                &traveller.camera,
-                &sky,
-                &streamer,
-                &mut update,
-                image.output,
-            )?;
+            renderer.render(&traveller.eye(), &sky, &streamer, &mut update, image.output)?;
         }
         // SAFETY: the renderer has just submitted this frame.
         unsafe { presenter.present(&mut window, image, size)? };

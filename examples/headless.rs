@@ -207,7 +207,7 @@ impl Headless {
 /// Moves a camera to a height above the ground, in metres.
 fn set_height(camera: &mut Camera, world: &World, above: f64) {
     let distance = world.terrain().ground(camera.up()) + above;
-    camera.walk([0.0, distance - length(camera.position), 0.0], 0.0);
+    camera.walk([0.0, distance - length(camera.position), 0.0]);
 }
 
 /// Digs a cave as wide as it is high at a height above the ground, some metres along the way to
@@ -237,7 +237,7 @@ fn dig(streamer: &mut Streamer, mut camera: Camera, above: f64, length: f64) {
                 streamer.set_voxel(world.voxel_around(place), Voxel::Air);
             }
         }
-        camera.walk([1.0, 0.0, 0.0], 0.0);
+        camera.walk([1.0, 0.0, 0.0]);
     }
 }
 
@@ -252,7 +252,7 @@ fn camera(settings: &Settings, world: &World, pitch: f64) -> Camera {
     ];
     let mut camera = Camera::new(up, world.globe().radius, pitch.to_radians());
     let [east, north] = ["east", "north"].map(|name| settings.number(name, 0.0));
-    camera.walk([east, 0.0, north], 0.0);
+    camera.walk([east, 0.0, north]);
     set_height(&mut camera, world, settings.number("above", 2.0));
     camera.turn_right(settings.number("yaw", 0.0).to_radians());
     camera.fov = settings.number("fov", 85.0) as f32;
@@ -295,7 +295,7 @@ fn benchmark(settings: &Settings) -> Result<()> {
             headless.render(&view, headless.extent)?;
             // On to the east, whichever way the view turns.
             view.turn_right(-turned);
-            view.walk([speed, 0.0, 0.0], 0.0);
+            view.walk([speed, 0.0, 0.0]);
             set_height(&mut view, &world, above);
             turned += f64::to_radians(turn);
             view.turn_right(turned);

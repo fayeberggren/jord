@@ -329,8 +329,8 @@ impl Globe {
         }
     }
 
-    /// How close to the planet's centre anything gets, in metres. Voxels would become ever
-    /// smaller further down.
+    /// How close to the planet's centre there are voxels, in metres. They would become ever smaller
+    /// further down.
     pub fn core(self) -> f64 {
         0.25 * self.radius
     }

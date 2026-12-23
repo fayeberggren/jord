@@ -46,8 +46,8 @@ Not everything is as in the real solar system:
 - Phobos and Charon are missing. They are so close to Mars and Pluto that you would see
   [two bodies in voxels](#one-body-in-voxels-at-a-time) at once. So are most small moons.
 
-A sprint from one body to any other in sight takes little more than a minute at most, because your
-[speed](movement.md#speed) grows with the distance to the closest surface.
+Your [speed](movement.md#speed) is the same here as everywhere, so turn the mouse wheel up for the
+way, and down before you arrive.
 
 ## Other stars
 

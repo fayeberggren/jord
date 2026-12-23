@@ -122,7 +122,7 @@ On the processor, only when something changes:
 | Taking a job | O(levels), 14 | [workers.rs](../src/workers.rs) |
 | Choosing which openness to measure | O(blocks of the cubes that move or have changed), 16³ for each | [openness.rs](../src/openness.rs) |
 | Making a list of stars | O(stars in it) | [population.rs](../src/population.rs) |
-| Finding the star that a flight leads to | O(listed stars), once when it begins, and while it is slow | `aim` and `nearest` in [stars.rs](../src/stars.rs) |
+| Finding out whether another star is close | O(listed stars), once for about every star that you pass | `nearest` in [stars.rs](../src/stars.rs) |
 | Looking up a voxel in the world | O(log edited chunks) | [world.rs](../src/world.rs) |
 | Editing a voxel | O(log edited chunks + 64²) | [world.rs](../src/world.rs) |
 

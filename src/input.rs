@@ -141,9 +141,10 @@ impl Input {
     pub fn is_down(&self, key: u32) -> bool {
         self.keys.contains(&key)
     }
-    /// Whether the mouse has moved since [`Self::take_look`].
-    pub fn has_look(&self) -> bool {
-        self.look != [0.0; 2]
+    /// Whether the mouse has moved since [`Self::take_look`], or its wheel has turned since
+    /// [`Self::take_scroll`].
+    pub fn has_moved(&self) -> bool {
+        self.look != [0.0; 2] || self.scroll != 0.0
     }
     /// How far the mouse has moved to the right and up since the last call.
     pub fn take_look(&mut self) -> [f32; 2] {

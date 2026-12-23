@@ -12,6 +12,7 @@ mod input;
 pub mod level;
 mod offers;
 mod openness;
+mod pace;
 mod pass;
 mod placement;
 pub mod population;

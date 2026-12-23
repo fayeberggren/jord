@@ -247,17 +247,6 @@ impl Galaxy {
         self.axes.map(|axis| dot(way, axis))
     }
 
-    /// How far a fast way may lead at once in any direction, in metres: further the further the
-    /// stars of the disc are away. O(1).
-    pub fn reach(&self, location: Location) -> f64 {
-        /// Parsecs from the middle to where the disc ends.
-        const END: f64 = 15_000.0;
-        /// From within the disc.
-        const LEAST: f64 = 300.0;
-        let [x, y, z] = self.place(location);
-        ((x.hypot(y) - END).max(0.0).hypot(z) + LEAST) * PARSEC
-    }
-
     /// Calls `found` with the place and the absolute magnitude of every star of a class within
     /// `reach` parsecs, and of some further away. O(stars), as long as cells around there have
     /// some.

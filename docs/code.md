@@ -11,7 +11,7 @@
 | `src/wayland.rs`, `src/protocol.rs` | Messages to the compositor, the objects they are about |
 | `src/offers.rs` | Which images the compositor takes, and with which card it draws |
 | `src/system.rs` | Linux system calls |
-| `src/camera.rs` | Position, direction, field of view |
+| `src/camera.rs`, `src/pace.rs` | Position, direction, field of view, and how fast they change |
 | `src/universe.rs`, `src/traveller.rs` | A star and the bodies around it, the camera's way among them and to other stars |
 | `src/population.rs`, `src/stars.rs` | Which stars exist, and which of them can be seen |
 | `src/globe.rs`, `src/placement.rs` | The planet's grid and the flat map of it, which ground each part of the map shows |

@@ -6,7 +6,7 @@ This page lists how far the present game goes. [Plans](plans.md) describes what 
 
 | Subject | Now |
 | --- | --- |
-| Moving | You fly. There is no gravity, and only the core of a planet and the stars stop you |
+| Moving | You fly. There is no gravity, and nothing stops you |
 | Changing the world | No key digs or builds, although [edits](world.md#edits) work inside the game |
 | Ground | One material, and no caves, water, or plants |
 | Light | One star that stands still, no shadows, and a black sky |
@@ -25,7 +25,7 @@ wide.
 
 | What | Limit | Reason |
 | --- | --- | --- |
-| Down | A quarter of the planet's radius from its centre | Voxels get ever smaller further down |
+| Voxels | From a quarter of the planet's radius on | They get ever smaller further down |
 | Out | 10²⁷ m from the sun | There is nothing further out |
 | Generated ground | From -297 m to 585 m | The [layers](world.md#terrain) of the terrain |
 | Full-size voxels | 224 m from the camera | The box of level 0 |

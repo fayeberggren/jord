@@ -33,9 +33,9 @@ of the planet.
 | under 6,7 cm | 90 % |
 | over 6,8 cm | None |
 
-At height 0, all voxels are 6,25 centimetres high. Further out they grow and further in they
-shrink, by the same share in all directions, so they stay cubes: at 10 kilometres they are 0,16 %
-larger. No voxels exist closer to the centre than a quarter of the radius, and you cannot go there.
+At height 0, all voxels are 6,25 centimetres high. Further out they grow and further in they shrink,
+by the same share in all directions, so they stay cubes: at 10 kilometres they are 0,16 % larger. No
+voxels exist closer to the centre than a quarter of the radius, and you see nothing there.
 
 [globe.rs](../src/globe.rs) holds the mathematics: series with 20 terms for the way from the
 sphere to the grid and back, exact to far less than a voxel.
