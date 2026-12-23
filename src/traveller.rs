@@ -40,12 +40,12 @@ impl Traveller {
     /// Two metres above the ground of the first body, looking slightly down. `notify` runs on
     /// another thread whenever there are other stars to be seen.
     pub fn new(system: System, notify: impl Fn() + Send + 'static) -> io::Result<Self> {
-        let ground = system.bodies[0].terrain.ground(START);
+        let camera = system.bodies[0].camera(START, 2.0, f64::to_radians(-15.0));
         Ok(Self {
             system,
             now: 0,
-            camera: Camera::new(START, ground + 2.0, f64::to_radians(-15.0)),
-            ground,
+            camera,
+            ground: camera.distance() - 2.0,
             stars: Stars::new(System::home().star, notify)?,
             reach: 0.0,
         })
@@ -68,7 +68,7 @@ impl Traveller {
     }
     /// O(BLOCK_EDGE + bodies).
     fn surroundings(&self) -> Surroundings {
-        let around = Surroundings::above(self.terrain(), self.camera.position);
+        let around = Surroundings::of(&self.camera, self.terrain());
         let clearance = self.system.clearance(self.now, self.camera.position);
         Surroundings {
             reach: around.reach.min(clearance),
@@ -81,7 +81,7 @@ impl Traveller {
     fn even_surroundings(&mut self, elapsed: f64) -> Surroundings {
         let around = self.surroundings();
         self.ground += (around.ground - self.ground) * (1.0 - (-elapsed / EVENING).exp());
-        let distance = length(self.camera.position);
+        let distance = self.camera.distance();
         // In the ground, there is none.
         let reach = if distance > around.ground {
             (distance - self.ground).max(0.0)
@@ -134,8 +134,7 @@ impl Traveller {
         }
         let way = before.location.from(self.system.bodies[next].location);
         self.camera.position = sum([(1.0, self.camera.position), (1.0, way)]);
-        self.now = next;
-        self.ground = self.surroundings().ground;
+        self.belong_to(next);
         true
     }
     /// Finds out how far a way in some direction may lead at once that takes some `seconds`, when
@@ -168,7 +167,12 @@ impl Traveller {
         self.camera.position = place.from(self.system.bodies[0].location);
         let next = self.system.closest(0, self.camera.position);
         self.camera.position = place.from(self.system.bodies[next].location);
-        self.now = next;
+        self.belong_to(next);
+    }
+    /// Counts the camera's place, which is already relative to a body, as one around it.
+    fn belong_to(&mut self, body: usize) {
+        self.now = body;
+        self.camera.shape = self.system.bodies[body].shape;
         self.ground = self.surroundings().ground;
     }
     /// There is nothing to be seen inside of it, nor far away from it.
@@ -229,7 +233,7 @@ mod tests {
             let up = unit(below.from(body.location));
             let up = unit(sum([(1.0, up), (0.5, unit(cross(up, [0.0, 1.0, 0.0])))]));
             self.now = on;
-            self.camera = Camera::new(up, body.terrain.ground(up) + 2.0, 0.0);
+            self.camera = body.camera(unit(body.shape.round(up)), 2.0, 0.0);
             self.ground = self.surroundings().ground;
         }
         /// Moves on, and returns the way that this has led, and whether the body has changed.
@@ -362,8 +366,10 @@ mod tests {
                     let share = f64::from(step) / 200.0;
                     let position = way.map(|axis| axis * share);
                     if length(position) > radius && system.closest(index, position) != index {
-                        let around = Surroundings::above(body.terrain, position);
-                        assert_eq!(around.hold(length(position)), 0.0);
+                        let mut camera = body.camera(START, 0.0, 0.0);
+                        camera.position = position;
+                        let around = Surroundings::of(&camera, body.terrain);
+                        assert_eq!(around.hold(camera.distance()), 0.0);
                     }
                 }
             }
@@ -397,7 +403,7 @@ mod tests {
         // One kilometre up and eight times as fast as usual, four broad hills pass each second.
         let mut traveller = new(System::home());
         let height = traveller.terrain().globe().radius + 1000.0;
-        traveller.camera = Camera::new(START, height, 0.0);
+        traveller.camera = Camera::new(traveller.camera.shape, START, height, 0.0);
         let movement = Movement {
             haste: 3.0,
             ..SPRINT

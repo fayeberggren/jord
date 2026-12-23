@@ -10,6 +10,7 @@
 
 use crate::{
     globe::{Face, Globe, uncapping},
+    shape::Shape,
     vector::{Complex, Vector},
     vectorised::vectorised,
     world::VOXEL_EDGE,
@@ -117,6 +118,20 @@ const ROUGHNESS_STEP: f32 = 1024.0;
 /// their true mean size instead, which decides how much a view sees of the sides of voxels.
 const FLAT_ROUGHNESS: f32 = 0.247;
 
+/// Lumps on bodies too small to be round: one noise for each doubling of the wavelength, from the
+/// first of these on up to about the body's radius. Their curves suit the longest waves of the
+/// largest bodies.
+const LUMP_WAVE: Wave = Wave {
+    length: 16,
+    precision: 21,
+};
+const LUMP_SEED: u32 = 0x7a3c_91d5;
+const MOST_LUMPS: usize = 8;
+/// How high lumps are compared with their wavelength, on bodies much smaller than the radius after
+/// it, in metres. The heavier a body is, the more it has flattened its lumps.
+const LUMP_STEEPNESS: f64 = 0.12;
+const LUMP_RADIUS: f64 = 60_000.0;
+
 /// Planets with a smaller radius than this, in metres, have smaller hills too.
 const LARGE_RADIUS: f64 = 10_000.0;
 
@@ -145,6 +160,33 @@ pub struct Terrain {
     /// The planet as many times larger, on which the hills have their full size. Its grid is that
     /// of this planet with voxels that are so much larger.
     large: Globe,
+    bulk: Option<Bulk>,
+}
+/// What the hills stand on where that is no ball.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Bulk {
+    shape: Shape,
+    /// Of the larger planet, in voxels.
+    radius: f64,
+    /// How many noises there are, and how high the first is, in voxels of that planet. Each
+    /// further one is twice as high and twice as wide.
+    lumps: usize,
+    lump: f32,
+}
+impl Bulk {
+    /// How far the lumps lead up and down, in voxels of the larger planet.
+    fn highest_lump(self) -> f32 {
+        HIGHEST_NOISE * self.lump * ((1u32 << self.lumps) - 1) as f32
+    }
+    /// The standard deviation of the lumps' slopes.
+    fn roughness(self) -> f32 {
+        let steepness = self.lump / (1u32 << LUMP_WAVE.length) as f32;
+        NOISE_SLOPE * steepness * (self.lumps as f32).sqrt()
+    }
+    /// The height of the shape alone in a direction.
+    fn height(self, direction: Vector) -> f64 {
+        self.radius * self.shape.reach(direction).ln()
+    }
 }
 impl Terrain {
     /// Of a planet with some radius in metres, which is no less than two.
@@ -159,7 +201,29 @@ impl Terrain {
                 radius: radius * f64::from(1u32 << shrink),
                 edge: globe.edge << shrink,
             },
+            bulk: None,
         }
+    }
+    /// Of a body too small to be round, with the mean radius in metres. The grid and the way down
+    /// are still those of a ball.
+    pub fn irregular(seed: u32, radius: f64, shape: Shape) -> Self {
+        let terrain = Self::new(seed, radius);
+        let large = terrain.large.radius / VOXEL_EDGE;
+        let widest = large.log2().round() as u32;
+        let steepness = LUMP_STEEPNESS / (1.0 + radius / LUMP_RADIUS);
+        Self {
+            bulk: Some(Bulk {
+                shape,
+                radius: large,
+                lumps: ((widest + 1 - LUMP_WAVE.length) as usize).min(MOST_LUMPS),
+                lump: (steepness * f64::from(1u32 << LUMP_WAVE.length)) as f32,
+            }),
+            ..terrain
+        }
+    }
+    /// What the body looks like from afar, if that is no ball in round space.
+    pub fn shape(self) -> Option<Shape> {
+        self.bulk.map(|bulk| bulk.shape)
     }
     pub fn globe(self) -> Globe {
         self.globe
@@ -174,9 +238,22 @@ impl Terrain {
     }
     /// Between these heights, in voxels, lies all ground.
     pub fn range(self) -> [f64; 2] {
-        [MINIMUM_HEIGHT, MAXIMUM_HEIGHT].map(|height| f64::from(self.shrunk(height)))
+        let [lowest, highest] = self.relief();
+        let Some(bulk) = self.bulk else {
+            return [lowest, highest];
+        };
+        let height = |reach: f64| f64::from(self.shrunk((bulk.radius * reach.ln()) as f32));
+        [
+            lowest + height(bulk.shape.shortest()),
+            highest + height(bulk.shape.longest()),
+        ]
     }
-    /// The height in voxels of all ground on levels that show no hills.
+    /// The same above its [`Self::shape`].
+    pub fn relief(self) -> [f64; 2] {
+        let lump = self.bulk.map_or(0.0, Bulk::highest_lump);
+        [MINIMUM_HEIGHT - lump, MAXIMUM_HEIGHT + lump].map(|height| f64::from(self.shrunk(height)))
+    }
+    /// The height in voxels above its [`Self::shape`] of all ground on levels that show no hills.
     pub fn middle(self) -> f64 {
         f64::from(self.shrunk(FLAT_HEIGHT))
     }
@@ -197,6 +274,11 @@ impl Terrain {
             None => [0.0; _],
             Some(row) => *ROUGHNESS.get(row as usize).unwrap_or(&[FLAT_ROUGHNESS; _]),
         };
+        // Heights say nothing about the hills there.
+        let steps = match self.bulk {
+            None => steps,
+            Some(_) => [steps[(FLAT_HEIGHT / ROUGHNESS_STEP) as usize]; _],
+        };
         Roughness {
             steps,
             per_voxel: (1u32 << self.shrink) as f32 / ROUGHNESS_STEP,
@@ -205,7 +287,8 @@ impl Terrain {
 
     /// That of all of the planet, as seen from where no level shows any hills.
     pub fn whole_roughness(self) -> f32 {
-        self.roughness(self.levels()).at(self.middle() as f32)
+        let hills = self.roughness(self.levels()).at(self.middle() as f32);
+        hills.hypot(self.bulk.map_or(0.0, Bulk::roughness))
     }
 
     /// Writes the surface heights of a block in voxels, row by row along x, each for the middle
@@ -253,9 +336,9 @@ impl Terrain {
     /// Writes the heights of some rows of a part. O(BLOCK_EDGE * rows).
     fn row_heights(self, patch: &Patch, part: Part, rows: Range<usize>, out: &mut [f32]) {
         if part.size <= LANES {
-            evaluate_few(self.seed, patch, part, rows, out);
+            evaluate_few(self, patch, part, rows, out);
         } else {
-            evaluate_many(self.seed, patch, part, rows, out);
+            evaluate_many(self, patch, part, rows, out);
         }
     }
 
@@ -356,26 +439,28 @@ impl Part {
 }
 
 vectorised! {
-fn evaluate_many(seed: u32, patch: &Patch, part: Part, rows: Range<usize>, out: &mut [f32]) {
-    evaluate::<BLOCK_EDGE>(seed, patch, part, rows, out);
+fn evaluate_many(terrain: Terrain, patch: &Patch, part: Part, rows: Range<usize>, out: &mut [f32]) {
+    evaluate::<BLOCK_EDGE>(terrain, patch, part, rows, out);
 }
 }
 vectorised! {
-fn evaluate_few(seed: u32, patch: &Patch, part: Part, rows: Range<usize>, out: &mut [f32]) {
-    evaluate::<LANES>(seed, patch, part, rows, out);
+fn evaluate_few(terrain: Terrain, patch: &Patch, part: Part, rows: Range<usize>, out: &mut [f32]) {
+    evaluate::<LANES>(terrain, patch, part, rows, out);
 }
 }
 /// Writes the heights of some rows of a part, each with `N` columns, of which it may use fewer.
 /// O(rows * N).
 #[inline(always)]
 fn evaluate<const N: usize>(
-    seed: u32,
+    terrain: Terrain,
     patch: &Patch,
     part: Part,
     rows: Range<usize>,
     out: &mut [f32],
 ) {
+    let Terrain { seed, bulk, .. } = terrain;
     let columns = Points::columns(part);
+    let mut bulk = bulk.map(|bulk| Base::<N>::new(bulk, seed, patch, columns, part.stride_shift));
     let noise = |salt, wave| Noise::<N>::new(seed ^ salt, wave, patch, columns, part.stride_shift);
     let mut noises = [
         noise(BROAD_SEEDS[0], BROAD_WAVES[0]),
@@ -383,33 +468,38 @@ fn evaluate<const N: usize>(
         noise(RIDGE_SEED, RIDGE_WAVE),
         noise(DETAIL_SEED, DETAIL_WAVE),
     ];
-    let mut places =
-        (noises.each_ref()).map(|noise| Warped::new(seed, patch, noise.points, part.stride_shift));
+    let mut places = (noises.each_ref())
+        .map(|noise| Warped::new(seed, patch, noise.curved.points, part.stride_shift));
     // Noises with the same points share their places: those of the first one.
     let owner = [0, 1, 2, 3].map(|i| {
-        let is_same = |other: &Noise<N>| !other.is_flat && other.points == noises[i].points;
+        let is_same = |other: &Noise<N>| {
+            !other.curved.is_flat && other.curved.points == noises[i].curved.points
+        };
         noises.iter().position(is_same).unwrap_or(i)
     });
 
-    if noises[2].is_flat {
-        noises[2].rows = [[FLAT_RIDGE; N]; 4];
+    if noises[2].curved.is_flat {
+        noises[2].curved.rows = [[FLAT_RIDGE; N]; 4];
     }
 
     for noise in &mut noises {
-        noise.skip_to(rows.start);
+        noise.curved.skip_to(rows.start);
+    }
+    if let Some(bulk) = &mut bulk {
+        bulk.curved.skip_to(rows.start);
     }
     let mut values = [[0.0; N]; 4];
     for (row, out) in rows.zip(out.chunks_mut(BLOCK_EDGE)) {
         for i in 0..noises.len() {
-            while owner[i] == i && noises[i].is_short_of(row) {
-                let places = places[i].row(noises[i].count);
+            while owner[i] == i && noises[i].curved.is_short_of(row) {
+                let places = places[i].row(noises[i].curved.count);
                 for k in i..noises.len() {
-                    if owner[k] == i && !noises[k].is_flat {
+                    if owner[k] == i && !noises[k].curved.is_flat {
                         noises[k].push(places);
                     }
                 }
             }
-            noises[i].row(row, &mut values[i]);
+            noises[i].curved.row(row, &mut values[i]);
         }
         let [broad_low, broad_high, ridge, detail] = &values;
         let mut heights = [0.0; N];
@@ -420,6 +510,9 @@ fn evaluate<const N: usize>(
                 + broad * BROAD_AMPLITUDE
                 + ridge * ridge * ridge_share(broad) * RIDGE_AMPLITUDE
                 + detail[i] * DETAIL_AMPLITUDE;
+        }
+        if let Some(bulk) = &mut bulk {
+            bulk.add_to(row, &mut heights);
         }
         out[..part.size].copy_from_slice(&heights[..part.size]);
     }
@@ -655,19 +748,19 @@ const FEWEST_VOXELS_SHIFT: u32 = 2;
 /// From this level on, voxels are too large to show any hills.
 pub const FLAT_LEVEL: u32 = BROAD_WAVES[0].length - FEWEST_VOXELS_SHIFT + 1;
 
-/// A gradient noise over a square of points. Its rows have to be asked for in order.
-struct Noise<const N: usize> {
-    lattice: Lattice,
-    /// As [`Wave::is_flat`].
+/// Values over a square of columns that follow smooth curves through known ones at points further
+/// apart. Rows have to be asked for in order.
+struct Curved<const N: usize> {
+    /// As [`Wave::is_flat`]. No point is ever needed then.
     is_flat: bool,
-    /// Where its values are wanted.
+    /// Where values are wanted.
     wanted: Points,
-    /// Where it is evaluated: the same unless points further apart are enough.
+    /// Where they have to be known: the same unless points further apart are enough.
     points: Points,
     curves: Option<Curves<N>>,
     /// The last four rows of points, with curves already followed to everything wanted.
     rows: [[f32; N]; 4],
-    /// Rows of points evaluated so far.
+    /// Rows of points known so far.
     count: usize,
 }
 /// For each wanted point of a row, the first of the four points that shape the curve through
@@ -676,12 +769,11 @@ struct Curves<const N: usize> {
     first: [u32; N],
     weights: [[f32; N]; 4],
 }
-impl<const N: usize> Noise<N> {
+impl<const N: usize> Curved<N> {
     /// O(N).
     #[inline(always)]
-    fn new(seed: u32, wave: Wave, patch: &Patch, wanted: Points, level: u32) -> Self {
-        let mut noise = Self {
-            lattice: Lattice::around(patch.centre, wave.length, seed),
+    fn new(wave: Wave, patch: &Patch, wanted: Points, level: u32) -> Self {
+        let mut curved = Self {
             is_flat: wave.is_flat(level),
             wanted,
             points: wanted,
@@ -689,8 +781,8 @@ impl<const N: usize> Noise<N> {
             rows: [[0.0; N]; 4],
             count: 0,
         };
-        if noise.is_flat {
-            return noise;
+        if curved.is_flat {
+            return curved;
         }
         // As far apart as the curves allow, or as the patch does.
         let widest = wave.length - wave.precision.saturating_sub(level).div_ceil(3);
@@ -699,9 +791,9 @@ impl<const N: usize> Noise<N> {
             .map(|stride_shift| wanted.around(stride_shift))
             .find(|points| patch.covers(*points))
         else {
-            return noise;
+            return curved;
         };
-        noise.points = points;
+        curved.points = points;
         // Arrays of their own let the loop vectorise.
         let (mut first, mut weights) = ([0; N], [[0.0; N]; 4]);
         let [w0, w1, w2, w3] = &mut weights;
@@ -710,8 +802,8 @@ impl<const N: usize> Noise<N> {
             (first[i], share) = points.before(wanted, 0, i);
             [w0[i], w1[i], w2[i], w3[i]] = curve_weights(share);
         }
-        noise.curves = Some(Curves { first, weights });
-        noise
+        curved.curves = Some(Curves { first, weights });
+        curved
     }
 
     /// The first and the last row of points that a wanted row needs.
@@ -736,20 +828,9 @@ impl<const N: usize> Noise<N> {
         self.count <= self.needed(row)[1] && !self.is_flat
     }
 
-    /// Evaluates the next row of points, at places in space. O(N).
+    /// Takes the values in the next row of points. O(N).
     #[inline(always)]
-    fn push(&mut self, places: &Places<N>) {
-        let mut known = [0.0; N];
-        for start in (0..self.points.size).step_by(LANES) {
-            let lanes = start..start + LANES;
-            let [xs, ys, zs] = (places.each_ref())
-                .map(|axis| <&[f32; LANES]>::try_from(&axis[lanes.clone()]).unwrap());
-            let mut values = [0.0; LANES];
-            for i in 0..LANES {
-                values[i] = self.lattice.noise(xs[i], ys[i], zs[i]);
-            }
-            known[lanes].copy_from_slice(&values);
-        }
+    fn push(&mut self, known: [f32; N]) {
         let row = &mut self.rows[self.count % 4];
         self.count += 1;
         let Some(Curves { first, weights }) = &self.curves else {
@@ -776,6 +857,102 @@ impl<const N: usize> Noise<N> {
         for i in 0..N {
             out[i] = (w0 * r0[i] + w1 * r1[i]) + (w2 * r2[i] + w3 * r3[i]);
         }
+    }
+}
+
+/// A gradient noise over a square of columns.
+struct Noise<const N: usize> {
+    lattice: Lattice,
+    curved: Curved<N>,
+}
+impl<const N: usize> Noise<N> {
+    /// O(N).
+    #[inline(always)]
+    fn new(seed: u32, wave: Wave, patch: &Patch, wanted: Points, level: u32) -> Self {
+        Self {
+            lattice: Lattice::around(patch.centre, wave.length, seed),
+            curved: Curved::new(wave, patch, wanted, level),
+        }
+    }
+    /// Evaluates the next row of points, at places in space. O(N).
+    #[inline(always)]
+    fn push(&mut self, places: &Places<N>) {
+        let mut known = [0.0; N];
+        for start in (0..self.curved.points.size).step_by(LANES) {
+            let lanes = start..start + LANES;
+            let [xs, ys, zs] = (places.each_ref())
+                .map(|axis| <&[f32; LANES]>::try_from(&axis[lanes.clone()]).unwrap());
+            let mut values = [0.0; LANES];
+            for i in 0..LANES {
+                values[i] = self.lattice.noise(xs[i], ys[i], zs[i]);
+            }
+            known[lanes].copy_from_slice(&values);
+        }
+        self.curved.push(known);
+    }
+}
+
+/// The heights of a [`Bulk`] over a square of columns.
+struct Base<'a, const N: usize> {
+    bulk: Bulk,
+    patch: &'a Patch,
+    lumps: [Option<Lattice>; MOST_LUMPS],
+    /// A height close by, which leaves small numbers for the curves.
+    middle: f32,
+    curved: Curved<N>,
+}
+impl<'a, const N: usize> Base<'a, N> {
+    /// O(N).
+    #[inline(always)]
+    fn new(bulk: Bulk, seed: u32, patch: &'a Patch, wanted: Points, level: u32) -> Self {
+        let lump = |index: usize| {
+            let wave = Wave {
+                length: LUMP_WAVE.length + index as u32,
+                ..LUMP_WAVE
+            };
+            let seed = seed ^ LUMP_SEED.rotate_left(index as u32);
+            (index < bulk.lumps && !wave.is_flat(level))
+                .then(|| Lattice::around(patch.centre, wave.length, seed))
+        };
+        Self {
+            bulk,
+            patch,
+            lumps: std::array::from_fn(lump),
+            middle: bulk.height(patch.centre).round() as f32,
+            curved: Curved::new(LUMP_WAVE, patch, wanted, level),
+        }
+    }
+    /// Adds the heights of a row. O(N).
+    #[inline(always)]
+    fn add_to(&mut self, row: usize, heights: &mut [f32; N]) {
+        while self.curved.is_short_of(row) {
+            let points = self.curved.points;
+            let places = self.patch.places::<N>(points, self.curved.count);
+            let mut known = [0.0; N];
+            for (i, known) in known.iter_mut().enumerate().take(points.size) {
+                *known = self.height(places.map(|axis| axis[i]));
+            }
+            self.curved.push(known);
+        }
+        let mut values = [0.0; N];
+        self.curved.row(row, &mut values);
+        for (height, value) in heights.iter_mut().zip(values) {
+            *height += self.middle + value;
+        }
+    }
+    /// Above the middle, at a place in voxels from the centre of the patch. O(lumps).
+    fn height(&self, place: [f32; 3]) -> f32 {
+        let [x, y, z] = place;
+        let direction = std::array::from_fn(|i| self.patch.centre[i] + f64::from(place[i]));
+        let mut height = (self.bulk.height(direction) - f64::from(self.middle)) as f32;
+        let mut highest = self.bulk.lump;
+        for lattice in self.lumps.iter().take(self.bulk.lumps) {
+            if let Some(lattice) = lattice {
+                height += highest * lattice.noise(x, y, z);
+            }
+            highest *= 2.0;
+        }
+        height
     }
 }
 
@@ -823,10 +1000,10 @@ impl<'a, const N: usize> Warped<'a, N> {
             self.places = self.patch.places(self.points, row);
             // All three have the same points.
             for warp in &mut self.warps {
-                warp.skip_to(row);
+                warp.curved.skip_to(row);
             }
-            while self.warps[0].is_short_of(row) {
-                let Noise { points, count, .. } = self.warps[0];
+            while self.warps[0].curved.is_short_of(row) {
+                let Curved { points, count, .. } = self.warps[0].curved;
                 let places = if points == self.points {
                     self.places
                 } else {
@@ -838,7 +1015,7 @@ impl<'a, const N: usize> Warped<'a, N> {
             }
             for (warp, places) in self.warps.iter().zip(&mut self.places) {
                 let mut moved = [0.0; N];
-                warp.row(row, &mut moved);
+                warp.curved.row(row, &mut moved);
                 for (place, moved) in places.iter_mut().zip(moved) {
                     *place += moved * WARP_AMPLITUDE;
                 }
@@ -934,6 +1111,8 @@ fn ends(cell: f32, start: u32, factor: u32) -> (u32, u32) {
 const NOISE_SCALE: f32 = 1.13;
 /// Without the factor above, the noise stays below 1.037.
 const HIGHEST_NOISE: f32 = 1.037 * NOISE_SCALE;
+/// The standard deviation of how much it changes along any way of one wavelength.
+const NOISE_SLOPE: f32 = 0.795;
 
 /// Spreads every bit over all others.
 #[inline(always)]
@@ -1030,7 +1209,19 @@ mod tests {
         };
         let mask = ((broad - begin) / (end - begin)).clamp(0.0, 1.0);
         let mask = mask * mask * (3.0 - 2.0 * mask);
-        let height = f64::from(BASE_HEIGHT)
+        let bulk = terrain.bulk.map_or(0.0, |bulk| {
+            let lumps = (0..bulk.lumps as u32).map(|index| {
+                let wave = Wave {
+                    length: LUMP_WAVE.length + index,
+                    ..LUMP_WAVE
+                };
+                let highest = f64::from(bulk.lump) * f64::from(1u32 << index);
+                highest * noise(place, wave, LUMP_SEED.rotate_left(index))
+            });
+            bulk.height(direction) + lumps.sum::<f64>()
+        });
+        let height = bulk
+            + f64::from(BASE_HEIGHT)
             + broad * f64::from(BROAD_AMPLITUDE)
             + ridge * ridge * mask * f64::from(RIDGE_AMPLITUDE)
             + noise(warped, DETAIL_WAVE, DETAIL_SEED) * f64::from(DETAIL_AMPLITUDE);
@@ -1047,16 +1238,22 @@ mod tests {
     }
 
     #[test]
-    fn ridges_keep_their_mean_height_where_voxels_are_too_large_for_them() {
+    fn the_noise_is_as_high_and_as_steep_as_its_users_expect() {
         let lattice = Lattice::around([1.5e7, -2.2e7, 3.1e7], RIDGE_WAVE.length, 77);
         let count = 400_000u32;
-        let heights = (0..count).map(|i| {
-            let place = FACTORS.map(|factor| (i.wrapping_mul(factor) >> 8) as f32);
-            let [x, y, z] = place;
-            f64::from((1.0 - lattice.noise(x, y, z).abs()).powi(2))
+        let mean = |value: &dyn Fn([f32; 3]) -> f32| {
+            let places =
+                (0..count).map(|i| FACTORS.map(|factor| (i.wrapping_mul(factor) >> 8) as f32));
+            places.map(|place| f64::from(value(place))).sum::<f64>() / f64::from(count)
+        };
+        let ridge = mean(&|[x, y, z]| (1.0 - lattice.noise(x, y, z).abs()).powi(2));
+        assert!((ridge - f64::from(MEAN_RIDGE)).abs() < 0.002, "{ridge}");
+        let step = 0.01 / lattice.scale;
+        let slope = mean(&|[x, y, z]| {
+            ((lattice.noise(x + step, y, z) - lattice.noise(x, y, z)) / 0.01).powi(2)
         });
-        let mean = heights.sum::<f64>() / f64::from(count);
-        assert!((mean - f64::from(MEAN_RIDGE)).abs() < 0.002, "{mean}");
+        let slope = slope.sqrt() / f64::from(NOISE_SLOPE);
+        assert!((slope - 1.0).abs() < 0.01, "{slope}");
     }
 
     /// Over blocks spread over the planet, the mean square of the slopes along x and z that a level
@@ -1239,6 +1436,47 @@ mod tests {
                     level == levels,
                     "{radius} {level}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn irregular_bodies_have_their_hills_on_top_of_their_shape() {
+        for radius in [250.0, 6200.0, 90_000.0, 264_600.0] {
+            let (shape, _) = Shape::of([1.2, 0.75, 1.05]);
+            let terrain = Terrain::irregular(DEFAULT_SEED, radius, shape);
+            let globe = terrain.globe();
+            let [lowest, highest] = terrain.range();
+            assert!(globe.distance(lowest) > 1.5 * globe.core());
+            for level in 0..=terrain.levels() {
+                let last = (globe.edge >> level) / BLOCK_EDGE as i64;
+                for position in [[last / 2, last / 3], [0, 0], [0, last / 2]] {
+                    for face in [top(), Face::of([-1.0, 0.0, 0.0])] {
+                        let block = Block {
+                            face,
+                            level,
+                            position,
+                        };
+                        let mut heights = vec![f32::NAN; BLOCK_EDGE * BLOCK_EDGE];
+                        terrain.heights(block, &mut heights);
+                        for (i, height) in heights.iter().enumerate().step_by(211) {
+                            let column = [i % BLOCK_EDGE, i / BLOCK_EDGE];
+                            let edge = globe.edge >> level;
+                            if (0..2).any(|axis| {
+                                position[axis] * BLOCK_EDGE as i64 + column[axis] as i64 >= edge
+                            }) {
+                                continue;
+                            }
+                            let height = f64::from(*height);
+                            assert!((lowest..=highest).contains(&height));
+                            let direction = direction(globe, block, column);
+                            let expected = reference(terrain, direction, level);
+                            let voxel = f64::from(1u32 << level);
+                            let error = (height - expected).abs() / voxel;
+                            assert!(error < 0.2, "{radius} {block:?}: {error} voxels");
+                        }
+                    }
+                }
             }
         }
     }

@@ -12,6 +12,7 @@
 | `src/offers.rs` | Which images the compositor takes, and with which card it draws |
 | `src/system.rs` | Linux system calls |
 | `src/camera.rs` | Position, direction, field of view |
+| `src/shape.rs` | How bodies bulge: real space and the round space of a ball |
 | `src/universe.rs`, `src/traveller.rs` | A star and the bodies around it, the camera's way among them and to other stars |
 | `src/population.rs`, `src/stars.rs` | Which stars exist, and which of them can be seen |
 | `src/globe.rs`, `src/placement.rs` | The planet's grid and the flat map of it, which ground each part of the map shows |

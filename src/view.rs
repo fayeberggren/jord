@@ -16,7 +16,7 @@ const LARGEST_COARSE_VOXEL: f64 = 0.45;
 
 #[derive(Clone, Copy, Debug)]
 pub struct View {
-    /// From the planet's centre to the camera, with length one.
+    /// From the planet's centre to the camera in round space, with length one.
     pub direction: Vector,
     /// From there, in metres.
     pub distance: f64,
@@ -47,8 +47,9 @@ impl View {
         // Level n + 1 begins half a box, or span / 2 * SECTOR_EDGE voxels of level n, away
         // from the camera, and its voxels are twice as large as those.
         let span = 4.0 * focal / (LARGEST_COARSE_VOXEL * SECTOR_EDGE as f64);
-        let distance = length(camera.position);
-        let direction = camera.position.map(|axis| axis / distance);
+        let place = camera.round_place();
+        let distance = length(place);
+        let direction = place.map(|axis| axis / distance);
         let chart = globe.chart(Face::of(direction).tile(), direction);
         let span = ((span / 2.0).ceil() as i64 * 2).clamp(*SPANS.start(), *SPANS.end());
         Self {
@@ -94,7 +95,7 @@ impl Sight {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{terrain::DEFAULT_SEED, vector::unit, world::EARTH_RADIUS};
+    use crate::{shape::Shape, terrain::DEFAULT_SEED, vector::unit, world::EARTH_RADIUS};
 
     const UP: Vector = [0.0, 1.0, 0.0];
 
@@ -124,7 +125,7 @@ mod tests {
     fn no_level_is_loaded_that_ends_above_the_ground() {
         let summit = terrain().globe().distance(terrain().range()[1]);
         let finest = |height: f64| {
-            let camera = Camera::new(UP, EARTH_RADIUS + height, 0.0);
+            let camera = Camera::new(Shape::ROUND, UP, EARTH_RADIUS + height, 0.0);
             view(&camera, 1440).finest(summit)
         };
         // From some metres above sea level on.
@@ -146,7 +147,12 @@ mod tests {
 
     #[test]
     fn boxes_are_as_wide_as_the_pixels_call_for() {
-        let mut camera = Camera::new(unit([0.2, 0.3, 1.0]), EARTH_RADIUS + 10.0, 0.0);
+        let mut camera = Camera::new(
+            Shape::ROUND,
+            unit([0.2, 0.3, 1.0]),
+            EARTH_RADIUS + 10.0,
+            0.0,
+        );
         let span = |camera: &Camera, lines| view(camera, lines).span;
         let documented = [
             (100, 20),

@@ -19,6 +19,7 @@ mod presentation;
 mod protocol;
 pub mod renderer;
 mod sector;
+pub mod shape;
 mod sky;
 mod starlight;
 pub mod stars;

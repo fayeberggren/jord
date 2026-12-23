@@ -185,7 +185,8 @@ impl World {
         let [lowest, highest] = self.terrain.range();
         [lowest, highest.max(self.highest_edit as f64)]
     }
-    /// The voxel at a position in metres from the planet's centre, which must not be that.
+    /// The voxel at a position in metres from the planet's centre in round space, which must not be
+    /// that.
     pub fn voxel_around(&self, position: Vector) -> VoxelCoordinate {
         let (face, [x, z]) = self.globe().column(unit(position));
         let y = self.globe().height(length(position)).floor() as i64;

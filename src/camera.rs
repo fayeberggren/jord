@@ -1,6 +1,7 @@
 //! Where the player looks from, and how input moves that.
 
 use crate::{
+    shape::Shape,
     terrain::Terrain,
     vector::{Vector, about, cross, dot, length, sum, turned, unit},
 };
@@ -69,10 +70,10 @@ impl Movement {
 }
 
 /// What a camera's way depends on besides the player: the body that it is relative to, and how
-/// much space there is. All in metres.
+/// much space there is. All in metres of the body's round space.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Surroundings {
-    /// Of the body at sea level.
+    /// The mean one of the body.
     pub radius: f64,
     /// How close to its centre the camera can get.
     pub core: f64,
@@ -83,10 +84,11 @@ pub struct Surroundings {
     pub reach: f64,
 }
 impl Surroundings {
-    /// At some place around a body with nothing else near. O(BLOCK_EDGE).
-    pub fn above(terrain: Terrain, position: Vector) -> Self {
-        let distance = length(position);
-        let ground = terrain.ground(position.map(|axis| axis / distance));
+    /// Of a camera with nothing else near than its body. O(BLOCK_EDGE).
+    pub fn of(camera: &Camera, terrain: Terrain) -> Self {
+        let place = camera.round_place();
+        let distance = length(place);
+        let ground = terrain.ground(place.map(|axis| axis / distance));
         Self {
             radius: terrain.globe().radius,
             core: terrain.globe().core(),
@@ -99,7 +101,7 @@ impl Surroundings {
     /// another body can become the closest one, or up would turn around there.
     pub fn hold(&self, distance: f64) -> f64 {
         let ends = [0.2 * self.radius + 10.0, 0.5 * self.radius + 40.0];
-        1.0 - smoothstep(ends, distance - self.radius)
+        1.0 - smoothstep(ends, distance - self.ground)
     }
     /// How much of the way ahead is level for a view that leads up by `pitch`, in radians: all of
     /// it close to the ground, and further up if the camera looks to the horizon.
@@ -126,6 +128,8 @@ fn between(a: Vector, b: Vector, share: f64) -> Vector {
 pub struct Camera {
     /// From the centre of a body, in metres.
     pub position: Vector,
+    /// That of the body.
+    pub shape: Shape,
     /// Where it looks, and which way is up in the image: at right angles, and of length one.
     pub ahead: Vector,
     pub above: Vector,
@@ -133,9 +137,10 @@ pub struct Camera {
     pub fov: f32,
 }
 impl Camera {
-    /// Faces north at a `distance` in metres from a body's centre in the direction `up`, which has
-    /// length one. The view leads up by `pitch`, in radians.
-    pub fn new(up: Vector, distance: f64, pitch: f64) -> Self {
+    /// Faces north at a `distance` in metres from a body's centre in a `direction` of length one,
+    /// both in its round space. The view leads up by `pitch`, in radians.
+    pub fn new(shape: Shape, direction: Vector, distance: f64, pitch: f64) -> Self {
+        let up = shape.up(direction);
         // At the poles, any direction is as good as another.
         let north = [[0.0, 1.0, 0.0], [1.0, 0.0, 0.0]]
             .map(|north| beside(north, up))
@@ -143,7 +148,8 @@ impl Camera {
             .find(|north| length(*north) > 1e-6)
             .expect("no direction is parallel to both");
         let mut camera = Self {
-            position: up.map(|axis| axis * distance),
+            position: shape.real(direction).map(|axis| axis * distance),
+            shape,
             ahead: unit(north),
             above: up,
             fov: WALK.fov,
@@ -151,9 +157,17 @@ impl Camera {
         camera.tilt(pitch);
         camera
     }
-    /// Away from the body's centre, with length one.
+    /// Its place in the body's round space.
+    pub fn round_place(&self) -> Vector {
+        self.shape.round(self.position)
+    }
+    /// How far it is from the body's centre there.
+    pub fn distance(&self) -> f64 {
+        length(self.round_place())
+    }
+    /// At right angles to the body's level ground, with length one.
     pub fn up(&self) -> Vector {
-        unit(self.position)
+        self.shape.up(self.round_place())
     }
     /// To the right in the image, with length one.
     pub fn right(&self) -> Vector {
@@ -180,7 +194,7 @@ impl Camera {
 
     /// Where a movement leads: to the right and up, and ahead.
     fn ways(&self, m: Movement, around: &Surroundings) -> [Vector; 2] {
-        let distance = length(self.position);
+        let distance = self.distance();
         let [rightward, upward, forward] = [m.rightward, m.upward, m.forward].map(f64::from);
         let hold = around.hold(distance);
         let levelness = around.levelness(distance, self.pitch());
@@ -201,7 +215,7 @@ impl Camera {
         let seconds = f64::from(elapsed);
         let share = length(self.way(m, around));
         if share > 1e-6 {
-            let distance = length(self.position);
+            let distance = self.distance();
             let hold = around.hold(distance);
             let levelness = around.levelness(distance, self.pitch());
             // However few frames there are, none leads as far as the closest surface.
@@ -214,7 +228,7 @@ impl Camera {
             // Where the way ahead leads along the view, turning the view would bend it.
             self.go(ahead, levelness, hold * levelness, around.core);
         }
-        let hold = around.hold(length(self.position));
+        let hold = around.hold(self.distance());
         let most = ROLLING * seconds;
         if m.roll != 0.0 && hold < 1.0 {
             self.turn(self.ahead, -f64::from(m.roll) * (1.0 - hold) * most);
@@ -245,24 +259,26 @@ impl Camera {
     /// 1, what is level of it leads around the body, and at 0, all of it is straight. At a `hold`
     /// of 1, the view turns with the way up, and at 0, it stays.
     fn go(&mut self, way: Vector, levelness: f64, hold: f64, core: f64) {
-        let (up, distance) = (self.up(), length(self.position));
+        // The same in round space, where the ground is as far from the centre everywhere.
+        let (place, way) = (self.round_place(), self.shape.round(way));
+        let (up, distance) = (unit(place), length(place));
         let level = beside(way, up);
         let along = length(level);
         let height = distance + dot(way, up);
         let mixed = |straight: f64, around: f64| straight + (around - straight) * levelness;
         let distance = mixed(height.hypot(along), height).max(core);
         if along == 0.0 {
-            self.position = up.map(|axis| axis * distance);
+            self.position = self.shape.real(up.map(|axis| axis * distance));
             return;
         }
-        let angle = mixed(along.atan2(height), along / length(self.position));
+        let angle = mixed(along.atan2(height), along / length(place));
         let towards = |angle: f64| {
             let (sine, cosine) = angle.sin_cos();
             unit(sum([(cosine, up), (sine / along, level)]))
         };
-        self.position = towards(angle).map(|axis| axis * distance);
+        self.position = (self.shape).real(towards(angle).map(|axis| axis * distance));
         if hold > 0.0 {
-            let next = towards(angle * hold);
+            let [up, next] = [up, towards(angle * hold)].map(|place| self.shape.up(place));
             let [ahead, above] = [self.ahead, self.above].map(|way| turned(way, up, next));
             self.face(ahead, above);
         }
@@ -270,7 +286,7 @@ impl Camera {
 
     /// Turns the view by counts of the mouse.
     pub fn look(&mut self, right: f32, up: f32, around: &Surroundings) {
-        let hold = around.hold(length(self.position));
+        let hold = around.hold(self.distance());
         if right != 0.0 {
             let axis = between(self.above, self.up(), hold);
             self.turn(axis, f64::from(right) * SENSITIVITY);
@@ -393,7 +409,13 @@ mod tests {
     };
 
     fn somewhere() -> Camera {
-        Camera::new(unit([0.3, 0.8, -0.4]), EARTH_RADIUS + 2.0, -0.5)
+        Camera::new(
+            Shape::ROUND,
+            Shape::ROUND,
+            unit([0.3, 0.8, -0.4]),
+            EARTH_RADIUS + 2.0,
+            -0.5,
+        )
     }
 
     #[test]
@@ -444,7 +466,7 @@ mod tests {
 
     #[test]
     fn walking_straight_on_leads_around_the_planet() {
-        let mut camera = Camera::new(unit([0.3, 0.8, -0.4]), 500.0, -0.3);
+        let mut camera = Camera::new(Shape::ROUND, unit([0.3, 0.8, -0.4]), 500.0, -0.3);
         camera.turn_right(1.0);
         let start = camera;
         let steps = 10_000;
@@ -462,7 +484,7 @@ mod tests {
 
     #[test]
     fn nothing_leads_into_the_core() {
-        let mut camera = Camera::new(UP, 100.0, 0.0);
+        let mut camera = Camera::new(Shape::ROUND, UP, 100.0, 0.0);
         camera.walk([3.0, -99.0, 4.0], 25.0);
         assert!((length(camera.position) - 25.0).abs() < 1e-9);
         assert!(dot(camera.ahead, camera.position).abs() < 1e-9);
@@ -486,7 +508,7 @@ mod tests {
 
     #[test]
     fn in_space_the_view_turns_all_the_way_and_w_leads_along_it() {
-        let start = Camera::new(UP, 1000.0, 0.0);
+        let start = Camera::new(Shape::ROUND, UP, 1000.0, 0.0);
         let mut camera = start;
         let quarter = (FRAC_PI_2 / SENSITIVITY) as f32;
         camera.look(0.0, 0.5 * quarter, &above_sea(100.0, &camera));
@@ -511,7 +533,7 @@ mod tests {
 
     #[test]
     fn a_way_past_a_body_is_straight() {
-        let mut camera = Camera::new(UP, 1000.0, 0.0);
+        let mut camera = Camera::new(Shape::ROUND, UP, 1000.0, 0.0);
         let (start, way) = (camera, [300.0, -100.0, 700.0]);
         camera.go(way, 0.0, 0.0, 0.0);
         let expected = sum([(1.0, start.position), (1.0, way)]);
@@ -524,7 +546,13 @@ mod tests {
         // Straight down and up, and in every way in between, each leaning in every way.
         for pitch in (-6..=6).map(|step| f64::from(step) * PI / 12.0) {
             for lean in 0..8 {
-                let mut camera = Camera::new(unit([0.3, 0.8, -0.4]), EARTH_RADIUS + 2.0, pitch);
+                let mut camera = Camera::new(
+                    Shape::ROUND,
+                    Shape::ROUND,
+                    unit([0.3, 0.8, -0.4]),
+                    EARTH_RADIUS + 2.0,
+                    pitch,
+                );
                 camera.turn(camera.ahead, f64::from(lean) * PI / 4.0 + 0.01);
                 let mut before = camera;
                 for _ in 0..(4.0 / ELAPSED) as u32 {
@@ -549,13 +577,13 @@ mod tests {
         // From where it stays upright to where it leans every way.
         for step in 0..=20 {
             let height = EARTH_RADIUS * (1.2 + 0.3 * f64::from(step) / 20.0) + 25.0;
-            let mut camera = Camera::new(UP, height, 0.3);
+            let mut camera = Camera::new(Shape::ROUND, UP, height, 0.3);
             camera.turn(camera.ahead, 3.0);
             pass(&mut camera, Movement::default(), 4.0, EARTH_RADIUS);
             let settled = camera;
             pass(&mut camera, Movement::default(), 0.1, EARTH_RADIUS);
             assert_eq!(camera, settled, "{step}");
-            let mut camera = Camera::new(UP, height, 0.3);
+            let mut camera = Camera::new(Shape::ROUND, UP, height, 0.3);
             camera.look(0.0, 100_000.0, &above_sea(EARTH_RADIUS, &camera));
             assert!((camera.pitch() - STEEPEST).abs() < 1e-9 && roll(&camera) < 1e-9);
         }
@@ -565,7 +593,7 @@ mod tests {
     fn w_leads_to_where_the_camera_looks_and_stays_so() {
         // At something in space, seen from some kilometres above the ground.
         for pitch in [0.3, 0.8, 1.4] {
-            let mut camera = Camera::new(UP, EARTH_RADIUS + 10_000.0, pitch);
+            let mut camera = Camera::new(Shape::ROUND, UP, EARTH_RADIUS + 10_000.0, pitch);
             let start = camera;
             pass(&mut camera, SPRINTING, 30.0, EARTH_RADIUS);
             assert!(length(camera.position) > 1.5 * EARTH_RADIUS);
@@ -581,7 +609,7 @@ mod tests {
             let distance = EARTH_RADIUS + height;
             let horizon = -(EARTH_RADIUS / distance).acos();
             for pitch in [0.05, 0.0, 0.5 * horizon, horizon, horizon - 0.05] {
-                let mut camera = Camera::new(UP, distance, pitch);
+                let mut camera = Camera::new(Shape::ROUND, UP, distance, pitch);
                 let start = camera;
                 pass(&mut camera, SPRINTING, 5.0, EARTH_RADIUS);
                 assert!((length(camera.position) / distance - 1.0).abs() < 1e-9);
@@ -590,7 +618,7 @@ mod tests {
                 assert!(moved > 2.5 * height, "{height} {pitch}: {moved}");
             }
             // To the side as well, wherever the camera looks.
-            let mut camera = Camera::new(UP, distance, -1.5);
+            let mut camera = Camera::new(Shape::ROUND, UP, distance, -1.5);
             let sideways = Movement {
                 rightward: 1.0,
                 forward: 0.0,
@@ -603,7 +631,7 @@ mod tests {
 
     #[test]
     fn opposite_ways_do_not_add_up_to_one_to_the_side() {
-        let mut camera = Camera::new(UP, EARTH_RADIUS + 2000.0, STEEPEST);
+        let mut camera = Camera::new(Shape::ROUND, UP, EARTH_RADIUS + 2000.0, STEEPEST);
         let start = camera.position;
         let movement = Movement {
             upward: -1.0,
@@ -616,7 +644,7 @@ mod tests {
     #[test]
     fn haste_doubles_the_speed_but_never_leads_past_a_surface() {
         let moved = |height: f64, upward: f32, haste: f32| {
-            let mut camera = Camera::new(UP, EARTH_RADIUS + height, 0.0);
+            let mut camera = Camera::new(Shape::ROUND, UP, EARTH_RADIUS + height, 0.0);
             let movement = Movement {
                 upward,
                 haste,
@@ -634,7 +662,7 @@ mod tests {
             assert!((left * growth - 1.0).abs() < 0.01, "{left} {growth}");
         }
         // Even if there are very few frames.
-        let mut camera = Camera::new(UP, EARTH_RADIUS + 1e4, 0.0);
+        let mut camera = Camera::new(Shape::ROUND, UP, EARTH_RADIUS + 1e4, 0.0);
         let sinking = Movement {
             upward: -1.0,
             forward: 0.0,
@@ -647,7 +675,7 @@ mod tests {
 
     #[test]
     fn below_the_ground_the_way_down_is_as_slow_as_the_way_out() {
-        let mut camera = Camera::new(UP, EARTH_RADIUS + 1000.0, 0.0);
+        let mut camera = Camera::new(Shape::ROUND, UP, EARTH_RADIUS + 1000.0, 0.0);
         let sinking = Movement {
             upward: -1.0,
             forward: 0.0,
@@ -661,7 +689,7 @@ mod tests {
     #[test]
     fn any_distance_takes_seconds_and_ends_slowly() {
         // Down from space to the ground.
-        let mut camera = Camera::new(UP, 1e11, -FRAC_PI_2);
+        let mut camera = Camera::new(Shape::ROUND, UP, 1e11, -FRAC_PI_2);
         let mut seconds = 0.0;
         while length(camera.position) > EARTH_RADIUS + 12.0 {
             pass(&mut camera, SPRINTING, 0.25, EARTH_RADIUS);

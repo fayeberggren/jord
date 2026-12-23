@@ -85,8 +85,8 @@ step:
 - Higher up, `W` leads around the planet as well if you look to the horizon, or level, or up to 5°
   beside these. If you look 15° or more above or below, it moves you where you look, in a straight
   line: away from the planet, or to the ground. `A` and `D` always lead around it.
-- The view stays upright, and at most 89° up or down, up to a fifth of the planet's radius above sea
-  level, which is 1.270 km for Earth. From half of the radius on, it turns and leans every way, and
+- The view stays upright, and at most 89° up or down, up to a fifth of the planet's radius above the
+  ground, which is 1.270 km for Earth. From half of the radius on, it turns and leans every way, and
   all ways are straight.
 - `Space` moves you away from the planet's centre as long as the view stays upright. From where it
   turns every way, `Space` moves you to what is up in the image.

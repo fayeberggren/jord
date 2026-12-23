@@ -32,6 +32,11 @@ pub struct BallUniform {
     is_lit: f32,
     glow: f32,
     roughness: f32,
+    squeeze: [f32; 3],
+    is_irregular: f32,
+}
+fn single(way: Vector) -> [f32; 3] {
+    way.map(|axis| axis as f32)
 }
 
 /// The body whose voxels the camera sees, as the ball behind those.
@@ -43,13 +48,12 @@ pub struct Ground {
 }
 
 /// Describes all balls that can be seen in an image of that many pixels, furthest first, and
-/// counts them. `on_map` turns directions to the axes that the shaders use. O(balls * log balls).
+/// counts them. Ways and directions are those of each ball's round space. O(balls * log balls).
 pub fn balls(
     sky: &Sky,
     ground: Ground,
     camera: &Camera,
     image: [u32; 2],
-    on_map: impl Fn(Vector) -> [f32; 3],
 ) -> (u32, [BallUniform; MOST_BODIES]) {
     let [width, height] = image.map(f64::from);
     // Pixels covered by something as large as it is far away.
@@ -74,7 +78,8 @@ pub fn balls(
             let [right, above, ahead] =
                 [camera.right(), camera.above, camera.ahead].map(|axis| dot(ball.way, axis));
             let middle = (ahead / distance).clamp(-1.0, 1.0).acos();
-            if middle - (ball.radius / distance).asin() > reach {
+            let widest = ball.radius * ball.shape.longest();
+            if middle - (widest / distance).min(1.0).asin() > reach {
                 return None;
             }
             let pixel = if ahead > 0.0 {
@@ -84,9 +89,9 @@ pub fn balls(
                 [f32::MAX; 2]
             };
             let uniform = BallUniform {
-                way: on_map(ball.way),
+                way: single(ball.shape.round(ball.way)),
                 radius: ball.radius as f32,
-                sun: ball.sun.map_or([0.0; 3], &on_map),
+                sun: ball.sun.map_or([0.0; 3], |sun| single(ball.grid.up(sun))),
                 tangent: tangent as f32,
                 pixel,
                 size: size as f32,
@@ -94,6 +99,8 @@ pub fn balls(
                 is_lit: f32::from(is_lit && ball.sun.is_some()),
                 glow: f32::from(ball.sun.is_none()),
                 roughness: ball.roughness,
+                squeeze: single(ball.shape.round([1.0; 3])),
+                is_irregular: f32::from(ball.shape != ball.grid),
             };
             Some((tangent, uniform))
         })
@@ -133,6 +140,7 @@ mod tests {
     use super::*;
     use crate::{
         glsl::{self, fields},
+        shape::Shape,
         stars::StarsInView,
     };
 
@@ -140,6 +148,7 @@ mod tests {
     fn camera() -> Camera {
         Camera {
             position: [0.0, 10.0, 0.0],
+            shape: Shape::ROUND,
             ahead: [0.0, 0.0, 1.0],
             above: [0.0, 1.0, 0.0],
             fov: 90.0,
@@ -152,14 +161,15 @@ mod tests {
             balls,
             stars: StarsInView::none(),
         };
-        let single = |way: Vector| way.map(|axis| axis as f32);
-        let (count, balls) = super::balls(&sky, ground, &camera(), [200, 100], single);
+        let (count, balls) = super::balls(&sky, ground, &camera(), [200, 100]);
         balls[..count as usize].to_vec()
     }
     fn body(way: Vector, radius: f64, light: f64) -> Ball {
         Ball {
             way,
             radius,
+            shape: Shape::ROUND,
+            grid: Shape::ROUND,
             sun: Some([0.0, 0.0, -1.0]),
             light,
             roughness: 0.0,
@@ -174,7 +184,7 @@ mod tests {
     fn the_uniform_matches_the_shaders() {
         let ball = fields!(
             BallUniform: way, radius, sun, tangent, pixel, size, dot_light, is_lit, glow,
-            roughness
+            roughness, squeeze, is_irregular
         );
         assert_eq!(glsl::layout("Ball"), (ball, size_of::<BallUniform>()));
         glsl::assert_constants(&[

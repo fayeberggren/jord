@@ -92,7 +92,8 @@ struct Corner {
     vec2 turn;               // and by how much the map is turned there.
 };
 // The star, or a body that is lit by it, as in src/sky.rs. The planet itself is one as well: behind
-// its voxels, it is a smooth ball.
+// its voxels, it is a smooth ball, which may be stretched along the three axes of space. All but
+// `pixel` is as in its round space, where it is not.
 struct Ball {
     vec3 way;                // From the camera to its middle, in metres.
     float radius;
@@ -105,6 +106,8 @@ struct Ball {
     float is_lit;            // Zero for a ball that only hides what is behind it.
     float glow;              // One for a star.
     float roughness;         // As in `Plane`, for all of its hills.
+    vec3 squeeze;            // How long ways of one metre are in its round space.
+    float is_irregular;      // One if its grid is not stretched like it, but that of a real ball.
 };
 // As in src/stars.rs.
 struct ListedStar {
@@ -135,7 +138,9 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Fra
     float top;               // or further than this from the planet's centre.
     float roughness;         // As in `Plane`, for all of the planet's hills.
     float broadest_waves;    // Of the ground, in full-size voxels.
-    vec3 axes[3];            // Of the cube that the planet's grid comes from.
+    // Leads from the map, which shows the planet as a ball, to the axes of real space: those of the
+    // cube that the grid comes from.
+    vec3 space[3];
     // Only these levels are loaded, up to but without the last one.
     uint first_level;
     uint end_level;
@@ -150,8 +155,8 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Fra
     vec2 from_corner;        // The way from the closest corner to the camera, but for the cap.
     Ball balls[most_balls];  // Those further back come first.
     StarList stars[star_classes];
-    // The camera's directions along the axes that count for stars: right, down, and forward. The
-    // first two are as long as something that is as far away as wide has pixels.
+    // The camera's directions in space: right, down, and forward. The first two are as long as
+    // something that is as far away as wide has pixels.
     vec3 star_axes[3];
     float least_light;       // That of the faintest stars to be shown, which is black.
     Level levels[level_count];

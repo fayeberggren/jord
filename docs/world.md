@@ -2,14 +2,39 @@
 
 ## The planet
 
-You are on a planet of Earth's size: a solid ball with Earth's mean radius, 6.371 kilometres.
-All of its ground consists of voxels, and straight on leads around it, 40.030 kilometres back to
-where you started. Nothing about it is a stand-in: the ball that you see from space is the ground
-that you stand on.
+You are on a planet as large as Earth: solid, with a mean radius of 6.371 kilometres. All of its
+ground consists of voxels, and straight on leads around it, 40.030 kilometres back to where you
+started. Nothing about it is a stand-in: the ball that you see from space is the ground that you
+stand on.
 
 Voxels are cubes about 1/16 metre wide, each either solid or air. Their tops lie level
-everywhere on the planet, and gravity's direction, straight to the centre, runs along their
-sides. You therefore never stand at an angle to them.
+everywhere on the planet, so you never stand at an angle to them.
+
+### The bulge
+
+Earth is no perfect ball. It turns, which pulls its equator outwards, so its poles are 21 kilometres
+closer to its centre than its equator is. The planet in the game has the same shape.
+
+[shape.rs](../src/shape.rs) makes it by a stretch: everything about the planet is worked out for a
+perfect ball, its *round space*, and real space is the same with each axis a little longer or
+shorter. A stretch keeps straight lines straight, so light needs no other way through it, and it
+keeps level ground level. *Up* is at right angles to that ground. The sides of voxels lean away from
+it by up to 0,19°, half way between the equator and the poles. On the flattest planet, Saturn, it is
+5,9°.
+
+### Small bodies
+
+A body with a radius of less than about 200 kilometres is too light to pull itself into a ball.
+Asteroids and small moons are therefore longer one way than the others, and have broad lumps:
+
+| Layer | Width | Height |
+| --- | --- | --- |
+| The stretched ball | All of the body | Up to a third of the radius up or down |
+| Lumps, one layer for each doubling of the width | From 4 kilometres to about the body's radius | Up to an eighth of their width. On bodies with a radius of 60 km half of that, and even less on larger ones |
+
+There, the grid remains that of a perfect ball, and the shape is a part of the
+[terrain](#terrain): ground that slopes for kilometres. The ways up and down lead from and to the
+body's centre.
 
 ## The grid
 
@@ -86,7 +111,8 @@ smooth curves lead from point to point. The ground strays from the exact layers 
 twentieth of a voxel and costs about a ninth of computing them for every column. Eight times
 larger voxels use half as many points, which keeps the error as small next to them.
 
-The ground lies between -297 and 585 metres. All numbers are at the top of
+The ground lies between -297 and 585 metres. On [small bodies](#small-bodies), the lumps and the
+shape come on top. All numbers are at the top of
 [terrain.rs](../src/terrain.rs).
 
 A voxel is solid when its centre is not above this surface. A coarse level asks for the height

@@ -14,7 +14,7 @@ use crate::{
     streaming::Streamer,
     torus::slot,
     universe::{MOST_BODIES, Sky},
-    vector::{Complex, Vector, divide, dot, length, multiply, square_length},
+    vector::{Complex, Vector, divide, dot, length, multiply, square_length, unit},
     view::Sight,
     world::{SECTOR_EDGE, VOXEL_EDGE},
 };
@@ -101,7 +101,7 @@ pub struct FrameUniform {
     top: f32,
     roughness: f32,
     broadest_waves: f32,
-    axes: [[f32; 3]; 3],
+    space: [[f32; 3]; 3],
     first_level: u32,
     end_level: u32,
     corner_count: u32,
@@ -139,14 +139,18 @@ impl FrameUniform {
     ) -> Self {
         let half_height = camera.half_height();
         let half_width = half_height * image[0] as f32 / image[1] as f32;
-        let distance = length(camera.position);
+        let round_place = camera.round_place();
+        let distance = length(round_place);
         let terrain = streamer.terrain();
         let globe = terrain.globe();
-        let place = globe::beside_corner(camera.up());
+        let place = globe::beside_corner(unit(round_place));
         let chart = globe.chart(streamer.map().tile, place);
-        // The camera's directions along the axes of the map.
+        // The map is that of the planet in its round space.
+        let shape = camera.shape;
         let on_map = |way: Vector| chart.axes.map(|axis| dot(way, axis) as f32);
-        let [right, above, ahead] = [camera.right(), camera.above, camera.ahead].map(on_map);
+        let [right, above, ahead] =
+            [camera.right(), camera.above, camera.ahead].map(|way| on_map(shape.round(way)));
+        let real_axes = chart.axes.map(|axis| shape.real(axis));
 
         let sight = Sight::from(globe, streamer.range(), distance);
         let corner_count = chart.corners_within(sight.angle, PATH_REACH);
@@ -168,13 +172,16 @@ impl FrameUniform {
         };
         let bend = bend.hypot(1.0 / globe.radius);
         // Close to the ground, what has not loaded yet stays black: nothing there is smooth.
-        let [lowest, highest] = terrain.range();
-        let is_smooth = !streamer.is_covered() && streamer.camera()[1] > highest;
+        let is_smooth = !streamer.is_covered() && streamer.camera()[1] > terrain.range()[1];
         let ground = Ground {
-            radius: globe.distance(if is_smooth { terrain.middle() } else { lowest }),
+            radius: globe.distance(if is_smooth {
+                terrain.middle()
+            } else {
+                terrain.relief()[0]
+            }),
             is_lit: is_smooth,
         };
-        let (ball_count, balls) = sky::balls(sky, ground, camera, image, on_map);
+        let (ball_count, balls) = sky::balls(sky, ground, camera, image);
         for (index, level) in levels.iter_mut().enumerate().rev() {
             if let Some(visible) = streamer.visible(index) {
                 let uniform = level_uniform(
@@ -203,14 +210,15 @@ impl FrameUniform {
             // Beyond that, squares of it would not fit into 32 bits, and there is nothing to be seen.
             distance: distance.min(1e18) as f32,
             forward: ahead,
-            pixel: 2.0 * half_height / image[1] as f32,
-            sun: on_map(sky.sun),
+            pixel: 2.0 * half_height / image[1] as f32
+                * (shape.longest() / shape.shortest()) as f32,
+            sun: on_map(shape.up(sky.sun)),
             image: image.map(|axis| axis as f32),
             range: sight.range as f32,
             top: globe.distance(streamer.camera()[1] + f64::from(summit)) as f32,
             roughness: terrain.whole_roughness(),
             broadest_waves: terrain.waves(terrain.levels() - 1),
-            axes: [0, 1, 2].map(|axis| chart.axes.map(|way| way[axis] as f32)),
+            space: [0, 1, 2].map(|axis| real_axes.map(|way| way[axis] as f32)),
             first_level: first_level as u32,
             end_level: end_level as u32,
             corner_count: corner_count as u32,
@@ -325,7 +333,7 @@ mod tests {
         assert_eq!(glsl::layout("Level"), (level, size_of::<LevelUniform>()));
         let mut frame = fields!(
             FrameUniform: right, radius, up, distance, forward, pixel, sun, image, range,
-            top, roughness, broadest_waves, axes, first_level, end_level, corner_count, ball_count,
+            top, roughness, broadest_waves, space, first_level, end_level, corner_count, ball_count,
             table, chart, corners, cap, cap_angle, from_corner, balls, stars, star_axes,
             least_light, levels, scales
         );

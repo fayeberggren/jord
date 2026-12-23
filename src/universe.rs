@@ -1,12 +1,14 @@
 //! Which bodies there are in space, where they are, and how bright.
 
 use crate::{
+    camera::Camera,
     population::Random,
+    shape::Shape,
     stars::{NEAR, SPREAD, Stars, StarsInView, passing},
     terrain::{DEFAULT_SEED, Terrain},
     vector::{Vector, cross, dot, length, sum, unit},
     view::loading_height,
-    world::{EARTH_RADIUS, START, SUN},
+    world::{START, SUN},
 };
 use std::f64::consts::PI;
 
@@ -93,17 +95,61 @@ impl Star {
 pub struct Body {
     pub location: Location,
     pub terrain: Terrain,
+    pub shape: Shape,
 }
 impl Body {
-    /// From how far above the ground it is seen in voxels, in metres.
+    /// Looks north from some metres above the ground, in a direction in its round space.
+    pub fn camera(&self, direction: Vector, height: f64, pitch: f64) -> Camera {
+        let distance = self.terrain.ground(direction) + height;
+        Camera::new(self.shape, direction, distance, pitch)
+    }
+    /// With `seed` for its hills.
+    fn new(location: Location, seed: u32, size: Size) -> Self {
+        let (terrain, shape) = match size {
+            Size::Round(lengths) => {
+                let (shape, radius) = Shape::of(lengths);
+                (Terrain::new(seed, radius), shape)
+            }
+            Size::Irregular(lengths) => {
+                let (shape, radius) = Shape::of(lengths);
+                (Terrain::irregular(seed, radius, shape), Shape::ROUND)
+            }
+        };
+        Self {
+            location,
+            terrain,
+            shape,
+        }
+    }
+    /// From how far above its summit it is seen in voxels, in metres of its round space.
     fn loading_height(&self) -> f64 {
         loading_height(self.terrain)
     }
+    /// The mean one.
     fn radius(&self) -> f64 {
         self.terrain.globe().radius
     }
+    /// How far from its middle all of its ground is at most, in metres of its round space.
+    fn summit(&self) -> f64 {
+        self.terrain.globe().distance(self.terrain.range()[1])
+    }
+    /// How far above its summit the end of a way from its middle is, in metres of its round space.
+    fn height(&self, way: Vector) -> f64 {
+        length(self.shape.round(way)) - self.summit()
+    }
+}
+/// Half of the lengths of a body in metres: across its equator both ways, with the pole-to-pole one
+/// in between, as that is the grid's second axis.
+#[derive(Clone, Copy)]
+enum Size {
+    /// Of one whose own weight has pulled it into the shape of a drop that turns.
+    Round(Vector),
+    /// Of one that is too small for that.
+    Irregular(Vector),
 }
 
+/// Moons with a smaller radius than this, in metres, are too light to pull themselves into a ball.
+const ROUND_RADIUS: f64 = 2e5;
 /// By how much closer another body or star has to be before a camera is relative to that one, so
 /// that it does not go back and forth between two.
 pub const LEAD: f64 = 0.9;
@@ -114,67 +160,97 @@ struct Planet {
     distance: f64,
     /// Its mean longitude on 1 January 2000, in degrees.
     longitude: f64,
-    /// The mean one, in kilometres.
-    radius: f64,
+    size: Size,
     moons: &'static [Moon],
 }
 struct Moon {
     /// The mean one from the planet, in kilometres.
     distance: f64,
-    radius: f64,
+    size: Size,
 }
-const fn moon(distance: f64, radius: f64) -> Moon {
-    Moon { distance, radius }
+const fn planet(distance: f64, longitude: f64, size: Size, moons: &'static [Moon]) -> Planet {
+    Planet {
+        distance,
+        longitude,
+        size,
+        moons,
+    }
+}
+const fn moon(distance: f64, size: Size) -> Moon {
+    Moon { distance, size }
+}
+/// With half of the lengths in kilometres: two across the equator, and the one from pole to pole.
+const fn round([a, b, pole]: [f64; 3]) -> Size {
+    Size::Round([1e3 * a, 1e3 * pole, 1e3 * b])
+}
+const fn irregular([a, b, pole]: [f64; 3]) -> Size {
+    Size::Irregular([1e3 * a, 1e3 * pole, 1e3 * b])
 }
 /// Earth and its moon come first, and then everything else by its distance from the sun. All of it
-/// is from the Jet Propulsion Laboratory's pages at <https://ssd.jpl.nasa.gov>, but for the
-/// longitudes of the asteroids, which are any.
+/// is from the Jet Propulsion Laboratory: distances and longitudes from <https://ssd.jpl.nasa.gov>,
+/// and sizes from <https://naif.jpl.nasa.gov/pub/naif/generic_kernels/pck/pck00011.tpc>. Only the
+/// longitudes of the asteroids are any.
 const PLANETS: [Planet; 12] = [
-    planet(1.0, 100.46, 1e-3 * EARTH_RADIUS, &[moon(384_400.0, 1737.4)]),
+    planet(
+        1.0,
+        100.46,
+        round([6378.1366, 6378.1366, 6356.7519]),
+        &[moon(384_400.0, round([1737.4; 3]))],
+    ),
     // Mercury and Venus.
-    planet(0.387, 252.25, 2439.4, &[]),
-    planet(0.723, 181.98, 6051.8, &[]),
+    planet(0.387, 252.25, round([2440.53, 2440.53, 2438.26]), &[]),
+    planet(0.723, 181.98, round([6051.8; 3]), &[]),
     // The asteroid Bennu, which comes close to Earth.
-    planet(1.13, 0.0, 0.242, &[]),
+    planet(1.13, 0.0, irregular([0.252, 0.246, 0.228]), &[]),
     // Mars with Deimos.
-    planet(1.524, 355.45, 3389.5, &[moon(23_457.0, 6.2)]),
-    // The asteroids Vesta and Ceres.
-    planet(2.36, 210.0, 261.4, &[]),
-    planet(2.77, 160.0, 469.7, &[]),
+    planet(
+        1.524,
+        355.45,
+        round([3396.19, 3396.19, 3376.2]),
+        &[moon(23_457.0, irregular([7.8, 6.0, 5.1]))],
+    ),
+    // The asteroid Vesta and the dwarf planet Ceres.
+    planet(2.36, 210.0, irregular([289.0, 280.0, 229.0]), &[]),
+    planet(2.77, 160.0, round([487.3, 487.3, 446.0]), &[]),
     // Jupiter with Io, Europa, Ganymede, and Callisto.
     planet(
         5.203,
         34.40,
-        69_911.0,
+        round([71_492.0, 71_492.0, 66_854.0]),
         &[
-            moon(421_800.0, 1821.5),
-            moon(671_100.0, 1560.8),
-            moon(1_070_400.0, 2631.2),
-            moon(1_882_700.0, 2410.3),
+            moon(421_800.0, round([1829.4, 1819.4, 1815.7])),
+            moon(671_100.0, round([1562.6, 1560.3, 1559.5])),
+            moon(1_070_400.0, round([2631.2; 3])),
+            moon(1_882_700.0, round([2410.3; 3])),
         ],
     ),
     // Saturn with Enceladus and Titan.
     planet(
         9.537,
         49.94,
-        58_232.0,
-        &[moon(238_400.0, 252.1), moon(1_221_900.0, 2574.8)],
+        round([60_268.0, 60_268.0, 54_364.0]),
+        &[
+            moon(238_400.0, round([256.6, 251.4, 248.3])),
+            moon(1_221_900.0, round([2575.15, 2574.78, 2574.47])),
+        ],
     ),
     // Uranus with Titania.
-    planet(19.19, 313.23, 25_362.0, &[moon(436_300.0, 788.9)]),
+    planet(
+        19.19,
+        313.23,
+        round([25_559.0, 25_559.0, 24_973.0]),
+        &[moon(436_300.0, round([788.9; 3]))],
+    ),
     // Neptune with Triton.
-    planet(30.07, 304.88, 24_622.0, &[moon(354_800.0, 1352.6)]),
+    planet(
+        30.07,
+        304.88,
+        round([24_764.0, 24_764.0, 24_341.0]),
+        &[moon(354_800.0, round([1352.6; 3]))],
+    ),
     // Pluto.
-    planet(39.48, 238.93, 1188.3, &[]),
+    planet(39.48, 238.93, round([1188.3; 3]), &[]),
 ];
-const fn planet(distance: f64, longitude: f64, radius: f64, moons: &'static [Moon]) -> Planet {
-    Planet {
-        distance,
-        longitude,
-        radius,
-        moons,
-    }
-}
 
 /// A star with everything that belongs to it. Nothing in it moves.
 #[derive(Clone, Debug, PartialEq)]
@@ -199,29 +275,26 @@ impl System {
             sum([(-cosine, unit(SUN)), (sine, beside)])
         };
         let mut bodies = Vec::new();
-        let mut add = |middle: Location, way: Vector, metres: f64, radius: f64| {
+        let mut add = |middle: Location, way: Vector, metres: f64, size: Size| {
             let seed = match bodies.len() as u32 {
                 0 => DEFAULT_SEED,
                 index => index,
             };
             let location = middle.beside(way.map(|axis| axis * metres));
-            bodies.push(Body {
-                location,
-                terrain: Terrain::new(seed, 1e3 * radius),
-            });
+            bodies.push(Body::new(location, seed, size));
             location
         };
         for (number, planet) in PLANETS.iter().enumerate() {
             let way = around(planet.longitude - PLANETS[0].longitude);
             let metres = planet.distance * ASTRONOMICAL_UNIT;
-            let location = add(star.location, way, metres, planet.radius);
+            let location = add(star.location, way, metres, planet.size);
             for (index, moon) in (0u32..).zip(planet.moons) {
                 // The others stand a third of a turn apart.
                 let way = match number {
                     0 => unit(MOON),
                     _ => around(120.0 * f64::from(index)),
                 };
-                add(location, way, 1e3 * moon.distance, moon.radius);
+                add(location, way, 1e3 * moon.distance, moon.size);
             }
         }
         Self { star, bodies }
@@ -249,9 +322,9 @@ impl System {
             .find(|side| length(*side) > 0.1)
             .map(unit)
             .expect("no direction is parallel to both");
-        let body = |random: &mut Random, middle: Location, distance: f64, way, radius| Body {
-            location: middle.beside(unit(way).map(|axis: f64| axis * distance)),
-            terrain: Terrain::new(random.bits(32) as u32, radius),
+        let body = |random: &mut Random, middle: Location, distance: f64, way, size| {
+            let location = middle.beside(unit(way).map(|axis: f64| axis * distance));
+            Body::new(location, random.bits(32) as u32, size)
         };
         let mut bodies = Vec::new();
         // The first one gets about as much light as those of the sun do, and each further one is
@@ -266,14 +339,26 @@ impl System {
             let is_giant = distance > cold && random.share() < 0.7;
             // From a third to a bit more than that of Earth, or from that of Neptune to that of
             // Jupiter. The largest moons are like ours, or like those of Jupiter.
-            let [radius, largest] = if is_giant {
+            //
+            // The faster a planet turns, the more it bulges: Earth by 1/298 in 24 hours, and
+            // Jupiter by 1/15 in 9,9 hours. They turn in 10 to 40 hours, or giants in 10 to 20.
+            let [radius, largest, flattening] = if is_giant {
                 let radius = 2.4e7 * 3f64.powf(random.share());
-                [radius, 0.04 * radius]
+                let share = 9.9 / (10.0 * 2f64.powf(random.share()));
+                [radius, 0.04 * radius, share * share / 15.4]
             } else {
                 let radius = 2e6 * 4f64.powf(random.share());
-                [radius, 0.27 * radius]
+                let share = 24.0 / (10.0 * 4f64.powf(random.share()));
+                [radius, 0.27 * radius, share * share / 298.0]
             };
-            let planet = body(&mut random, star.location, distance, way, radius);
+            let lengths = [radius, radius * (1.0 - flattening), radius];
+            let planet = body(
+                &mut random,
+                star.location,
+                distance,
+                way,
+                Size::Round(lengths),
+            );
             bodies.push(planet);
             let mut height = 6.0 * radius + 2e7;
             for _ in 0..random.bits(if is_giant { 2 } else { 1 }) {
@@ -283,7 +368,16 @@ impl System {
                 height *= 1.0 + random.share();
                 let radius = 1e3 * (1e-3 * largest).powf(random.share());
                 let way = direction(&mut random);
-                bodies.push(body(&mut random, planet.location, height, way, radius));
+                // The smaller, the further from round.
+                let strangeness = 1.0 - radius / ROUND_RADIUS;
+                let size = if strangeness > 0.0 {
+                    let middle = 1.0 - strangeness * (0.05 + 0.25 * random.share());
+                    let least = middle * (1.0 - strangeness * (0.05 + 0.15 * random.share()));
+                    Size::Irregular([1.0, least, middle].map(|length| length * radius))
+                } else {
+                    Size::Round([radius; 3])
+                };
+                bodies.push(body(&mut random, planet.location, height, way, size));
                 height *= 1.5;
             }
             distance *= 1.4 + 0.8 * random.share();
@@ -299,8 +393,7 @@ impl System {
     pub fn closest(&self, now: usize, position: Vector) -> usize {
         let remoteness = |index: usize| {
             let body = self.bodies[index];
-            let distance = length(self.way(now, position, body.location));
-            (distance - body.radius()) / body.loading_height()
+            body.height(self.way(now, position, body.location)) / body.loading_height()
         };
         let closest = (0..self.bodies.len())
             .map(|index| (remoteness(index), index))
@@ -318,14 +411,14 @@ impl System {
     /// How far such a camera is from the closest surface of the star or of any body but `now`, in
     /// metres, if it is outside of them. O(bodies).
     pub fn clearance(&self, now: usize, position: Vector) -> f64 {
-        let star = (self.star.location, self.star.radius);
-        let bodies = (self.bodies.iter().enumerate())
+        let star = length(self.way(now, position, self.star.location)) - self.star.radius;
+        (self.bodies.iter().enumerate())
             .filter(|(index, _)| *index != now)
-            .map(|(_, body)| (body.location, body.radius()));
-        bodies
-            .chain([star])
-            .map(|(location, radius)| length(self.way(now, position, location)) - radius)
-            .fold(f64::INFINITY, f64::min)
+            // No less than that is left in real space.
+            .map(|(_, body)| {
+                body.height(self.way(now, position, body.location)) * body.shape.shortest()
+            })
+            .fold(star, f64::min)
     }
 
     /// How far a fast way may lead such a camera at once in a direction of length one, in metres:
@@ -359,6 +452,8 @@ impl System {
             Ball {
                 way: self.way(now, position, body.location),
                 radius: body.radius(),
+                shape: body.terrain.shape().unwrap_or(body.shape),
+                grid: body.shape,
                 sun: Some(sunlight(body.location)),
                 light: star.light(to_star),
                 roughness: body.terrain.whole_roughness(),
@@ -368,6 +463,8 @@ impl System {
         let star = Ball {
             way,
             radius: star.radius,
+            shape: Shape::ROUND,
+            grid: Shape::ROUND,
             sun: None,
             light: star.light(length(way)),
             roughness: 0.0,
@@ -386,7 +483,11 @@ impl System {
 pub struct Ball {
     /// From the camera to its middle, in metres.
     pub way: Vector,
+    /// That of a ball as large as it, and the shape that it has instead.
     pub radius: f64,
+    pub shape: Shape,
+    /// The shape that its grid is stretched to.
+    pub grid: Shape,
     /// The direction from there to the star, unless it is one.
     pub sun: Option<Vector>,
     /// The light that a star gives to the camera, or that falls on a body: as [`Star::light`].
@@ -395,10 +496,10 @@ pub struct Ball {
     pub roughness: f32,
 }
 impl Ball {
-    /// Metres from the camera to where a line of sight touches it, or `None` from the inside.
-    /// Of two balls, the one for which it is less stands in front of the other.
+    /// Metres from the camera to where a line of sight touches it in its round space, or `None`
+    /// from the inside. Of two balls, the one for which it is less stands in front of the other.
     pub fn tangent(&self) -> Option<f64> {
-        let distance = length(self.way);
+        let distance = length(self.shape.round(self.way));
         let square = (distance - self.radius) * (distance + self.radius);
         (square > 0.0).then(|| square.sqrt())
     }
@@ -426,6 +527,7 @@ pub struct Sky {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::world::EARTH_RADIUS;
 
     #[test]
     fn locations_are_exact_across_the_universe() {
@@ -455,7 +557,8 @@ mod tests {
         for (index, body) in system.bodies.iter().enumerate() {
             for other in &system.bodies[..index] {
                 let apart = length(body.location.from(other.location));
-                let gap = apart - body.radius() - other.radius();
+                let [near, far] = [body, other].map(|body| body.summit() * body.shape.longest());
+                let gap = apart - near - far;
                 let [one, two] = [body, other].map(Body::loading_height);
                 assert!(gap > (one + two / LEAD).max(one / LEAD + two));
             }
@@ -469,14 +572,12 @@ mod tests {
         let system = System::home();
         for (index, body) in system.bodies.iter().enumerate() {
             for (now, other) in system.bodies.iter().enumerate() {
-                let height = body.radius() + LEAD * body.loading_height();
+                let height = body.summit() + LEAD * body.loading_height();
+                let above = body.shape.real(START.map(|axis| axis * height));
                 let way = body.location.from(other.location);
-                let position = sum([(1.0, way), (height, START)]);
+                let position = sum([(1.0, way), (1.0, above)]);
                 assert_eq!(system.closest(now, position), index, "from {now}");
-                assert_eq!(
-                    system.closest(index, START.map(|axis| axis * height)),
-                    index
-                );
+                assert_eq!(system.closest(index, above), index);
             }
         }
     }
@@ -504,6 +605,8 @@ mod tests {
         let ball = |sun: Vector| Ball {
             way: [0.0, 0.0, 10.0],
             radius: 1.0,
+            shape: Shape::ROUND,
+            grid: Shape::ROUND,
             sun: Some(sun),
             light: 1.0,
             roughness: 0.0,
@@ -512,5 +615,38 @@ mod tests {
         assert!((ball([1.0, 0.0, 0.0]).phase() - 1.0 / PI).abs() < 1e-12);
         assert!(ball([0.0, 0.0, 1.0]).phase().abs() < 1e-12);
         assert_eq!(ball(START).tangent(), Some(99f64.sqrt()));
+    }
+
+    #[test]
+    fn small_bodies_are_irregular_and_large_ones_are_not() {
+        let systems = (0..300).map(|index| {
+            let location = Location::default().beside([1e17, 1e16 * f64::from(index), 0.0]);
+            System::of(Star::new(location, 1e-4 * 1.07f64.powi(index)))
+        });
+        let [mut irregular, mut round] = [0, 0];
+        for body in systems.flat_map(|system| system.bodies) {
+            let radius = body.radius();
+            let grid = body.shape.longest() / body.shape.shortest();
+            // The way up on the grid is never far from the one at right angles to the ground.
+            assert!(grid < 1.075, "{grid}");
+            match body.terrain.shape() {
+                Some(shape) => {
+                    irregular += 1;
+                    assert!(radius < ROUND_RADIUS && grid == 1.0);
+                    let ratio = shape.longest() / shape.shortest();
+                    assert!((1.0..1.8).contains(&ratio), "{ratio}");
+                }
+                None => {
+                    round += 1;
+                    assert!(radius >= ROUND_RADIUS);
+                }
+            }
+        }
+        assert!(irregular > 100 && round > 100, "{irregular} and {round}");
+        let home = System::home();
+        let names = [4, 6, 7];
+        for (index, body) in home.bodies.iter().enumerate() {
+            assert_eq!(body.terrain.shape().is_some(), names.contains(&index));
+        }
     }
 }

@@ -9,28 +9,32 @@ around.
 
 You start on Earth. The sun, the planets, and their moons have their real sizes, and stand at their
 real mean distances. `System::home` in [universe.rs](../src/universe.rs) lists them, with numbers
-from the [Jet Propulsion Laboratory](https://ssd.jpl.nasa.gov). An astronomical unit is the distance
+from the Jet Propulsion Laboratory: the [distances](https://ssd.jpl.nasa.gov) and the
+[sizes](https://naif.jpl.nasa.gov/pub/naif/generic_kernels/pck/pck00011.tpc). An astronomical unit is the distance
 from Earth to the sun, 149,6 million km.
 
-| Body | Radius in km | Distance from the sun | Moons: radius, distance from the planet's middle |
+| Body | Half of its lengths in km | Distance from the sun | Moons, and their distance from its middle |
 | --- | --- | --- | --- |
 | Sun | 695.700 | | |
-| Mercury | 2.439 | 0,387 units | |
+| Mercury | 2.441, poles 2.438 | 0,387 units | |
 | Venus | 6.052 | 0,723 | |
-| Earth | 6.371 | 1 | The moon: 1.737 km, 384.400 km |
-| Bennu, an asteroid | 0,242 | 1,13 | |
-| Mars | 3.390 | 1,524 | Deimos: 6 km, 23.457 km |
-| Vesta, an asteroid | 261 | 2,36 | |
-| Ceres, a dwarf planet | 470 | 2,77 | |
-| Jupiter | 69.911 | 5,203 | Io: 1.822 km, 421.800 km |
-| | | | Europa: 1.561 km, 671.100 km |
-| | | | Ganymede: 2.631 km, 1.070.400 km |
-| | | | Callisto: 2.410 km, 1.882.700 km |
-| Saturn | 58.232 | 9,537 | Enceladus: 252 km, 238.400 km |
-| | | | Titan: 2.575 km, 1.221.900 km |
-| Uranus | 25.362 | 19,19 | Titania: 789 km, 436.300 km |
-| Neptune | 24.622 | 30,07 | Triton: 1.353 km, 354.800 km |
+| Earth | 6.378, poles 6.357 | 1 | The moon, 1.737: 384.400 km |
+| Bennu, an asteroid | 0,252 × 0,246 × 0,228 | 1,13 | |
+| Mars | 3.396, poles 3.376 | 1,524 | Deimos, 7,8 × 6 × 5,1: 23.457 km |
+| Vesta, an asteroid | 289 × 280 × 229 | 2,36 | |
+| Ceres, a dwarf planet | 487, poles 446 | 2,77 | |
+| Jupiter | 71.492, poles 66.854 | 5,203 | Io, 1.829 × 1.819 × 1.816: 421.800 km |
+| | | | Europa, 1.563 × 1.560 × 1.560: 671.100 km |
+| | | | Ganymede, 2.631: 1.070.400 km |
+| | | | Callisto, 2.410: 1.882.700 km |
+| Saturn | 60.268, poles 54.364 | 9,537 | Enceladus, 257 × 251 × 248: 238.400 km |
+| | | | Titan, 2.575: 1.221.900 km |
+| Uranus | 25.559, poles 24.973 | 19,19 | Titania, 789: 436.300 km |
+| Neptune | 24.764, poles 24.341 | 30,07 | Triton, 1.353: 354.800 km |
 | Pluto, a dwarf planet | 1.188 | 39,48 | |
+
+Planets [bulge](world.md#the-bulge) around their equators as the real ones do. Bennu, Vesta, and
+Deimos are [too small to be round](world.md#small-bodies).
 
 So the sun and the moon are as large in the sky as the real ones, half a degree each, and the other
 planets are dots. When the game starts, the moon stands in front of you, to the north and a little
@@ -54,7 +58,8 @@ A sprint from one body to any other in sight takes little more than a minute at 
 Every dot of light in the sky is a star that you can fly to, with one to eight planets around it.
 Their sizes and distances are like those in the solar system: solid planets of a third to 1,3 times
 the radius of Earth close to the star, and mostly giants where water freezes. Planets have up to one
-moon, and giants up to three. Like [terrain](world.md#terrain), all stars and bodies
+moon, and giants up to three. The faster a planet turns, the more it bulges. Moons with a radius of
+less than 200 km are irregular, and the more so the smaller they are. Like [terrain](world.md#terrain), all stars and bodies
 follow from fixed numbers, so the same ones are there whenever you come back.
 
 [population.rs](../src/population.rs) spreads the stars. The galaxy is a flat disc with a bulge in
@@ -120,7 +125,8 @@ the distances of all bodies.
 
 ## Bodies from afar
 
-[sky.glsl](../shaders/sky.glsl) draws all bodies as balls, those further away first, each lit by the
+[sky.glsl](../shaders/sky.glsl) draws all bodies as balls, stretched to their
+[shape](world.md#the-bulge), those further away first, each lit by the
 star from its true side. They therefore show phases like the moon, and hide what is behind them. The
 body with voxels is one of them. Its ball lies behind the voxels, just below the lowest ground, and
 is black near the ground, so nothing in space shines through ground that has not loaded yet. Behind

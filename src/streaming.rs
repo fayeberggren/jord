@@ -381,6 +381,7 @@ mod tests {
             GROUP, GROUPS, Patches, SectorPosition, TABLE_ENTRIES, TableEntry, tests::table_index,
         },
         sector::SectorContent,
+        shape::Shape,
         storage::tests::{exhaust, host_storage, read},
         terrain::{DEFAULT_SEED, solid_top},
         tree::tree_voxel,
@@ -834,7 +835,7 @@ mod tests {
         let mut fixture = Fixture::new(World::new(terrain), 16);
         let levels = 0..terrain.levels() as usize;
         for (height, are_voxels_visible) in [(20.0, true), (1e5, false), (300.0, true)] {
-            let camera = Camera::new(UP, 300.0 + height, 0.0);
+            let camera = Camera::new(Shape::ROUND, UP, 300.0 + height, 0.0);
             let view = View::new(&camera, terrain.globe(), terrain.range(), 1440);
             fixture.show(view);
             while fixture.streamer.is_loading() {
