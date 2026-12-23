@@ -412,7 +412,7 @@ mod tests {
     #[test]
     fn locations_are_exact_across_the_universe() {
         let start = Location::default();
-        // 13 thousand million light-years.
+        // 13 billion light-years.
         let far = start.beside([1.2e26, -4.0, 0.0]);
         let near = far.beside([0.001, 0.0, 1e7]);
         let way = near.from(far);

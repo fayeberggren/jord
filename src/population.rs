@@ -402,7 +402,7 @@ impl Search<'_> {
         let most = [x.hypot(y), z.abs()].map(|axis| (axis - radius).max(0.0));
         let most = Galaxy::highest_density(most);
         let mean = most * self.class.density * edge.powi(3);
-        // One star in a thousand million of such cells makes no difference.
+        // One star in a billion of such cells makes no difference.
         if mean < 1e-9 {
             return;
         }

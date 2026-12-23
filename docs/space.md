@@ -1,6 +1,6 @@
 # Space
 
-The game has a galaxy of 30 thousand million stars, and solid bodies around each of them. All
+The game has a galaxy of 30 billion stars, and solid bodies around each of them. All
 of them are real places at real distances: you can fly from the ground of one body to that of any
 other without a loading screen, and each is made of [voxels](world.md#the-planet) all the way
 around.
@@ -67,7 +67,7 @@ Stars of similar brightness form one of 14 classes. Each class doubles the dista
 one before can be seen. It has its own lattice of cubic cells, and each cell holds stars by a
 random number that follows from its place. The brighter the class, the fewer its stars and the
 larger its cells, up to 4.800 parsecs wide. So all stars that can be seen are found in O(stars that
-can be seen), and none of the other 30 thousand million is ever looked at.
+can be seen), and none of the other 30 billion is ever looked at.
 
 [stars.rs](../src/stars.rs) keeps one list for each class. It reaches a quarter further than its
 stars can be seen, and a thread of its own makes a new one before you get to the end of that. The
