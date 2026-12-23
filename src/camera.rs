@@ -38,6 +38,9 @@ const ROLLING: f64 = PI / 3.0;
 /// Metres above the ground up to which the way ahead is level, and from which on it leads where the
 /// camera looks.
 const LEVEL: [f64; 2] = [8.0, 32.0];
+/// Radians from the horizon up to which looking there means to fly around a body, and from which
+/// on the way ahead leads exactly where the camera looks.
+const AIM: [f64; 2] = [5.0 * PI / 180.0, 15.0 * PI / 180.0];
 
 /// Which way the player wants to go, each part from -1 to 1.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -82,13 +85,17 @@ impl Surroundings {
     /// the view stays upright, and at 0, up is what is above in the image. That has to be so before
     /// another body can become the closest one, or up would turn around there.
     pub fn hold(&self, distance: f64) -> f64 {
-        let ends = [0.1 * self.radius + 10.0, 0.2 * self.radius + 40.0];
+        let ends = [0.2 * self.radius + 10.0, 0.5 * self.radius + 40.0];
         1.0 - smoothstep(ends, distance - self.radius)
     }
-    /// How much of the way ahead is level, whichever way the camera looks up or down: all of it
-    /// close to the ground.
-    fn levelness(&self, distance: f64) -> f64 {
-        1.0 - smoothstep(LEVEL, distance - self.ground)
+    /// How much of the way ahead is level for a view that leads up by `pitch`, in radians: all of
+    /// it close to the ground, and further up if the camera looks to the horizon.
+    fn levelness(&self, distance: f64, pitch: f64) -> f64 {
+        let close = 1.0 - smoothstep(LEVEL, distance - self.ground);
+        // From high up, the horizon is lower than what is level. All between them counts.
+        let horizon = -(self.radius / distance).min(1.0).acos();
+        let beside = pitch.max(horizon - pitch);
+        close.max(self.hold(distance) * (1.0 - smoothstep(AIM, beside)))
     }
 }
 /// From 0 at the first end to 1 at the other.
@@ -164,22 +171,25 @@ impl Camera {
         let seconds = f64::from(elapsed);
         let distance = length(self.position);
         let [rightward, upward, forward] = [m.rightward, m.upward, m.forward].map(f64::from);
-        let (hold, levelness) = (around.hold(distance), around.levelness(distance));
-        let way = sum([
+        let hold = around.hold(distance);
+        let levelness = around.levelness(distance, self.pitch());
+        let aside = sum([
             (rightward, self.right()),
             (upward, between(self.above, self.up(), hold)),
-            (forward, between(self.ahead, self.heading(), levelness)),
         ]);
-        let share = length(way);
+        let ahead = between(self.ahead, self.heading(), levelness).map(|axis| axis * forward);
+        let share = length(sum([(1.0, aside), (1.0, ahead)]));
         if share > 1e-6 {
             let seconds = seconds * f64::from(m.haste).exp2();
             // However few frames there are, none leads as far as the closest surface.
             let share_of_clearance = (seconds / pace.seconds).min(0.5);
             let metres = (pace.speed * seconds).max(around.clearance * share_of_clearance);
             // Two ways that nearly cancel each other out are slow, not one fast way to the side.
-            let way = way.map(|axis| axis * metres / share.max(1.0));
+            let [aside, ahead] =
+                [aside, ahead].map(|way| way.map(|axis| axis * metres / share.max(1.0)));
+            self.go(aside, hold, hold, around.core);
             // Where the way ahead leads along the view, turning the view would bend it.
-            self.go(way, levelness, hold * levelness, around.core);
+            self.go(ahead, levelness, hold * levelness, around.core);
         }
         let hold = around.hold(length(self.position));
         let most = ROLLING * seconds;
@@ -515,7 +525,7 @@ mod tests {
     fn a_view_comes_to_rest_at_any_height_and_never_goes_over_the_top() {
         // From where it stays upright to where it leans every way.
         for step in 0..=20 {
-            let height = EARTH_RADIUS * (1.1 + 0.1 * f64::from(step) / 20.0) + 25.0;
+            let height = EARTH_RADIUS * (1.2 + 0.3 * f64::from(step) / 20.0) + 25.0;
             let mut camera = Camera::new(UP, height, 0.3);
             camera.turn(camera.ahead, 3.0);
             pass(&mut camera, Movement::default(), 4.0, EARTH_RADIUS);
@@ -539,6 +549,32 @@ mod tests {
             let way = sum([(1.0, camera.position), (-1.0, start.position)]);
             assert!(apart(unit(way), start.ahead) < 1e-9);
             assert!(apart(camera.ahead, start.ahead) < 1e-9);
+        }
+    }
+
+    #[test]
+    fn w_leads_around_a_body_for_a_view_to_the_horizon() {
+        for height in [100.0, 1e4, 1e6] {
+            let distance = EARTH_RADIUS + height;
+            let horizon = -(EARTH_RADIUS / distance).acos();
+            for pitch in [0.05, 0.0, 0.5 * horizon, horizon, horizon - 0.05] {
+                let mut camera = Camera::new(UP, distance, pitch);
+                let start = camera;
+                pass(&mut camera, SPRINTING, 5.0, EARTH_RADIUS);
+                assert!((length(camera.position) / distance - 1.0).abs() < 1e-9);
+                assert!((camera.pitch() - pitch).abs() < 1e-9);
+                let moved = apart(camera.position, start.position);
+                assert!(moved > 2.5 * height, "{height} {pitch}: {moved}");
+            }
+            // To the side as well, wherever the camera looks.
+            let mut camera = Camera::new(UP, distance, -1.5);
+            let sideways = Movement {
+                rightward: 1.0,
+                forward: 0.0,
+                ..SPRINTING
+            };
+            pass(&mut camera, sideways, 5.0, EARTH_RADIUS);
+            assert!((length(camera.position) / distance - 1.0).abs() < 1e-9);
         }
     }
 
