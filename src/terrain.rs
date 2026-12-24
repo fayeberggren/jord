@@ -864,10 +864,14 @@ struct Lattice {
 /// What the numbers of cells along each axis are multiplied with, so that they fill other bits.
 const FACTORS: [u32; 3] = [0x9e37_79b1, 0x85eb_ca77, 0xc2b2_ae3d];
 impl Lattice {
-    /// Cells of 2^`shift` voxels.
+    /// Cells of 2^`shift` voxels. Every noise is zero at their corners, so those of each seed are elsewhere:
+    /// if all had the same ones, the ground would have the same height at each.
     fn around(centre: [f64; 3], shift: u32, seed: u32) -> Self {
         let scale = 1.0 / f64::from(1u32 << shift);
-        let places = centre.map(|axis| axis * scale);
+        let places: [f64; 3] = std::array::from_fn(|axis| {
+            let aside = f64::from(seed.wrapping_mul(FACTORS[axis])) / 2f64.powi(32);
+            centre[axis] * scale + aside
+        });
         let [x, y, z] = places.map(|place| place.floor() as i32 as u32);
         Self {
             scale: scale as f32,
@@ -995,10 +999,14 @@ mod tests {
             if wave.length < level + 2 {
                 return 0.0;
             }
-            let place = place.map(|axis| axis / f64::from(1u32 << wave.length));
+            let seed = terrain.seed ^ salt;
+            let place: [f64; 3] = std::array::from_fn(|axis| {
+                let aside = f64::from(seed.wrapping_mul(FACTORS[axis])) / 2f64.powi(32);
+                place[axis] / f64::from(1u32 << wave.length) + aside
+            });
             let mut value = 0.0;
             for corner in 0..8 {
-                let mut number = terrain.seed ^ salt;
+                let mut number = seed;
                 let mut weight = 1.0;
                 let mut way = [0.0; 3];
                 for i in 0..3 {

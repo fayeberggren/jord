@@ -25,7 +25,6 @@ the game that this leads to.
 1. [ ] No repeating patterns
    - [ ] Swirls repeat every 1.700 parsecs, and wisps every 1.600
    - [ ] The middle of every galaxy has the same clouds
-   - [ ] The layers of the terrain line up every 2.048 metres
    - [ ] All planets have hills of the same size
 2. [ ] Gas formed by what happened to it: every cloud, bubble, and shell from events with an age. It
        replaces the flat maps and noise, and so also:

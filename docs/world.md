@@ -76,7 +76,8 @@ smooth random relief of one typical width:
 
 The noise fills space, and the ground takes its values where the planet's surface runs through it.
 The hills therefore know nothing of faces, edges, or corners, and close up around the planet by
-themselves.
+themselves. The grid of random numbers that a layer is made from lies elsewhere for each layer, so
+their hills never line up.
 
 The hills lie around a middle height of 64 metres. Ridges begin where the broad hills alone reach
 -8 metres, and have their full height where they reach 222. Three more layers, 2.048 metres wide,
