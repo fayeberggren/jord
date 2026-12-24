@@ -97,8 +97,10 @@ Neither the world nor the loading knows about Vulkan: `storage` asks for memory,
 
 ## Shaders in the binary
 
-`glslc` writes 1,4 megabytes for all shaders. `build.rs` packs them into 0,09, which are part of the
-binary, and [shaders.rs](../src/shaders.rs) unpacks them when the game starts.
+`glslc` writes 1,4 megabytes for all shaders. `build.rs` packs them into 0,09, and
+[shaders.rs](../src/shaders.rs) unpacks them when the game starts. `inspect.comp`, which only the
+[other modes](building.md#render-without-a-window) need, is packed separately, and the game goes
+without it.
 
 Much of the code is in several shaders, or several times in one. It only looks different because
 `glslc` numbers the results of all instructions in another way each time. `build.rs` therefore gives

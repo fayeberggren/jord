@@ -6,9 +6,8 @@
 //! Both sides make the same guesses. What is stored is whether they are right, and the word where
 //! none is. Arithmetic coding does that in much less than a bit for what is likely.
 
-/// In the order in which they are packed. The last one is not for the game itself, which stops
-/// before it.
-pub const SHADERS: [&str; 17] = [
+/// Those of the game, in the order in which they are packed.
+pub const SHADERS: [&str; 16] = [
     "openness.comp",
     "place_gas.comp",
     "link_gas.comp",
@@ -25,7 +24,6 @@ pub const SHADERS: [&str; 17] = [
     "find_edges.comp",
     "smooth_edges.comp",
     "trace_edges.comp",
-    "inspect.comp",
 ];
 
 /// Unpacks shaders as far as they are asked for.
@@ -48,6 +46,13 @@ impl<'a> Shaders<'a> {
             self.unpacked.push(self.model.shader(&[]));
         }
         &self.unpacked[index]
+    }
+    /// The words of one that is packed separately, but with everything that is known from
+    /// [`SHADERS`]. O(its words + those that are not unpacked yet).
+    pub fn another(&mut self, packed: &'a [u8]) -> Vec<u32> {
+        self.words(SHADERS[SHADERS.len() - 1]);
+        self.model.coder = Unpacker::new(packed);
+        self.model.shader(&[])
     }
 }
 

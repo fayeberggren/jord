@@ -1,4 +1,4 @@
-//! Compiles the shaders and packs them into one file, which the game contains.
+//! Compiles the shaders and packs them into files, of which the game contains the first one.
 
 use std::{collections::HashMap, env, fs, path::PathBuf, process::Command};
 
@@ -9,7 +9,9 @@ use shaders::{Coder, Model, SHADERS, Shaders};
 fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let glslc = env::var_os("GLSLC").unwrap_or_else(|| "glslc".into());
-    let mut modules = SHADERS.map(|name| {
+    // The game has no mode that needs the last one, which is therefore packed separately.
+    let names = SHADERS.into_iter().chain(["inspect.comp"]);
+    let compile = |name| {
         let output = out.join(format!("{name}.spv"));
         let status = Command::new(&glslc)
             .args(["-O", "--target-env=vulkan1.3", "-I", "shaders", "-o"])
@@ -19,14 +21,20 @@ fn main() {
             .expect("glslc is required to compile Vulkan shaders");
         assert!(status.success(), "glslc failed for {name}");
         words(&fs::read(output).unwrap())
-    });
+    };
+    let mut modules: Vec<_> = names.map(compile).collect();
     let first_own = number_ids(&mut modules);
-    let packed = pack(&modules, first_own);
-    let mut unpacked = Shaders::new(&packed);
-    for (name, module) in SHADERS.iter().zip(&modules) {
+    let (game, inspect) = modules.split_at(SHADERS.len());
+    let packed = pack([game, inspect], first_own);
+    let mut unpacked = Shaders::new(&packed[0]);
+    for (name, module) in SHADERS.iter().zip(game) {
         assert!(unpacked.words(name) == module, "{name} is not packed right");
     }
-    fs::write(out.join("shaders"), packed).unwrap();
+    let is_right = unpacked.another(&packed[1]) == inspect[0];
+    assert!(is_right, "inspect.comp is not packed right");
+    for (name, part) in ["shaders", "inspect"].iter().zip(packed) {
+        fs::write(out.join(name), part).unwrap();
+    }
     for path in ["shaders", "build.rs", "src/shaders.rs"] {
         println!("cargo:rerun-if-changed={path}");
     }
@@ -166,22 +174,24 @@ fn ids(instruction: &[u32]) -> Vec<usize> {
         .collect()
 }
 
-/// O(words).
-fn pack(modules: &[Vec<u32>], first_own: u32) -> Vec<u8> {
-    let packer = Packer {
+/// The bytes of each part. To unpack one, those before it are needed as well. O(words).
+fn pack(parts: [&[Vec<u32>]; 2], first_own: u32) -> [Vec<u8>; 2] {
+    let packer = || Packer {
         packed: Vec::new(),
         range: u32::MAX,
         start: 0,
     };
-    let mut model = Model::new(packer, first_own);
-    for module in modules {
-        model.shader(module);
-    }
-    let Packer {
-        mut packed, start, ..
-    } = model.coder;
-    packed.extend(start.to_be_bytes());
-    packed
+    let mut model = Model::new(packer(), first_own);
+    parts.map(|modules| {
+        for module in modules {
+            model.shader(module);
+        }
+        let Packer {
+            mut packed, start, ..
+        } = std::mem::replace(&mut model.coder, packer());
+        packed.extend(start.to_be_bytes());
+        packed
+    })
 }
 /// The end of the stream where bits go in.
 struct Packer {

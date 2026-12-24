@@ -289,7 +289,8 @@ impl Renderer {
             size_of::<Push>(),
         )?;
         let mut shaders = Shaders::new(include_bytes!(concat!(env!("OUT_DIR"), "/shaders")));
-        let mut compute = |name| Pipeline::compute(&bindings, shaders.words(name), mode as u32);
+        let pipeline = |words: &[u32]| Pipeline::compute(&bindings, words, mode as u32);
+        let mut compute = |name| pipeline(shaders.words(name));
         let compute = Compute {
             fill_openness: compute("openness.comp")?,
             place_gas: compute("place_gas.comp")?,
@@ -310,7 +311,11 @@ impl Renderer {
                     smooth_edges: compute("smooth_edges.comp")?,
                     trace_edges: compute("trace_edges.comp")?,
                 },
-                Mode::Reference | Mode::Steps => Draw::AtOnce(compute("inspect.comp")?),
+                Mode::Reference | Mode::Steps => {
+                    // Nothing else may use these bytes, so that the game goes without them.
+                    let packed = include_bytes!(concat!(env!("OUT_DIR"), "/inspect"));
+                    Draw::AtOnce(pipeline(&shaders.another(packed))?)
+                }
             },
             bindings,
         };
