@@ -1,0 +1,155 @@
+#version 460
+
+// Adds the small voxels of gas to the light of the large ones, for each pixel that shows the sky.
+// O(small voxels in front of the tile).
+
+#include "image.glsl"
+#include "glow.glsl"
+#include "hit.glsl"
+#include "sky.glsl"
+layout(local_size_x = tile, local_size_y = tile) in;
+
+// A block of the tile's list, and the cubes of its pieces. More here would leave the graphics card with room for
+// fewer tiles at once.
+shared uint listed[block_pieces];
+shared vec4 cubes[block_pieces];
+// How many pixels of the tile show the sky, and the light of all of these in steps of 1e-4.
+shared uint shown_count;
+shared uint shown_light;
+
+// How many slices of the pixel have what its dust takes away.
+int kept = 0;
+// Keeps that for the slices that end before so many parsecs. O(1 + slices that end).
+void keep(float taken, float away)
+{
+    for (; kept < slices && slice_end(kept) < away; ++kept) {
+        imageStore(written_dust, ivec3(gl_GlobalInvocationID.xy / square, kept), vec4(taken));
+    }
+}
+// Lets all invocations have a block of the tile's list, and goes on to the next one. O(1).
+void take(inout uint block, uint pieces)
+{
+    barrier();
+    if (gl_LocalInvocationIndex < pieces) {
+        uint packed = frame.pieces.blocks[block].pieces[gl_LocalInvocationIndex];
+        listed[gl_LocalInvocationIndex] = packed;
+        cubes[gl_LocalInvocationIndex] = cube_of(packed);
+    }
+    block = frame.pieces.blocks[block].next;
+    barrier();
+}
+void main()
+{
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    uint list = list_of(ivec2(gl_WorkGroupID.xy) * tile);
+    uint count = frame.tiles_gas.lists[list].count;
+    uint block = frame.tiles_gas.lists[list].first_block;
+    bool is_shown = is_in_image(pixel)
+        && shows_sky(max(pixel - 1, 0), min(pixel + 1, ivec2(frame.image) - 1));
+    vec2 place = vec2(pixel) + 0.5;
+    vec3 ray = star_ray(place);
+    vec3 inverse = inverse_of(ray);
+    float widest_step = max(abs(ray.x), max(abs(ray.y), abs(ray.z)));
+    // One pixel of each square keeps what its dust takes away, for what is seen through it.
+    bool is_kept = pixel == min(pixel / square * square + square / 2, ivec2(frame.image) - 1);
+    // Of small voxels alone, but behind the dust of all of them.
+    Passed met = Passed(vec3(0.0), 0.0);
+    vec3 large_before = vec3(0.0);
+    // How much of the ray's way is in small voxels. The first block is still there after that, if it is the only one.
+    float small_way = 0.0;
+    uint next = block;
+    for (uint first = 0u; first < count; first += block_pieces) {
+        uint pieces = min(count - first, block_pieces);
+        take(next, pieces);
+        for (uint i = 0u; is_shown && i < pieces; ++i) {
+            vec2 ends = ends_in(inverse, cubes[i]);
+            if (ends.y > ends.x) {
+                small_way += way_in(ends, gas.drawn[brick_of(listed[i])].width);
+            }
+        }
+    }
+    vec2 between = place_between_squares(place, small_way);
+    for (uint first = 0u; first < count; first += block_pieces) {
+        uint pieces = min(count - first, block_pieces);
+        if (count > block_pieces) {
+            take(block, pieces);
+        }
+        if (!is_shown) {
+            continue;
+        }
+        // Those that the ray meets.
+        uvec2 hit = uvec2(0u);
+        for (uint i = 0u; i < pieces; ++i) {
+            vec2 ends = ends_in(inverse, cubes[i]);
+            hit[i >> 5] |= uint(ends.y > ends.x) << (i & 31u);
+        }
+        // All pixels take two samples at a time, each in the piece that it has got to, so that none waits for
+        // others.
+        int left = 0;
+        float way = 0.0;
+        vec2 ends = vec2(0.0);
+        Piece piece;
+        mat3 shines;
+        float dust;
+        vec3 unmet;
+        while (met.taken < most_taken) {
+            if (left == 0) {
+                if (hit == uvec2(0u)) {
+                    break;
+                }
+                int word = hit.x != 0u ? 0 : 1;
+                int index = 32 * word + findLSB(hit[word]);
+                hit[word] &= hit[word] - 1u;
+                piece = unpacked_piece(listed[index]);
+                ends = ends_in(inverse, cubes[index]);
+                // One sample for two voxels, between which it is, so that both count.
+                left = clamp(int(ceil(2.0 * (ends.y - ends.x) * widest_step)), 1, 2);
+                way = 0.5 * piece.width * (ends.y - ends.x) / float(left);
+                // It is so narrow that all of a piece is about as far away.
+                float away = piece.width * ends.x;
+                vec3 shown = undrawn(piece.galaxy, away);
+                mat3 lit = colours_of(piece.galaxy);
+                shines = mat3(shown.x * lit[0], shown.y * lit[1], lit[2]);
+                dust = frame.galaxies[piece.galaxy].share;
+                if (is_kept) {
+                    keep(met.taken, away);
+                }
+                Passed large = large_ones(between, away);
+                met.light += exp(-met.taken * dimming) * max(large.light - large_before, 0.0);
+                large_before = large.light;
+                unmet = exp(-(met.taken + large.taken) * dimming);
+            }
+            float apart = way / piece.width;
+            float middle = ends.y - float(2 * left - 1) * apart;
+            --left;
+            vec4 held[2] = held_at(piece, (middle - 0.5 * apart) * ray, (middle + 0.5 * apart) * ray);
+            for (int i = 0; i < 2; ++i) {
+                pass_through(shines * held[i].xyz, dust * held[i].w, way, unmet, met);
+            }
+        }
+    }
+    if (is_kept) {
+        keep(met.taken, 1e38);
+    }
+    met.light += exp(-met.taken * dimming) * max(large_ones(between, 1e30).light - large_before, 0.0);
+    // The mean of the tile stays the same when smaller voxels show, while single pixels do not.
+    if (gl_LocalInvocationIndex == 0u) {
+        shown_count = 0u;
+        shown_light = 0u;
+    }
+    barrier();
+    if (is_shown) {
+        show_glow(pixel, shown_glow(met.light));
+        atomicAdd(shown_count, 1u);
+        atomicAdd(shown_light, uint(1e4 * min(dot(met.light, vec3(0.2126, 0.7152, 0.0722)), 6e3)));
+    }
+    barrier();
+    if (gl_LocalInvocationIndex == 0u) {
+        float light = shown_count == 0u ? -1.0 : 1e-4 * float(shown_light) / float(shown_count);
+        frame.tiles_gas.lists[list].light = light;
+        if (light >= 0.0) {
+            atomicAdd(gas.shown_count, 1u);
+            atomicAdd(gas.shown_light, uint(256.0 * min(light, 8.0)));
+        }
+    }
+}

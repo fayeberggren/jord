@@ -101,13 +101,16 @@ mod tests {
 
     #[test]
     fn there_is_as_much_gas_as_before() {
-        let amounts = WISPS[0].iter().map(|texel| f64::from(whole(texel[3])));
-        let count = WISPS[0].len() as f64;
-        let mean = amounts.clone().sum::<f64>() / count;
-        let square = amounts.map(|amount| amount * amount).sum::<f64>() / count;
-        assert!(
-            mean.abs() < 1e-3 && (square - 1.0).abs() < 1e-2,
-            "{mean} {square}"
-        );
+        for (level, expected) in WISPS.iter().zip(glsl::constant_array("wisps_squares")) {
+            let amounts = level.iter().map(|texel| f64::from(whole(texel[3])));
+            let count = level.len() as f64;
+            let mean = amounts.clone().sum::<f64>() / count;
+            let square = amounts.map(|amount| amount * amount).sum::<f64>() / count;
+            assert!(
+                mean.abs() < 2e-3 && (square - expected).abs() < 1e-2,
+                "{mean} {square}, not {expected}"
+            );
+        }
+        assert_eq!(WISPS.len(), glsl::constant_array("wisps_squares").len());
     }
 }

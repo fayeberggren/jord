@@ -144,40 +144,58 @@ by one. As you get closer, more and more of them become dots, and their light le
 stars are hot and blue, and old ones cooler and yellow. Dust takes away more blue light than red, so
 what shines through it is redder.
 
-`add_galaxy` in [glow.glsl](../shaders/glow.glsl) adds up the light along the line of sight through
-a pixel, in steps that are short where a line passes close to the disc, to the middle, or to you.
-The dust in each step follows from a formula. A line takes at most 80 steps, and mostly about 40.
+### Voxels of gas
 
-In a galaxy with a disc, the steps lead from one slice of it to the next. The slices have fixed
-places in the galaxy, so clouds keep their shapes while you fly past them. They are a power of two
-apart. Where they get too close to each other for how far away they are, every second one becomes
-thinner until it is gone. Six sets of slices cross each other, and a line takes the one that it
-meets most squarely.
+All of this is in voxels. Each one holds four amounts: old stars, young stars, shining hydrogen, and
+dust. A pixel shows what all the voxels behind it add up to, and nothing else.
 
-This is the light without the finest detail of its clouds, which is mostly smooth. So few pixels
-need a line of their own:
+The smallest ones are 1/16 of a metre wide, like those of the ground at sea level. What is further
+away has larger ones, so that you never see the difference. [gas.glsl](../shaders/gas.glsl) keeps
+them in bricks of 8×8×8:
 
-1. [draw_glow.comp](../shaders/draw_glow.comp) follows one line for each square of 4×4 pixels.
-2. [spread_glow.comp](../shaders/spread_glow.comp) fills in squares of 2×2 pixels between these, and
-   lists where the glow bends by more than one step of brightness in a hundred.
-3. [refine_glow.comp](../shaders/refine_glow.comp) follows new lines for the listed squares only.
-4. The last two run once more, from squares of 2×2 pixels to single ones.
+- A whole galaxy is one brick, whose voxels are thousands of light-years wide.
+- Each eighth of a brick can have a brick of its own, with voxels half as wide, and so on down to
+  the smallest ones.
 
-So the cost is O(steps · squares of 4×4 pixels + steps · pixels where the glow has details).
+The graphics card makes these bricks while you fly. After each image,
+[update_gas.comp](../shaders/update_gas.comp) works out for each eighth how much the image loses
+without smaller voxels: how much light and dust they would change, how much of that gets through the
+dust in front of it, and how bright the sky is there. If that is more than about a fiftieth of the
+light in a pixel, [make_gas.comp](../shaders/make_gas.comp) makes a brick for it. Voxels that look
+narrower than 1,5 pixels are never needed. So the bricks follow from where you are, where you look,
+the size of the window, and the field of view. Those outside the image have to lose four times as
+much, so voxels there are larger but already there when you turn.
+
+There is room for 65.536 bricks. If they do not suffice, or if drawing them would take too long, the
+game asks for more loss before it makes one.
+
+A brick fades in and out with how much it is needed, so none appears all at once. Between the
+middles of two voxels, the amounts change evenly, so you see no cubes.
+
+An image takes these steps:
+
+1. [place_gas.comp](../shaders/place_gas.comp) and [link_gas.comp](../shaders/link_gas.comp) find
+   out where each brick is from the camera, how much of it shows, and which ones have smaller ones.
+2. [list_gas.comp](../shaders/list_gas.comp) goes through the bricks in front of each area of 32×32
+   pixels, the closest ones first. It lists voxels that look narrower than 4 pixels for each tile of
+   8×8 pixels, and larger ones for the whole area.
+3. [gather_gas.comp](../shaders/gather_gas.comp) adds up the larger ones for squares of 4×4 pixels.
+   It keeps the sums up to 16 distances.
+4. [draw_gas.comp](../shaders/draw_gas.comp) adds up the smaller ones for each pixel, and puts them
+   where they are between those 16 distances. Where large voxels end beside small ones, a pixel
+   only takes the squares that see the same as it does.
+
+Finding the voxels costs O(bricks in front) for each area, and adding them up O(voxels in front) for
+each square or pixel. How many there are at most follows from the limit above, whatever is in the
+galaxy.
 
 ### Detail down to a pixel
 
 The map and the swirls know no cloud smaller than some dozen light-years. Real clouds consist of
 smaller ones, which consist of even smaller ones, and
 [measurements](https://arxiv.org/abs/1605.08360) find the same rule for that from 160 light-years
-down to the thirtieth part of one. The game splits clouds by this rule, down to the size of a pixel
-wherever you are:
-
-1. While `draw_glow.comp` follows a line, it also notes what is in each of eight stretches of the
-   way: old stars, young stars, shining hydrogen, dust, and how far away most of the clouds are.
-2. For each pixel, `light_with_wisps` in [wisps.glsl](../shaders/wisps.glsl) looks up at these
-   distances how much more or less gas there is than on average.
-3. It adds up the stretches again with these amounts, and changes the light of the pixel to match.
+down to the thirtieth part of one. `uneven_gas` in [contents.glsl](../shaders/contents.glsl) splits
+clouds by this rule, down to the size of the voxel that it fills, in every galaxy.
 
 More gas means more dust, and more young stars. Hydrogen shines most on the skin of a cloud, because
 the light of hot stars does not get far into it.
@@ -185,14 +203,10 @@ the light of hot stars does not get far into it.
 The amounts come from a cube of 128³ numbers, which [wisps.rs](../src/wisps.rs) makes once. It has
 clouds of five sizes, each half as large as the one before. The same cube, 32 times smaller, says
 how the smallest of these split further, and so on for six cubes. Each one is bent by the larger one
-before it, so no pattern repeats. On average there is about as much gas as without them. All of
-them have fixed places in the galaxy, on slices like those above, so you can fly up to any detail
-that you see.
+before it, so no pattern repeats. On average there is as much gas as without them. All of them have
+fixed places in the galaxy, so you can fly up to any detail that you see.
 
-This costs O(stretches · sizes · slices) for each pixel that shows clouds, which is at most 8 · 6 ·
-3 for nearly all pixels, and mostly far less. Where clouds are too thin to make a visible
-difference, a pixel takes one look. Only the galaxy that you are in, or close to, has such fine
-clouds. All others show what is on their maps.
+This costs O(sizes) for each voxel, and only once, when its brick is made.
 
 ### Brightness
 

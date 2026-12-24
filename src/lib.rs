@@ -9,6 +9,7 @@ mod fences;
 mod frame;
 pub mod galaxies;
 mod galaxy;
+mod gas;
 mod globe;
 mod glow;
 #[cfg(test)]

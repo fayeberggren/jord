@@ -1,0 +1,35 @@
+#version 460
+
+// Tells bricks of gas about each other, once each knows where it is: which ones have children that show, so that
+// what is in front of each tile is found without going to the others, the most there is around each, and what
+// their children need. O(1) for each brick that there is room for.
+
+#include "gas.glsl"
+layout(local_size_x = 64) in;
+
+void main()
+{
+    uint index = gl_GlobalInvocationID.x;
+    if (index <= most_galaxies || index >= most_bricks || gas.bricks[index].life == 0u) {
+        return;
+    }
+    uint around = gas.bricks[index].parent;
+    uint eighth_around = eighth_number(uvec3(gas.bricks[index].cell & 1));
+    gas.drawn[index].most_around = gas.drawn[around].most;
+    vec3 camera = gas.nodes[index].camera;
+    uint any = 0u;
+    float most = 0.0;
+    for (uint number = 0u; number < 8u; ++number) {
+        any |= gas.nodes[index].shown[number];
+        most = max(most, child_need(gas.bricks[index].needs[number], number, camera));
+    }
+    if (any != 0u) {
+        atomicAnd(gas.nodes[around].shown[eighth_around], ~is_whole);
+    }
+    // A child shows only where the brick around it shows completely, so that no more than two are mixed. That comes
+    // and goes quickly, but not at once.
+    if (most > 0.8) {
+        float more = min(most * most, 10.0);
+        atomicMax(gas.bricks[around].needed_within[eighth_around], floatBitsToUint(blending * more * more));
+    }
+}

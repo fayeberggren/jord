@@ -13,7 +13,8 @@ const SOURCES: &[&str] = &[
     include_str!("../shaders/relief.glsl"),
     include_str!("../shaders/sky.glsl"),
     include_str!("../shaders/galaxy.glsl"),
-    include_str!("../shaders/wisps.glsl"),
+    include_str!("../shaders/contents.glsl"),
+    include_str!("../shaders/gas.glsl"),
     include_str!("../shaders/glow.glsl"),
     include_str!("../shaders/inspect.comp"),
 ];
@@ -151,7 +152,10 @@ fn size_alignment_and_element(kind: &str) -> (usize, usize, &'static str) {
         "uvec3" => (12, 4, "u32"),
         "vec3" => (12, 4, "f32"),
         "vec4" => (16, 4, "f32"),
-        "uint64_t" | "Frame" | "Results" | "Table" | "Dots" => (8, 8, "u64"),
+        "uvec4" => (16, 4, "u32"),
+        "uint64_t" | "Frame" | "Results" | "Table" | "Dots" | "Gas" | "TilesGas" | "Pieces" => {
+            (8, 8, "u64")
+        }
         name => {
             let (_, size, alignment) = measured(name);
             (size, alignment, "struct")

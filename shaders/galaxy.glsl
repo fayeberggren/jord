@@ -19,8 +19,6 @@ const float dense_dust = 1.0;
 // above a square parsec, of which 20 take away one magnitude: Bohlin, Savage, and Drake, "A survey of
 // interstellar H I from L alpha absorption measurements. II.", 1978.
 const float dust = 0.0020;
-// How much more or less red, green, and blue light than of all of it dust takes away.
-const vec3 dimming = vec3(0.75, 1.0, 1.33);
 // The cube of swirls repeats after so many parsecs, and moves things by about so many, in a disc as
 // thick as around the sun. It is turned.
 const float swirls_width = 1700.0;
@@ -100,9 +98,13 @@ vec4 moved(uint galaxy, vec3 place, float size)
 float round_stars(uint galaxy, vec3 place, float size)
 {
     vec3 bulge_size = frame.galaxies[galaxy].bulge_size;
-    float distance = length(place);
     // What is brightest in the middle is as bright as the mean there.
-    place *= max(0.35 * size / max(distance, 1e-3), 1.0);
+    float least = 0.35 * size;
+    float distance = length(place);
+    if (distance < least) {
+        // In no direction from the middle itself, any will do.
+        place = distance < 1e-3 * least ? vec3(least, 0.0, 0.0) : least / distance * place;
+    }
     vec2 turn = frame.galaxies[galaxy].bar_turn;
     vec3 beside = abs(vec3(place.x * turn.x - place.y * turn.y, place.x * turn.y + place.y * turn.x,
         place.z));
@@ -144,35 +146,5 @@ float dust_between(float column, float from, float to)
     float denser = column / dense_dust;
     float height = mix(dust_heights.y, dust_heights.x, 1.0 / (1.0 + denser * denser));
     return dust * column * dust_heights.x / height * layers_between(vec3(height), from, to).x;
-}
-// How long steps through a galaxy with a disc can be: across the disc, by how thick it is and how far
-// away, along it, by how far from the axis and the disc that is, around the middle, and close to the camera.
-const vec2 steps_across = vec2(90.0, 0.5);
-const vec3 steps_along = vec3(0.05, 0.15, 0.3);
-const vec2 steps_around = vec2(0.1, 0.25);
-const vec2 steps_ahead = vec2(12.0, 0.2);
-// O(1).
-float disc_step(uint galaxy, vec3 place, vec2 middle, vec3 direction, float distance)
-{
-    float disc_length = frame.galaxies[galaxy].disc_length;
-    vec4 steps = vec4(
-        dot(steps_across, vec2(middle.y, abs(place.z - middle.x))) / max(abs(direction.z), 1e-6),
-        dot(steps_along, vec3(disc_length, length(place.xy), abs(place.z)))
-            / max(length(direction.xy), 1e-6),
-        dot(steps_around, vec2(disc_length, length(place))),
-        dot(steps_ahead, vec2(middle.y, distance)));
-    return min(min(steps.x, steps.y), min(steps.z, steps.w));
-}
-// Where a ray that begins at the camera is inside of a galaxy: its place closest to the middle, how
-// far from the camera that is, and how far before and after it the ray leaves. O(1).
-bool passes(uint galaxy, vec3 direction, out vec3 closest, out float distance, out float half_way)
-{
-    vec3 camera = frame.galaxies[galaxy].camera;
-    float bounds = frame.galaxies[galaxy].bounds;
-    distance = -dot(camera, direction);
-    closest = camera + distance * direction;
-    float square = bounds * bounds - dot(closest, closest);
-    half_way = sqrt(max(square, 0.0));
-    return square > 0.0 && distance > -half_way;
 }
 #endif

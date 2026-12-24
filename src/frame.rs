@@ -5,6 +5,7 @@
 
 use crate::{
     camera::Camera,
+    gas::{ROOTS, Root},
     globe::{self, Chart},
     glow::{GalaxyUniform, Glow, MOST_GALAXIES},
     level::{Contents, Groups, LEVELS, LevelBox},
@@ -121,6 +122,10 @@ pub struct FrameUniform {
     host: u32,
     smallest_galaxy: f32,
     galaxies: [GalaxyUniform; MOST_GALAXIES],
+    gas_roots: [Root; ROOTS],
+    gas_bricks: u64,
+    tiles_gas: u64,
+    pieces: u64,
     levels: [LevelUniform; LEVELS],
     scales: [ScaleUniform; SCALES],
 }
@@ -134,6 +139,9 @@ pub const FRAME_BYTES: usize = JOBS_OFFSET + JOBS * size_of::<FillJob>();
 pub struct Beyond {
     pub dots: [DotListUniform; LISTS],
     pub glow: Glow,
+    /// The addresses of all bricks of gas, of what there is for each tile of the image, and of lists of bricks
+    /// for these.
+    pub gas: [u64; 3],
 }
 
 impl FrameUniform {
@@ -146,7 +154,7 @@ impl FrameUniform {
         streamer: &Streamer,
         table: u64,
         scales: [ScaleUniform; SCALES],
-        Beyond { dots, glow }: Beyond,
+        Beyond { dots, glow, gas }: Beyond,
     ) -> Self {
         let half_height = camera.half_height();
         let half_width = half_height * image[0] as f32 / image[1] as f32;
@@ -240,6 +248,10 @@ impl FrameUniform {
             host: glow.host,
             smallest_galaxy: glow.smallest,
             galaxies: *glow.galaxies,
+            gas_roots: glow.roots,
+            gas_bricks: gas[0],
+            tiles_gas: gas[1],
+            pieces: gas[2],
             levels,
             scales,
         }
@@ -342,7 +354,8 @@ mod tests {
             FrameUniform: right, radius, up, distance, forward, pixel, sun, image, range,
             top, roughness, broadest_waves, axes, first_level, end_level, corner_count, ball_count,
             table, chart, corners, cap, cap_angle, from_corner, balls, dots, star_axes,
-            wisps, galaxy_count, host, smallest_galaxy, galaxies, levels, scales
+            wisps, galaxy_count, host, smallest_galaxy, galaxies, gas_roots, gas_bricks, tiles_gas,
+            pieces, levels, scales
         );
         for (name, offset) in [("groups", GROUPS_OFFSET), ("jobs", JOBS_OFFSET)] {
             frame.push(Field {

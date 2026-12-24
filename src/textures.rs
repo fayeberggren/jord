@@ -13,12 +13,10 @@ use crate::{
     wisps::WISPS,
 };
 use ash::vk;
-use std::{sync::Arc, time::Instant};
+use std::sync::Arc;
 
 /// Bytes of maps that a frame copies at most.
 const PIECE: usize = 1 << 19;
-/// In seconds, for a map that is new.
-const FADE: f64 = 0.6;
 
 pub struct Textures {
     pub small: MapLayers,
@@ -39,8 +37,8 @@ struct Layer {
     read: u64,
     /// Levels that are there, and rows of the next one.
     done: [usize; 2],
-    /// Since when all of it is there.
-    whole: Option<Instant>,
+    /// Whether all of it is there.
+    is_whole: bool,
 }
 /// What a frame copies from its own buffer, and where to.
 #[derive(Default)]
@@ -128,24 +126,21 @@ impl MapLayers {
                     layer.done = [layer.done[0] + 1, 0];
                 }
             }
-            layer.whole.get_or_insert_with(Instant::now);
+            layer.is_whole = true;
         }
     }
-    /// Which layer has the map of a galaxy, and how much of it shows.
-    fn shown(&self, seed: u64) -> [f32; 2] {
-        let found = (self.layers.iter()).position(|layer| layer.galaxy == Some(seed));
-        found.map_or([0.0; 2], |index| [index as f32, self.layers[index].share()])
+    /// Which layer has all of the map of a galaxy.
+    fn shown(&self, seed: u64) -> Option<u32> {
+        let has_it = |layer: &Layer| layer.galaxy == Some(seed) && layer.is_whole;
+        self.layers
+            .iter()
+            .position(has_it)
+            .map(|index| index as u32)
     }
 }
 impl Layer {
-    fn share(&self) -> f32 {
-        let seconds = self
-            .whole
-            .map_or(0.0, |since| since.elapsed().as_secs_f64());
-        (seconds / FADE).min(1.0) as f32
-    }
     fn is_changing(&self) -> bool {
-        self.galaxy.is_some() && self.share() < 1.0
+        self.galaxy.is_some() && !self.is_whole
     }
 }
 impl Textures {

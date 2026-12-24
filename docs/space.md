@@ -130,6 +130,6 @@ of the ball that you see is on average, but fades like a [star](#how-stars-look)
 light. That light follows from its size, its distance, and how far away the star is. The star itself
 is a ball of one colour, the one that follows from its temperature.
 
-Drawing the sky costs O(bodies) for each pixel that shows it, and O(stretches of the way through the
-dust) for each listed dot, which are at most 8. The [glow of
-galaxies](galaxies.md#the-light-of-a-galaxy) comes on top of that.
+Drawing the sky costs O(bodies) for each pixel that shows it, and O(1) for
+each listed dot, as the dust in front of it is known from the [voxels of
+gas](galaxies.md#voxels-of-gas).

@@ -35,6 +35,7 @@
 | `src/bits.rs`, `src/vectorised.rs` | Masks of 64 bits, loops compiled for each kind of processor |
 | `src/frame.rs`, `src/sky.rs` | What the shaders know about a frame, and about the balls in the sky |
 | `src/starlight.rs`, `src/glow.rs`, `src/textures.rs` | What the shaders read of the dots, of each galaxy, and of the maps |
+| `src/gas.rs` | The memory for voxels of gas, and which galaxies have any |
 | `src/openness.rs` | Which parts of the openness cubes to measure |
 | `src/renderer.rs`, `src/pass.rs` | The steps of a frame, their pipelines and bindings |
 | `src/presentation.rs` | Images that the graphics card draws and the window shows |
@@ -50,8 +51,8 @@
 | `shaders/relief.glsl` | Light on ground whose hills are smaller than its voxels |
 | `shaders/shading.glsl` | What a pixel sees of them |
 | `shaders/sky.glsl` | What a pixel sees beyond all voxels |
-| `shaders/galaxy.glsl`, `shaders/glow.glsl` | What there is at a place in a galaxy, and the light along a line through it |
-| `shaders/wisps.glsl` | The finest detail of clouds, and how it changes the light of a pixel |
+| `shaders/galaxy.glsl`, `shaders/contents.glsl` | What there is at a place in a galaxy, and in a voxel of gas |
+| `shaders/gas.glsl`, `shaders/glow.glsl` | The voxels of gas, and the light and dust of all of them along a line |
 | `examples/headless.rs` | Images and benchmarks without a window |
 | `build.rs`, `build.sh` | Compiling the shaders, [commands](building.md#commands) |
 

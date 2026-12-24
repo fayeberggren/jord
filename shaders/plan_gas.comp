@@ -1,0 +1,39 @@
+#version 460
+
+// Hands out free places to the bricks that `update_gas.comp` has asked for. O(1).
+
+#include "gas.glsl"
+layout(local_size_x = 1) in;
+
+// Pieces in front of all tiles and areas of the image together. Drawing takes about as long for each.
+const float most_drawn = 800000.0;
+// What a brick shows may depend a little on what it shows itself. As few as these make no difference to be seen.
+const uint few = 32u;
+
+void main()
+{
+    uint wanted = min(gas.request_count, most_requests);
+    uint count = min(wanted, gas.free_count);
+    gas.free_count -= count;
+    gas.new_count = count;
+    // Those that have changed follow.
+    uint stale = min(gas.stale_count, most_requests);
+    gas.stale_count = 0u;
+    gas.request_count = 0u;
+    gas.groups = uvec3(count + stale, 1u, 1u);
+    // Where little room is left, or where drawing takes long, more has to be lost before a brick is made, and
+    // less again otherwise. The further off, the faster that changes.
+    float used = max(1.0 - float(gas.free_count) / float(most_bricks), float(gas.drawn_count) / most_drawn);
+    gas.drawn_count = 0u;
+    float before = gas.strictness;
+    if (abs(used - 0.9) > 0.05) {
+        gas.strictness = clamp(before * exp2(clamp(0.2 * (used - 0.9), -0.02, 0.05)), 1.0, 100.0);
+    }
+    gas.is_unfinished = uint(count + stale != 0u || gas.changed_count > few || gas.strictness != before);
+    gas.changed_count = 0u;
+    if (gas.shown_count != 0u) {
+        gas.mean_light = float(gas.shown_light) / (256.0 * float(gas.shown_count));
+    }
+    gas.shown_count = 0u;
+    gas.shown_light = 0u;
+}

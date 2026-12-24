@@ -7,8 +7,6 @@
 const uint clear_edges = 0u;
 // Those on edges that only more rays can describe, for `trace_edges.comp`.
 const uint unclear_edges = 1u;
-// Large squares of the glow in which it is uneven, for `refine_glow.comp`. A list of small ones follows.
-const uint uneven_glow = 2u;
 
 const uint listed_per_group = 64u;
 // That every device allows in one dispatch.
@@ -30,12 +28,10 @@ float edge_strength(uint edge, vec4 colour)
     return edge >> 31 != 0u ? 1.0 : colour.a;
 }
 
-// The first two have room for every pixel, and the third one for every large square.
+// Each has room for every pixel.
 uint list_start(uint list)
 {
-    uvec2 image = uvec2(frame.image);
-    uvec2 squares = (image + 3u) / 4u;
-    return min(list, 2u) * image.x * image.y + (list > 2u ? squares.x * squares.y : 0u);
+    return list * uint(frame.image.x) * uint(frame.image.y);
 }
 void add_to_list(uint list, uint pixel)
 {

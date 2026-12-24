@@ -43,7 +43,7 @@ impl Drop for Instance {
 }
 
 /// Storage images that the compute passes use at once.
-pub const STORAGE_IMAGES: u32 = 25;
+pub const STORAGE_IMAGES: u32 = 26;
 
 /// What showing images in a window takes: sharing them and their fences as files.
 const WINDOW_EXTENSIONS: [&CStr; 5] = [
@@ -551,7 +551,47 @@ impl Image {
         extent: vk::Extent3D,
         format: vk::Format,
         usage: vk::ImageUsageFlags,
+        parts: [u32; 2],
+    ) -> Result<Self> {
+        Self::made(
+            gpu,
+            extent,
+            format,
+            usage,
+            parts,
+            vk::ImageCreateFlags::empty(),
+        )
+    }
+    /// One of 8 bits for each of four parts, which shaders write as they are. They read them as
+    /// sRGB-encoded values through the view that comes with it, so that what is between two texels is
+    /// between their light.
+    pub fn read_decoded(gpu: &Arc<Gpu>, extent: vk::Extent3D) -> Result<(Self, View)> {
+        let (written, read) = (vk::ImageUsageFlags::STORAGE, vk::ImageUsageFlags::SAMPLED);
+        let flags = vk::ImageCreateFlags::MUTABLE_FORMAT | vk::ImageCreateFlags::EXTENDED_USAGE;
+        let format = vk::Format::R8G8B8A8_UNORM;
+        let image = Self::made(gpu, extent, format, written | read, [1, 1], flags)?;
+        let mut usage = vk::ImageViewUsageCreateInfo::default().usage(read);
+        let info = vk::ImageViewCreateInfo::default()
+            .image(image.handle)
+            .view_type(vk::ImageViewType::TYPE_3D)
+            .format(vk::Format::R8G8B8A8_SRGB)
+            .subresource_range(COLOUR)
+            .push_next(&mut usage);
+        // SAFETY: the image is live and allows views of other formats.
+        let handle = unsafe { gpu.device.create_image_view(&info, None)? };
+        let view = View {
+            gpu: gpu.clone(),
+            handle,
+        };
+        Ok((image, view))
+    }
+    fn made(
+        gpu: &Arc<Gpu>,
+        extent: vk::Extent3D,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
         [levels, layers]: [u32; 2],
+        flags: vk::ImageCreateFlags,
     ) -> Result<Self> {
         let (image_type, view_type) = if extent.depth > 1 {
             (vk::ImageType::TYPE_3D, vk::ImageViewType::TYPE_3D)
@@ -565,6 +605,7 @@ impl Image {
         unsafe {
             let handle = gpu.device.create_image(
                 &vk::ImageCreateInfo::default()
+                    .flags(flags)
                     .image_type(image_type)
                     .format(format)
                     .extent(extent)
@@ -617,6 +658,18 @@ impl Drop for Image {
             self.gpu.device.destroy_image(self.handle, None);
             self.gpu.device.free_memory(self.memory, None);
         }
+    }
+}
+
+/// Another way to read an image, which lives as long.
+pub struct View {
+    gpu: Arc<Gpu>,
+    pub handle: vk::ImageView,
+}
+impl Drop for View {
+    fn drop(&mut self) {
+        // SAFETY: owners drop views only after the GPU has finished with them.
+        unsafe { self.gpu.device.destroy_image_view(self.handle, None) };
     }
 }
 

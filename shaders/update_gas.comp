@@ -1,0 +1,145 @@
+#version 460
+
+// Decides which bricks of gas are needed for the next image, after what this one shows: asks for new ones, and
+// frees others. O(1) for each brick that there is room for.
+
+#include "glow.glsl"
+layout(local_size_x = 64) in;
+
+// The share of the light in a pixel that can just be seen, and how much light there is in one that looks black.
+const float least_seen = 0.02;
+const float dark = 0.05;
+// Where the image does not show a brick, so many times as much has to be lost before it is needed. So voxels are
+// larger there, but there when the camera turns.
+const float unseen = 4.0;
+// A child that is there already goes only when it is needed so much less.
+const float still_needed = 0.8;
+const float settling = 0.25;
+
+// How many times more than what can just be seen is lost without the child of an eighth of a brick, where it is
+// in the image, with the camera at a place in the brick. O(1).
+float seen_loss(Brick brick, uint number, vec3 camera, float width, float exposure)
+{
+    vec3 way = 0.5 * vec3(eighth(number)) + 0.25 - camera;
+    float distance = max(length(way), 1e-6);
+    float light = exposure * brick.light_lost[number];
+    float dust = brick.dust_lost[number];
+    float light_hidden = exposure * brick.light_hidden[number];
+    float dust_hidden = brick.dust_hidden[number];
+    float away = width * max(distance - eighth_radius, 0.0);
+    // How wide it looks, in pixels, and where its middle and four places around that are in the image.
+    float size = eighth_radius / (frame.pixel * max(distance, eighth_radius));
+    float depth = dot(way, frame.star_axes[2]);
+    vec2 aside = vec2(dot(way, frame.star_axes[0]), dot(way, frame.star_axes[1]));
+    // Of what is behind the camera, only the side counts on which it is.
+    vec2 middle = 0.5 * frame.image + (depth > 0.1 * distance ? aside / depth : 10.0 * aside / distance);
+    float most = 0.0;
+    int places = size < 8.0 ? 1 : 5;
+    for (int i = 0; i < places; ++i) {
+        vec2 place = middle + (i == 0 ? vec2(0.0) : 0.6 * size * vec2(i & 1, i >> 1 & 1) * 2.0 - 0.6 * size);
+        vec2 inside = clamp(place, vec2(0.5), frame.image - 0.5);
+        float shown = place == inside && depth > 0.0 || distance < 2.0 * eighth_radius ? 1.0 : 1.0 / unseen;
+        float all = frame.tiles_gas.lists[list_of(ivec2(inside))].light;
+        // What dust hides, or what brighter light is around, does not look like much.
+        float left = 1.0;
+        // Of many voxels in a row, each hides something else, so their squares add up. This one may have its share
+        // of what all of them may hide.
+        float all_dust = 1.0;
+        if (all < 0.0) {
+            // The ground hides it, behind which nothing is known of the sky.
+            all = gas.mean_light;
+            shown = 1.0 / unseen;
+        } else {
+            left = exp(-dust_well_before(inside, away));
+            all_dust = min(dust_before(inside, 1e30), 2.0);
+        }
+        float hidden = max(sqrt(light_hidden * all), sqrt(dust_hidden * all_dust) * all);
+        most = max(most, shown * left * max(max(light, dust * all), 0.5 * hidden) / (dark + all));
+    }
+    return min(most / least_seen, 1e4);
+}
+// Has a brick made again where it is.
+void ask_again(uint index)
+{
+    uint at = atomicAdd(gas.stale_count, 1u);
+    if (at < most_requests) {
+        gas.stale[at] = index;
+    }
+}
+void set_free(uint index)
+{
+    gas.bricks[index].life = 0u;
+    gas.free[atomicAdd(gas.free_count, 1u)] = index;
+}
+void main()
+{
+    uint index = gl_GlobalInvocationID.x;
+    if (index == 0u || index >= most_bricks) {
+        return;
+    }
+    Brick brick = gas.bricks[index];
+    bool is_largest = index <= most_galaxies;
+    GasRoot root = frame.gas_roots[is_largest ? index - 1u : brick.galaxy];
+    if (is_largest && brick.life != root.life) {
+        // The place belongs to another galaxy now, or to none.
+        gas.bricks[index].life = 0u;
+        brick.life = 0u;
+        if (root.life != 0u) {
+            ask_again(index);
+        }
+    }
+    if (brick.life == 0u) {
+        return;
+    }
+    if (brick.life != root.life) {
+        set_free(index);
+        return;
+    }
+    // One that is not wanted may go to another place at the same time.
+    if (brick.version != root.version && brick.is_wanted != 0u) {
+        ask_again(index);
+    }
+    gas.bricks[index].needed_within = uint[8](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+    vec3 camera = gas.nodes[index].camera;
+    float width = brick_width(brick.level);
+    float change = 0.0;
+    for (uint number = 0u; number < 8u; ++number) {
+        uint child = brick.children[number];
+        float before = brick.needs[number];
+        float need = 0.0;
+        if (child_need(1e30, number, camera) > still_needed) {
+            float lost = seen_loss(brick, number, camera, width, root.exposure) / gas.strictness;
+            float within = uintBitsToFloat(brick.needed_within[number]);
+            change = max(change, abs(clamp(max(lost, within), 0.8, 2.0) - clamp(before, 0.8, 2.0)));
+            // What shows depends on this, and this on what shows. Going only a part of the way each time, it settles.
+            need = max(before == 0.0 ? lost : mix(before, lost, settling), within);
+        }
+        gas.bricks[index].needs[number] = need;
+        need = brick.is_wanted != 0u && brick.level > 0 ? child_need(need, number, camera) : 0.0;
+        if (child == 0u) {
+            if (need > 1.0) {
+                uint at = atomicAdd(gas.request_count, 1u);
+                if (at < most_requests) {
+                    gas.requests[at] = index << 3 | number;
+                }
+            }
+        } else if (need > still_needed) {
+            gas.bricks[child].is_wanted = 1u;
+        } else {
+            // It goes only once it knows that it is not needed and has no children any more, so that
+            // it asks for none at the same time.
+            bool is_done = gas.bricks[child].is_wanted == 0u;
+            for (uint next = 0u; next < 8u; ++next) {
+                is_done = is_done && gas.bricks[child].children[next] == 0u;
+            }
+            gas.bricks[child].is_wanted = 0u;
+            if (is_done) {
+                gas.bricks[index].children[number] = 0u;
+                set_free(child);
+            }
+        }
+    }
+    if (change > 0.02) {
+        atomicAdd(gas.changed_count, 1u);
+    }
+}

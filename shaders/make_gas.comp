@@ -1,0 +1,160 @@
+#version 460
+
+// Works out what the voxels of a brick hold. O(samples * sizes of clouds) for each brick.
+
+#include "gas.glsl"
+#include "contents.glsl"
+#include "image.glsl"
+layout(local_size_x = 64) in;
+
+const int samples = brick_samples * brick_samples * brick_samples;
+shared vec4 held[samples];
+shared uint most[4];
+// Light and dust that are lost, and those that are hidden.
+shared uint losses[4][8];
+
+// What 8 bits lose at most of a sample next to the brightest one in the brick: half a step, which for all but
+// dust is smaller where there is little.
+const vec4 lost = vec4(0.04, 0.04, 0.04, 0.5) / 255.0;
+// Of how much a sample differs from its neighbours, half is about what one between them does.
+const float finer = 0.5;
+
+ivec3 sample_at(int index)
+{
+    return ivec3(index % brick_samples, index / brick_samples % brick_samples,
+        index / (brick_samples * brick_samples));
+}
+int sample_index(ivec3 at)
+{
+    return (at.z * brick_samples + at.y) * brick_samples + at.x;
+}
+
+void main()
+{
+    int first = int(gl_LocalInvocationID.x);
+    bool is_new = gl_WorkGroupID.x < gas.new_count;
+    uint index;
+    Brick brick;
+    if (is_new) {
+        uint request = gas.requests[gl_WorkGroupID.x];
+        index = gas.free[gas.free_count + gl_WorkGroupID.x];
+        brick.parent = request >> 3;
+        Brick parent = gas.bricks[brick.parent];
+        brick.cell = 2 * parent.cell + ivec3(eighth(request & 7u));
+        brick.level = parent.level - 1;
+        brick.galaxy = parent.galaxy;
+        brick.children = uint[8](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+        brick.needs = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        brick.needed_within = brick.children;
+    } else {
+        index = gas.stale[gl_WorkGroupID.x - gas.new_count];
+        brick = gas.bricks[index];
+        if (brick.life == 0u) {
+            brick.parent = 0u;
+            brick.cell = ivec3(0);
+            brick.galaxy = index - 1u;
+            brick.level = int(frame.gas_roots[brick.galaxy].level);
+            brick.children = uint[8](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+            brick.needs = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+            brick.needed_within = brick.children;
+        }
+    }
+    GasRoot root = frame.gas_roots[brick.galaxy];
+    if (first < 4) {
+        most[first] = 0u;
+    }
+    if (first < 8) {
+        for (int kind = 0; kind < 4; ++kind) {
+            losses[kind][first] = 0u;
+        }
+    }
+    bool is_first = is_new || brick.life == 0u;
+    barrier();
+    float width = brick_width(brick.level);
+    float voxel = 0.125 * width;
+    vec3 camera = camera_in(root.galaxy, brick.cell, brick.level);
+    vec3 corner = -width * camera;
+    mat3 axes = mat3(frame.galaxies[root.galaxy].axes[0], frame.galaxies[root.galaxy].axes[1],
+        frame.galaxies[root.galaxy].axes[2]);
+    vec3 middle = frame.galaxies[root.galaxy].camera;
+    float hidden = hidden_clouds(root.galaxy, voxel);
+    for (int i = first; i < samples; i += int(gl_WorkGroupSize.x)) {
+        vec3 way = (corner + voxel * vec3(sample_at(i))) * axes;
+        held[i] = max(contents_at(root.galaxy, middle + way, way, voxel, hidden), vec4(0.0));
+        for (int part = 0; part < 4; ++part) {
+            atomicMax(most[part], floatBitsToUint(held[i][part]));
+        }
+    }
+    barrier();
+    vec4 most_held = vec4(uintBitsToFloat(most[0]), uintBitsToFloat(most[1]), uintBitsToFloat(most[2]),
+        uintBitsToFloat(most[3]));
+    ivec3 place = brick_place(index);
+    for (int i = first; i < samples; i += int(gl_WorkGroupSize.x)) {
+        ivec3 at = sample_at(i);
+        vec4 here = held[i];
+        vec4 share = here / max(most_held, vec4(1e-30));
+        imageStore(written_bricks, place + at, vec4(encoded(share.xyz), share.w));
+        // Of each eighth that the sample belongs to.
+        uvec3 low = uvec3(greaterThan(at, ivec3(4)));
+        uvec3 high = uvec3(greaterThanEqual(at, ivec3(4)));
+        // What one more voxel in a row between it and the next one would differ by from the line between both.
+        vec4 loss = lost * most_held;
+        for (int axis = 0; axis < 3; ++axis) {
+            if (at[axis] % 4 == 0) {
+                continue;
+            }
+            ivec3 step = ivec3(0);
+            step[axis] = 1;
+            loss = max(loss, finer
+                * abs(here - 0.5 * (held[sample_index(at - step)] + held[sample_index(at + step)])));
+        }
+        vec2 unseen = hidden * vec2(dot(vec2(clumped, 1.0) * here.yz, root.brightness.yz), here.w);
+        vec4 every = voxel * vec4(dot(loss.xyz, root.brightness), loss.w, unseen);
+        for (uint number = 0u; number < 8u; ++number) {
+            uvec3 step = eighth(number);
+            if (all(greaterThanEqual(step, low)) && all(lessThanEqual(step, high))) {
+                for (int kind = 0; kind < 4; ++kind) {
+                    atomicMax(losses[kind][number], floatBitsToUint(every[kind]));
+                }
+            }
+        }
+    }
+    barrier();
+    if (first != 0) {
+        return;
+    }
+    // Bulges are so dense in the middle that samples of large voxels miss most of it.
+    vec3 to_middle = axes * -middle;
+    for (int number = 0; number < 8; ++number) {
+        vec3 low = corner + 0.5 * width * vec3(eighth(number));
+        vec3 closest = clamp(to_middle, low, low + 0.5 * width);
+        float dense = round_stars(root.galaxy, middle + closest * axes, 0.25 * voxel);
+        float light = finer * voxel * root.brightness.x * (dense - most_held.x);
+        losses[0][number] = max(losses[0][number], floatBitsToUint(max(light, 0.0)));
+        brick.light_lost[number] = uintBitsToFloat(losses[0][number]);
+        brick.dust_lost[number] = uintBitsToFloat(losses[1][number]);
+        brick.light_hidden[number] = uintBitsToFloat(losses[2][number]);
+        brick.dust_hidden[number] = uintBitsToFloat(losses[3][number]);
+    }
+    // It shows from the next image on, for which the other shaders work out where it is from the camera.
+    gas.drawn[index].most = most_held;
+    gas.drawn[index].width = width;
+    if (is_first) {
+        brick.life = root.life;
+        brick.version = root.version;
+        brick.is_wanted = 1u;
+        gas.drawn[index].within = packed_within(0u, 0u, 1.0);
+        gas.drawn[index].most_around = vec4(0.0);
+        gas.bricks[index] = brick;
+        if (is_new) {
+            gas.bricks[brick.parent].children[eighth_number(uvec3(brick.cell & 1))] = index;
+        }
+        return;
+    }
+    // Children of it may be made at the same time, so the rest has to stay as it is.
+    gas.bricks[index].version = root.version;
+    gas.bricks[index].light_lost = brick.light_lost;
+    gas.bricks[index].dust_lost = brick.dust_lost;
+    gas.bricks[index].light_hidden = brick.light_hidden;
+    gas.bricks[index].dust_hidden = brick.dust_hidden;
+}

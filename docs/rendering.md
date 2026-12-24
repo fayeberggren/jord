@@ -4,33 +4,36 @@ Jord draws no triangles. For each pixel it follows a line of sight, called a ray
 the voxels until it meets one. The graphics card does all of it in compute shaders.
 
 Once everything has loaded, an image depends only on the world, the camera, and the window's
-size. A still camera therefore gives a still image.
+size. A still camera therefore gives a still image. The voxels of gas take up to about a second to
+get there.
 
 ## The steps of a frame
 
 ```mermaid
 flowchart LR
     O[Openness] --> S
-    B[Beams] --> R[Rays] --> G[Glow] --> D[Dots] --> S[Shading] --> F[Finding edges] --> M[Smoothing edges] --> T[Tracing edges] --> C[Copy to the window]
+    P[Places of gas] --> G
+    G --> N[New gas]
+    B[Beams] --> R[Rays] --> G[Gas] --> D[Dots] --> S[Shading] --> F[Finding edges] --> M[Smoothing edges] --> T[Tracing edges] --> C[Copy to the window]
 ```
 
 | Step | Shader | What it does |
 | --- | --- | --- |
+| Places of gas | [place_gas.comp](../shaders/place_gas.comp), [link_gas.comp](../shaders/link_gas.comp) | Finds out where the voxels of [gas](galaxies.md#voxels-of-gas) are from the camera |
 | Openness | [openness.comp](../shaders/openness.comp) | Measures how much of the space around the camera is solid, only where that has changed |
 | Beams | [trace_beams.comp](../shaders/trace_beams.comp) | Finds the stretch of each ray on which it could meet anything |
 | Rays | [trace.comp](../shaders/trace.comp) | Finds the voxel face behind each pixel |
-| Glow | [draw_glow.comp](../shaders/draw_glow.comp), [spread_glow.comp](../shaders/spread_glow.comp), [refine_glow.comp](../shaders/refine_glow.comp) | Adds up the [light of galaxies](galaxies.md#the-light-of-a-galaxy) for the pixels without a face |
+| Gas | [list_gas.comp](../shaders/list_gas.comp), [gather_gas.comp](../shaders/gather_gas.comp), [draw_gas.comp](../shaders/draw_gas.comp) | Adds up the [light of galaxies](galaxies.md#the-light-of-a-galaxy) and their dust for the pixels without a face |
 | Dots | [draw_dots.comp](../shaders/draw_dots.comp) | Adds up the light of single [stars](space.md#how-stars-look), and of galaxies too small to show more, in the same pixels |
+| New gas | [update_gas.comp](../shaders/update_gas.comp), [plan_gas.comp](../shaders/plan_gas.comp), [make_gas.comp](../shaders/make_gas.comp) | Makes the voxels of gas that the next image needs |
 | Shading | [shade.comp](../shaders/shade.comp) | Turns that face into a colour |
 | Finding edges | [find_edges.comp](../shaders/find_edges.comp) | Lists the pixels that an edge crosses |
 | Smoothing edges | [smooth_edges.comp](../shaders/smooth_edges.comp) | Works out from the faces around such a pixel how much of it each one fills |
 | Tracing edges | [trace_edges.comp](../shaders/trace_edges.comp) | Follows four more rays for each pixel that the faces do not explain |
 
-The first glow shader runs once for each image, and the other two twice: from squares of 4×4 pixels
-to squares of 2×2, and from those to single pixels. The dots come in 24 lists, one after the other:
-14 of stars and 10 of galaxies. The rays note for each tile of 8×8 pixels whether any of them has
-met nothing. In a tile where all have met ground, neither glow nor dots cost more than a look at
-that.
+The dots come in 24 lists, one after the other: 14 of stars and 10 of galaxies. The rays note for
+each tile of 8×8 pixels whether any of them has met nothing. In a tile where all have met ground,
+neither gas nor dots cost more than a look at that.
 
 The steps only meet in the images and lists they hand on. The rays leave behind which voxel
 face each pixel shows, and nothing in that step knows about light. Shadows, reflections, or

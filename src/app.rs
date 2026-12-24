@@ -190,8 +190,8 @@ pub fn run() -> Result<()> {
         let is_changed = traveller.update_stars()
             || traveller.is_passing()
             || update.changed
-            || renderer.is_unfinished();
-        if !is_changed && drawn == Some((traveller.camera, size)) {
+            || drawn != Some((traveller.camera, size));
+        if !is_changed && !renderer.is_unfinished()? {
             settled = Some((movement, size));
             continue;
         }

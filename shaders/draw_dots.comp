@@ -3,7 +3,7 @@
 // Adds the light of the dots of one list to the pixels that show the sky. O(1) for each dot, and
 // O(pixels that it has passed since the last image), at most `most_steps`.
 
-#include "wisps.glsl"
+#include "glow.glsl"
 #include "hit.glsl"
 #include "image.glsl"
 #include "sky.glsl"
@@ -13,10 +13,6 @@ layout(local_size_x = 64) in;
 const int most_steps = 128;
 // Less light than this leaves a pixel black.
 const float least_shown = 1e-4;
-// Behind dust that leaves less than e^-most_taken, nothing can be seen.
-const float most_taken = 7.0;
-// How bright the light around a dot counts as at least, encoded.
-const float least_brightness = 0.2;
 
 vec2 place_in_image(vec3 way)
 {
@@ -40,28 +36,6 @@ void add_dot(vec2 place, float width, vec3 brightness)
             }
         }
     }
-}
-// How much red, green, and blue light the dust on the way to a dot leaves, which is at a place in the
-// image, and so many parsecs away in the direction `ray`. O(parts).
-vec3 light_through_dust(vec2 place, vec3 ray, float distance)
-{
-    uint host = frame.host;
-    if (host >= frame.galaxy_count || frame.galaxies[host].reach == 0.0) {
-        return vec3(1.0);
-    }
-    Sightline sight = sightline(clamp(place, vec2(0.5), frame.image - 0.5), ray);
-    float taken = 0.0;
-    float begin = 0.0;
-    for (int i = 0; i < part_count && begin < distance && taken < most_taken; ++i) {
-        float end = part_end(i);
-        // The last one has no end.
-        float share = i == part_count - 1 ? 1.0 - exp(1.0 - distance / begin)
-            : min((distance - begin) / (end - begin), 1.0);
-        vec4 all = part_of(sight, i);
-        taken += share * all.w * gathered(sight, i, all, share * least_brightness);
-        begin = end;
-    }
-    return exp(-taken * dimming);
 }
 // The colour of a dot, of which the strongest part is one. O(1).
 vec3 colour_of(Dot seen, bool is_star)
@@ -126,7 +100,7 @@ void main()
             return;
         }
     }
-    vec3 left = light_through_dust(place, way / distance, distance * list.unit);
+    vec3 left = exp(-dust_before(clamp(place, vec2(0.0), frame.image), distance * list.unit) * dimming);
     vec3 colour = colour_of(seen, is_star) * left / left.r;
     light = (light + 1.0) * left.g - 1.0;
     if (light <= 0.0) {

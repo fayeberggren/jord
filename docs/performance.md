@@ -17,24 +17,26 @@ goal.
 
 | View | Rays | Sky and shading | Edges | Copy | Total |
 | --- | --- | --- | --- | --- | --- |
-| Standing, looking level | 1,67 | 1,23 | 0,56 | 0,04 | 3,50 |
-| Standing, looking 15° down | 1,83 | 1,17 | 0,59 | 0,04 | 3,63 |
-| Standing, looking 30° down | 2,00 | 1,09 | 0,63 | 0,04 | 3,76 |
-| 150 m up, looking 15° down | 1,97 | 1,05 | 0,52 | 0,04 | 3,58 |
-| 100 km up, looking 60° down | 2,58 | 0,69 | 0,20 | 0,04 | 3,51 |
-| 10 m underground, looking level | 2,85 | 1,52 | 1,05 | 0,04 | 5,46 |
-| Standing at a corner of the grid, looking level | 3,25 | 1,35 | 0,83 | 0,04 | 5,47 |
-| 10 m underground at a corner, looking level | 6,10 | 1,57 | 1,17 | 0,04 | 8,88 |
-| Standing, looking 60° up | 0,45 | 1,72 | 0,19 | 0,04 | 2,40 |
-| In space between planets | 0,19 | 1,55 | 0,07 | 0,04 | 1,85 |
-| Above a galaxy that fills the image | 0,19 | 1,83 | 0,07 | 0,04 | 2,13 |
+| Standing, looking level | 1,75 | 1,07 | 0,58 | 0,04 | 3,44 |
+| Standing, looking 15° down | 1,82 | 1,04 | 0,59 | 0,04 | 3,49 |
+| Standing, looking 30° down | 2,01 | 1,07 | 0,62 | 0,04 | 3,74 |
+| 150 m up, looking 15° down | 2,06 | 0,94 | 0,42 | 0,04 | 3,46 |
+| 100 km up, looking 60° down | 2,58 | 0,96 | 0,18 | 0,04 | 3,76 |
+| 10 m underground, looking level | 2,21 | 1,18 | 0,64 | 0,04 | 4,07 |
+| Standing at a corner of the grid, looking level | 3,77 | 1,12 | 0,87 | 0,04 | 5,80 |
+| 10 m underground at a corner, looking level | 5,05 | 1,10 | 0,56 | 0,04 | 6,75 |
+| Standing, looking 60° up | 0,37 | 0,91 | 0,15 | 0,04 | 1,47 |
+| In space between planets | 0,18 | 1,20 | 0,07 | 0,04 | 1,49 |
+| Above a galaxy that fills the image | 0,18 | 1,33 | 0,07 | 0,04 | 1,62 |
+| In the disc of a large galaxy, looking at its middle | 0,17 | 2,38 | 0,07 | 0,04 | 2,66 |
 
 *Rays* includes the [beams](rendering.md#following-a-ray), *Sky and shading* the
-[glow and the dots](rendering.md#the-steps-of-a-frame), and *Edges* all three steps that
+[gas and the dots](rendering.md#the-steps-of-a-frame), and *Edges* all three steps that
 [find and smooth them](rendering.md#edges). Measuring openness costs nothing while the camera
-stands still. The table leaves out the processor. For each frame it only moves the
-camera, decides what to load, and tells the graphics card what to do, which takes about 0,15
-milliseconds.
+stands still. While you fly or turn in the disc of a large galaxy, new [voxels of
+gas](galaxies.md#voxels-of-gas) add up to 0,4 milliseconds. The table leaves out the processor. For
+each frame it only moves the camera, decides what to load, and tells the graphics card what to do,
+which takes about 0,15 milliseconds.
 
 The card only runs as fast as its work calls for: at about 1,5 GHz while the game keeps up with a
 300 Hz screen. When it speeds up to between 3,0 and 3,1 GHz, the same work takes about 54 % of the
@@ -85,13 +87,14 @@ start, with the map of the galaxy there, takes about one second before that.
 
 ## Memory
 
-At the reference settings the game uses about 1,5 gigabytes of graphics memory at the start:
+At the reference settings the game uses about 1,8 gigabytes of graphics memory at the start:
 
 | What | Megabytes | Grows with |
 | --- | --- | --- |
 | Sectors | 872, in blocks of 67 | The area of ground in the boxes |
+| Voxels of gas | 216 | 65.536 bricks, 9³ samples of 4 bytes for each |
 | Maps of galaxies, swirls, and small clouds | 239 | 24 small maps, 3 large ones, and two cubes of 128³ places, with 8 bytes for each place |
-| Images and lists between the steps of a frame | 197 | Pixels, 54 bytes for each |
+| Images and lists between the steps of a frame | 241 | Pixels, 63 bytes for each |
 | Lists of stars and galaxies | 67, in blocks of that size | Stars around you, 16 bytes for each |
 | Up to four images shared with the compositor | 59 | Pixels, 4 bytes for each in each image |
 | Table of sectors | 59 | Levels, 64³ entries of 16 bytes for each |
@@ -114,9 +117,11 @@ On the graphics card, for each frame:
 | Light on ground with hidden hills, and on the smooth ball | O(16 slopes) | `relief_light` in [relief.glsl](../shaders/relief.glsl) |
 | Openness of a point | O(openness cubes), 14 | `openness_at` in [openness.glsl](../shaders/openness.glsl) |
 | Measuring openness | O(measurements that changed · 64 leaves) | [openness.comp](../shaders/openness.comp) |
-| Stars and small galaxies | O(8 stretches of dust) for each listed one in sight, of about 400.000 | [draw_dots.comp](../shaders/draw_dots.comp) |
-| Glow of galaxies | O(steps), at most 80 for each galaxy behind a pixel, for each square of 4×4 pixels that shows sky, and again for each smaller square or pixel where the glow is not smooth | `add_galaxy` in [glow.glsl](../shaders/glow.glsl) |
-| Small clouds in the galaxy around you | O(8 stretches · sizes of clouds) for each pixel that shows them | `light_with_wisps` in [wisps.glsl](../shaders/wisps.glsl) |
+| Stars and small galaxies | O(1) for each listed one in sight, of about 400.000 | [draw_dots.comp](../shaders/draw_dots.comp) |
+| Finding the voxels of gas in front | O(bricks in front of it) for each area of 32×32 pixels that shows sky | [list_gas.comp](../shaders/list_gas.comp) |
+| Adding up voxels of gas | O(voxels in front) for each square of 4×4 pixels, and for each pixel O(those that look narrower than 4 pixels) | [gather_gas.comp](../shaders/gather_gas.comp), [draw_gas.comp](../shaders/draw_gas.comp) |
+| Choosing which voxels of gas there are | O(places for bricks), 65.536 | [update_gas.comp](../shaders/update_gas.comp) |
+| Making voxels of gas | O(sizes of clouds) for each of the 9³ samples of a new brick | [make_gas.comp](../shaders/make_gas.comp) |
 | Finding edges | O(pixels · 4 neighbours) | [find_edges.comp](../shaders/find_edges.comp) |
 | Smoothing a pixel between near faces | O(16 places · 4 neighbours) | [smooth_edges.comp](../shaders/smooth_edges.comp) |
 | Tracing a pixel that this leaves | O(4 rays · steps), at most 64 steps each | [trace_edges.comp](../shaders/trace_edges.comp) |

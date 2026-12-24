@@ -33,7 +33,7 @@ wide.
 | Edits | 14 km from the camera | Only levels 0 to 6 hold them |
 | Stars as dots | About 150.000 at once, or magnitude 15 | More would cost more and look like noise |
 | Galaxies as dots | Magnitude 14 | More would cost more, and fainter ones are hardly visible |
-| Clouds in other galaxies than the one around you | No smaller than 1/2.048 of the map | Only one galaxy has [finer ones](galaxies.md#detail-down-to-a-pixel) |
+| Voxels of gas | 65.536 bricks at once | [Memory and time](galaxies.md#voxels-of-gas). Where there is more to see, voxels are larger |
 | Smallest planet | A radius of 2 m | The generator |
 | Sharpness of far levels | Up to 3.170 lines at 85° | Boxes of at most 60 sectors |
 

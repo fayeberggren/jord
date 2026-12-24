@@ -60,9 +60,13 @@ impl Location {
             units.clamp(i32::MIN.into(), i32::MAX.into()) as i32
         })
     }
+    /// The shortest way from another place to this one, in steps.
+    pub fn steps_from(self, other: Self) -> [i128; 3] {
+        std::array::from_fn(|i| self.0[i].wrapping_sub(other.0[i]))
+    }
     /// The shortest way from another place to this one, in metres.
     pub fn from(self, other: Self) -> Vector {
-        std::array::from_fn(|i| self.0[i].wrapping_sub(other.0[i]) as f64 / STEPS)
+        self.steps_from(other).map(|steps| steps as f64 / STEPS)
     }
 }
 

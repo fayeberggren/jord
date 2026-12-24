@@ -1,0 +1,32 @@
+#version 460
+
+// Finds out where the bricks of gas are from the camera, and how much each shows. O(1) for each brick that there
+// is room for.
+
+#include "gas.glsl"
+layout(local_size_x = 64) in;
+
+void main()
+{
+    uint index = gl_GlobalInvocationID.x;
+    if (index == 0u || index >= most_bricks || gas.bricks[index].life == 0u) {
+        return;
+    }
+    Brick brick = gas.bricks[index];
+    GasRoot root = frame.gas_roots[brick.galaxy];
+    if (brick.life != root.life) {
+        return;
+    }
+    vec3 camera = camera_in(root.galaxy, brick.cell, brick.level);
+    gas.nodes[index].camera = camera;
+    gas.drawn[index].camera = camera;
+    gas.drawn[index].galaxy = root.galaxy;
+    for (uint number = 0u; number < 8u; ++number) {
+        uint child = brick.children[number];
+        float share = child == 0u ? 0.0 : child_share(brick.needs[number], number, camera);
+        gas.nodes[index].shown[number] = share > 0.0 ? child | is_whole : 0u;
+        if (share > 0.0) {
+            gas.drawn[child].within = packed_within(index, number, share);
+        }
+    }
+}

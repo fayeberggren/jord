@@ -4,6 +4,7 @@
 use crate::{
     camera::Camera,
     frame::{Beyond, FRAME_BYTES, FrameUniform, GROUPS_OFFSET, JOBS_OFFSET},
+    gas::{BRICKS, Gas},
     glow::Glow,
     gpu::{Buffer, COLOUR, Gpu, Image, Reader, Result, STORAGE_IMAGES},
     level::{LEVELS, Patches, TABLE_ENTRIES, TableEntry, Update},
@@ -49,7 +50,7 @@ pub struct Output {
 /// GPU time of one frame in milliseconds.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GpuTime {
-    /// Measuring how much around the camera is solid.
+    /// Finding out where voxels of gas are, and measuring how much around the camera is solid.
     pub openness: f64,
     /// Finding what every pixel's ray hits.
     pub trace: f64,
@@ -79,6 +80,8 @@ struct Push {
 struct Compute {
     bindings: Bindings,
     fill_openness: Pipeline,
+    place_gas: Pipeline,
+    link_gas: Pipeline,
     trace_beams: Pipeline,
     draw: Draw,
 }
@@ -87,10 +90,13 @@ enum Draw {
     /// For [`Mode::Normal`].
     InSteps {
         trace: Pipeline,
-        draw_glow: Pipeline,
-        spread_glow: Pipeline,
-        refine_glow: Pipeline,
+        list_gas: Pipeline,
+        gather_gas: Pipeline,
+        draw_gas: Pipeline,
         draw_dots: Pipeline,
+        update_gas: Pipeline,
+        plan_gas: Pipeline,
+        make_gas: Pipeline,
         shade: Pipeline,
         find_edges: Pipeline,
         smooth_edges: Pipeline,
@@ -107,20 +113,35 @@ const WRITTEN_CUBES_BINDING: u32 = 3;
 const BEAMS_BINDING: u32 = 4;
 const SMOOTHED_BINDING: u32 = 5;
 const STARLIGHT_BINDING: u32 = 6;
-const WRITTEN_GLOW_BINDING: u32 = 7;
-const GLOW_BINDING: u32 = 8;
+const WRITTEN_BRICKS_BINDING: u32 = 7;
+const BRICKS_BINDING: u32 = 8;
 const SMALL_MAPS_BINDING: u32 = 9;
 const LARGE_MAPS_BINDING: u32 = 10;
 const SWIRLS_BINDING: u32 = 11;
 const OPEN_TILES_BINDING: u32 = 12;
-const WRITTEN_PARTS_BINDING: u32 = 13;
-const PARTS_BINDING: u32 = 14;
+const WRITTEN_WAYS_BINDING: u32 = 13;
+const WAYS_BINDING: u32 = 14;
 const WISPS_BINDING: u32 = 15;
-const _: () = assert!(openness::SCALES as u32 + 11 == STORAGE_IMAGES);
+const WRITTEN_DUST_BINDING: u32 = 16;
+const SMALL_WAYS_BINDING: u32 = 17;
+const _: () = assert!(openness::SCALES as u32 + 12 == STORAGE_IMAGES);
 
-/// Parts of the way through a galaxy, and layers of [`Targets::parts`].
-const PARTS: u32 = 8;
-const PART_LAYERS: u32 = PARTS + PARTS / 4 + 1;
+/// Pixels along each edge of the squares that share what large voxels of gas send, and how many slices of
+/// their ways [`Targets::ways`] has.
+const SQUARE: u32 = 4;
+const SLICES: u32 = 16;
+/// Pixels along each edge of the areas that share a list of large voxels of gas.
+const AREA: u32 = 32;
+/// Pieces of gas in a block of [`Targets::pieces`], and how many blocks there are: so many for each tile, which
+/// may take more or fewer, and others for images with few tiles.
+const BLOCK_PIECES: u32 = 64;
+const BLOCKS_PER_TILE: u32 = 2;
+const MORE_BLOCKS: u32 = 1 << 15;
+/// What comes first in [`Targets::tiles_gas`], and what each list has there.
+const TILES_GAS_BYTES: u64 = 8;
+const TILE_GAS_BYTES: u64 = 12;
+/// And a block, with the number of the next one.
+const BLOCK_BYTES: u64 = 4 * (BLOCK_PIECES as u64 + 1);
 
 /// Images and buffers that depend on the output's size.
 struct Targets {
@@ -135,10 +156,14 @@ struct Targets {
     open_tiles: Image,
     /// The light of everything beyond the bodies around the camera: red, green, and blue.
     starlight: [Image; 3],
-    /// That of galaxies that are more than dots, for squares of 4 and of 2 pixels along each edge.
-    glow: [Image; 2],
-    /// What the galaxy around the camera has at different distances, for squares of 4 pixels.
-    parts: Image,
+    /// What large voxels of gas send and take away up to different distances, for squares of pixels, and what
+    /// small ones take away.
+    ways: [Image; 2],
+    /// How much of the way of the ray through the middle of each square is in small voxels.
+    small_ways: Image,
+    /// Which voxels of gas are in front of each tile, in blocks of `pieces`.
+    tiles_gas: Buffer,
+    pieces: Buffer,
     /// What passes leave for later ones, ending in lists of pixels on edges.
     results: Buffer,
 }
@@ -167,6 +192,7 @@ pub struct Renderer {
     starlight: Starlight,
     /// Those of galaxies.
     textures: Textures,
+    gas: Gas,
     pool: vk::CommandPool,
     queries: vk::QueryPool,
     /// Counts finished frames.
@@ -193,6 +219,7 @@ const DISPATCH_READ: Use = (
     vk::PipelineStageFlags2::DRAW_INDIRECT,
     vk::AccessFlags2::INDIRECT_COMMAND_READ,
 );
+const HOST_READ: Use = (vk::PipelineStageFlags2::HOST, vk::AccessFlags2::HOST_READ);
 const COPY_READ: Use = (
     vk::PipelineStageFlags2::TRANSFER,
     vk::AccessFlags2::TRANSFER_READ,
@@ -205,17 +232,20 @@ const TILE: u32 = 8;
 /// The results of a frame that has found nothing yet: for each of the lists of pixels the
 /// dispatch of the pass that goes through it and its length, and then no camera in the
 /// ground. The lists follow.
-const NO_RESULTS: [u32; 17] = [0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0];
+const NO_RESULTS: [u32; 9] = [0, 1, 1, 0, 0, 1, 1, 0, 0];
 const LIST_BYTES: u64 = 16;
 
 /// Groups of a pass that covers an image.
 fn tiles(image: vk::Extent2D) -> [u32; 2] {
     [image.width, image.height].map(|size| size.div_ceil(TILE))
 }
-/// The size of an image with half as many pixels along each edge.
-fn half(image: vk::Extent2D) -> vk::Extent2D {
-    let [width, height] = [image.width, image.height].map(|size| size.div_ceil(2));
-    vk::Extent2D { width, height }
+/// Groups of a pass over areas of an image.
+fn areas(image: vk::Extent2D) -> [u32; 2] {
+    [image.width, image.height].map(|size| size.div_ceil(AREA))
+}
+/// Blocks of pieces of gas that there are for an image.
+fn blocks(image: vk::Extent2D) -> u32 {
+    tiles(image).iter().product::<u32>() * BLOCKS_PER_TILE + MORE_BLOCKS
 }
 /// Beams through the corners of an image's tiles and one more on every side.
 fn beams(image: vk::Extent2D) -> [u32; 2] {
@@ -243,29 +273,36 @@ impl Renderer {
                 (Kind::Storage, 1),
                 (Kind::Storage, 1),
                 (Kind::Storage, 3),
-                (Kind::Storage, 2),
-                (ending, 2),
-                (exact, 1),
-                (exact, 1),
-                (repeated, 1),
-                (Kind::Storage, 1),
                 (Kind::Storage, 1),
                 (ending, 1),
+                (exact, 1),
+                (exact, 1),
                 (repeated, 1),
+                (Kind::Storage, 1),
+                (Kind::Storage, 1),
+                (ending, 2),
+                (repeated, 1),
+                (Kind::Storage, 1),
+                (Kind::Storage, 1),
             ],
             size_of::<Push>(),
         )?;
         let compute = |code: &[u32]| Pipeline::compute(&bindings, code, mode as u32);
         let compute = Compute {
             fill_openness: compute(shader!("openness.comp"))?,
+            place_gas: compute(shader!("place_gas.comp"))?,
+            link_gas: compute(shader!("link_gas.comp"))?,
             trace_beams: compute(shader!("trace_beams.comp"))?,
             draw: match mode {
                 Mode::Normal => Draw::InSteps {
                     trace: compute(shader!("trace.comp"))?,
-                    draw_glow: compute(shader!("draw_glow.comp"))?,
-                    spread_glow: compute(shader!("spread_glow.comp"))?,
-                    refine_glow: compute(shader!("refine_glow.comp"))?,
+                    list_gas: compute(shader!("list_gas.comp"))?,
+                    gather_gas: compute(shader!("gather_gas.comp"))?,
+                    draw_gas: compute(shader!("draw_gas.comp"))?,
                     draw_dots: compute(shader!("draw_dots.comp"))?,
+                    update_gas: compute(shader!("update_gas.comp"))?,
+                    plan_gas: compute(shader!("plan_gas.comp"))?,
+                    make_gas: compute(shader!("make_gas.comp"))?,
                     shade: compute(shader!("shade.comp"))?,
                     find_edges: compute(shader!("find_edges.comp"))?,
                     smooth_edges: compute(shader!("smooth_edges.comp"))?,
@@ -309,14 +346,18 @@ impl Renderer {
                 (compute.bindings).write(binding, &views);
             }
             let textures = Textures::new(&gpu)?;
+            let gas = Gas::new(&gpu)?;
+            begin_image(&gpu, &gas.image)?;
             for (binding, image) in [
                 (SMALL_MAPS_BINDING, &textures.small.image),
                 (LARGE_MAPS_BINDING, &textures.large.image),
                 (SWIRLS_BINDING, &textures.swirls),
                 (WISPS_BINDING, &textures.wisps),
+                (WRITTEN_BRICKS_BINDING, &gas.image),
             ] {
                 (compute.bindings).write(binding, &[image.view]);
             }
+            (compute.bindings).write(BRICKS_BINDING, &[gas.read.handle]);
             let slots = (commands.into_iter())
                 .map(|commands| {
                     Ok(Slot {
@@ -339,6 +380,7 @@ impl Renderer {
                 table,
                 starlight: Starlight::new(gpu.clone()),
                 textures,
+                gas,
                 pool,
                 queries,
                 timeline,
@@ -357,9 +399,13 @@ impl Renderer {
         })
     }
 
-    /// Whether another frame would look different even if nothing changes.
-    pub fn is_unfinished(&self) -> bool {
-        self.openness.is_unfinished() || self.textures.is_changing()
+    /// Whether another frame would look different even if nothing changes. Waits for the last one.
+    pub fn is_unfinished(&self) -> Result<bool> {
+        if self.openness.is_unfinished() || self.textures.is_changing() {
+            return Ok(true);
+        }
+        self.wait_until_unfinished(0)?;
+        Ok(self.gas.is_unfinished())
     }
 
     /// Waits until at most `count` submitted frames are unfinished.
@@ -388,15 +434,21 @@ impl Renderer {
         };
         let cleared = storage | vk::ImageUsageFlags::TRANSFER_DST;
         let starlight = || image(vk::Format::R32_UINT, cleared);
-        let squares = [half(half(extent)), half(extent)];
-        let glow = |extent: vk::Extent2D| {
-            let format = vk::Format::R16G16B16A16_SFLOAT;
-            let usage = cleared | vk::ImageUsageFlags::SAMPLED;
-            Image::new(&self.gpu, extent.into(), format, usage)
+        let squares = [extent.width, extent.height].map(|size| size.div_ceil(SQUARE));
+        let ways = |format| {
+            let [width, height] = squares;
+            let extent = vk::Extent3D {
+                width,
+                height,
+                depth: SLICES,
+            };
+            let usage = storage | vk::ImageUsageFlags::SAMPLED;
+            Image::new(&self.gpu, extent, format, usage)
         };
-        // Two lists of pixels, and two of squares of the glow.
-        let count = |extent: vk::Extent2D| u64::from(extent.width * extent.height);
-        let listed = 2 * count(extent) + squares.map(count).iter().sum::<u64>();
+        let tile_count = u64::from(tiles(extent).iter().product::<u32>());
+        let area_count = u64::from(areas(extent).iter().product::<u32>());
+        // Two lists of pixels.
+        let listed = 2 * u64::from(extent.width * extent.height);
         // In the formats that the shaders declare.
         let targets = Targets {
             extent,
@@ -406,13 +458,20 @@ impl Renderer {
             beams: small(beams(extent), vk::Format::R32G32_SFLOAT)?,
             open_tiles: small(tiles(extent), vk::Format::R32_UINT)?,
             starlight: [starlight()?, starlight()?, starlight()?],
-            glow: [glow(squares[0])?, glow(squares[1])?],
-            parts: Image::with_levels(
+            ways: [
+                ways(vk::Format::R16G16B16A16_SFLOAT)?,
+                ways(vk::Format::R16_SFLOAT)?,
+            ],
+            small_ways: small(squares, vk::Format::R32_SFLOAT)?,
+            tiles_gas: Buffer::new(
                 &self.gpu,
-                squares[0].into(),
-                vk::Format::R16G16B16A16_SFLOAT,
-                storage | vk::ImageUsageFlags::SAMPLED,
-                [1, PART_LAYERS],
+                TILES_GAS_BYTES + (tile_count + area_count) * TILE_GAS_BYTES,
+                Reader::Gpu,
+            )?,
+            pieces: Buffer::new(
+                &self.gpu,
+                u64::from(blocks(extent)) * BLOCK_BYTES,
+                Reader::Gpu,
             )?,
             results: Buffer::new(
                 &self.gpu,
@@ -421,7 +480,7 @@ impl Renderer {
             )?,
         };
         let starlight = targets.starlight.each_ref().map(|image| image.view);
-        let glow = targets.glow.each_ref().map(|image| image.view);
+        let ways = targets.ways.each_ref().map(|image| image.view);
         let bindings = [
             (COLOUR_BINDING, &[targets.colour.view][..]),
             (HITS_BINDING, &[targets.hits.view]),
@@ -429,10 +488,10 @@ impl Renderer {
             (OPEN_TILES_BINDING, &[targets.open_tiles.view]),
             (SMOOTHED_BINDING, &[targets.smoothed.view]),
             (STARLIGHT_BINDING, &starlight),
-            (WRITTEN_GLOW_BINDING, &glow),
-            (GLOW_BINDING, &glow),
-            (WRITTEN_PARTS_BINDING, &[targets.parts.view]),
-            (PARTS_BINDING, &[targets.parts.view]),
+            (WRITTEN_WAYS_BINDING, &ways[..1]),
+            (WRITTEN_DUST_BINDING, &ways[1..]),
+            (WAYS_BINDING, &ways),
+            (SMALL_WAYS_BINDING, &[targets.small_ways.view]),
         ];
         for (binding, images) in bindings {
             // SAFETY: the wait above means that no frame uses the set, and the images
@@ -485,7 +544,9 @@ impl Renderer {
         let visible = |level| streamer.visible(level);
         let jobs = self.openness.advance(position, visible, &update.replaced);
         let image = [targets.extent.width, targets.extent.height];
-        let glow = Glow::new(camera, sky, image, |galaxy| self.textures.shown(galaxy));
+        let shown = |galaxy| self.textures.shown(galaxy);
+        let glow = Glow::new(camera, sky, image, shown, &mut self.gas.roots);
+        let gas = [&self.gas.buffer, &targets.tiles_gas, &targets.pieces];
         let uniform = FrameUniform::new(
             camera,
             sky,
@@ -493,7 +554,11 @@ impl Renderer {
             streamer,
             self.table.address,
             self.openness.uniform(position),
-            Beyond { dots, glow },
+            Beyond {
+                dots,
+                glow,
+                gas: gas.map(|buffer| buffer.address),
+            },
         );
         let slot = &mut self.slots[index];
         // SAFETY: the wait above means that no frame reads this slot's buffer.
@@ -652,16 +717,21 @@ impl Recording<'_> {
         }
         self.timestamp(0, vk::PipelineStageFlags2::TOP_OF_PIPE);
         self.prepare(patches, copies);
+        self.over_bricks(&compute.place_gas);
+        self.over_bricks(&compute.link_gas);
         self.fill_openness(jobs);
         self.timestamp(1, COMPUTE_WRITE.0);
         self.find_ranges();
         match &compute.draw {
             Draw::InSteps {
                 trace,
-                draw_glow,
-                spread_glow,
-                refine_glow,
+                list_gas,
+                gather_gas,
+                draw_gas,
                 draw_dots,
+                update_gas,
+                plan_gas,
+                make_gas,
                 shade,
                 find_edges,
                 smooth_edges,
@@ -669,14 +739,12 @@ impl Recording<'_> {
             } => {
                 self.over_image(trace);
                 self.timestamp(2, COMPUTE_WRITE.0);
-                let small = half(self.targets.extent);
-                self.over(draw_glow, tiles(half(small)), 0);
-                // First those for small squares, and then those for pixels.
-                self.over(spread_glow, tiles(small), 0);
-                self.over_list(2, refine_glow, 0);
-                self.over(spread_glow, tiles(self.targets.extent), 1);
-                self.over_list(3, refine_glow, 1);
+                self.over(list_gas, areas(self.targets.extent), 0);
+                self.over(gather_gas, areas(self.targets.extent), 0);
+                self.over_image(draw_gas);
                 self.over_dots(draw_dots);
+                self.over_bricks(update_gas);
+                self.make_gas(plan_gas, make_gas);
                 self.over_image(shade);
                 self.timestamp(3, COMPUTE_WRITE.0);
                 self.over_image(find_edges);
@@ -722,7 +790,34 @@ impl Recording<'_> {
         }
         let nothing = NO_RESULTS.map(u32::to_ne_bytes);
         write(&self.targets.results, 0, nothing.as_flattened());
+        // No blocks of pieces are taken yet, of those that there are.
+        let blocks = [0, blocks(self.targets.extent)].map(u32::to_ne_bytes);
+        write(&self.targets.tiles_gas, 0, blocks.as_flattened());
         self.memory(&[COPY_WRITE], &[COMPUTE_READ, COMPUTE_WRITE]);
+    }
+
+    /// Runs a pass over all places for bricks of gas, after all that came before.
+    fn over_bricks(&self, pass: &Pipeline) {
+        /// Bricks in a group. Matches the shader.
+        const GROUP: u32 = 64;
+        self.memory(&[COMPUTE_WRITE], &[COMPUTE_READ, COMPUTE_WRITE]);
+        self.bind(pass, 0, 0);
+        self.dispatch([BRICKS.div_ceil(GROUP), 1]);
+    }
+    /// Makes the bricks of gas that this image was found to need, for the next one.
+    fn make_gas(&self, plan: &Pipeline, make: &Pipeline) {
+        self.memory(&[COMPUTE_WRITE], &[COMPUTE_READ, COMPUTE_WRITE]);
+        self.bind(plan, 0, 0);
+        self.dispatch([1, 1]);
+        // The processor reads whether the gas is unfinished.
+        self.memory(
+            &[COMPUTE_WRITE],
+            &[COMPUTE_READ, COMPUTE_WRITE, DISPATCH_READ, HOST_READ],
+        );
+        self.bind(make, 0, 0);
+        let (device, buffer) = (&self.renderer.gpu.device, &self.renderer.gas.buffer);
+        // SAFETY: guaranteed by the maker. The buffer begins with the dispatch.
+        unsafe { device.cmd_dispatch_indirect(self.commands, buffer.handle, 0) };
     }
 
     /// The jobs are sorted by their scale.
@@ -747,7 +842,9 @@ impl Recording<'_> {
                 (&targets.hits, COMPUTE_READ),
                 (&targets.beams, COMPUTE_READ),
                 (&targets.open_tiles, COMPUTE_READ),
-                (&targets.parts, COMPUTE_READ),
+                (&targets.ways[0], COMPUTE_READ),
+                (&targets.ways[1], COMPUTE_READ),
+                (&targets.small_ways, COMPUTE_READ),
             ]
             .map(|(image, before)| image_barrier(image.handle, new, before, COMPUTE_WRITE)),
         );
@@ -758,13 +855,11 @@ impl Recording<'_> {
 
     /// Leaves none of the light that the last frame has seen beyond the bodies.
     fn empty_starlight(&self) {
-        let [red, green, blue] = &self.targets.starlight;
-        let [large, small] = &self.targets.glow;
-        let images = [red, green, blue, large, small].map(|image| image.handle);
+        let images = (self.targets.starlight.each_ref()).map(|image| image.handle);
         let new = [vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL];
         self.images(&images.map(|image| image_barrier(image, new, COMPUTE_READ, COPY_WRITE)));
         for image in images {
-            // SAFETY: guaranteed by the maker. All bits are zero for numbers of both kinds.
+            // SAFETY: guaranteed by the maker.
             unsafe {
                 self.renderer.gpu.device.cmd_clear_color_image(
                     self.commands,
@@ -930,6 +1025,23 @@ fn image_barrier(
         .subresource_range(COLOUR)
 }
 
+/// Brings a new image into the layout it always stays in.
+///
+/// # Safety
+/// Only this thread uses the queue.
+unsafe fn begin_image(gpu: &Gpu, image: &Image) -> Result<()> {
+    let layouts = [vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL];
+    let barrier = [image_barrier(
+        image.handle,
+        layouts,
+        Use::default(),
+        COMPUTE_WRITE,
+    )];
+    let info = vk::DependencyInfo::default().image_memory_barriers(&barrier);
+    // SAFETY: the image is new, and the caller guarantees the rest.
+    unsafe { gpu.run_now(|device, commands| device.cmd_pipeline_barrier2(commands, &info)) }
+}
+
 /// The images of [`Openness`], in the layout they always stay in.
 fn openness_cubes(gpu: &Arc<Gpu>) -> Result<Vec<Image>> {
     let extent = vk::Extent3D {
@@ -960,7 +1072,10 @@ mod tests {
     fn results_and_constants_match_the_shaders() {
         glsl::assert_constants(&[
             ("tile", TILE.into()),
-            ("part_count", PARTS.into()),
+            ("square", SQUARE.into()),
+            ("area", AREA.into()),
+            ("slices", SLICES.into()),
+            ("block_pieces", BLOCK_PIECES.into()),
             ("reference_mode", Mode::Reference as u32 as f64),
             ("steps_mode", Mode::Steps as u32 as f64),
         ]);
@@ -971,5 +1086,8 @@ mod tests {
         // Whether the camera is inside comes last.
         assert_eq!(fields[1].offset, size - 4);
         assert_eq!(glsl::layout("PixelList").1 as u64, LIST_BYTES);
+        assert_eq!(glsl::layout("TilesGas").1 as u64, TILES_GAS_BYTES);
+        assert_eq!(glsl::layout("TileGas").1 as u64, TILE_GAS_BYTES);
+        assert_eq!(glsl::layout("Block").1 as u64, BLOCK_BYTES);
     }
 }

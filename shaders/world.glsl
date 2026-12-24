@@ -1,6 +1,6 @@
 // The loaded world as the GPU sees it, and lookups into it. The layouts match
 // src/frame.rs, src/openness.rs, src/renderer.rs, src/streaming.rs, src/sector.rs, src/surface.rs,
-// src/starlight.rs, and src/glow.rs.
+// src/starlight.rs, src/glow.rs, and src/gas.rs.
 //
 // The planet lies in memory as a flat map, on which full-size voxels are cubes of size one.
 // Positions there count from the camera, along x and z of the map and upwards along y. The
@@ -138,6 +138,10 @@ struct Galaxy {
     vec3 axes[3];            // Along those that count for stars.
     float bounds;            // Nothing that can be seen is further from its middle.
     vec3 camera;
+    // Where the camera is from a corner of its largest brick, along the axes that count for stars: numbers
+    // of 128 bits that count steps of 2^-32 metres.
+    uvec4 corner[3];
+    uint gas_root;           // Which of the frame's has that brick.
     float share;             // How much of its light it gives. The rest is that of a dot.
     // How much light a pixel shows for each parsec that is as full of old stars, of young ones, and
     // of shining hydrogen as the space around the sun, and from how many parsecs away half of that of
@@ -159,10 +163,43 @@ struct Galaxy {
     vec2 bar_turn;
     float halo_density;
     float halo_size;
-    vec2 small_map;          // The layer that holds the map, and how much of it shows.
+    vec2 small_map;          // The layer that holds the map, and one, or zero without a map.
     vec2 large_map;
     uint profile[2 * profile_steps];
 };
+// All bricks of gas, as in gas.glsl.
+layout(buffer_reference) buffer Gas;
+// The largest brick of a galaxy, as in src/gas.rs.
+struct GasRoot {
+    uint galaxy;             // Which one it is among those of the frame.
+    uint life;               // Zero without any, and another number for each galaxy that takes its place.
+    uint version;            // Another number whenever the galaxy looks different.
+    uint level;
+    // How bright a parsec is that is as full of old stars, of young ones, and of shining hydrogen as the
+    // space around the sun, and how much of that is shown.
+    vec3 brightness;
+    float exposure;
+};
+// Which small voxels are in front of each tile of the image, and which large ones in front of each area, the closest
+// ones first, with the brick and the eighth of it that each piece is, as in gas.glsl. Each list takes as many blocks as it needs.
+const uint block_pieces = 64u;
+struct Block {
+    uint pieces[block_pieces];
+    uint next;               // The one with the pieces after these.
+};
+struct TileGas {
+    uint count;
+    uint first_block;
+    // How much light gets to the camera from there in the mean, or less than zero where the ground hides all of
+    // it. Only for tiles.
+    float light;
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer TilesGas {
+    uint block_count;        // Those that are taken,
+    uint blocks_there;       // and those that there are.
+    TileGas lists[];         // One for each tile, and then one for each area.
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer Pieces { Block blocks[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Frame {
     vec3 right;              // Scaled so that the image spans -1 to 1.
     float radius;            // Of the planet at sea level, in voxels as high as there.
@@ -194,11 +231,15 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Fra
     // The camera's directions along the axes that count for stars: right, down, and forward. The
     // first two are as long as something that is as far away as wide has pixels.
     vec3 star_axes[3];
-    vec3 wisps[wisps_sizes]; // Where the camera is in the cube of `wisps.glsl` for each size.
+    vec3 wisps[wisps_sizes]; // Where the camera is in the cube of `contents.glsl` for each size.
     uint galaxy_count;
     uint host;               // Which galaxy the stars belong to, or no number of one.
     float smallest_galaxy;   // Those that look no larger than so many radians are dots.
     Galaxy galaxies[most_galaxies]; // The closest one comes first.
+    GasRoot gas_roots[most_galaxies];
+    Gas gas_bricks;
+    TilesGas tiles_gas;
+    Pieces pieces;
     Level levels[level_count];
     Scale scales[scale_count];
     Contents groups[level_count * groups * groups * groups];
@@ -211,7 +252,7 @@ struct PixelList {
 };
 // What passes leave for later ones of the same frame.
 layout(buffer_reference, scalar, buffer_reference_align = 8) buffer Results {
-    PixelList lists[4];
+    PixelList lists[2];
     uint is_camera_inside;   // Solid ground.
     uint listed[];           // One list after the other, as `packed_edge` stores pixels.
 };
@@ -219,7 +260,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) buffer Results {
 layout(push_constant, scalar) uniform Push {
     Frame frame;
     Results results;
-    uint scale_index;        // Or that of a list of dots, or of a size of squares of the glow.
+    uint scale_index;        // Or that of a list of dots.
     uint first_job;
 };
 

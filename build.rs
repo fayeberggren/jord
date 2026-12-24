@@ -1,13 +1,18 @@
 use std::{env, path::PathBuf, process::Command};
 
-const SHADERS: [&str; 12] = [
+const SHADERS: [&str; 17] = [
     "openness.comp",
     "trace_beams.comp",
     "trace.comp",
-    "draw_glow.comp",
-    "spread_glow.comp",
-    "refine_glow.comp",
+    "place_gas.comp",
+    "link_gas.comp",
+    "list_gas.comp",
+    "gather_gas.comp",
+    "draw_gas.comp",
     "draw_dots.comp",
+    "update_gas.comp",
+    "plan_gas.comp",
+    "make_gas.comp",
     "shade.comp",
     "find_edges.comp",
     "smooth_edges.comp",

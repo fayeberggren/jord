@@ -144,14 +144,16 @@ impl Headless {
         let place = self.system.place(self.body, camera.position);
         self.galaxies.complete(place);
         self.stars.complete(self.galaxies.host(), place);
-        loop {
-            self.stream(camera)?;
-            // Loading only needs frames to pass, not to be seen.
-            self.render(camera, THUMBNAIL)?;
-            if !self.streamer.is_loading() && !self.renderer.is_unfinished() {
-                break;
+        // The ground only needs frames to pass, but gas also what they look like.
+        for extent in [THUMBNAIL, self.extent] {
+            loop {
+                self.stream(camera)?;
+                self.render(camera, extent)?;
+                if !self.streamer.is_loading() && !self.renderer.is_unfinished()? {
+                    break;
+                }
+                std::thread::sleep(LOADING_PACE);
             }
-            std::thread::sleep(LOADING_PACE);
         }
         println!("loaded in {:.2} s", start.elapsed().as_secs_f64());
         Ok(())
