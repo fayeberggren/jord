@@ -30,7 +30,7 @@ pub struct Bindings {
     pub set: vk::DescriptorSet,
 }
 impl Bindings {
-    /// `kinds` gives the images of each binding and how many there are.
+    /// `kinds` gives the images of each binding and how many there are. Samplers have to outlive it.
     pub fn new(gpu: &Arc<Gpu>, kinds: &[(Kind, u32)], push_bytes: usize) -> Result<Self> {
         let stage = vk::ShaderStageFlags::COMPUTE;
         let sizes: Vec<_> = kinds
@@ -40,14 +40,26 @@ impl Bindings {
                 descriptor_count: *count,
             })
             .collect();
+        // The driver can put samplers into the code of shaders when the layout has them.
+        let samplers: Vec<_> = kinds
+            .iter()
+            .map(|(kind, count)| match kind {
+                Kind::Storage => Vec::new(),
+                Kind::Sampled(sampler) => vec![*sampler; *count as usize],
+            })
+            .collect();
         let bindings: Vec<_> = (0..)
-            .zip(kinds)
-            .map(|(index, (kind, count))| {
-                vk::DescriptorSetLayoutBinding::default()
+            .zip(kinds.iter().zip(&samplers))
+            .map(|(index, ((kind, count), samplers))| {
+                let binding = vk::DescriptorSetLayoutBinding::default()
                     .binding(index)
                     .descriptor_type(kind.descriptor())
                     .descriptor_count(*count)
-                    .stage_flags(stage)
+                    .stage_flags(stage);
+                match kind {
+                    Kind::Storage => binding,
+                    Kind::Sampled(_) => binding.immutable_samplers(samplers),
+                }
             })
             .collect();
         // SAFETY: create infos outlive their calls, and `result` releases what was
@@ -99,16 +111,12 @@ impl Bindings {
     /// No submitted frame uses the set, and the images outlive those that will.
     pub unsafe fn write(&self, binding: u32, images: &[vk::ImageView]) {
         let kind = self.kinds[binding as usize];
-        let sampler = match kind {
-            Kind::Storage => vk::Sampler::null(),
-            Kind::Sampled(sampler) => sampler,
-        };
         let images: Vec<_> = images
             .iter()
-            .map(|image_view| vk::DescriptorImageInfo {
-                sampler,
-                image_view: *image_view,
-                image_layout: vk::ImageLayout::GENERAL,
+            .map(|image_view| {
+                vk::DescriptorImageInfo::default()
+                    .image_view(*image_view)
+                    .image_layout(vk::ImageLayout::GENERAL)
             })
             .collect();
         let write = vk::WriteDescriptorSet::default()
