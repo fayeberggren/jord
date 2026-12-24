@@ -16,6 +16,12 @@ shared uint losses[4][8];
 // What 8 bits lose at most of a sample next to the brightest one in the brick: half a step, which for all but
 // dust is smaller where there is little.
 const vec4 lost = vec4(0.04, 0.04, 0.04, 0.5) / 255.0;
+// Where light is even, that is the same for all voxels in a row, so it adds up along this many of them.
+const float in_row = 8.0;
+// Places along each edge of a brick at which the middle of the disc is looked at in voxels that are so many times
+// smaller.
+const int looks = 16;
+const float look = 8.0 / float(looks);
 // Of how much a sample differs from its neighbours, half is about what one between them does.
 const float finer = 0.5;
 
@@ -27,6 +33,40 @@ ivec3 sample_at(int index)
 int sample_index(ivec3 at)
 {
     return (at.z * brick_samples + at.y) * brick_samples + at.x;
+}
+
+// What voxels that are smaller show of the disc in a brick, but its own do not: a lone bright cloud in one that has
+// little else is hardly anything in the mean. O(looks^2).
+void look_closer(uint galaxy, vec3 corner, float voxel, vec3 middle, mat3 axes, vec3 brightness)
+{
+    vec3 up = axes[2];
+    vec3 steep = abs(up);
+    int through = steep.x > max(steep.y, steep.z) ? 0 : steep.y > steep.z ? 1 : 2;
+    int along = (through + 1) % 3;
+    int across = (through + 2) % 3;
+    float wide = look * voxel;
+    float hidden = hidden_clouds(galaxy, wide);
+    float own_hidden = hidden_clouds(galaxy, voxel);
+    for (int i = int(gl_LocalInvocationID.x); i < looks * looks; i += int(gl_WorkGroupSize.x)) {
+        vec3 at;
+        at[along] = (float(i % looks) + 0.5) * wide;
+        at[across] = (float(i / looks) + 0.5) * wide;
+        at[through] = 0.0;
+        // Up to the middle of the disc, which is a little higher in some places than in others.
+        for (int step = 0; step < 2; ++step) {
+            vec3 place = middle + (corner + at) * axes;
+            at[through] += (middle_at(galaxy, place.xy).x - place.z) / up[through];
+        }
+        if (at[through] < 0.0 || at[through] >= 8.0 * voxel) {
+            continue;
+        }
+        vec3 way = (corner + at) * axes;
+        vec4 missed = finer * voxel * abs(contents_at(galaxy, middle + way, way, wide, voxel, hidden)
+            - contents_at(galaxy, middle + way, way, voxel, voxel, own_hidden));
+        uint number = eighth_number(uvec3(greaterThanEqual(at, vec3(4.0 * voxel))));
+        atomicMax(losses[0][number], floatBitsToUint(dot(missed.xyz, brightness)));
+        atomicMax(losses[1][number], floatBitsToUint(missed.w));
+    }
 }
 
 void main()
@@ -80,7 +120,7 @@ void main()
     float hidden = hidden_clouds(root.galaxy, voxel);
     for (int i = first; i < samples; i += int(gl_WorkGroupSize.x)) {
         vec3 way = (corner + voxel * vec3(sample_at(i))) * axes;
-        held[i] = max(contents_at(root.galaxy, middle + way, way, voxel, hidden), vec4(0.0));
+        held[i] = max(contents_at(root.galaxy, middle + way, way, voxel, voxel, hidden), vec4(0.0));
         for (int part = 0; part < 4; ++part) {
             atomicMax(most[part], floatBitsToUint(held[i][part]));
         }
@@ -98,7 +138,7 @@ void main()
         uvec3 low = uvec3(greaterThan(at, ivec3(4)));
         uvec3 high = uvec3(greaterThanEqual(at, ivec3(4)));
         // What one more voxel in a row between it and the next one would differ by from the line between both.
-        vec4 loss = lost * most_held;
+        vec4 loss = in_row * lost * most_held;
         for (int axis = 0; axis < 3; ++axis) {
             if (at[axis] % 4 == 0) {
                 continue;
@@ -119,18 +159,22 @@ void main()
             }
         }
     }
+    look_closer(root.galaxy, corner, voxel, middle, axes, root.brightness);
     barrier();
     if (first != 0) {
         return;
     }
-    // Bulges are so dense in the middle that samples of large voxels miss most of it.
+    // Bulges are so dense in the middle that samples of large voxels miss most of it. How large those have to be that
+    // show it is not known, so what counts is the most that two of any size in a row would show.
     vec3 to_middle = axes * -middle;
     for (int number = 0; number < 8; ++number) {
         vec3 low = corner + 0.5 * width * vec3(eighth(number));
         vec3 closest = clamp(to_middle, low, low + 0.5 * width);
-        float dense = round_stars(root.galaxy, middle + closest * axes, 0.25 * voxel);
-        float light = finer * voxel * root.brightness.x * (dense - most_held.x);
-        losses[0][number] = max(losses[0][number], floatBitsToUint(max(light, 0.0)));
+        for (float wide = 0.25 * voxel; wide > 0.001 * voxel; wide *= 0.25) {
+            float dense = round_stars(root.galaxy, middle + closest * axes, wide);
+            float light = 2.0 * wide * root.brightness.x * (dense - most_held.x);
+            losses[0][number] = max(losses[0][number], floatBitsToUint(max(light, 0.0)));
+        }
         brick.light_lost[number] = uintBitsToFloat(losses[0][number]);
         brick.dust_lost[number] = uintBitsToFloat(losses[1][number]);
         brick.light_hidden[number] = uintBitsToFloat(losses[2][number]);

@@ -93,10 +93,10 @@ float shining(float more, float hidden)
     float further = exp(sqrt(3.0 * hidden));
     return (4.0 * shining(more) + shining(more * further) + shining(more / further)) / 6.0;
 }
-// The mean of a voxel that is so wide around a place: old stars, young ones, and shining hydrogen relative to
-// around the sun, and how much light dust takes away for each parsec. `hidden` is from `hidden_clouds`.
-// O(sizes).
-vec4 contents_at(uint galaxy, vec3 place, vec3 way, float wide, float hidden)
+// The mean of a voxel that is so wide along the disc and so high around a place: old stars, young ones, and shining
+// hydrogen relative to around the sun, and how much light dust takes away for each parsec. `hidden` is from
+// `hidden_clouds`. O(sizes).
+vec4 contents_at(uint galaxy, vec3 place, vec3 way, float wide, float high, float hidden)
 {
     float bounds = frame.galaxies[galaxy].bounds;
     // Nothing ends all at once.
@@ -107,7 +107,7 @@ vec4 contents_at(uint galaxy, vec3 place, vec3 way, float wide, float hidden)
     vec4 all = vec4(round_stars(galaxy, place, wide), 0.0, 0.0, 0.0);
     vec2 middle = middle_at(galaxy, place.xy);
     float level = (place.z - middle.x) / middle.y;
-    float rise = 0.5 * wide / middle.y;
+    float rise = 0.5 * high / middle.y;
     if (frame.galaxies[galaxy].reach == 0.0 || abs(level) - rise > 8.0 * thick_height) {
         return inside * all;
     }

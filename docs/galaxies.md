@@ -157,11 +157,18 @@ them in bricks of 8×8×8:
 - Each eighth of a brick can have a brick of its own, with voxels half as wide, and so on down to
   the smallest ones.
 
-The graphics card makes these bricks while you fly. After each image,
-[update_gas.comp](../shaders/update_gas.comp) works out for each eighth how much the image loses
-without smaller voxels: how much light and dust they would change, how much of that gets through the
-dust in front of it, and how bright the sky is there. If that is more than about a fiftieth of the
-light in a pixel, [make_gas.comp](../shaders/make_gas.comp) makes a brick for it. Voxels that look
+The graphics card makes these bricks while you fly.
+[make_gas.comp](../shaders/make_gas.comp) also finds out what a brick loses without smaller voxels:
+
+- how much two neighbouring voxels differ
+- what voxels half as wide would show in the middle of the disc, as a lone bright cloud is hardly
+  anything in the mean of a large voxel
+- how bright the middle of the galaxy is, which can lie between the voxels
+- what storing the amounts in 8 bits rounds off, which adds up along a row of voxels
+
+After each image, [update_gas.comp](../shaders/update_gas.comp) works out how much of that the image
+shows: how much gets through the dust in front of it, and how bright the sky is there. If an eighth
+loses more than about a fiftieth of the light in a pixel, it gets a brick. Voxels that look
 narrower than 1,5 pixels are never needed. So the bricks follow from where you are, where you look,
 the size of the window, and the field of view. Those outside the image have to lose four times as
 much, so voxels there are larger but already there when you turn.
