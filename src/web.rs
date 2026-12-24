@@ -45,7 +45,7 @@ pub struct Galaxy {
 impl Galaxy {
     /// Of length one and at right angles: two in the disc, and one out of it. O(1).
     pub fn axes(&self) -> [Vector; 3] {
-        let mut random = Random::new(&[self.seed, 3]);
+        let mut random = Random::new(&[self.seed, 8]);
         let normal = random.direction();
         let beside = loop {
             let way = cross(normal, random.direction());
