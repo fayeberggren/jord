@@ -29,6 +29,7 @@ mod protocol;
 mod random;
 pub mod renderer;
 mod sector;
+mod shaders;
 mod sky;
 mod spread;
 mod starlight;

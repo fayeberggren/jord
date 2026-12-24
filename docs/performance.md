@@ -83,7 +83,8 @@ Where a card has only queues that also draw, the compositor has to wait for whol
 
 The whole view at the start takes about 5 seconds of processor time to generate, spread over a
 [quarter of the processor's threads](loading.md#what-happens-when-you-move). Choosing where to
-start, with the map of the galaxy there, takes about one second before that.
+start, with the map of the galaxy there, takes about one second before that. Unpacking the
+[shaders](code.md#shaders-in-the-binary) takes about 0,02 seconds.
 
 ## Memory
 
@@ -138,6 +139,7 @@ On the processor, only when something changes:
 | Adding the jobs of a level | O(jobs · log jobs) | [workers.rs](../src/workers.rs) |
 | Taking a job | O(levels), 14 | [workers.rs](../src/workers.rs) |
 | Choosing which openness to measure | O(blocks of the cubes that move or have changed), 16³ for each | [openness.rs](../src/openness.rs) |
+| Unpacking the shaders, once | O(words in them), 285.000 | [shaders.rs](../src/shaders.rs) |
 | Making a list of stars | O(stars in it + pieces that may have any) | [population.rs](../src/population.rs), [spread.rs](../src/spread.rs) |
 | Making a list of galaxies | O(galaxies in it · 192 waves) | [web.rs](../src/web.rs), [galaxies.rs](../src/galaxies.rs) |
 | Making the map of a galaxy | O(places on it · arms + groups of young stars) | [anatomy.rs](../src/anatomy.rs), [groups.rs](../src/groups.rs) |

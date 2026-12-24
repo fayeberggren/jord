@@ -5,19 +5,6 @@ use crate::gpu::{Gpu, Result};
 use ash::vk;
 use std::sync::Arc;
 
-/// The words of a compiled shader.
-macro_rules! shader {
-    ($name:literal) => {
-        &ash::util::read_spv(&mut std::io::Cursor::new(include_bytes!(concat!(
-            env!("OUT_DIR"),
-            "/",
-            $name,
-            ".spv"
-        ))))?
-    };
-}
-pub(crate) use shader;
-
 /// How a binding's images are read and written.
 #[derive(Clone, Copy)]
 pub enum Kind {

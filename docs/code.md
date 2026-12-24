@@ -38,6 +38,7 @@
 | `src/gas.rs` | The memory for voxels of gas, and which galaxies have any |
 | `src/openness.rs` | Which parts of the openness cubes to measure |
 | `src/renderer.rs`, `src/pass.rs` | The steps of a frame, their pipelines and bindings |
+| `src/shaders.rs` | The list of shaders, unpacking them when the game starts |
 | `src/presentation.rs` | Images that the graphics card draws and the window shows |
 | `src/fences.rs` | The kernel's fences, by which Jord and the compositor take turns |
 | `src/gpu.rs` | Device, memory |
@@ -54,7 +55,7 @@
 | `shaders/galaxy.glsl`, `shaders/contents.glsl` | What there is at a place in a galaxy, and in a voxel of gas |
 | `shaders/gas.glsl`, `shaders/glow.glsl` | The voxels of gas, and the light and dust of all of them along a line |
 | `examples/headless.rs` | Images and benchmarks without a window |
-| `build.rs`, `build.sh` | Compiling the shaders, [commands](building.md#commands) |
+| `build.rs`, `build.sh` | Compiling and [packing the shaders](#shaders-in-the-binary), [commands](building.md#commands) |
 
 ## How the parts depend on each other
 
@@ -93,6 +94,21 @@ flowchart LR
 Each arrow leads from a part to one that builds on it. `app` also uses most of them directly.
 Neither the world nor the loading knows about Vulkan: `storage` asks for memory, which comes from
 [gpu.rs](../src/gpu.rs) in the game and from plain main memory in the tests.
+
+## Shaders in the binary
+
+`glslc` writes 1,4 megabytes for all shaders. `build.rs` packs them into 0,09, which are part of the
+binary, and [shaders.rs](../src/shaders.rs) unpacks them when the game starts.
+
+Much of the code is in several shaders, or several times in one. It only looks different because
+`glslc` numbers the results of all instructions in another way each time. `build.rs` therefore gives
+them new numbers first: the same type or constant gets the same one in every shader, and all other
+results are counted in the order in which they appear. That changes nothing about what a shader does.
+Each word is then guessed from the ones before it, and only what the guesses get wrong takes up
+room. The build fails if what is unpacked is not the same as what was packed.
+
+For the new numbers, `ids` in `build.rs` has to know which words of an instruction are such numbers.
+If a shader uses an instruction that is not listed there, the build stops and names it.
 
 ## Threads
 
