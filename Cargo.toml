@@ -7,10 +7,12 @@ rust-version = "1.89"
 [dependencies]
 ash = "0.38"
 
-# A thread that has failed ends the game, which would otherwise go on with missing terrain.
 [profile.release]
-lto = "thin"
+# Whatever no part of the game uses is left out, also of the standard library.
+lto = "fat"
 codegen-units = 1
+strip = true
+# A thread that has failed ends the game, which would otherwise go on with missing terrain.
 panic = "abort"
 
 [profile.dev]

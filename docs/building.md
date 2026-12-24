@@ -36,6 +36,9 @@ Graphics memory limits only [how far you see full detail](loading.md#memory).
 `release` does the same as no word at all. `install` puts the game into `~/.local/bin/jord` and
 an entry for your menu into `~/.local/share/applications/jord.desktop`.
 
+The release binary contains no names of functions. For a tool that shows them, such as a profiler,
+build with `CARGO_PROFILE_RELEASE_STRIP=false ./build.sh`.
+
 ## Print the times of each second
 
 ```sh
