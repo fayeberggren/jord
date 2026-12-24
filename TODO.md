@@ -33,6 +33,7 @@ the game that this leads to.
 3. [ ] Ground under 3,33 ms in every place
    - [ ] Measure the times of rays and edges again on the reference card. Rays now take 20 to 59 % fewer
          instructions than when the table in [Performance](docs/performance.md#time-per-frame) was made
+   - [ ] Count the instructions of light on ground again: it now shows the slopes of quarters
    - [ ] Fewer instructions inside solid ground, and near the corners of the grid
    - [ ] Zoom from more than 4.915 km up: from there on the planet is a smooth ball, which only looks
          right without zoom
@@ -72,6 +73,8 @@ the game that this leads to.
 - [ ] Spirals that look very small have no arms
 - [ ] Planets under 43 km show grain that is too coarse
 - [ ] Edits on a planet are forgotten when you leave it
+- [ ] Where a square changes its level, its picture still jumps a little: seen from 20 km up, 6,7 % of
+      its pixels change by more than 8 of 255, and 3,1 % from 100 km up
 - [ ] Beside the eight corners of the grid, the light from around is measured again when you cross an
       edge, which takes up to 56 frames
 - [ ] The old galaxy's stars vanish at once when you change to another

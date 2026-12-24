@@ -6,7 +6,8 @@
 //! the curves.
 //!
 //! Heights come in blocks of [`BLOCK_EDGE`]^2 columns. The blocks of coarser levels use fewer
-//! points, and their heights differ by up to a twentieth of a voxel.
+//! points, and their heights differ by up to a twentieth of a voxel. Levels whose voxels are so
+//! large that they leave out hills have heights at the corners of their columns instead.
 
 use crate::{
     globe::{Face, Globe, uncapping},
@@ -95,21 +96,22 @@ const MEAN_RIDGE: f32 = (1.0 - FLAT_RIDGE) * (1.0 - FLAT_RIDGE);
 /// Of all ground from [`FLAT_LEVEL`] on.
 const FLAT_HEIGHT: f32 = BASE_HEIGHT + ridge_share(0.0) * MEAN_RIDGE * RIDGE_AMPLITUDE;
 
-/// How far the slopes that a level leaves out are spread around those that it shows, as in
-/// [`Roughness`], for levels from [`FIRST_ROUGH_LEVEL`] on. Columns stand for the heights that the
+/// How far the slopes that a level leaves out are spread around those of squares of 2x2 columns, as
+/// in [`Roughness`], for levels from [`FIRST_ROUGH_LEVEL`] on. Columns stand for the heights that the
 /// level shows, from 0 on in steps of [`ROUGHNESS_STEP`] voxels: ridges are steep, and only high
 /// ground has them. Measured on the terrain, as a test does again.
 const ROUGHNESS: [[f32; ROUGHNESS_STEPS]; 8] = [
-    [0.015, 0.017, 0.026, 0.041, 0.066, 0.103, 0.180],
-    [0.030, 0.033, 0.046, 0.068, 0.104, 0.159, 0.260],
-    [0.060, 0.063, 0.080, 0.109, 0.158, 0.231, 0.346],
-    [0.098, 0.102, 0.128, 0.169, 0.231, 0.316, 0.406],
-    [0.130, 0.138, 0.178, 0.238, 0.307, 0.384, 0.400],
-    [0.139, 0.153, 0.207, 0.282, 0.353, 0.393, 0.409],
-    [0.162, 0.183, 0.230, 0.295, 0.366, 0.418, 0.427],
-    [0.197, 0.229, 0.256, 0.300, 0.346, 0.390, 0.390],
+    [0.011, 0.014, 0.021, 0.041, 0.062, 0.102, 0.146],
+    [0.022, 0.025, 0.040, 0.060, 0.095, 0.140, 0.209],
+    [0.044, 0.046, 0.060, 0.092, 0.134, 0.204, 0.297],
+    [0.075, 0.079, 0.107, 0.136, 0.202, 0.267, 0.330],
+    [0.111, 0.120, 0.154, 0.211, 0.267, 0.334, 0.312],
+    [0.130, 0.148, 0.198, 0.263, 0.330, 0.360, 0.345],
+    [0.144, 0.177, 0.220, 0.289, 0.367, 0.386, 0.415],
+    [0.176, 0.210, 0.248, 0.311, 0.339, 0.399, 0.345],
 ];
-/// Finer levels leave out too little to be seen.
+/// Finer levels leave out too little to be seen. So does the finest of all, as its voxels are the
+/// ground.
 const FIRST_ROUGH_LEVEL: u32 = 6;
 const ROUGHNESS_STEPS: usize = 7;
 const ROUGHNESS_STEP: f32 = 1024.0;
@@ -123,6 +125,8 @@ const LARGE_RADIUS: f64 = 10_000.0;
 
 /// Columns along each edge of a block.
 pub const BLOCK_EDGE: usize = 256;
+/// Corners of these columns along each edge.
+pub const CORNERS: usize = BLOCK_EDGE + 1;
 
 /// A square of columns on a face, whose voxels have an edge of 2^`level` full-size ones.
 /// Blocks are counted along x and z from the lowest corner of the face, and those at the
@@ -179,21 +183,22 @@ impl Terrain {
         f64::from(self.shrunk(FLAT_HEIGHT))
     }
 
-    /// How long the shortest waves are that a level with hills shows, in full-size voxels.
-    pub fn waves(self, level: u32) -> f32 {
-        let is_shown = |wave: &Wave| !wave.is_flat(level + self.shrink);
-        let shortest = [DETAIL_WAVE, RIDGE_WAVE, BROAD_WAVES[1]]
-            .into_iter()
-            .find(is_shown)
-            .unwrap_or(BROAD_WAVES[0]);
-        self.shrunk((1u32 << shortest.length) as f32)
+    /// How long the longest waves of the ground are, in full-size voxels.
+    pub fn broadest_waves(self) -> f32 {
+        self.shrunk((1u32 << BROAD_WAVES[0].length) as f32)
     }
 
+    /// Whether a level leaves out slopes, and so has heights at [`Self::corners`].
+    pub fn is_rough(self, level: u32) -> bool {
+        level > 0 && level + self.shrink >= FIRST_ROUGH_LEVEL
+    }
     /// How rough the ground is that a level leaves out.
     pub fn roughness(self, level: u32) -> Roughness {
-        let steps = match (level + self.shrink).checked_sub(FIRST_ROUGH_LEVEL) {
-            None => [0.0; _],
-            Some(row) => *ROUGHNESS.get(row as usize).unwrap_or(&[FLAT_ROUGHNESS; _]),
+        let steps = if self.is_rough(level) {
+            let row = (level + self.shrink - FIRST_ROUGH_LEVEL) as usize;
+            *ROUGHNESS.get(row).unwrap_or(&[FLAT_ROUGHNESS; _])
+        } else {
+            [0.0; _]
         };
         Roughness {
             steps,
@@ -209,9 +214,20 @@ impl Terrain {
     /// Writes the surface heights of a block in voxels, row by row along x, each for the middle
     /// of a column. Columns beyond the face may keep what they had. O(BLOCK_EDGE^2).
     pub fn heights(self, block: Block, out: &mut [f32]) {
-        self.part_heights(self.enlarged(block), out);
+        self.part_heights(self.enlarged(block), out, BLOCK_EDGE);
+        self.shrink_all(out);
+    }
+    /// Writes the heights at the corners of a block's columns instead, in rows of
+    /// [`CORNERS`]. They have all waves that are as long as two columns are wide or longer, which
+    /// are those of the next finer level. Corners beyond the face may keep what they had.
+    /// O(BLOCK_EDGE^2).
+    pub fn corners(self, block: Block, out: &mut [f32]) {
+        self.part_heights(self.enlarged(block).corners(), out, CORNERS);
+        self.shrink_all(out);
+    }
+    fn shrink_all(self, heights: &mut [f32]) {
         if self.shrink > 0 {
-            for height in out {
+            for height in heights {
                 *height = self.shrunk(*height);
             }
         }
@@ -224,19 +240,38 @@ impl Terrain {
         })
     }
     /// Writes the heights of part of a block of the larger planet, of which `out` begins with
-    /// the first column. O(BLOCK_EDGE * part.size), and that for each of O(log(part.size))
-    /// smaller parts if a corner of the cube is close by, or a side of the face inside.
-    fn part_heights(self, part: Part, out: &mut [f32]) {
-        if part.origin.iter().any(|axis| *axis >= self.large.edge) {
+    /// the first column, in rows of `across`. As many as those have more than [`BLOCK_EDGE`] get
+    /// evaluated beyond both ends of the part. O(BLOCK_EDGE * part.size), and that for each of
+    /// O(log(part.size)) smaller parts if a corner of the cube is close by, or a side of the face
+    /// inside.
+    fn part_heights(self, part: Part, out: &mut [f32], across: usize) {
+        let more = across - BLOCK_EDGE;
+        // Of `Part::corners`, the first lie half a column further.
+        let begin = if more > 0 {
+            1i64 << part.stride_shift >> 1
+        } else {
+            0
+        };
+        if (part.origin.iter()).any(|axis| axis + begin >= self.large.edge) {
             return;
         }
         if let Some(patch) = self.patch(part) {
-            self.row_heights(&patch, part, 0..part.size, out);
+            let rows = 0..part.size + more;
+            self.row_heights(&patch, part, rows.clone(), out, across);
+            if more > 0 {
+                self.row_heights(
+                    &patch,
+                    part.after(more),
+                    rows,
+                    &mut out[part.size..],
+                    across,
+                );
+            }
             return;
         }
         for [x, z] in [[0, 0], [1, 0], [0, 1], [1, 1]] {
-            let first = (z * BLOCK_EDGE + x) * part.size / 2;
-            self.part_heights(part.quarter([x, z]), &mut out[first..]);
+            let first = (z * across + x) * part.size / 2;
+            self.part_heights(part.quarter([x, z]), &mut out[first..], across);
         }
     }
     /// Where the grid of a part is in space, unless that takes several smaller parts.
@@ -248,12 +283,19 @@ impl Terrain {
         }
         Some(Patch::new(self.large, part)).filter(|patch| patch.reaches(part))
     }
-    /// Writes the heights of some rows of a part. O(BLOCK_EDGE * rows).
-    fn row_heights(self, patch: &Patch, part: Part, rows: Range<usize>, out: &mut [f32]) {
+    /// Writes the heights of some rows of a part, `across` apart. O(BLOCK_EDGE * rows).
+    fn row_heights(
+        self,
+        patch: &Patch,
+        part: Part,
+        rows: Range<usize>,
+        out: &mut [f32],
+        across: usize,
+    ) {
         if part.size <= LANES {
-            evaluate_few(self.seed, patch, part, rows, out);
+            evaluate_few(self.seed, patch, part, rows, out, across);
         } else {
-            evaluate_many(self.seed, patch, part, rows, out);
+            evaluate_many(self.seed, patch, part, rows, out, across);
         }
     }
 
@@ -271,7 +313,7 @@ impl Terrain {
         let mut heights = [0.0; BLOCK_EDGE];
         loop {
             if let Some(patch) = self.patch(part) {
-                self.row_heights(&patch, part, z..z + 1, &mut heights);
+                self.row_heights(&patch, part, z..z + 1, &mut heights, BLOCK_EDGE);
                 return self.shrunk(heights[x]);
             }
             let half = part.size / 2;
@@ -315,6 +357,8 @@ impl Roughness {
 #[derive(Clone, Copy)]
 struct Part {
     face: Face,
+    /// Which decides the waves that it has.
+    level: u32,
     stride_shift: u32,
     /// The lowest corner, in full-size voxels from that of the face.
     origin: [i64; 2],
@@ -325,9 +369,29 @@ impl Part {
     fn new(block: Block) -> Self {
         Self {
             face: block.face,
+            level: block.level,
             stride_shift: block.level,
             origin: (block.position).map(|axis| (axis * BLOCK_EDGE as i64) << block.level),
             size: BLOCK_EDGE,
+        }
+    }
+    /// The same with columns whose middles are the lower corners of these, as [`Terrain::corners`]
+    /// describes.
+    fn corners(self) -> Self {
+        let half = (1i64 << self.stride_shift) / 2;
+        Self {
+            level: self.level - 1,
+            origin: self.origin.map(|axis| axis - half),
+            ..self
+        }
+    }
+    /// So many columns that follow along x.
+    fn after(self, size: usize) -> Self {
+        let [x, z] = self.origin;
+        Self {
+            origin: [x + ((self.size as i64) << self.stride_shift), z],
+            size,
+            ..self
         }
     }
     /// The lower or upper half along x and z.
@@ -354,17 +418,31 @@ impl Part {
 }
 
 vectorised! {
-fn evaluate_many(seed: u32, patch: &Patch, part: Part, rows: Range<usize>, out: &mut [f32]) {
-    evaluate::<BLOCK_EDGE>(seed, patch, part, rows, out);
+fn evaluate_many(
+    seed: u32,
+    patch: &Patch,
+    part: Part,
+    rows: Range<usize>,
+    out: &mut [f32],
+    across: usize,
+) {
+    evaluate::<BLOCK_EDGE>(seed, patch, part, rows, out, across);
 }
 }
 vectorised! {
-fn evaluate_few(seed: u32, patch: &Patch, part: Part, rows: Range<usize>, out: &mut [f32]) {
-    evaluate::<LANES>(seed, patch, part, rows, out);
+fn evaluate_few(
+    seed: u32,
+    patch: &Patch,
+    part: Part,
+    rows: Range<usize>,
+    out: &mut [f32],
+    across: usize,
+) {
+    evaluate::<LANES>(seed, patch, part, rows, out, across);
 }
 }
-/// Writes the heights of some rows of a part, each with `N` columns, of which it may use fewer.
-/// O(rows * N).
+/// Writes the heights of some rows of a part, `across` apart in `out`, each with `N` columns, of
+/// which it may use fewer. O(rows * N).
 #[inline(always)]
 fn evaluate<const N: usize>(
     seed: u32,
@@ -372,9 +450,10 @@ fn evaluate<const N: usize>(
     part: Part,
     rows: Range<usize>,
     out: &mut [f32],
+    across: usize,
 ) {
     let columns = Points::columns(part);
-    let noise = |salt, wave| Noise::<N>::new(seed ^ salt, wave, patch, columns, part.stride_shift);
+    let noise = |salt, wave| Noise::<N>::new(seed ^ salt, wave, patch, columns, part.level);
     let mut noises = [
         noise(BROAD_SEEDS[0], BROAD_WAVES[0]),
         noise(BROAD_SEEDS[1], BROAD_WAVES[1]),
@@ -382,7 +461,7 @@ fn evaluate<const N: usize>(
         noise(DETAIL_SEED, DETAIL_WAVE),
     ];
     let mut places =
-        (noises.each_ref()).map(|noise| Warped::new(seed, patch, noise.points, part.stride_shift));
+        (noises.each_ref()).map(|noise| Warped::new(seed, patch, noise.points, part.level));
     // Noises with the same points share their places: those of the first one.
     let owner = [0, 1, 2, 3].map(|i| {
         let is_same = |other: &Noise<N>| !other.is_flat && other.points == noises[i].points;
@@ -397,7 +476,7 @@ fn evaluate<const N: usize>(
         noise.skip_to(rows.start);
     }
     let mut values = [[0.0; N]; 4];
-    for (row, out) in rows.zip(out.chunks_mut(BLOCK_EDGE)) {
+    for (row, out) in rows.zip(out.chunks_mut(across)) {
         for i in 0..noises.len() {
             while owner[i] == i && noises[i].is_short_of(row) {
                 let places = places[i].row(noises[i].count);
@@ -475,7 +554,8 @@ impl Cap {
         let share = 1.0 / (self.radius * self.radius);
         for i in 0..N {
             let (x, z) = (xs[i] - corner_x, zs[i] - corner_z);
-            let stretch = uncapping((x * x + z * z) * share);
+            // In the corner itself the stretch has no end, and what it is multiplied with no length.
+            let stretch = uncapping(((x * x + z * z) * share).max(1e-30));
             xs[i] = xs[i] * stretch + corner_x * (self.stretch - stretch);
             zs[i] = zs[i] * stretch + corner_z * (self.stretch - stretch);
         }
@@ -1065,73 +1145,6 @@ mod tests {
         assert!((mean - f64::from(MEAN_RIDGE)).abs() < 0.002, "{mean}");
     }
 
-    /// Over blocks spread over the planet, the mean square of the slopes along x and z that a level
-    /// shows, the same with those that it leaves out, and the mean size of those that it shows.
-    /// O(blocks * BLOCK_EDGE^2).
-    fn slopes(terrain: Terrain, level: u32, blocks: i64) -> [f64; 3] {
-        let across = (terrain.globe.edge >> level) / BLOCK_EDGE as i64;
-        let roughness = terrain.roughness(level);
-        let mut heights = vec![0.0; BLOCK_EDGE * BLOCK_EDGE];
-        let mut sum = [0.0; 3];
-        for i in 0..blocks {
-            let block = Block {
-                face: [top(), Face::of([1.0, 0.0, 0.0])][(i % 2) as usize],
-                level,
-                position: [i * 7919 % across, i * 104_729 % across],
-            };
-            terrain.heights(block, &mut heights);
-            // Slopes are in metres for each metre, but voxels are not everywhere as wide as high.
-            let [left, right] = [100, 101].map(|x| direction(terrain.globe, block, [x, 100]));
-            let apart: f64 = (0..3).map(|axis| (left[axis] - right[axis]).powi(2)).sum();
-            let run = 6.0 * apart.sqrt() * terrain.globe.radius / VOXEL_EDGE;
-            for tile in 0..(BLOCK_EDGE / 4).pow(2) {
-                // As `fit_tiles` in surface.rs.
-                let first = (tile / (BLOCK_EDGE / 4) * BLOCK_EDGE + tile % (BLOCK_EDGE / 4)) * 4;
-                let at = |x: usize, z: usize| f64::from(heights[first + z * BLOCK_EDGE + x]);
-                let x = (at(3, 1) + at(3, 2) - at(0, 1) - at(0, 2)) / run;
-                let z = (at(1, 3) + at(2, 3) - at(1, 0) - at(2, 0)) / run;
-                let height = (at(1, 1) + at(2, 1) + at(1, 2) + at(2, 2)) / 4.0;
-                let shown = (x * x + z * z) / 2.0;
-                sum[0] += shown;
-                sum[1] += shown + f64::from(roughness.at(height as f32)).powi(2);
-                sum[2] += (x.abs() + z.abs()) / 2.0;
-            }
-        }
-        sum.map(|sum| sum / (blocks as usize * (BLOCK_EDGE / 4).pow(2)) as f64)
-    }
-
-    #[test]
-    fn levels_are_as_much_rougher_as_the_slopes_that_they_leave_out() {
-        let terrain = terrain();
-        let last = terrain.levels();
-        // Finer levels show rarer places in as many blocks.
-        for (level, blocks, expected) in [
-            (last - 9, 1000, 1.0),
-            (last - 6, 200, 0.87),
-            (last - 5, 100, 0.70),
-            (last - 4, 100, 0.47),
-            (last - 3, 100, 0.32),
-            (last - 2, 100, 0.20),
-            (last - 1, 100, 0.08),
-            (last, 1, 0.0),
-        ] {
-            let [shown, whole, size] = slopes(terrain, level, blocks);
-            let [shown, whole] = [shown, whole].map(|square| square / 0.260f64.powi(2));
-            assert!((shown - expected).abs() < 0.03, "level {level}: {shown}");
-            if level < last {
-                assert!((whole - 1.0).abs() < 0.03, "level {level}: {whole}");
-            }
-            if level == last - 9 {
-                // The mean size of values with a standard deviation of 1 is the root of 2 / pi.
-                let spread = size / std::f64::consts::FRAC_2_PI.sqrt();
-                assert!(
-                    (spread / f64::from(FLAT_ROUGHNESS) - 1.0).abs() < 0.03,
-                    "{spread}"
-                );
-            }
-        }
-    }
-
     #[test]
     fn smaller_planets_are_as_rough_as_the_large_ones_they_come_from() {
         let [large, small] =
@@ -1143,21 +1156,10 @@ mod tests {
                 let expected = large.roughness(enlarged).at(height);
                 assert_eq!(small.roughness(level).at(height / scale), expected);
             }
-            assert_eq!(small.waves(level) * scale, large.waves(enlarged));
         }
-    }
-
-    #[test]
-    fn levels_show_waves_of_a_few_voxels_and_more() {
-        let terrain = terrain();
-        for level in 0..=terrain.levels() {
-            let waves = terrain.waves(level);
-            assert!(waves >= terrain.waves(level.saturating_sub(1)));
-            let is_shortest_of_all = waves == terrain.waves(0);
-            assert!(
-                is_shortest_of_all || level == terrain.levels() || waves >= (4u32 << level) as f32
-            );
-        }
+        assert_eq!(small.broadest_waves() * scale, large.broadest_waves());
+        // Full-size voxels are the ground, and leave out nothing.
+        assert!(!Terrain::new(DEFAULT_SEED, 20.0).is_rough(0));
     }
 
     #[test]
@@ -1184,6 +1186,46 @@ mod tests {
                     }
                     let voxel = f64::from(1u32 << level);
                     assert!(worst < 0.2 * voxel, "{block:?}: {} voxels", worst / voxel);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn corners_have_the_waves_of_the_next_finer_level() {
+        for (radius, first) in [(EARTH_RADIUS, 6), (1000.0, 2)] {
+            let terrain = Terrain::new(DEFAULT_SEED, radius);
+            let globe = terrain.globe();
+            let mut heights = vec![f32::NAN; CORNERS * CORNERS];
+            for level in first..terrain.levels() {
+                assert!(terrain.is_rough(level));
+                // With the edges and corners of the face, some of them in the middle of a block.
+                let last = ((globe.edge >> level) - 1) / BLOCK_EDGE as i64;
+                for position in [[last / 2, last / 3], [0, 0], [last, 0], [last, last]] {
+                    let block = Block {
+                        face: Face::of([-1.0, 0.0, 0.0]),
+                        level,
+                        position,
+                    };
+                    heights.fill(f32::NAN);
+                    terrain.corners(block, &mut heights);
+                    let voxel = f64::from(1u32 << level);
+                    let beside = |axis: usize, i: usize| {
+                        ((position[axis] * BLOCK_EDGE as i64 + i as i64) << level) as f64
+                            - globe.edge as f64 * 0.5
+                    };
+                    for z in (0..CORNERS).step_by(16) {
+                        for x in (0..CORNERS).step_by(16) {
+                            let place = [beside(0, x), beside(1, z)];
+                            if place.iter().any(|axis| *axis > globe.edge as f64 * 0.5) {
+                                continue;
+                            }
+                            let direction = globe.direction(block.face.tile(), place);
+                            let expected = reference(terrain, direction, level - 1);
+                            let error = f64::from(heights[z * CORNERS + x]) - expected;
+                            assert!(error.abs() < 0.03 * voxel, "{block:?} {x} {z}: {error}");
+                        }
+                    }
                 }
             }
         }

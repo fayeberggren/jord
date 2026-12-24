@@ -36,6 +36,7 @@ vec3 point_sample(vec2 pixel)
     Plane plane = hit_plane(hit);
     float openness = openness_at(light_position(hit, plane));
     if (plane.roughness > 0.0) {
+        plane = bent_plane(plane, hit.cell, 1.0);
         vec3 view = normalize(hit.way);
         vec3 normal = dot(plane.normal, view) < 0.0 ? plane.normal
             : slope_in_front(plane.normal, view);

@@ -188,7 +188,7 @@ Hit unpacked_hit(uvec4 stored, vec2 pixel)
 Plane hit_plane(Hit hit)
 {
     if (hit.plane == 0u) {
-        return Plane(vec3(0.0), 0.0, 0.0);
+        return flat_plane;
     }
     return read_plane(Words(frame.placed.at[hit.piece].tree), hit.plane);
 }

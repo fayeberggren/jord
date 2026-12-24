@@ -134,7 +134,7 @@ average light of hills is therefore not that of the plane through them, and with
 ground would change its brightness wherever one level ends and the next begins.
 
 The plane of a leaf therefore also stores how *rough* the ground is: how far its slopes are spread
-around the plane's. The [terrain](world.md#terrain) knows this from which layers a level leaves out.
+around those that it does show. The [terrain](world.md#terrain) knows this from which layers a level leaves out.
 `relief_light` in [relief.glsl](../shaders/relief.glsl) averages the light of 16 slopes that are
 spread as far, four along x times four along z. Each counts as much as you see of it, so slopes that
 face you count more, and those hidden behind a hill count nothing. The 16 have the same mean, the
@@ -149,6 +149,12 @@ A pixel far away may also cover several hills that its voxels do show, while its
 of them. `rough_light` moves the slope towards the mean of all hills by the share of them that the
 pixel covers, and adds what the slope loses to the roughness. This keeps the image calm without
 changing its mean.
+
+On these levels a leaf also stores the slopes of its four quarters of 2×2 columns. Next to finer
+voxels a pixel shows the slope of its quarter, and towards the distance where coarser ones begin more
+and more that of the whole leaf. The finer level has a leaf where the coarser one has a quarter, and both take
+the slope from the same heights, so they nearly agree on either side of a border. What is left can
+still be measured where a square changes its level.
 
 [Openness](#openness) sees only hills that the voxels show. Its cubes end 131 kilometres away, and
 far away only the wide ones reach the ground. They measure over kilometres, where hills that a

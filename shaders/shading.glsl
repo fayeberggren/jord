@@ -63,6 +63,27 @@ Footprint make_footprint(vec3 normal, ivec3 origin, vec3 centre, vec3 view, Hit 
     return Footprint(normal, origin, view, centre, right, up, hit.to_sun);
 }
 
+// How much of the slopes of a leaf's quarters is shown, at so many metres from the camera. All of it
+// where the level borders on finer voxels, and nothing where it borders on coarser ones. These have
+// quarters where this level has leaves, with the same slopes, so both sides of a border look alike.
+// Borders are not further away from where they should be than by the first of these factors.
+const vec2 quarters_reach = vec2(1.5, 2.0);
+float quarters_shown(int level, float metres)
+{
+    float away = metres / (frame.reach * float(1 << level));
+    return 1.0 - smoothstep(quarters_reach.x, quarters_reach.y, away);
+}
+// The same plane with the slopes that are shown on the quarter that a cell is in.
+Plane bent_plane(Plane plane, ivec3 cell, float shown)
+{
+    vec2 side = vec2(cell.xz & 2) - 1.0;
+    vec3 signs = vec3(side, side.x * side.y);
+    vec2 slope = slope_of(plane.normal)
+        + shown * vec2(dot(plane.bend_x, signs), dot(plane.bend_z, signs));
+    plane.normal = vec3(-slope.x, 1.0, -slope.y) / (abs(slope.x) + 1.0 + abs(slope.y));
+    return plane;
+}
+
 // Of the variance of what changes with waves of some width along the ground, the share that is left
 // between pixels that each show its mean under their filter. It is what remains of single waves in
 // all directions, but falls more slowly, as noise has wider ones too.
@@ -75,6 +96,18 @@ float variance_between(Footprint footprint, float waves)
     const float factor = 2.2;
     return inversesqrt(1.0 + factor * (dot(right, right) + dot(up, up))
         + factor * factor * across * across);
+}
+
+// The sides of the rectangle on the ground that averages like a pixel's filter: those of a tent
+// that reaches as far as the footprint.
+vec2 footprint_sides(Footprint footprint)
+{
+    vec2 right = footprint.right.xz;
+    vec2 up = footprint.up.xz;
+    float across = right.x * up.y - right.y * up.x;
+    float half_sum = 0.5 * (dot(right, right) + dot(up, up));
+    float apart = sqrt(max(half_sum * half_sum - across * across, 0.0));
+    return sqrt(2.0 * max(vec2(half_sum + apart, half_sum - apart), 0.0));
 }
 
 // Light on the face a ray hit, times the grain of its voxel. O(1).
@@ -281,19 +314,24 @@ float plane_light(Footprint footprint, float openness)
 }
 
 // Mean light on the voxels of ground that is rougher than its plane, times their grain. Single
-// steps cannot be told apart there, and the more waves of the ground the pixel covers, the less it
-// shows of the slope that its ray met. O(1).
-float rough_light(Footprint footprint, Hit hit, float roughness, float openness)
+// steps cannot be told apart there. The footprint's normal is that of `bent_plane`, and the more
+// ground the pixel covers besides the quarter or leaf with that slope, the less it shows of it. O(1).
+float rough_light(Footprint footprint, Hit hit, Plane plane, float shown, float openness)
 {
-    float slopes = variance_between(footprint, frame.waves[hit.level]);
+    float cell = float(1 << hit.level);
+    float known = mix(slopes_left(vec2(4.0 * cell)), slopes_left(vec2(2.0 * cell)), shown * shown);
+    float slopes = min(slopes_left(footprint_sides(footprint)) / known, 1.0);
     float heights = variance_between(footprint, frame.broadest_waves);
     vec2 slope = slope_of(footprint.normal);
     // The slope is one of many that are spread like this along each axis, and all others count as
     // roughness. How rough the ground is depends on its height, which changes over the widest
     // waves: beyond them, a pixel shows the ground as rough as all of the planet.
     float variance = 0.5 * dot(slope, slope);
-    vec2 rough = hit.steepness * vec2(frame.roughness, roughness);
-    float whole = mix(rough.x * rough.x, rough.y * rough.y + variance, heights);
+    vec2 rough = hit.steepness * vec2(frame.roughness, plane.roughness);
+    // Of the slopes of the quarters, what is not shown.
+    float bends = 0.5 * (dot(plane.bend_x, plane.bend_x) + dot(plane.bend_z, plane.bend_z))
+        * (1.0 - shown * shown);
+    float whole = mix(rough.x * rough.x, rough.y * rough.y + bends + variance, heights);
     // Rays meet slopes that face the view more often than others, on average by `variance` for each
     // unit that the view goes along the ground on its way down, less where hills hide others.
     vec2 along = footprint.view.xz;
@@ -394,6 +432,12 @@ vec3 surface_colour(Hit hit, vec3 direction, out float sharpness)
     float pixels = 1.0 / (hit.crowding * hit.depth * frame.pixel);
     float distinct = smoothstep(distinct_width.x, distinct_width.y, pixels);
     Plane plane = hit_plane(hit);
+    float openness = openness_at(light_position(hit, plane));
+    float shown = 0.0;
+    if (plane.roughness > 0.0) {
+        shown = quarters_shown(hit.level, hit.depth / dot(direction, frame.forward));
+        plane = bent_plane(plane, hit.cell, shown);
+    }
     vec3 view = normalize(hit.way);
     float slant = dot(plane.normal, view);
     float single_face = hit.level > 0 ? 0.0
@@ -405,7 +449,6 @@ vec3 surface_colour(Hit hit, vec3 direction, out float sharpness)
     }
     // Planes seen from their side fill a pixel only if the ground is perfectly flat.
     sharpness = max(single_face, smoothstep(-full_slant, 0.0, slant));
-    float openness = openness_at(light_position(hit, plane));
     float light = 0.0;
     if (single_face > 0.0) {
         light = single_face * face_light(hit, face_grain(hit, view), openness);
@@ -429,7 +472,7 @@ vec3 surface_colour(Hit hit, vec3 direction, out float sharpness)
         }
         if (stepped < 1.0) {
             light += (1.0 - single_face) * (1.0 - stepped) * (plane.roughness > 0.0
-                ? rough_light(footprint, hit, plane.roughness, openness)
+                ? rough_light(footprint, hit, plane, shown, openness)
                 : plane_light(footprint, openness));
         }
     }

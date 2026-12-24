@@ -176,7 +176,7 @@ pub fn compress(dense: &DenseChunk, surface: &Surface, words: &mut Vec<u64>) -> 
             words[leaves + count + rank] = Plane {
                 normal: tile.normal,
                 distance,
-                roughness: tile.roughness,
+                relief: tile.relief,
             }
             .packed();
         }

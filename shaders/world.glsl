@@ -301,7 +301,9 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Fra
     // What lies beside each face: on the lower and the upper side along x, and then along z.
     uint sides[4 * face_count];
     Eye eyes[eye_count];
-    float waves[level_count]; // The shortest of the ground that each shows, in full-size voxels.
+    // How far away ground may be, in metres, and still be divided into full-size voxels. Voxels twice
+    // as wide are divided up to twice as far away.
+    float reach;
     uint known_places;       // Those in `known`, a power of two.
     uint ball_count;
     Ball balls[most_balls];  // Those further back come first.
@@ -525,28 +527,57 @@ bool is_solid(uint face, int level, ivec3 cell)
 struct Plane {
     vec3 normal;
     float distance;
-    // How far the slopes of the ground that the level leaves out are spread around the plane's,
-    // along x and z: the standard deviation, in metres for each metre.
+    // On levels that leave out slopes of the ground, how far those are spread around the slopes of
+    // the leaf's quarters, along x and z: the standard deviation, in metres for each metre. Zero on
+    // others.
     float roughness;
+    // How the slopes along x and along z, in cells for each cell, differ between the quarters: `a x
+    // + b z + c x z`, where x and z are the side of the middle that a quarter is on, -1 or 1.
+    vec3 bend_x;
+    vec3 bend_z;
 };
+const Plane flat_plane = Plane(vec3(0.0), 0.0, 0.0, vec3(0.0), vec3(0.0));
+// Its form is that of `Plane` in src/surface.rs.
 const uint no_plane = 0x80008000u;
 const float plane_normal_scale = 32767.0;
+const float rough_normal_scale = 511.0;
+const float rough_distance_scale = 64.0;
 const float roughness_scale = 512.0;
+const float bend_range = 0.5;
+bool is_plane(uvec2 stored)
+{
+    return stored != uvec2(no_plane, 0u);
+}
+float plane_distance(uvec2 stored)
+{
+    return (stored.y & 255u) != 0u ? float(int(stored.x << 3) >> 23) / rough_distance_scale
+        : uintBitsToFloat(stored.y);
+}
 Plane read_plane(Words sector, uint offset)
 {
     uvec2 stored = sector.at[offset];
-    if (stored.x == no_plane) {
-        return Plane(vec3(0.0), 0.0, 0.0);
+    if (!is_plane(stored)) {
+        return flat_plane;
     }
+    uint roughness = stored.y & 255u;
+    bool is_rough = roughness != 0u;
     // The normal is folded onto an octahedron, whose lower half lies outside its upper one.
-    vec2 folded = low_and_high(stored.x, 16) / plane_normal_scale;
+    vec2 folded = is_rough ? low_and_high(stored.x, 10) / rough_normal_scale
+        : low_and_high(stored.x, 16) / plane_normal_scale;
     float y = 1.0 - abs(folded.x) - abs(folded.y);
     if (y < 0.0) {
         folded = (1.0 - abs(folded.yx)) * mix(vec2(-1.0), vec2(1.0), greaterThanEqual(folded, vec2(0.0)));
     }
-    // The roughness takes the last digits of the distance, which are too small to matter.
-    return Plane(vec3(folded.x, y, folded.y), uintBitsToFloat(stored.y),
-        float(stored.y & 255u) / roughness_scale);
+    vec3 bend_x = vec3(0.0);
+    vec3 bend_z = vec3(0.0);
+    if (is_rough) {
+        float bend_step = bend_range / 7.0 * exp2(-0.5 * float(stored.x >> 29));
+        const uvec3 bits = uvec3(20, 16, 12);
+        bend_x = bend_step * vec3(ivec3(stored.yyy << bits) >> 28);
+        bend_z = bend_step * vec3(ivec3(stored.yyy << bits - 12u) >> 28);
+    }
+    return Plane(vec3(folded.x, y, folded.y), plane_distance(stored),
+        float(roughness) / roughness_scale, bend_x, bend_z);
 }
 
 const float slab_normal_scale = 2047.0;

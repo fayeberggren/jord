@@ -6,9 +6,10 @@ use crate::{
     placement::{Piece, Placement, pieces},
     pose::{Bounds, Grid},
     surface::{
-        LEAF_EDGE, SECTOR_LEAVES, SLAB_EDGES, Slab, Tile, fit_slabs, fit_tiles, lower_sides,
+        LEAF_EDGE, SECTOR_LEAVES, SLAB_EDGES, Slab, Tile, fit_quarters, fit_slabs, fit_tiles,
+        lower_sides, mean_heights,
     },
-    terrain::{BLOCK_EDGE, Terrain, solid_tops},
+    terrain::{BLOCK_EDGE, Block, CORNERS, Terrain, solid_tops},
     tree::{Compressed, NODE_WORDS, Surface, child_position, compress, node_words},
     vectorised::vectorised,
     world::{CHUNK_EDGE, DenseChunk, EditSnapshot, MAXIMUM_EDIT_LEVEL, SECTOR_EDGE, World},
@@ -110,7 +111,7 @@ impl ColumnSource {
     }
 
     /// Writes the surface height of every column, in base voxels. `block` is working memory
-    /// for as many. O(SECTOR_COLUMNS) for each piece.
+    /// for as many. Only for levels without [`Self::corners`]. O(SECTOR_COLUMNS) for each piece.
     ///
     /// Three faces meet at each corner of the cube, so a quarter around it belongs to none of
     /// them. Nothing there is ever shown. It gets the height of the closest column on the face, so
@@ -156,6 +157,37 @@ impl ColumnSource {
     }
 }
 
+impl ColumnSource {
+    /// Writes the surface height at every corner of a column, in base voxels. Those beyond the face
+    /// are never shown. They get the height of the closest one on it. O(CORNERS^2).
+    fn corners(&self, corners: &mut [f32]) {
+        let SectorColumn { face, level, x, z } = self.column;
+        let position = [x, z];
+        let block = Block {
+            face,
+            level,
+            position,
+        };
+        self.terrain.corners(block, corners);
+        let edge = self.terrain.globe().edge >> level;
+        let [last_x, last_z] = position
+            .map(|axis| (edge - axis * SECTOR_EDGE as i64).min(SECTOR_EDGE as i64) as usize);
+        for row in corners
+            .as_chunks_mut::<CORNERS>()
+            .0
+            .iter_mut()
+            .take(last_z + 1)
+        {
+            let height = row[last_x];
+            row[last_x..].fill(height);
+        }
+        let last = last_z * CORNERS;
+        for first in (last + CORNERS..corners.len()).step_by(CORNERS) {
+            corners.copy_within(last..last + CORNERS, first);
+        }
+    }
+}
+
 /// The edited chunks right beside a column, as [`ColumnSource`] has them. The cost of
 /// [`World::edited_chunks`] for each piece of the four columns there.
 fn changed_beside(world: &World, map: &Map, column: SectorColumn) -> Vec<[i64; 3]> {
@@ -186,7 +218,8 @@ fn changed_beside(world: &World, map: &Map, column: SectorColumn) -> Vec<[i64; 3
 pub struct SectorBuilder {
     /// Surface height of every column, in base voxels.
     heights: Vec<f32>,
-    /// The same for a block of a face, before it is put in its place.
+    /// The same for a block of a face, before it is put in its place, or at the corners of all
+    /// columns.
     block: Vec<f32>,
     /// Solid voxel count of every column, measured from voxel coordinate zero.
     tops: Vec<i32>,
@@ -205,7 +238,7 @@ impl Default for SectorBuilder {
     fn default() -> Self {
         Self {
             heights: vec![0.0; SECTOR_COLUMNS],
-            block: vec![0.0; BLOCK_EDGE * BLOCK_EDGE],
+            block: vec![0.0; CORNERS * CORNERS],
             tops: vec![0; SECTOR_COLUMNS],
             tiles: vec![Tile::default(); SECTOR_LEAVES * SECTOR_LEAVES],
             slabs: SLAB_EDGES.map(|edge| vec![Slab::NONE; (SECTOR_EDGE / edge).pow(2)]),
@@ -219,8 +252,14 @@ impl Default for SectorBuilder {
 impl SectorBuilder {
     /// Evaluates the surface of a column. O(SECTOR_EDGE^2) for each of its pieces.
     pub fn begin(&mut self, source: ColumnSource) -> ColumnBuilder<'_> {
-        source.heights(&mut self.block, &mut self.heights);
         let level = source.column.level;
+        let is_rough = source.terrain.is_rough(level);
+        if is_rough {
+            source.corners(&mut self.block);
+            mean_heights(&self.block, &mut self.heights);
+        } else {
+            source.heights(&mut self.block, &mut self.heights);
+        }
         solid_tops(&self.heights, level, &mut self.tops);
         let roughness = source.terrain.roughness(level);
         fit_tiles(
@@ -230,6 +269,9 @@ impl SectorBuilder {
             &roughness,
             &mut self.tiles,
         );
+        if is_rough {
+            fit_quarters(&self.block, level, &mut self.tiles);
+        }
         lower_sides(&mut self.tiles);
         for (edge, slabs) in SLAB_EDGES.into_iter().zip(&mut self.slabs) {
             fit_slabs(&self.tiles, &self.tops, edge, slabs);
@@ -564,11 +606,17 @@ mod tests {
             }
             let stride = 1i64 << level;
             for (i, top) in tops.iter().enumerate().step_by(37) {
-                let x = (column.x * 256 + (i % 256) as i64) * stride + stride / 2;
-                let z = (column.z * 256 + (i / 256) as i64) * stride + stride / 2;
-                // The middle lies between four full-size columns.
-                let around = [[-1, -1], [0, -1], [-1, 0], [0, 0]]
-                    .map(|[i, j]| f64::from(height(&world, x + i, z + j)));
+                let x = (column.x * 256 + (i % 256) as i64) * stride;
+                let z = (column.z * 256 + (i / 256) as i64) * stride;
+                // The middle lies between four full-size columns. Rough levels have the mean of
+                // their corners.
+                let around = if world.terrain().is_rough(level) {
+                    [[0, 0], [stride, 0], [0, stride], [stride, stride]]
+                } else {
+                    let half = stride / 2;
+                    [[-1, -1], [0, -1], [-1, 0], [0, 0]].map(|[i, j]| [half + i, half + j])
+                };
+                let around = around.map(|[i, j]| f64::from(height(&world, x + i, z + j)));
                 let height = around.iter().sum::<f64>() / 4.0 / stride as f64;
                 // Each level follows the terrain within a twentieth of its voxels.
                 assert!((*top as f64 - height).abs() <= 0.5 + 0.05);

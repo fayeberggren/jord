@@ -17,6 +17,17 @@ vec2 slope_of(vec3 normal)
     return -normal.xz / max(normal.y, 1e-3);
 }
 
+// Of the variance of the ground's slopes, the share that is left between rectangles that each have the
+// mean slope on them, by the lengths of their sides in full-size voxels. A test measures it on the
+// terrain.
+const vec2 slopes_lost = vec2(2.7, 0.1);
+float slopes_left(vec2 sides)
+{
+    vec2 share = sides * (4.0 / frame.broadest_waves);
+    vec2 more = 1.0 + share * (slopes_lost.x + slopes_lost.y * share * share);
+    return inversesqrt(more.x * more.y);
+}
+
 // Mean light on the voxels of ground whose slopes along x and z are spread by `roughness` around
 // `slope`. Each slope counts as much as the view sees of it. O(slopes), which are 16.
 //

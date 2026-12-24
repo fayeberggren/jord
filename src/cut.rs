@@ -230,6 +230,8 @@ pub struct Cut {
     version: u64,
     /// A bit for each level that has loaded or dropped something since the last time.
     changed: u32,
+    /// How far away squares may be, in metres, and still be divided into full-size voxels.
+    reach: f64,
 }
 impl Cut {
     /// Nothing of a world. O(edited chunks).
@@ -252,6 +254,7 @@ impl Cut {
             dropped: Vec::new(),
             version: 0,
             changed: 0,
+            reach: 0.0,
         };
         let rows = terrain
             .range()
@@ -478,6 +481,11 @@ impl Cut {
     pub fn choice(&self) -> &Choice {
         &self.choice
     }
+    /// How far away ground may be, in metres, before voxels twice as wide as full-size ones show it.
+    /// Those wait twice as long, and so on.
+    pub fn reach(&self) -> f64 {
+        self.reach
+    }
 
     /// Chooses anew what is wanted and what is shown. O(squares that are wanted or loaded).
     pub fn choose(&mut self, demand: Demand, range: [f64; 2]) {
@@ -487,6 +495,7 @@ impl Cut {
         self.choice.others.clear();
         self.choice.wanted.clear();
         self.choice.is_covered = true;
+        self.reach = scope.around.max(scope.in_view) * VOXEL_EDGE;
         for face in self.faces {
             self.visit(face, &scope, f64::INFINITY);
         }

@@ -5,7 +5,6 @@
 
 use crate::{
     camera::Camera,
-    cut::LEVELS,
     gas::{ROOTS, Root},
     glow::{GalaxyUniform, Glow, MOST_GALAXIES},
     ground::{self, EyeUniform, FACE_EYES},
@@ -44,7 +43,7 @@ pub struct FrameUniform {
     image: [f32; 2],
     sides: [u32; 24],
     eyes: [EyeUniform; 6 * FACE_EYES],
-    waves: [f32; LEVELS],
+    reach: f32,
     known_places: u32,
     ball_count: u32,
     balls: [BallUniform; MOST_BODIES],
@@ -125,7 +124,7 @@ impl FrameUniform {
             forward: ahead,
             roughness: terrain.whole_roughness(),
             sun: single(sky.sun),
-            broadest_waves: terrain.waves(terrain.levels() - 1),
+            broadest_waves: terrain.broadest_waves(),
             camera: single(camera.position),
             column_count: shown.columns,
             place: camera
@@ -142,7 +141,7 @@ impl FrameUniform {
             image: image.map(|axis| axis as f32),
             sides: ground::sides(),
             eyes,
-            waves: std::array::from_fn(|level| terrain.waves(level as u32)),
+            reach: streamer.cut().reach() as f32,
             known_places: shown.known,
             ball_count,
             balls,
@@ -177,14 +176,17 @@ fn star_axes(camera: &Camera, height: u32) -> [[f32; 3]; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::glsl::{self, Field, fields};
+    use crate::{
+        cut::LEVELS,
+        glsl::{self, Field, fields},
+    };
 
     #[test]
     fn the_uniform_matches_the_shaders() {
         let mut frame = fields!(
             FrameUniform: right, distance, up, pixel, forward, roughness, sun, broadest_waves,
             camera, column_count, place, columns, known, placed, ground_blocks, tiles_ground,
-            own_column, own_cell, edge, image, sides, eyes, waves, known_places, ball_count, balls,
+            own_column, own_cell, edge, image, sides, eyes, reach, known_places, ball_count, balls,
             dots, star_axes, wisps, galaxy_count, host, smallest_galaxy, galaxies, gas_roots,
             gas_bricks, tiles_gas, pieces, scales
         );

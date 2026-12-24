@@ -21,8 +21,8 @@ shared float shares[edge * edge * edge];
 float leaf_share(Words sector, uint leaf, uint leaves)
 {
     uvec2 plane = sector.at[leaf + leaves];
-    if (plane.x != no_plane) {
-        float share = 0.5 + uintBitsToFloat(plane.y) * 0.25;
+    if (is_plane(plane)) {
+        float share = 0.5 + plane_distance(plane) * 0.25;
         return abs(share - 0.5) > 0.625 ? step(0.5, share) : share;
     }
     return float(count_bits(sector.at[leaf])) / 64.0;
