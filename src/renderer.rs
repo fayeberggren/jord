@@ -886,7 +886,7 @@ impl Recording<'_> {
     }
     /// Runs some groups of a pass with some scale, after all that came before.
     fn over(&self, pass: &Pipeline, groups: [u32; 2], scale: usize) {
-        self.memory(&[COMPUTE_WRITE], &[COMPUTE_READ]);
+        self.memory(&[COMPUTE_WRITE], &[COMPUTE_READ, COMPUTE_WRITE]);
         self.bind(pass, scale, 0);
         self.dispatch(groups);
     }
@@ -895,7 +895,7 @@ impl Recording<'_> {
     fn over_dots(&self, pass: &Pipeline) {
         /// Dots in a group. Matches the shader.
         const GROUP: u32 = 64;
-        self.memory(&[COMPUTE_WRITE], &[COMPUTE_READ]);
+        self.memory(&[COMPUTE_WRITE], &[COMPUTE_READ, COMPUTE_WRITE]);
         for (index, list) in self.dots.iter().enumerate() {
             if list.count > 0 {
                 self.bind(pass, index, 0);
