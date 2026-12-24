@@ -16,6 +16,10 @@ the game that this leads to.
       layers, and more detail where cubes look large)
 - [ ] Compare with an image that is exact, and not with one that has the same squares
 
+## At the same time
+
+- [ ] A release binary below 1 MiB, without making anything slower
+
 ## Next
 
 1. [ ] No repeating patterns
@@ -58,6 +62,7 @@ the game that this leads to.
 | Only real data | Large voxels of gas, and dust in front of stars, are worked out for 4×4 pixels. Rays take samples in gas |
 | 300 frames per second | On the ground, frames take 3,4 to 3,8 ms, and up to 6,8 ms at corners of the grid |
 | No repetition | See above |
+| 1 MiB | The release binary has 2,99 MiB |
 
 ## Small faults
 

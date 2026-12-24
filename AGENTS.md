@@ -16,7 +16,7 @@ breaks one of them is not finished.
    - light, colour, or structure that has no generated thing behind it
 3. **300 frames per second.** 99,5 % of all frames take less than 3,33 milliseconds, in every place
    and while moving. The reference is in [Performance](docs/performance.md#goals).
-4. **5 MiB.** The release binary, `target/release/jord`, is always smaller than 5 MiB.
+4. **1 MiB.** The release binary, `target/release/jord`, is always smaller than 1 MiB.
 5. **No repetition.** Nothing in the universe is a copy of something else, at any scale.
 
 ## Work
