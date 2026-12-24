@@ -10,6 +10,7 @@
 | To play | |
 | --- | --- |
 | 64-bit Linux 6.0 or newer | 6.6 if the compositor has [`wp_linux_drm_syncobj_manager_v1`](window.md#protocols) |
+| glibc 2.36 or newer | Or another C library that knows compact relocations (`DT_RELR`) |
 | The Vulkan loader | Jord opens it when it starts |
 | A graphics card and driver with Vulkan 1.3 | See the list below |
 | A Wayland compositor | With the [three needed interfaces](window.md#protocols) |

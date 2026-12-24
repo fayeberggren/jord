@@ -31,6 +31,8 @@ fn main() {
         println!("cargo:rerun-if-changed={path}");
     }
     println!("cargo:rerun-if-env-changed=GLSLC");
+    // Places in the binary that hold an address take a bit each instead of 24 bytes.
+    println!("cargo:rustc-link-arg-bins=-Wl,-z,pack-relative-relocs");
 }
 
 fn words(bytes: &[u8]) -> Vec<u32> {
