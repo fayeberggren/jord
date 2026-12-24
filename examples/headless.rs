@@ -1,7 +1,9 @@
-//! Renders without a window: single images, or frame times along camera paths.
+//! Renders without a window: single images, the work that they take, or frame times along camera
+//! paths.
 //!
 //! ```text
 //! headless image <file.ppm> [name=value]...
+//! headless count [name=value]...
 //! headless benchmark [name=value]...
 //! ```
 //!
@@ -10,7 +12,11 @@
 //! `above` (metres above the ground), `yaw` (degrees to the right of north), `pitch`, `fov`,
 //! `frames`.
 
+#[path = "headless/count.rs"]
+mod count;
+
 use ash::vk;
+use count::Counter;
 use jord::{
     camera::Camera,
     galaxies::Galaxies,
@@ -101,12 +107,11 @@ struct Headless {
     update: Update,
 }
 impl Headless {
-    fn new(settings: &Settings) -> Result<Self> {
+    fn new(settings: &Settings, gpu: Arc<Gpu>) -> Result<Self> {
         let extent = vk::Extent2D {
             width: settings.number("width", 2560.0) as u32,
             height: settings.number("height", 1440.0) as u32,
         };
-        let gpu = Gpu::new(Instance::new()?, None)?;
         let usage = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC;
         let target = Image::new(&gpu, extent.into(), COLOUR_FORMAT, usage)?;
         let renderer = Renderer::new(gpu.clone(), settings.mode())?;
@@ -174,8 +179,8 @@ impl Headless {
         unsafe { (self.renderer).render(camera, &sky, streamer, update, output) }
     }
 
-    /// Writes the last frame as a binary PPM file. O(pixels).
-    fn save(&self, path: &str) -> Result<()> {
+    /// The last frame, with four bytes for each pixel. O(pixels).
+    fn pixels(&self) -> Result<Vec<u8>> {
         self.renderer.wait_until_unfinished(0)?;
         let pixels = self.extent.width as usize * self.extent.height as usize;
         let buffer = Buffer::new(&self.gpu, pixels as u64 * 4, Reader::Cpu)?;
@@ -188,7 +193,7 @@ impl Headless {
             .image_extent(self.extent.into());
         // SAFETY: the target is idle in the transfer layout, and the buffer has room for it.
         // Nothing writes to the buffer afterwards.
-        let bytes = unsafe {
+        unsafe {
             self.gpu.run_now(|device, commands| {
                 device.cmd_copy_image_to_buffer(
                     commands,
@@ -198,15 +203,18 @@ impl Headless {
                     &[region],
                 );
             })?;
-            std::slice::from_raw_parts(buffer.mapped.as_ptr(), pixels * 4)
-        };
+            Ok(std::slice::from_raw_parts(buffer.mapped.as_ptr(), pixels * 4).to_vec())
+        }
+    }
+    /// Writes the last frame as a binary PPM file. O(pixels).
+    fn save(&self, path: &str) -> Result<()> {
         let mut file = std::io::BufWriter::new(std::fs::File::create(path)?);
         write!(
             file,
             "P6\n{} {}\n255\n",
             self.extent.width, self.extent.height
         )?;
-        for pixel in bytes.as_chunks::<4>().0 {
+        for pixel in self.pixels()?.as_chunks::<4>().0 {
             file.write_all(&pixel[..3])?;
         }
         Ok(())
@@ -268,12 +276,66 @@ fn camera(settings: &Settings, world: &World, pitch: f64) -> Camera {
     camera
 }
 
+/// The view that the settings describe, with everything loaded.
+fn view(settings: &Settings, gpu: Arc<Gpu>) -> Result<(Headless, Camera)> {
+    let mut headless = Headless::new(settings, gpu)?;
+    let pitch = settings.number("pitch", -15.0);
+    let camera = camera(settings, &headless.world(), pitch);
+    headless.settle(&camera)?;
+    Ok((headless, camera))
+}
+
+fn image(settings: &Settings, file: &str) -> Result<()> {
+    let (mut headless, camera) = view(settings, Gpu::new(Instance::new()?, None)?)?;
+    let mut best = GpuTime::default();
+    for frame in 0..settings.number("frames", 1.0) as u32 {
+        headless.render(&camera, headless.extent)?;
+        let time = headless.renderer.gpu_time(0)?;
+        if frame == 0 || time.total() < best.total() {
+            best = time;
+        }
+    }
+    println!("{best:.2?}");
+    headless.save(file)
+}
+
+/// Prints how much each step of a frame does, for each pixel of the image.
+fn count(settings: &Settings) -> Result<()> {
+    /// What gas shows depends a little on the frames before. With each one, it goes a quarter of the way
+    /// to where it comes to rest, so that nothing of that is left after so many.
+    const FRAMES_TO_REST: u32 = 32;
+    let mut gpu = Gpu::new(Instance::new()?, None)?;
+    let counter = Counter::new(&mut gpu)?;
+    let (mut headless, camera) = view(settings, gpu)?;
+    let mut draw = |is_counted| {
+        counter.count(is_counted);
+        headless.render(&camera, headless.extent)?;
+        headless.pixels()
+    };
+    for _ in 0..FRAMES_TO_REST {
+        draw(false)?;
+    }
+    let [before, image, after] = [draw(false)?, draw(true)?, draw(false)?];
+    let changed = std::iter::zip(before.as_chunks::<4>().0, after.as_chunks::<4>().0)
+        .filter(|(before, after)| before != after)
+        .count();
+    if changed != 0 {
+        eprintln!("{changed} pixels change by themselves, so nobody can tell if counting does it");
+    } else if image != before {
+        return Err("The shaders that count have drawn another image than the usual ones".into());
+    }
+    // SAFETY: all frames have finished, as the last one was read.
+    let steps = unsafe { counter.done() };
+    count::print(&steps, image.len() as f64 / 4.0);
+    Ok(())
+}
+
 fn percentile(sorted: &[f64], share: f64) -> f64 {
     sorted[((sorted.len() - 1) as f64 * share).round() as usize]
 }
 
 fn benchmark(settings: &Settings) -> Result<()> {
-    let mut headless = Headless::new(settings)?;
+    let mut headless = Headless::new(settings, Gpu::new(Instance::new()?, None)?)?;
     let world = headless.world();
     let frames = settings.number("frames", 600.0) as u32;
     // Name, height above the ground, pitch, degrees turned per frame, metres
@@ -335,26 +397,9 @@ fn main() -> Result<()> {
     let file = (command == "image").then(|| arguments.next().expect("a file name"));
     let settings = Settings::new(arguments)?;
     match (command.as_str(), file) {
-        ("image", Some(file)) => {
-            let mut headless = Headless::new(&settings)?;
-            let camera = camera(
-                &settings,
-                &headless.world(),
-                settings.number("pitch", -15.0),
-            );
-            headless.settle(&camera)?;
-            let mut best = GpuTime::default();
-            for frame in 0..settings.number("frames", 1.0) as u32 {
-                headless.render(&camera, headless.extent)?;
-                let time = headless.renderer.gpu_time(0)?;
-                if frame == 0 || time.total() < best.total() {
-                    best = time;
-                }
-            }
-            println!("{best:.2?}");
-            headless.save(&file)
-        }
+        ("image", Some(file)) => image(&settings, &file),
+        ("count", _) => count(&settings),
         ("benchmark", _) => benchmark(&settings),
-        _ => Err("usage: headless image <file.ppm> | benchmark [name=value]...".into()),
+        _ => Err("usage: headless image <file.ppm> | count | benchmark [name=value]...".into()),
     }
 }

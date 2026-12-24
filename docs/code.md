@@ -55,6 +55,7 @@
 | `shaders/galaxy.glsl`, `shaders/contents.glsl` | What there is at a place in a galaxy, and in a voxel of gas |
 | `shaders/gas.glsl`, `shaders/glow.glsl` | The voxels of gas, and the light and dust of all of them along a line |
 | `examples/headless.rs` | Images and benchmarks without a window |
+| `examples/headless/*.rs` | Its mode that [counts the work of a frame](building.md#count-the-work-of-a-frame): `count.rs` stands between the renderer and Vulkan, `counted.rs` adds counters to a shader, `spirv.rs` reads it, `varying.rs` finds what differs within a group, and `work.rs` has the costs |
 | `build.rs`, `build.sh` | Compiling and [packing the shaders](#shaders-in-the-binary), [commands](building.md#commands) |
 
 ## How the parts depend on each other
@@ -139,6 +140,7 @@ edits can go on meanwhile.
 | Galaxies | As many of each kind and mass as were counted. Distances, times, and redshifts against published ones. Stars, gas, and light in the map, in the rings, and in the stars themselves have to agree with what the galaxy should have. A flight around the universe ends where it began |
 | Openness cubes | Every block that claims to be measured has to hold the right place |
 | Shaders | Their source is read, and each structure and number that Rust shares with them is compared. Their 16 slopes for hidden hills against 641.601 |
+| Counting work | Every shader has to consist of instructions with a known cost. What is the same for a whole group, also after a loop, on a small shader |
 | Window and input | The test plays the compositor over a pair of sockets |
 | Fences | With the kernel's own. These tests are skipped where no graphics card offers them |
 

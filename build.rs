@@ -22,8 +22,15 @@ fn main() {
         assert!(status.success(), "glslc failed for {name}");
         words(&fs::read(output).unwrap())
     };
-    let mut modules: Vec<_> = names.map(compile).collect();
+    let mut modules: Vec<_> = names.clone().map(compile).collect();
     let first_own = number_ids(&mut modules);
+    // As the game has them, by which `examples/headless/count.rs` finds out their names.
+    for (name, module) in names.zip(&modules) {
+        let bytes: Vec<u8> = (module.iter())
+            .flat_map(|word| word.to_le_bytes())
+            .collect();
+        fs::write(out.join(format!("{name}.spv")), bytes).unwrap();
+    }
     let (game, inspect) = modules.split_at(SHADERS.len());
     let packed = pack([game, inspect], first_own);
     let mut unpacked = Shaders::new(&packed[0]);

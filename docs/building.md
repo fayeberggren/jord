@@ -93,6 +93,44 @@ The two other modes help to judge the normal one:
   that its ray took, or 255 if there were more. Its green value is one more than the level that
   the ray ended in, and 0 for the sky. The image is therefore mostly red.
 
+## Count the work of a frame
+
+Times depend on the graphics card, its clock, and what else it does. Counted work does not: the same code
+and the same view give the same numbers at any load, and even without a graphics card.
+
+```sh
+cargo run --release --example headless -- count above=30 pitch=-20
+```
+
+It takes the settings of the table above, apart from `frames`, and prints a row for each
+[shader](rendering.md#the-steps-of-a-frame) and one for all of them. Each number is a mean for one pixel
+of the image:
+
+| Column | What it counts |
+| --- | --- |
+| `lane ops` | Arithmetic of single invocations. What the hardware does at a quarter of the speed counts four times, and what takes several steps counts once for each |
+| `group ops` | What a card does once for all 32 or 64 invocations that it runs in step: arithmetic with the same result for all, masks, and branches. Each invocation counts it, so the card does only a 32nd or a 64th of this |
+| `samples`, `texels` | Filtered reads of images, and reads and writes of single texels |
+| `shared` | Uses of the memory that a workgroup shares, and atomics |
+| `read B`, `written B` | Bytes read from buffers at places that differ between invocations, and bytes written |
+| `invocations` | How often the shader ran |
+
+The game itself knows nothing of this. The example puts itself between the renderer and Vulkan, and gives
+each shader a twin that also adds up its work. It draws 32 frames, after which gas has nearly always come
+to rest, and counts the next one. It fails if that one differs in any byte from the usual frames before and
+after it, or if a shader has an instruction without a cost in [work.rs](../examples/headless/work.rs). Where
+the usual frames already differ from each other, it cannot compare them, and says so.
+
+To keep a graphics card out of it, name only Mesa's renderer for the processor to Vulkan. Its file comes
+with the package `vulkan-swrast`:
+
+```sh
+VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json \
+    cargo run --release --example headless -- count
+```
+
+A view of 2560×1440 pixels then takes one to two minutes and 1,7 gigabytes of memory.
+
 ## Check what shaders read
 
 Shaders read the world through addresses in memory. A wrong one ends the game with

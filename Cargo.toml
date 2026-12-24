@@ -19,5 +19,9 @@ panic = "abort"
 opt-level = 2
 panic = "abort"
 
+[[example]]
+name = "headless"
+test = true
+
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
