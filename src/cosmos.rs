@@ -43,12 +43,12 @@ pub fn past(distance: f64) -> Option<Past> {
 
 /// For light that has been on its way since the universe was smaller and smaller: how far it has come,
 /// how many billion years ago that was, and how many times as large as then the universe is.
-struct Table([[f64; 3]; Self::STEPS]);
+struct Table(Box<[[f64; 3]; Self::STEPS]>);
 static TABLE: LazyLock<Table> = LazyLock::new(|| {
     let (mut distance, mut ago) = (0.0, 0.0);
     // Steps get smaller where the universe was small.
     let size = |step: f64| (1.0 - step / Table::STEPS as f64).powi(3).max(1e-9);
-    Table(array::from_fn(|step| {
+    Table(Box::new(array::from_fn(|step| {
         let entry = [distance, ago, 1.0 / size(step as f64)];
         const PARTS: u32 = 8;
         for part in 0..PARTS {
@@ -63,7 +63,7 @@ static TABLE: LazyLock<Table> = LazyLock::new(|| {
             distance += grown * LIGHT_SPEED / middle;
         }
         entry
-    }))
+    })))
 });
 impl Table {
     const STEPS: usize = 512;
