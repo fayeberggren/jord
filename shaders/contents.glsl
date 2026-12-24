@@ -115,8 +115,8 @@ vec4 contents_at(uint galaxy, vec3 place, vec3 way, float wide, float hidden)
     float moved_level = level + (from.z - place.z) / middle.y;
     vec4 columns = columns_at(galaxy, from.xy, vec2(wide, 0.0), vec2(0.0, wide)) / middle.y;
     vec3 layers = layers_between(thin_heights, moved_level - rise, moved_level + rise);
-    float thin = layers_between(thin_heights, level - rise, level + rise).x;
-    all += vec4(columns.x * dot(old_shares, vec2(thin, exp(-abs(level) / thick_height))),
+    vec2 old = layers_between(vec3(thin_heights.x, thick_height, 1.0), level - rise, level + rise).xy;
+    all += vec4(columns.x * dot(old_shares, old),
         columns.y * layers.y, columns.w * layers.z,
         from.w * dust_between(columns.z, moved_level - rise, moved_level + rise));
     if (all.w > 1e-8) {
