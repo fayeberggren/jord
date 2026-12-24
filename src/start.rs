@@ -11,6 +11,7 @@ use crate::{
 use std::{
     f64::consts::PI,
     hash::{BuildHasher, RandomState},
+    ops::ControlFlow,
     sync::Arc,
 };
 
@@ -88,6 +89,7 @@ fn any_star(host: &Host, random: &mut Random) -> Option<Star> {
             if (RADII[0]..RADII[1]).contains(&(star.radius / SUN_RADIUS)) {
                 found.push(star);
             }
+            ControlFlow::Continue(())
         },
     );
     let index = random.share() * found.len() as f64;

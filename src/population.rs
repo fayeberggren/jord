@@ -19,6 +19,7 @@ use crate::{
 use std::{
     array,
     f64::consts::{LOG2_10, PI},
+    ops::ControlFlow,
 };
 
 /// In metres.
@@ -157,20 +158,24 @@ impl Host {
         self.spread.any_place(random)
     }
     /// Calls `found` with every star of a class that is at least as bright as `faintest` as seen from
-    /// anywhere within `spare` parsecs. O(stars + pieces that may have any).
+    /// anywhere within `spare` parsecs, until it breaks off. O(stars + pieces that may have any).
     pub fn stars(
         &self,
         class: &Class,
         location: Location,
         faintest: f64,
         spare: f64,
-        found: &mut impl FnMut(Star),
+        found: &mut impl FnMut(Star) -> ControlFlow<()>,
     ) {
-        for (index, component) in self.spread.components.iter().enumerate() {
-            for part in 0..PARTS {
+        let parts =
+            (0..PARTS).filter(|part| class.densities[*part].iter().any(|dense| *dense > 0.0));
+        let components = || self.spread.components.iter().enumerate();
+        let searches = parts.flat_map(|part| components().map(move |found| (part, found)));
+        let _ = searches
+            .map(|(part, (index, component))| {
                 let magnitudes = class.part(part);
                 let kind = ((class.index * PARTS + part) << 8) | index;
-                let search = Search {
+                Search {
                     host: self,
                     component,
                     density: class.densities[part][component.population as usize],
@@ -181,12 +186,10 @@ impl Host {
                     reach: visibility(magnitudes[0], faintest) + spare,
                     faintest,
                     spare,
-                };
-                if search.density > 0.0 {
-                    search.visit(&Piece::WHOLE, found);
                 }
-            }
-        }
+            })
+            .filter(|search| search.density > 0.0)
+            .try_for_each(|search| search.visit(&Piece::WHOLE, found));
     }
 
     /// How bright it is somewhere. O(1).
@@ -356,20 +359,24 @@ struct Search<'a> {
 }
 impl Search<'_> {
     /// Goes through a piece of the component. O(stars + pieces that may have any).
-    fn visit(&self, piece: &Piece, found: &mut impl FnMut(Star)) {
+    fn visit(
+        &self,
+        piece: &Piece,
+        found: &mut impl FnMut(Star) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
         let spread = &self.host.spread;
         let stars = self.density * spread.stars(self.component, piece);
         if stars == 0.0 || spread.nearest(self.component, piece, self.place) > self.reach {
-            return;
+            return ControlFlow::Continue(());
         }
         // Whether a piece is cut depends on nothing but the piece, as its stars do.
         if stars > MOST_STARS
             && let Some(halves) = spread.halves(self.component, piece)
         {
             for half in &halves {
-                self.visit(half, found);
+                self.visit(half, found)?;
             }
-            return;
+            return ControlFlow::Continue(());
         }
         let mut random = Random::new(&[self.seed, piece.path]);
         for _ in 0..random.count(stars) {
@@ -386,8 +393,9 @@ impl Search<'_> {
             let mut traits = Random::new(&[traits]);
             let population = self.component.population;
             let temperature = stellar::temperature(population, magnitude, &mut traits);
-            found(Star::new(location, magnitude, temperature));
+            found(Star::new(location, magnitude, temperature))?;
         }
+        ControlFlow::Continue(())
     }
 }
 
@@ -426,7 +434,10 @@ mod tests {
         for away in [0.0, 1.0, 100.0] {
             let place = host.location([away * galaxy.half(), 0.0, 0.0]);
             let mut count = 0;
-            host.stars(class, place, FAINTEST, 1.0, &mut |_| count += 1);
+            host.stars(class, place, FAINTEST, 1.0, &mut |_| {
+                count += 1;
+                ControlFlow::Continue(())
+            });
             assert!((count > 0) == (away < 50.0), "{away}: {count}");
             assert!(host.night(place).glow.is_finite());
         }

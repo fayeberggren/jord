@@ -308,14 +308,20 @@ pub fn profile(build: &Build) -> [Texel; PROFILE] {
 }
 /// O(swarms).
 fn swarms(build: &Build) -> Vec<Swarm> {
-    /// Of the shells that they stand on, relative to the halo's size.
-    const NEAREST: f64 = 0.008;
+    /// Of the shells that they stand on, relative to the size of the bulge and to that of the halo.
+    const NEAREST: f64 = 0.002;
     const FURTHEST: f64 = 30.0;
-    const SHELLS: usize = 24;
+    const SHELLS: usize = 32;
     const SWARMS: usize = 32;
-    let step = (FURTHEST / NEAREST).ln() / (SHELLS - 1) as f64;
+    let round = if build.bulge.density > 0.0 {
+        build.bulge.size[0]
+    } else {
+        build.halo.size
+    };
+    let [nearest, furthest] = [NEAREST * round, FURTHEST * build.halo.size];
+    let step = (furthest / nearest).ln() / (SHELLS - 1) as f64;
     let swarm = |index: usize| {
-        let distance = build.halo.size * NEAREST * ((index / SWARMS) as f64 * step).exp();
+        let distance = nearest * ((index / SWARMS) as f64 * step).exp();
         let height = 2.0 * ((index % SWARMS) as f64 + 0.5) / SWARMS as f64 - 1.0;
         // Turning by the golden angle spreads them evenly.
         let (sine, cosine) = (2.399_963 * index as f64).sin_cos();

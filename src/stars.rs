@@ -16,6 +16,7 @@ use crate::{
 };
 use std::{
     array, io,
+    ops::ControlFlow,
     sync::{Arc, Condvar, Mutex},
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -29,14 +30,29 @@ pub struct StarList {
     pub dots: Arc<Dots>,
     /// The absolute magnitude of each, and its temperature in kelvins.
     kinds: Vec<[f32; 2]>,
+    /// How much wider the space is for which it is made than that around the camera alone.
+    spare: f64,
 }
-/// How much wider the space is for which a list is made than that around the camera alone.
-const SPARE_REACH: f64 = 1.25;
+/// The usual spare space of a list, as a share of the space around the camera alone.
+const SPARE: f64 = 0.25;
+/// Stars in a list at most. The middle of a galaxy can have more just beyond what can be seen from the
+/// camera, so there is less spare space close to it.
+const MOST_STARS: usize = 1 << 19;
 impl StarList {
     /// For places around one where the faintest stars have some magnitude. O(stars).
     fn new(host: &Host, class: &Class, around: Location, faintest: f64) -> Self {
+        /// By how much less spare space there is after so many attempts that found too many stars.
+        const LESS: [f64; 5] = [1.0, 0.25, 0.06, 0.015, 0.004];
+        let list = |spare| Self::with_spare(host, class, around, faintest, spare);
+        let lists = || LESS.into_iter().map(|less| list(1.0 + SPARE * less));
+        // Without any spare space, there are never too many, so the last one lacks hardly any star.
+        (lists().find(|list| list.kinds.len() < MOST_STARS))
+            .unwrap_or_else(|| list(1.0 + SPARE * LESS[LESS.len() - 1]))
+    }
+    /// The same with some spare space, and with no more than [`MOST_STARS`].
+    fn with_spare(host: &Host, class: &Class, around: Location, faintest: f64, spare: f64) -> Self {
         let furthest = class.visibility(faintest);
-        let reach = SPARE_REACH * furthest;
+        let reach = spare * furthest;
         let mut dots = Dots::around(around, class.unit(), reach * PARSEC);
         let mut kinds = Vec::new();
         let origin = dots.origin();
@@ -46,11 +62,17 @@ impl StarList {
                 .push(Dot::star(place, light, screen_colour(star.temperature)));
             let magnitude = SUN_MAGNITUDE - 2.5 * star.power.log10();
             kinds.push([magnitude, star.temperature].map(|part| part as f32));
+            if kinds.len() < MOST_STARS {
+                ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break(())
+            }
         });
         Self {
             host: Some(host.galaxy.seed),
             dots: Arc::new(dots),
             kinds,
+            spare,
         }
     }
     /// One of its stars.
@@ -146,7 +168,7 @@ impl Wanted {
         self.seed() != list.host
             || self.host.is_some()
                 && self.passing.is_slow(furthest)
-                && (list.dots).is_outdated(self.place, furthest, SPARE_REACH)
+                && (list.dots).is_outdated(self.place, furthest, list.spare)
     }
 }
 #[derive(Default)]
@@ -346,8 +368,10 @@ fn make_lists(desk: &Desk, classes: &[Class; CLASSES], notify: impl Fn()) {
 mod tests {
     use super::*;
     use crate::{
+        galaxy::Kind,
         universe::System,
         vector::{sum, unit},
+        web::Galaxy,
     };
 
     fn stars_at(host: &Arc<Host>, place: Location) -> Stars {
@@ -409,6 +433,31 @@ mod tests {
         for star in stars.seen_from(place).iter().step_by(997) {
             let place = star.location.beside([1e13, 0.0, 0.0]);
             assert_eq!(stars.nearest(place).unwrap().location, star.location);
+        }
+    }
+
+    #[test]
+    fn lists_have_all_visible_stars_close_to_dense_middles_too() {
+        for (kind, stars, outs) in [
+            (Kind::Elliptical, 2e11, [1.0, 50.0]),
+            (Kind::Compact, 1e8, [1.0, 3000.0]),
+        ] {
+            let some = Host::some().galaxy;
+            let galaxy = Galaxy {
+                kind,
+                stars,
+                ..some
+            };
+            let host = Host::new(galaxy, galaxy.build());
+            for out in outs {
+                let place = host.location([0.0, 0.0, out]);
+                let faintest = host.night(place).faintest;
+                for class in &Class::all() {
+                    // Any that is cut off lacks some.
+                    let list = StarList::new(&host, class, place, faintest);
+                    assert!(list.kinds.len() < MOST_STARS, "{kind:?} {out}");
+                }
+            }
         }
     }
 
