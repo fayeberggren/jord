@@ -254,9 +254,9 @@ impl Terrain {
     /// Writes the heights of some rows of a part. O(BLOCK_EDGE * rows).
     fn row_heights(self, patch: &Patch, part: Part, rows: Range<usize>, out: &mut [f32]) {
         if part.size <= LANES {
-            evaluate_few(self.seed, patch, part, rows, out);
+            evaluate::<LANES>(self.seed, patch, part, rows, out);
         } else {
-            evaluate_many(self.seed, patch, part, rows, out);
+            evaluate::<BLOCK_EDGE>(self.seed, patch, part, rows, out);
         }
     }
 
@@ -356,19 +356,8 @@ impl Part {
     }
 }
 
-vectorised! {
-fn evaluate_many(seed: u32, patch: &Patch, part: Part, rows: Range<usize>, out: &mut [f32]) {
-    evaluate::<BLOCK_EDGE>(seed, patch, part, rows, out);
-}
-}
-vectorised! {
-fn evaluate_few(seed: u32, patch: &Patch, part: Part, rows: Range<usize>, out: &mut [f32]) {
-    evaluate::<LANES>(seed, patch, part, rows, out);
-}
-}
 /// Writes the heights of some rows of a part, each with `N` columns, of which it may use fewer.
 /// O(rows * N).
-#[inline(always)]
 fn evaluate<const N: usize>(
     seed: u32,
     patch: &Patch,
@@ -412,18 +401,139 @@ fn evaluate<const N: usize>(
             }
             noises[i].row(row, &mut values[i]);
         }
-        let [broad_low, broad_high, ridge, detail] = &values;
-        let mut heights = [0.0; N];
-        for i in 0..N {
-            let broad = BROAD_SHARES[0] * broad_low[i] + BROAD_SHARES[1] * broad_high[i];
-            let ridge = 1.0 - ridge[i].abs();
-            heights[i] = BASE_HEIGHT
-                + broad * BROAD_AMPLITUDE
-                + ridge * ridge * ridge_share(broad) * RIDGE_AMPLITUDE
-                + detail[i] * DETAIL_AMPLITUDE;
-        }
-        out[..part.size].copy_from_slice(&heights[..part.size]);
+        combine(
+            values.each_ref().map(|values| &values[..]),
+            &mut out[..part.size],
+        );
     }
+}
+
+// The loops over the columns of a row. Only they are compiled for each kind of processor.
+vectorised! {
+/// Heights from the values of the four noises. O(heights).
+fn combine(values: [&[f32]; 4], heights: &mut [f32]) {
+    let [broad_low, broad_high, ridge, detail] = values.map(|values| &values[..heights.len()]);
+    for i in 0..heights.len() {
+        let broad = BROAD_SHARES[0] * broad_low[i] + BROAD_SHARES[1] * broad_high[i];
+        let ridge = 1.0 - ridge[i].abs();
+        heights[i] = BASE_HEIGHT
+            + broad * BROAD_AMPLITUDE
+            + ridge * ridge * ridge_share(broad) * RIDGE_AMPLITUDE
+            + detail[i] * DETAIL_AMPLITUDE;
+    }
+}
+}
+vectorised! {
+/// Where a row of points is in space, in voxels from the centre of the patch.
+/// O(PATCH_TERMS * points).
+fn locate(patch: &Patch, points: Points, row: usize, places: [&mut [f32]; 3]) {
+    let first = points.first[0] - patch.middle[0];
+    let stride = points.stride();
+    let z = points.first[1] + row as f64 * stride - patch.middle[1];
+    let share = patch.extent.recip();
+    let terms = &patch.terms[..patch.count];
+    let [along_x, along_y, along_z] = places.map(|axis| axis.as_chunks_mut::<LANES>().0);
+    let groups = along_x.iter_mut().zip(along_y).zip(along_z);
+    for (group, ((along_x, along_y), along_z)) in groups.take(points.groups()).enumerate() {
+        let start = group * LANES;
+        let (mut xs, mut zs) = ([0.0; LANES], [(z * share) as f32; LANES]);
+        if patch.cap.is_near {
+            let (mut wide_xs, mut wide_zs) = ([0.0; LANES], [z; LANES]);
+            for (i, x) in wide_xs.iter_mut().enumerate() {
+                *x = first + (start + i) as f64 * stride;
+            }
+            patch.cap.remove(&mut wide_xs, &mut wide_zs);
+            for i in 0..LANES {
+                xs[i] = (wide_xs[i] * share) as f32;
+                zs[i] = (wide_zs[i] * share) as f32;
+            }
+        } else {
+            let (first, stride) = ((first * share) as f32, (stride * share) as f32);
+            for (i, x) in xs.iter_mut().enumerate() {
+                *x = first + (start + i) as f32 * stride;
+            }
+        }
+        // The point in the plane, one term after the other.
+        let (mut real, mut imaginary) = ([0.0; LANES], [0.0; LANES]);
+        for term in terms.iter().rev() {
+            for i in 0..LANES {
+                let (x, z) = (xs[i], zs[i]);
+                let (a, b) = (real[i] + term[0], imaginary[i] + term[1]);
+                (real[i], imaginary[i]) = (a * x - b * z, a * z + b * x);
+            }
+        }
+        let mut moved = [[0.0; LANES]; 3];
+        let [x, up, z] = &patch.axes;
+        for i in 0..LANES {
+            let square = real[i] * real[i] + imaginary[i] * imaginary[i];
+            let share = 1.0 / (1.0 + square);
+            let along_x = real[i] * share;
+            let downwards = square * share;
+            let along_z = imaginary[i] * share;
+            for axis in 0..3 {
+                moved[axis][i] = along_x * x[axis] - downwards * up[axis] + along_z * z[axis];
+            }
+        }
+        [*along_x, *along_y, *along_z] = moved;
+    }
+}
+}
+vectorised! {
+/// Values of a noise at places in space, of which there are whole groups of [`LANES`].
+/// O(places).
+fn sample(lattice: &Lattice, places: [&[f32]; 3], values: &mut [f32]) {
+    let [xs, ys, zs] = places.map(|axis| axis.as_chunks::<LANES>().0);
+    let places = xs.iter().zip(ys).zip(zs);
+    for (((xs, ys), zs), out) in places.zip(values.as_chunks_mut::<LANES>().0) {
+        // An array of its own lets the loop vectorise.
+        let mut values = [0.0; LANES];
+        for i in 0..LANES {
+            values[i] = lattice.noise(xs[i], ys[i], zs[i]);
+        }
+        *out = values;
+    }
+}
+}
+vectorised! {
+/// Follows the curves along a row of points to everything wanted there. O(wanted points).
+fn follow(first: &[u32], weights: [&[f32]; 4], known: &[f32; BLOCK_EDGE], out: &mut [f32]) {
+    let first = &first[..out.len()];
+    let [w0, w1, w2, w3] = weights.map(|weights| &weights[..out.len()]);
+    for i in 0..out.len() {
+        let at = |step: usize| known[(first[i] as usize + step) % BLOCK_EDGE];
+        out[i] = (w0[i] * at(0) + w1[i] * at(1)) + (w2[i] * at(2) + w3[i] * at(3));
+    }
+}
+}
+vectorised! {
+/// Values between the middle two of four rows. O(values).
+fn blend(rows: [&[f32]; 4], weights: [f32; 4], out: &mut [f32]) {
+    let [r0, r1, r2, r3] = rows.map(|row| &row[..out.len()]);
+    let [w0, w1, w2, w3] = weights;
+    for i in 0..out.len() {
+        out[i] = (w0 * r0[i] + w1 * r1[i]) + (w2 * r2[i] + w3 * r3[i]);
+    }
+}
+}
+vectorised! {
+/// Moves places along an axis by the values of a noise. O(places).
+fn warp(values: &[f32], places: &mut [f32]) {
+    for (place, value) in places.iter_mut().zip(values) {
+        *place += value * WARP_AMPLITUDE;
+    }
+}
+}
+vectorised! {
+/// For each wanted point of a row, the first of the four points that shape the curve through it,
+/// and their weights. O(wanted points).
+fn curve(wanted: Among, first: &mut [u32], weights: [&mut [f32]; 4]) {
+    let [w0, w1, w2, w3] = weights.map(|weights| &mut weights[..first.len()]);
+    for i in 0..first.len() {
+        let share;
+        (first[i], share) = wanted.before(i);
+        [w0[i], w1[i], w2[i], w3[i]] = curve_weights(share);
+    }
+}
 }
 vectorised! {
 /// The [`solid_top`] of every height, with the same condition. O(heights).
@@ -548,51 +658,15 @@ impl Patch {
     fn is_good_for(&self, radius: f64) -> bool {
         radius * self.cap.stretch(radius) <= self.reach
     }
-    /// Where a row of points is in space, in voxels from the centre. O(PATCH_TERMS * N).
-    #[inline(always)]
+    /// Where a row of points is in space, in voxels from the centre. O(PATCH_TERMS * points).
     fn places<const N: usize>(&self, points: Points, row: usize) -> Places<N> {
-        let first = points.first[0] - self.middle[0];
-        let stride = points.stride();
-        let z = points.first[1] + row as f64 * stride - self.middle[1];
-        let share = self.extent.recip();
-        let (mut xs, mut zs) = ([0.0; N], [(z * share) as f32; N]);
-        if self.cap.is_near {
-            let (mut wide_xs, mut wide_zs) = ([0.0; N], [z; N]);
-            for (i, x) in wide_xs.iter_mut().enumerate() {
-                *x = first + i as f64 * stride;
-            }
-            self.cap.remove(&mut wide_xs, &mut wide_zs);
-            for i in 0..N {
-                xs[i] = (wide_xs[i] * share) as f32;
-                zs[i] = (wide_zs[i] * share) as f32;
-            }
-        } else {
-            let (first, stride) = ((first * share) as f32, (stride * share) as f32);
-            for (i, x) in xs.iter_mut().enumerate() {
-                *x = first + i as f32 * stride;
-            }
-        }
-        // The point in the plane, one term after the other.
-        let (mut real, mut imaginary) = ([0.0; N], [0.0; N]);
-        for term in self.terms[..self.count].iter().rev() {
-            for i in 0..N {
-                let (x, z) = (xs[i], zs[i]);
-                let (a, b) = (real[i] + term[0], imaginary[i] + term[1]);
-                (real[i], imaginary[i]) = (a * x - b * z, a * z + b * x);
-            }
-        }
         let mut places = [[0.0; N]; 3];
-        let [x, up, z] = &self.axes;
-        for i in 0..N {
-            let square = real[i] * real[i] + imaginary[i] * imaginary[i];
-            let share = 1.0 / (1.0 + square);
-            let along_x = real[i] * share;
-            let downwards = square * share;
-            let along_z = imaginary[i] * share;
-            for axis in 0..3 {
-                places[axis][i] = along_x * x[axis] - downwards * up[axis] + along_z * z[axis];
-            }
-        }
+        locate(
+            self,
+            points,
+            row,
+            places.each_mut().map(|axis| &mut axis[..]),
+        );
         places
     }
 }
@@ -620,6 +694,10 @@ impl Points {
     fn stride(self) -> f64 {
         f64::from(1u32 << self.stride_shift)
     }
+    /// How many groups of [`LANES`] a row takes.
+    fn groups(self) -> usize {
+        self.size.div_ceil(LANES)
+    }
     /// Those further apart that curves through these need. The curve through the first
     /// column starts one point before it.
     fn around(self, stride_shift: u32) -> Self {
@@ -633,19 +711,32 @@ impl Points {
             size: 0,
         };
         points.size = [0, 1]
-            .map(|axis| points.before(self, axis, self.size - 1).0 as usize + 4)
+            .map(|axis| Among::new(points, self, axis).before(self.size - 1).0 as usize + 4)
             .into_iter()
             .fold(0, usize::max);
         points
     }
-    /// The first of the four points along an axis around another set's point, and how far that
-    /// is on the way from the second of them to the third.
+}
+
+/// Where the points of another set lie among those of one along an axis, in steps of the latter.
+#[derive(Clone, Copy)]
+struct Among {
+    start: f64,
+    step: f64,
+}
+impl Among {
+    fn new(points: Points, others: Points, axis: usize) -> Self {
+        Self {
+            start: (others.first[axis] - points.first[axis]) * (1.0 / points.stride()),
+            step: others.stride() / points.stride(),
+        }
+    }
+    /// The first of the four points around one of the others, and how far that is on the way from the
+    /// second of them to the third.
     #[inline(always)]
-    fn before(self, others: Self, axis: usize, index: usize) -> (u32, f32) {
-        let start = (others.first[axis] - self.first[axis]) * (1.0 / self.stride());
-        let step = others.stride() / self.stride();
+    fn before(self, index: usize) -> (u32, f32) {
         // Exact, as all of these are short binary fractions.
-        let place = start + index as f64 * step - 1.0;
+        let place = self.start + index as f64 * self.step - 1.0;
         let first = place as u32;
         (first, (place - f64::from(first)) as f32)
     }
@@ -661,9 +752,7 @@ struct Noise<const N: usize> {
     lattice: Lattice,
     /// As [`Wave::is_flat`].
     is_flat: bool,
-    /// Where its values are wanted.
-    wanted: Points,
-    /// Where it is evaluated: the same unless points further apart are enough.
+    /// Where it is evaluated: at the wanted points unless some further apart are enough.
     points: Points,
     curves: Option<Curves<N>>,
     /// The last four rows of points, with curves already followed to everything wanted.
@@ -676,15 +765,15 @@ struct Noise<const N: usize> {
 struct Curves<const N: usize> {
     first: [u32; N],
     weights: [[f32; N]; 4],
+    /// Where the wanted rows lie among those of the points.
+    rows: Among,
 }
 impl<const N: usize> Noise<N> {
     /// O(N).
-    #[inline(always)]
     fn new(seed: u32, wave: Wave, patch: &Patch, wanted: Points, level: u32) -> Self {
         let mut noise = Self {
             lattice: Lattice::around(patch.centre, wave.length, seed),
             is_flat: wave.is_flat(level),
-            wanted,
             points: wanted,
             curves: None,
             rows: [[0.0; N]; 4],
@@ -703,80 +792,68 @@ impl<const N: usize> Noise<N> {
             return noise;
         };
         noise.points = points;
-        // Arrays of their own let the loop vectorise.
         let (mut first, mut weights) = ([0; N], [[0.0; N]; 4]);
-        let [w0, w1, w2, w3] = &mut weights;
-        for i in 0..wanted.size {
-            let share;
-            (first[i], share) = points.before(wanted, 0, i);
-            [w0[i], w1[i], w2[i], w3[i]] = curve_weights(share);
-        }
-        noise.curves = Some(Curves { first, weights });
+        curve(
+            Among::new(points, wanted, 0),
+            &mut first[..wanted.size],
+            weights.each_mut().map(|weights| &mut weights[..]),
+        );
+        noise.curves = Some(Curves {
+            first,
+            weights,
+            rows: Among::new(points, wanted, 1),
+        });
         noise
     }
 
     /// The first and the last row of points that a wanted row needs.
-    #[inline(always)]
     fn needed(&self, row: usize) -> [usize; 2] {
-        match self.curves {
-            Some(_) => {
-                let first = self.points.before(self.wanted, 1, row).0 as usize;
+        match &self.curves {
+            Some(curves) => {
+                let first = curves.rows.before(row).0 as usize;
                 [first, first + 3]
             }
             None => [row; 2],
         }
     }
     /// Leaves out rows of points that no wanted row from this one on needs.
-    #[inline(always)]
     fn skip_to(&mut self, row: usize) {
         self.count = self.count.max(self.needed(row)[0]);
     }
     /// Whether a wanted row needs more rows of points.
-    #[inline(always)]
     fn is_short_of(&self, row: usize) -> bool {
         self.count <= self.needed(row)[1] && !self.is_flat
     }
 
     /// Evaluates the next row of points, at places in space. O(N).
-    #[inline(always)]
     fn push(&mut self, places: &Places<N>) {
-        let mut known = [0.0; N];
-        for start in (0..self.points.size).step_by(LANES) {
-            let lanes = start..start + LANES;
-            let [xs, ys, zs] = (places.each_ref())
-                .map(|axis| <&[f32; LANES]>::try_from(&axis[lanes.clone()]).unwrap());
-            let mut values = [0.0; LANES];
-            for i in 0..LANES {
-                values[i] = self.lattice.noise(xs[i], ys[i], zs[i]);
-            }
-            known[lanes].copy_from_slice(&values);
-        }
         let row = &mut self.rows[self.count % 4];
         self.count += 1;
-        let Some(Curves { first, weights }) = &self.curves else {
-            *row = known;
+        let used = self.points.groups() * LANES;
+        let places = places.each_ref().map(|axis| &axis[..used]);
+        let Some(Curves { first, weights, .. }) = &self.curves else {
+            sample(&self.lattice, places, row);
             return;
         };
-        let [w0, w1, w2, w3] = weights;
-        for i in 0..N {
-            let at = |step: usize| known[(first[i] as usize + step) % N];
-            row[i] = (w0[i] * at(0) + w1[i] * at(1)) + (w2[i] * at(2) + w3[i] * at(3));
-        }
+        let mut known = [0.0; BLOCK_EDGE];
+        sample(&self.lattice, places, &mut known);
+        follow(
+            first,
+            weights.each_ref().map(|weights| &weights[..]),
+            &known,
+            row,
+        );
     }
 
     /// Values in a wanted row that is not short of points. O(N).
-    #[inline(always)]
     fn row(&self, row: usize, out: &mut [f32; N]) {
-        if self.curves.is_none() {
+        let Some(curves) = &self.curves else {
             *out = self.rows[row % 4];
             return;
-        }
-        let (first, share) = self.points.before(self.wanted, 1, row);
-        let [w0, w1, w2, w3] = curve_weights(share);
-        let [r0, r1, r2, r3] = [0, 1, 2, 3].map(|i| &self.rows[(first as usize + i) % 4]);
-        for i in 0..N {
-            out[i] = (w0 * r0[i] + w1 * r1[i]) + (w2 * r2[i] + w3 * r3[i]);
-        }
+        };
+        let (first, share) = curves.rows.before(row);
+        let rows = [0, 1, 2, 3].map(|i| &self.rows[(first as usize + i) % 4][..]);
+        blend(rows, curve_weights(share), out);
     }
 }
 
@@ -803,7 +880,6 @@ struct Warped<'a, const N: usize> {
 }
 impl<'a, const N: usize> Warped<'a, N> {
     /// O(N).
-    #[inline(always)]
     fn new(seed: u32, patch: &'a Patch, points: Points, level: u32) -> Self {
         let warp = |salt| Noise::new(seed ^ salt, WARP_WAVE, patch, points, level);
         Self {
@@ -816,7 +892,6 @@ impl<'a, const N: usize> Warped<'a, N> {
     }
 
     /// O(N).
-    #[inline(always)]
     fn row(&mut self, row: usize) -> &Places<N> {
         if self.row != Some(row) {
             assert!(self.row < Some(row), "the noises of older rows are gone");
@@ -837,12 +912,10 @@ impl<'a, const N: usize> Warped<'a, N> {
                     warp.push(&places);
                 }
             }
-            for (warp, places) in self.warps.iter().zip(&mut self.places) {
-                let mut moved = [0.0; N];
-                warp.row(row, &mut moved);
-                for (place, moved) in places.iter_mut().zip(moved) {
-                    *place += moved * WARP_AMPLITUDE;
-                }
+            for (noise, places) in self.warps.iter().zip(&mut self.places) {
+                let mut values = [0.0; N];
+                noise.row(row, &mut values);
+                warp(&values, places);
             }
         }
         &self.places
