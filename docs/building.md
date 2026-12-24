@@ -120,6 +120,7 @@ each shader a twin that also adds up its work. It draws 32 frames, after which g
 to rest, and counts the next one. It fails if that one differs in any byte from the usual frames before and
 after it, or if a shader has an instruction without a cost in [work.rs](../examples/headless/work.rs). Where
 the usual frames already differ from each other, it cannot compare them, and says so.
+[Performance](performance.md#counted-work) says how far the numbers can be trusted.
 
 To keep a graphics card out of it, name only Mesa's renderer for the processor to Vulkan. Its file comes
 with the package `vulkan-swrast`:

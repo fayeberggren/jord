@@ -9,6 +9,53 @@
   solid ground, where you see through it.
 - The rest of the computer stays responsive while terrain loads and while frames are drawn.
 
+## Counted work
+
+Times change with the card, its clock, and whatever else it does. The work that the shaders ask for does
+not, so it shows what a change to them does before any card runs it. The headless example
+[counts it](building.md#count-the-work-of-a-frame).
+
+The reference card has [4.096 lanes at 2,40 to 2,97
+GHz](https://www.amd.com/en/products/graphics/desktops/radeon/9000-series/amd-radeon-rx-9070xt.html), and
+each does one operation per clock, or two where the driver finds a pair that fits together. In 3,33
+milliseconds, single operations alone make 8.900 to 11.000 for each pixel. The card gets much less done,
+because lanes also wait for memory and for each other: in the first ten views below, 870 to 1.480 operations
+per pixel in a [millisecond](#time-per-frame). At that rate, a view meets the goal with fewer than about 2.900
+of them, and misses it with more than about 4.900.
+
+The work for each pixel, with everything loaded and a camera that stands still:
+
+| View | Rays | Sky and shading | Edges | All lane operations | Group operations | Filtered reads | Single texels | Shared memory | Bytes read |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Standing, looking level | 1.354 | 1.782 | 338 | 3.474 | 1.950 | 8,4 | 20,9 | 21,6 | 301 |
+| Standing, looking 15° down | 1.567 | 1.976 | 346 | 3.889 | 2.142 | 10,3 | 20,1 | 20,2 | 348 |
+| Standing, looking 30° down | 1.877 | 2.198 | 362 | 4.438 | 2.406 | 12,4 | 19,0 | 18,4 | 414 |
+| 150 m up, looking 15° down | 2.074 | 1.734 | 331 | 4.139 | 2.247 | 7,1 | 19,8 | 20,4 | 327 |
+| 100 km up, looking 60° down | 2.038 | 2.409 | 144 | 4.591 | 2.165 | 1,5 | 17,3 | 16,6 | 329 |
+| 10 m underground, looking level | 2.272 | 1.278 | 307 | 3.857 | 2.251 | 4,5 | 21,6 | 26,5 | 354 |
+| Standing at a corner of the grid, looking level | 3.415 | 2.641 | 520 | 6.576 | 2.820 | 10,0 | 20,5 | 21,0 | 790 |
+| 10 m underground at a corner, looking level | 7.836 | 1.381 | 700 | 9.916 | 4.356 | 4,7 | 21,7 | 27,4 | 1.410 |
+| Standing, looking 60° up | 52 | 1.048 | 142 | 1.242 | 765 | 2,5 | 23,4 | 26,5 | 65 |
+| In space between planets | 12 | 1.272 | 142 | 1.426 | 833 | 3,6 | 23,5 | 30,2 | 101 |
+| Above a galaxy that fills the image | 12 | 3.182 | 142 | 3.336 | 1.221 | 13,5 | 23,9 | 62,2 | 443 |
+| In the disc of a large galaxy, looking at its middle | 12 | 3.419 | 142 | 3.573 | 1.232 | 15,5 | 23,5 | 64,2 | 497 |
+
+The steps are the same as for the times, and [building](building.md#count-the-work-of-a-frame) explains the
+other columns. The two views of galaxies are from `seed=4`, and the others from `seed=0`.
+
+The numbers are good for comparing two versions of a step, but they do not replace the times:
+
+- **They know nothing of waiting.** Rays do 770 to 1.550 operations per pixel in a millisecond where they meet
+  the ground, and shading 1.060 to 2.510. One cause is that lanes run in groups, which go on until the last one
+  is done: looking level, the rays of 8×8 pixels are busy for only 71 % of the steps of the longest one.
+- **They are about the shader, not about what the driver makes of it.** Compared with the program that Mesa
+  makes for the reference card, with each instruction counted once, there are 24 % more lane operations in
+  [trace.comp](../shaders/trace.comp), and 7 % more in [shade.comp](../shaders/shade.comp) and
+  [draw_gas.comp](../shaders/draw_gas.comp). In the loops that take most of their time, it is 3 to 28 %. To find
+  [edges](rendering.md#edges), the card probably does a third less than counted, as the driver writes out loops.
+- **They are exact to the last digit, but for gas that has not come to rest.** Near a galaxy it
+  goes on changing a little, so that three runs of the last two views differed by up to 0,012 %.
+
 ## Time per frame
 
 Milliseconds on the reference card, with everything loaded and a camera that stands still. The card
