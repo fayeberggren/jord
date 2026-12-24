@@ -32,6 +32,8 @@ impl Random {
     }
     /// From a normal distribution around 0 with a deviation of 1, nearly: how many of 64 bits are
     /// set, and a share of one more.
+    // Its bits are counted without an instruction for that, which is long.
+    #[inline(never)]
     pub fn normal(&mut self) -> f64 {
         let set = self.next().count_ones();
         0.25 * (f64::from(set) - 32.5 + self.share())

@@ -30,6 +30,8 @@ impl Location {
         Self([(); 3].map(|()| i128::from(random.bits(64)) << 64 | i128::from(random.bits(64))))
     }
     /// Some metres away from here, which may lead around the universe.
+    // Turning numbers into whole ones of 128 bits is long.
+    #[inline(never)]
     pub fn beside(self, way: Vector) -> Self {
         const AROUND: f64 = (1u128 << 127) as f64 * 2.0;
         Self(std::array::from_fn(|i| {
