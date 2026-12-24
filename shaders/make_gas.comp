@@ -159,7 +159,9 @@ void main()
             }
         }
     }
-    look_closer(root.galaxy, corner, voxel, middle, axes, root.brightness);
+    if (frame.galaxies[root.galaxy].reach > 0.0) {
+        look_closer(root.galaxy, corner, voxel, middle, axes, root.brightness);
+    }
     barrier();
     if (first != 0) {
         return;
