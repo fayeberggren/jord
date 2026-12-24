@@ -33,13 +33,23 @@ the game that this leads to.
 4. [ ] As light as possible: go through every part of the game for better algorithms, then make each
        one faster, without any change to be seen
 
-## Paused
+## Later: everything there is in space, at any time
 
-- [ ] Black holes in the middle of galaxies
-- [ ] Galaxies that collide or form
-- [ ] Nebulae, star clusters, and everything else in [space that is missing](docs/plans.md#what-space-still-lacks)
-- [ ] Stars made of voxels
-- [ ] Lumpy moons and asteroids
+- [ ] Generate in four dimensions. What is at a place follows from the place, the time, and the seed. So any
+      moment can be made directly, at the cost of making it once, and only for what is looked at. Nothing is
+      simulated up to now, and time also passes where nobody has been
+  - [ ] Every thing has a place and a time at which it begins, and its state is a formula of its age
+  - [ ] Find all things that reach a place at a time without going through all others
+  - [ ] Orbits that have a formula and stay stable, also with several bodies
+  - [ ] What players change is kept as events with a time, after which everything goes on by formula
+  - [ ] Time that runs, stops, and can be looked up at any moment
+- [ ] Galaxies: black holes, quasars, jets, collisions, and how galaxies form
+- [ ] Stars: birth in clouds, every stage of their lives, pairs that take gas from each other, supernovae and
+      what they leave behind, neutron stars, pulsars, clusters, stars made of voxels
+- [ ] Nebulae of every kind
+- [ ] Systems: how they form, asteroid belts, comets, rings, lumpy moons and asteroids, brown dwarfs, planets
+      with air, oceans, and ground of their own
+- [ ] Everything else that is known, as in [what space still lacks](docs/plans.md#what-space-still-lacks)
 
 ## Rules not kept yet
 

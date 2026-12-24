@@ -14,7 +14,13 @@ later still wormholes between far places. Until then, flying at any speed is fre
 **Time** stands still now. Once it runs, planets turn and move, stars and galaxies grow older, space
 expands, and light from further away arrives. So everything that is added to space follows one rule:
 its state comes from its age by a formula. Nothing has to be simulated from the beginning, and any
-moment can be looked up.
+moment can be looked up. The universe is then generated in four dimensions: what is at a place follows
+from the place, the time, and the seed, and making it costs the same at any time. Time also passes
+where nobody has been, at no cost.
+
+Two things have no ready formula. Several bodies that pull at each other for long need orbits that are
+chosen to stay stable. What players change is kept as events with a time, and everything after them
+follows from these again.
 
 **A start** needs a planet that you can live on. Now, any one of about the right size will do.
 
