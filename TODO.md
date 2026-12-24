@@ -1,7 +1,7 @@
 # To do
 
 What is being done, what comes next, and what is known to be wrong. [Plans](docs/plans.md) describes
-the game that this leads to.
+the game that this leads to; detailed open problems are in [PROBLEMS.md](PROBLEMS.md).
 
 ## Now: gas drawn from its voxels alone
 
