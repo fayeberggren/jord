@@ -7,7 +7,7 @@ use crate::{
     camera::Camera,
     galaxies::{FAINTEST, SMALLEST, Seen},
     galaxy::Build,
-    gas::{ROOTS, Root, Roots, from_corner},
+    gas::{ROOTS, Root, Roots, grids_towards},
     order,
     population::{PARSEC, visibility},
     stellar::{Population, brighter, brightness, middle_magnitude},
@@ -30,8 +30,6 @@ pub struct GalaxyUniform {
     bounds: f32,
     /// Where the camera is.
     camera: [f32; 3],
-    /// The camera's way from the corner of its largest brick, and which of the roots that brick is.
-    corner: [[u32; 4]; 3],
     /// How much of its light it gives here, and not as a dot.
     share: f32,
     /// How much light a pixel shows for each parsec that is as full of old stars, of young ones, and of
@@ -118,7 +116,7 @@ fn single<const N: usize>(numbers: [f64; N]) -> [f32; N] {
 
 impl Glow {
     /// For an image of that many pixels. `maps` tells which layers have the maps of the galaxy with some
-    /// seed. O(galaxies * (log galaxies + places of roots)).
+    /// seed. O(galaxies * (log galaxies + grids)).
     pub fn new(
         camera: &Camera,
         sky: &Sky,
@@ -159,17 +157,30 @@ impl Glow {
         order::sort_by_key(&mut seen, |seen| order::rank(distance(seen)));
         let mut galaxies = Box::new([GalaxyUniform::default(); MOST_GALAXIES]);
         let mut roots = [Root::default(); ROOTS];
-        let places_of = places.follow(seen.iter().map(|seen| seen.neighbour.galaxy.seed));
+        let grids: Vec<(u64, u32)> = (seen.iter())
+            .flat_map(|seen| {
+                let way = (seen.neighbour.galaxy.middle.from(sky.place)).map(|part| part / PARSEC);
+                let grids = grids_towards(way, seen.neighbour.build.bounds(), pixel);
+                grids.map(|grid| (seen.neighbour.galaxy.seed, grid))
+            })
+            .collect();
+        let mut given = grids.iter().zip(places.follow(&grids)).peekable();
         for (index, (uniform, seen)) in galaxies.iter_mut().zip(&seen).enumerate() {
-            let place = places_of[index];
-            let maps = maps(seen.neighbour.galaxy.seed);
-            roots[place] = Root {
-                galaxy: index as u32,
-                version: maps.version(),
-                brightness: brightness_of(seen.neighbour.build.warmth),
-                exposure: exposure as f32,
-                ..places.root(place, seen.neighbour.build.bounds())
-            };
+            let galaxy = &seen.neighbour.galaxy;
+            let build = &seen.neighbour.build;
+            let maps = maps(galaxy.seed);
+            while let Some((&(_, grid), (place, life))) =
+                given.next_if(|((seed, _), _)| *seed == galaxy.seed)
+            {
+                roots[place] = Root {
+                    galaxy: index as u32,
+                    life,
+                    version: maps.version(),
+                    brightness: brightness_of(build.warmth),
+                    exposure: exposure as f32,
+                    ..Root::new(grid, sky.place, galaxy.middle, build.bounds())
+                };
+            }
             let size = seen.size() / smallest - 1.0;
             let share = size.clamp(0.0, 1.0);
             *uniform = GalaxyUniform {
@@ -228,7 +239,6 @@ impl GalaxyUniform {
             axes: neighbour.axes.map(single),
             bounds: neighbour.build.bounds() as f32,
             camera: single(neighbour.place(sky.place)),
-            corner: from_corner(sky.place, neighbour.galaxy.middle, build.bounds()),
             share: 1.0,
             light,
             resolved: single(resolved),
@@ -265,7 +275,7 @@ mod tests {
     #[test]
     fn the_uniform_matches_the_shaders() {
         let galaxy = fields!(
-            GalaxyUniform: axes, bounds, camera, corner, share, light, resolved, reach, disc_length,
+            GalaxyUniform: axes, bounds, camera, share, light, resolved, reach, disc_length,
             thickness, warp, bulge_density, bulge_size, bulge_cusp, bulge_bend, bulge_power,
             bar_density, bar_size, bar_end, bar_turn, halo_density, halo_size, small_map, large_map,
             profile

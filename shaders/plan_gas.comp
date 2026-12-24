@@ -11,14 +11,18 @@ const float most_drawn = 3.3e7;
 // What a brick shows may depend a little on what it shows itself. As few as these make no difference to be seen.
 const uint few = 32u;
 
+// As many are made for each image at most, half of them for new ones if there are enough of both kinds.
+const uint most_made = 256u;
+
 void main()
 {
-    uint wanted = min(gas.request_count, most_requests);
-    uint count = min(wanted, gas.free_count);
+    uint wanted = min(gas.request_count, min(most_made, gas.free_count));
+    uint stale = min(gas.stale_count, max(most_made / 2u, most_made - wanted));
+    uint count = min(wanted, most_made - stale);
+    bool is_late = gas.request_count > count || gas.stale_count > stale;
     gas.free_count -= count;
     gas.new_count = count;
     // Those that have changed follow.
-    uint stale = min(gas.stale_count, most_requests);
     gas.stale_count = 0u;
     gas.request_count = 0u;
     gas.groups = uvec3(count + stale, 1u, 1u);
@@ -38,7 +42,7 @@ void main()
     if (abs(used - 0.9) > 0.05) {
         gas.strictness = clamp(before * exp2(clamp(0.2 * (used - 0.9), -0.02, 0.05)), 1.0, 100.0);
     }
-    gas.is_unfinished = uint(count + stale != 0u || gas.changed_count > few || gas.strictness != before);
+    gas.is_unfinished = uint(count + stale != 0u || is_late || gas.changed_count > few || gas.strictness != before);
     gas.changed_count = 0u;
     if (gas.shown_count != 0u) {
         gas.mean_light = float(gas.shown_light) / (256.0 * float(gas.shown_count));

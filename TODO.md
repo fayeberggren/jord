@@ -5,12 +5,15 @@ the game that this leads to; detailed open problems are in [PROBLEMS.md](PROBLEM
 
 ## Now: gas drawn from its voxels alone
 
-- [x] Draw every layer of voxels that is in front, without 4×4 squares
-- [x] No visible borders between voxels of different sizes
-- [x] Dim each star by the dust on its own way
-- [x] Compare every image with one that has a ray of its own for every voxel and pixel
+Every pixel has a ray of its own. Voxels of gas are 8 times as long as wide, and point at the camera.
+
+- [x] Draw them without lines or steps where voxels of different sizes or directions meet
+- [x] Compare one view of a galaxy at 2560x1440 with cubes that have a ray for every pixel
+- [ ] Have each grid lead only one way and begin at the camera, so that voxels close to it can be larger
+- [ ] Go through what is in front of an area exactly from front to back, instead of in groups
+- [ ] Compare the other views, and flight: voxels have to be made again as the camera moves
+- [ ] Set `most_drawn` in `plan_gas.comp` anew, and describe the new voxels in the docs
 - [ ] Try it on a graphics card. So far it has only run on a renderer that uses the processor
-- [ ] Decide whether voxels that look wider than 3 pixels may share rays, see [below](#rules-not-kept-yet)
 
 ## Next
 
@@ -49,7 +52,6 @@ the game that this leads to; detailed open problems are in [PROBLEMS.md](PROBLEM
 
 | Rule | Where |
 | --- | --- |
-| Only real data | Voxels of gas that look wider than 3 pixels are met by 1,4 to 2,8 rays along each axis, and pixels between these take what is between them. A ray for every pixel gives the same image to within 1 of 255 steps for nearly all pixels, and 3 for the others, but takes four times as long |
 | 300 frames per second | On the ground, frames take 3,4 to 3,8 ms, and up to 6,8 ms at corners of the grid |
 | No repetition | See above |
 

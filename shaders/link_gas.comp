@@ -9,21 +9,21 @@ layout(local_size_x = 64) in;
 // No galaxy has that many sizes of bricks.
 const int most_levels = 128;
 
-// The eighths of a brick that touch a cell around it, as bits. O(1).
-uint eighths_beside(ivec3 step)
+// The eighths of a brick that touch a cell beside it, as bits. O(1).
+uint eighths_beside(ivec2 step)
 {
     uint along_x = step.x == 0 ? 0xffu : step.x < 0 ? 0x55u : 0xaau;
     uint along_y = step.y == 0 ? 0xffu : step.y < 0 ? 0x33u : 0xccu;
-    uint along_z = step.z == 0 ? 0xffu : step.z < 0 ? 0x0fu : 0xf0u;
-    return along_x & along_y & along_z;
+    return along_x & along_y;
 }
 // Has the brick around one stay for as long as any children of this one are needed. O(1).
 void ask_for_around(uint index)
 {
     vec3 camera = gas.drawn[index].camera;
+    uint grid = frame.gas_roots[gas.bricks[index].root].grid;
     float most = 0.0;
     for (uint number = 0u; number < 8u; ++number) {
-        most = max(most, child_need(gas.bricks[index].needs[number], number, camera));
+        most = max(most, child_need(gas.bricks[index].needs[number], number, camera, grid));
     }
     if (most > 0.8) {
         float more = min(most * most, 10.0);
@@ -43,7 +43,7 @@ void main()
     if (!is_alive(index)) {
         return;
     }
-    bool is_largest = index <= most_galaxies;
+    bool is_largest = index <= uint(most_roots);
     if (!is_largest) {
         ask_for_around(index);
     }
@@ -58,23 +58,35 @@ void main()
     }
     ivec3 cell = gas.bricks[index].cell;
     int level = gas.bricks[index].level;
-    uint galaxy = gas.bricks[index].galaxy;
-    float shares[cells_around];
+    uint root = gas.bricks[index].root;
+    vec3 camera = gas.drawn[index].camera;
+    float shares[cells_beside];
     uint mixed = 0u;
-    for (int i = 0; i < cells_around; ++i) {
-        ivec3 step = step_to(i);
-        uint beside = step == ivec3(0) ? index : is_largest ? 0u : brick_at(galaxy, level, cell + step);
-        shares[i] = beside == 0u ? float(is_largest) : gas.drawn[beside].share;
-        mixed |= shares[i] < 1.0 ? eighths_beside(step) : 0u;
+    int across = 1 << (int(frame.gas_roots[root].level) - level);
+    for (int i = 0; i < cells_beside; ++i) {
+        ivec3 step = ivec3(step_to(i), 0);
+        ivec2 there = cell.xy + step.xy;
+        if (any(lessThan(there, ivec2(0))) || any(greaterThanEqual(there, ivec2(across)))) {
+            // There is nothing beside the largest bricks.
+            shares[i] = 1.0;
+            continue;
+        }
+        uint beside = step == ivec3(0) ? index : brick_at(root, level, cell + step);
+        shares[i] = beside == 0u ? 0.0 : gas.drawn[beside].share;
+        // Where no ray goes, it does not matter that there is none. That changes evenly as well.
+        vec3 low = brick_shape * (vec3(step) - camera);
+        float unseen = clamp((aside_of(low, low + brick_shape) - steepest()) / beyond, 0.0, 1.0);
+        shares[i] = step == ivec3(0) ? shares[i] : max(shares[i], unseen);
+        mixed |= shares[i] < 1.0 ? eighths_beside(step.xy) : 0u;
     }
     gas.drawn[index].state = is_there | mixed << 8;
-    uint packed[7] = uint[](0u, 0u, 0u, 0u, 0u, 0u, 0u);
-    for (int i = 0; i < cells_around; ++i) {
+    uint packed[3] = uint[](0u, 0u, 0u);
+    for (int i = 0; i < cells_beside; ++i) {
         // Of the bricks that meet there.
-        ivec3 step = step_to(i);
+        ivec2 step = step_to(i);
         float least = 1.0;
-        for (int number = 0; number < 8; ++number) {
-            least = min(least, shares[cell_number(step * ivec3(eighth(uint(number))))]);
+        for (int number = 0; number < 4; ++number) {
+            least = min(least, shares[cell_number(step * ivec2(number & 1, number >> 1))]);
         }
         packed[i / 4] |= uint(round(255.0 * least)) << 8 * (i % 4);
     }

@@ -90,6 +90,42 @@ vec3 shown_glow(vec3 light)
     return light / most * (seen / (1.0 + seen));
 }
 
+// In which part of the image a box is, as its first and its last place in pixels, or false if in none. It goes from `low` to
+// `high` from the camera along the edges of bricks of a grid. Only rays that are closest to that count. O(1).
+bool find_in_image(vec3 low, vec3 high, uint grid, out vec2 first, out vec2 last)
+{
+    mat3 ways = mat3(across(frame.star_axes[0], grid), across(frame.star_axes[1], grid), across(frame.star_axes[2], grid));
+    first = vec2(1e9);
+    last = vec2(-1e9);
+    // What is ahead of the camera along the grid, and what is behind it.
+    for (int i = 0; i < 2; ++i) {
+        vec2 deep = i == 0 ? vec2(low.z, high.z) : -vec2(high.z, low.z);
+        if (deep.y <= 0.0) {
+            continue;
+        }
+        deep.x = max(deep.x, 1e-6 * deep.y);
+        vec2 least = max(min(low.xy / deep.x, low.xy / deep.y), -steepest());
+        vec2 most = min(max(high.xy / deep.x, high.xy / deep.y), steepest());
+        if (any(greaterThan(least, most))) {
+            continue;
+        }
+        int before = 0;
+        for (int corner = 0; corner < 4; ++corner) {
+            vec3 way = vec3((corner & 1) == 0 ? least.x : most.x, (corner & 2) == 0 ? least.y : most.y, i == 0 ? 1.0 : -1.0) * ways;
+            if (way.z > 1e-3) {
+                ++before;
+                vec2 place = 0.5 * frame.image + way.xy / way.z;
+                first = min(first, place);
+                last = max(last, place);
+            }
+        }
+        if (before != 0 && before != 4) {
+            first = vec2(-1e9);
+            last = vec2(1e9);
+        }
+    }
+    return all(lessThan(first, frame.image + 1.0)) && all(greaterThan(last, vec2(-1.0)));
+}
 // The direction of a view ray along the axes that count for stars, of length one. O(1).
 vec3 star_ray(vec2 place)
 {

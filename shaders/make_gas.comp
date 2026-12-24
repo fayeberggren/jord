@@ -1,23 +1,27 @@
 #version 460
 
-// Works out what the voxels of a brick hold. O(samples * sizes of clouds) for each brick.
+// Works out what the voxels of a brick hold. O(samples * steps along each * sizes of clouds) for each brick.
 
 #include "gas.glsl"
 #include "contents.glsl"
 #include "image.glsl"
 layout(local_size_x = 64) in;
 
-const int samples = brick_samples * brick_samples * brick_samples;
+const int samples = brick_samples * brick_samples * slabs;
 shared vec4 held[samples];
 shared uint most[4];
+shared uint filled;
 // Light and dust that are lost, and those that are hidden.
 shared uint losses[4][8];
+// The least and the most there is anywhere in the voxels that the camera may be in, for each eighth.
+shared uint near_least[4][8];
+shared uint near_most[4][8];
 
 // What 8 bits lose at most of a sample next to the brightest one in the brick: half a step, which for all but
 // dust is smaller where there is little.
 const vec4 lost = vec4(0.04, 0.04, 0.04, 0.5) / 255.0;
 // Where light is even, that is the same for all voxels in a row, so it adds up along this many of them.
-const float in_row = 8.0;
+const float in_row = 2.0;
 // Places along each edge of a brick at which the middle of the disc is looked at in voxels that are so many times
 // smaller.
 const int looks = 16;
@@ -35,10 +39,32 @@ int sample_index(ivec3 at)
     return (at.z * brick_samples + at.y) * brick_samples + at.x;
 }
 
+// Whether a sample belongs to an eighth. Those in the middle belong to several. O(1).
+bool is_part_of(ivec3 at, uint number)
+{
+    uvec3 step = eighth(number);
+    uint half_of = uint(at.z >= slabs / 2);
+    return step.z == half_of && all(greaterThanEqual(step.xy, uvec2(greaterThan(at.xy, ivec2(4)))))
+        && all(lessThanEqual(step.xy, uvec2(greaterThanEqual(at.xy, ivec2(4)))));
+}
+// Whether the camera is in a slab, or may get into it before the brick is made again. Then rays need what is in a part of its
+// voxels. O(1).
+bool is_around(int slab, vec3 eye)
+{
+    return abs(float(slab) + 0.5 - float(slabs) / float(longer) * eye.z) < 0.65;
+}
+// Whether rays may meet the voxel through a place, or one beside it, also in other images that are not very small. O(1).
+bool is_met(vec3 eye, vec3 place)
+{
+    float aside = max(steepest() + beyond, 2.0 / float(leans));
+    return all(lessThan(abs(place.xy - eye.xy), vec2(fma(aside, abs(place.z - eye.z), 0.25))));
+}
+
 // What voxels that are smaller show of the disc in a brick, but its own do not: a lone bright cloud in one that has
 // little else is hardly anything in the mean. O(looks^2).
-void look_closer(uint galaxy, vec3 corner, float voxel, vec3 middle, mat3 axes, vec3 brightness)
+void look_closer(uint galaxy, vec3 corner, float voxel, vec3 middle, mat3 axes, vec3 brightness, vec3 eye)
 {
+    // `corner` is along the edges of the brick, and so are the axes of the galaxy here.
     vec3 up = axes[2];
     vec3 steep = abs(up);
     int through = steep.x > max(steep.y, steep.z) ? 0 : steep.y > steep.z ? 1 : 2;
@@ -49,21 +75,21 @@ void look_closer(uint galaxy, vec3 corner, float voxel, vec3 middle, mat3 axes, 
     float own_hidden = hidden_clouds(galaxy, voxel);
     for (int i = int(gl_LocalInvocationID.x); i < looks * looks; i += int(gl_WorkGroupSize.x)) {
         vec3 at;
-        at[along] = (float(i % looks) + 0.5) * wide;
-        at[across] = (float(i / looks) + 0.5) * wide;
+        at[along] = (float(i % looks) + 0.5) * wide * brick_shape[along];
+        at[across] = (float(i / looks) + 0.5) * wide * brick_shape[across];
         at[through] = 0.0;
         // Up to the middle of the disc, which is a little higher in some places than in others.
         for (int step = 0; step < 2; ++step) {
             vec3 place = middle + (corner + at) * axes;
             at[through] += (middle_at(galaxy, place.xy).x - place.z) / up[through];
         }
-        if (at[through] < 0.0 || at[through] >= 8.0 * voxel) {
+        if (at[through] < 0.0 || at[through] >= 8.0 * voxel * brick_shape[through] || !is_met(eye, at / (8.0 * voxel))) {
             continue;
         }
         vec3 way = (corner + at) * axes;
         vec4 missed = finer * voxel * abs(contents_at(galaxy, middle + way, way, wide, voxel, hidden)
             - contents_at(galaxy, middle + way, way, voxel, voxel, own_hidden));
-        uint number = eighth_number(uvec3(greaterThanEqual(at, vec3(4.0 * voxel))));
+        uint number = eighth_number(uvec3(greaterThanEqual(at, 4.0 * voxel * brick_shape)));
         atomicMax(losses[0][number], floatBitsToUint(dot(missed.xyz, brightness)));
         atomicMax(losses[1][number], floatBitsToUint(missed.w));
     }
@@ -82,7 +108,7 @@ void main()
         Brick parent = gas.bricks[brick.parent];
         brick.cell = 2 * parent.cell + ivec3(eighth(request & 7u));
         brick.level = parent.level - 1;
-        brick.galaxy = parent.galaxy;
+        brick.root = parent.root;
         brick.children = uint[8](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
         brick.needs = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
         brick.needed_within = brick.children;
@@ -92,35 +118,64 @@ void main()
         if (brick.life == 0u) {
             brick.parent = 0u;
             brick.cell = ivec3(0);
-            brick.galaxy = index - 1u;
-            brick.level = int(frame.gas_roots[brick.galaxy].level);
+            brick.root = index - 1u;
+            brick.level = int(frame.gas_roots[brick.root].level);
             brick.children = uint[8](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
             brick.needs = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
             brick.needed_within = brick.children;
         }
     }
-    GasRoot root = frame.gas_roots[brick.galaxy];
+    GasRoot root = frame.gas_roots[brick.root];
     if (first < 4) {
         most[first] = 0u;
+        filled = 0u;
     }
     if (first < 8) {
         for (int kind = 0; kind < 4; ++kind) {
             losses[kind][first] = 0u;
+            near_least[kind][first] = floatBitsToUint(1e30);
+            near_most[kind][first] = 0u;
         }
     }
     bool is_first = is_new || brick.life == 0u;
     barrier();
     float width = brick_width(brick.level);
     float voxel = 0.125 * width;
-    vec3 camera = camera_in(root.galaxy, brick.cell, brick.level);
-    vec3 corner = -width * camera;
-    mat3 axes = mat3(frame.galaxies[root.galaxy].axes[0], frame.galaxies[root.galaxy].axes[1],
-        frame.galaxies[root.galaxy].axes[2]);
+    vec3 camera = camera_in(brick.root, brick.cell, brick.level);
+    vec3 corner = -width * brick_shape * camera;
+    // Ways along the edges of the brick times these are ways along the axes of the galaxy.
+    mat3 axes = mat3(across(frame.galaxies[root.galaxy].axes[0], root.grid), across(frame.galaxies[root.galaxy].axes[1], root.grid),
+        across(frame.galaxies[root.galaxy].axes[2], root.grid));
     vec3 middle = frame.galaxies[root.galaxy].camera;
     float hidden = hidden_clouds(root.galaxy, voxel);
+    brick.eye = eye_of(brick.root, brick.cell, brick.level);
     for (int i = first; i < samples; i += int(gl_WorkGroupSize.x)) {
-        vec3 way = (corner + voxel * vec3(sample_at(i))) * axes;
-        held[i] = max(contents_at(root.galaxy, middle + way, way, voxel, voxel, hidden), vec4(0.0));
+        ivec3 number = sample_at(i);
+        // The middle of the voxel, and how far it goes to where the next slab begins.
+        vec3 at = brick_shape * (vec3(number) + vec3(0.0, 0.0, 0.5)) / vec3(8.0, 8.0, float(slabs));
+        vec3 through = vec3(slope_at(brick.eye, at), 1.0) * float(longer) / float(slabs);
+        vec4 sum = vec4(0.0);
+        vec4 least = vec4(1e30);
+        vec4 greatest = vec4(0.0);
+        for (int step = 0; step < longer; ++step) {
+            vec3 way = (corner + width * (at + through * ((float(step) + 0.5) / float(longer) - 0.5))) * axes;
+            vec4 here = max(contents_at(root.galaxy, middle + way, way, voxel, voxel, hidden), vec4(0.0));
+            sum += here;
+            least = min(least, here);
+            greatest = max(greatest, here);
+        }
+        if (is_around(number.z, brick.eye) && is_met(brick.eye, at)) {
+            for (uint part = 0u; part < 8u; ++part) {
+                for (int kind = 0; kind < 4 && is_part_of(number, part); ++kind) {
+                    atomicMin(near_least[kind][part], floatBitsToUint(least[kind]));
+                    atomicMax(near_most[kind][part], floatBitsToUint(greatest[kind]));
+                }
+            }
+        }
+        held[i] = sum / float(longer);
+        if (held[i] != vec4(0.0)) {
+            atomicOr(filled, 1u << number.z);
+        }
         for (int part = 0; part < 4; ++part) {
             atomicMax(most[part], floatBitsToUint(held[i][part]));
         }
@@ -134,25 +189,25 @@ void main()
         vec4 here = held[i];
         vec4 share = here / max(most_held, vec4(1e-30));
         imageStore(written_bricks, place + at, vec4(encoded(share.xyz), share.w));
-        // Of each eighth that the sample belongs to.
-        uvec3 low = uvec3(greaterThan(at, ivec3(4)));
-        uvec3 high = uvec3(greaterThanEqual(at, ivec3(4)));
+        if (!is_met(brick.eye, brick_shape * (vec3(at) + vec3(0.0, 0.0, 0.5)) / vec3(8.0, 8.0, float(slabs)))) {
+            continue;
+        }
         // What one more voxel in a row between it and the next one would differ by from the line between both.
         vec4 loss = in_row * lost * most_held;
-        for (int axis = 0; axis < 3; ++axis) {
-            if (at[axis] % 4 == 0) {
+        for (int edge = 0; edge < 2; ++edge) {
+            if (at[edge] % 4 == 0) {
                 continue;
             }
             ivec3 step = ivec3(0);
-            step[axis] = 1;
+            step[edge] = 1;
             loss = max(loss, finer
                 * abs(here - 0.5 * (held[sample_index(at - step)] + held[sample_index(at + step)])));
         }
         vec2 unseen = hidden * vec2(dot(vec2(clumped, 1.0) * here.yz, root.brightness.yz), here.w);
-        vec4 every = voxel * vec4(dot(loss.xyz, root.brightness), loss.w, unseen);
+        // A ray goes through all of the length of a voxel, but clouds are no longer than wide.
+        vec4 every = voxel * vec4(float(longer) * vec2(dot(loss.xyz, root.brightness), loss.w), unseen);
         for (uint number = 0u; number < 8u; ++number) {
-            uvec3 step = eighth(number);
-            if (all(greaterThanEqual(step, low)) && all(lessThanEqual(step, high))) {
+            if (is_part_of(at, number)) {
                 for (int kind = 0; kind < 4; ++kind) {
                     atomicMax(losses[kind][number], floatBitsToUint(every[kind]));
                 }
@@ -160,7 +215,7 @@ void main()
         }
     }
     if (frame.galaxies[root.galaxy].reach > 0.0) {
-        look_closer(root.galaxy, corner, voxel, middle, axes, root.brightness);
+        look_closer(root.galaxy, corner, voxel, middle, axes, root.brightness, brick.eye);
     }
     barrier();
     if (first != 0) {
@@ -168,23 +223,32 @@ void main()
     }
     // Bulges are so dense in the middle that samples of large voxels miss most of it. How large those have to be that
     // show it is not known, so what counts is the most that two of any size in a row would show.
-    vec3 to_middle = axes * -middle;
+    vec3 to_middle = leaning(mat3(frame.galaxies[root.galaxy].axes[0], frame.galaxies[root.galaxy].axes[1],
+        frame.galaxies[root.galaxy].axes[2]) * -middle, root.grid);
     for (int number = 0; number < 8; ++number) {
-        vec3 low = corner + 0.5 * width * vec3(eighth(number));
-        vec3 closest = clamp(to_middle, low, low + 0.5 * width);
+        vec3 low = corner + 0.5 * width * brick_shape * vec3(eighth(number));
+        vec3 closest = clamp(to_middle, low, low + 0.5 * width * brick_shape);
         for (float wide = 0.25 * voxel; wide > 0.001 * voxel; wide *= 0.25) {
             float dense = round_stars(root.galaxy, middle + closest * axes, wide);
             float light = 2.0 * wide * root.brightness.x * (dense - most_held.x);
             losses[0][number] = max(losses[0][number], floatBitsToUint(max(light, 0.0)));
         }
-        brick.light_lost[number] = uintBitsToFloat(losses[0][number]);
-        brick.dust_lost[number] = uintBitsToFloat(losses[1][number]);
+        vec4 nearby = vec4(0.0);
+        for (int kind = 0; kind < 4; ++kind) {
+            nearby[kind] = finer * voxel * float(longer)
+                * max(uintBitsToFloat(near_most[kind][number]) - uintBitsToFloat(near_least[kind][number]), 0.0);
+        }
+        brick.light_lost[number] = max(uintBitsToFloat(losses[0][number]), dot(nearby.xyz, root.brightness));
+        brick.dust_lost[number] = max(uintBitsToFloat(losses[1][number]), nearby.w);
         brick.light_hidden[number] = uintBitsToFloat(losses[2][number]);
         brick.dust_hidden[number] = uintBitsToFloat(losses[3][number]);
     }
     // It shows from the next image on, for which the other shaders work out where it is from the camera.
     gas.drawn[index].most = most_held;
     gas.drawn[index].width = width;
+    gas.drawn[index].filled = filled;
+    // What is drawn where it meets others has to be worked out again.
+    gas.drawn[index].mark = 0u;
     if (is_first) {
         brick.life = root.life;
         brick.version = root.version;
@@ -197,6 +261,7 @@ void main()
     }
     // Children of it may be made at the same time, so the rest has to stay as it is.
     gas.bricks[index].version = root.version;
+    gas.bricks[index].eye = brick.eye;
     gas.bricks[index].light_lost = brick.light_lost;
     gas.bricks[index].dust_lost = brick.dust_lost;
     gas.bricks[index].light_hidden = brick.light_hidden;

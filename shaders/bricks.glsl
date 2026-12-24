@@ -1,45 +1,61 @@
 // How rays go through bricks of gas.
 //
-// Rays of an area of the image go through the voxels layer by layer along the axis that they are closest to. In the
-// middle of each layer, a ray meets what the voxels around that place hold, which changes evenly between their middles.
+// Every pixel has a ray of its own. Rays of an area of the image go through the bricks of the grid that they are closest to,
+// slab by slab. What a slab holds changes evenly from each voxel to the next, and a ray meets that where the slab has its
+// middle, times the way that it goes through the slab within the brick. As voxels point at the camera, it does not leave them
+// on that way.
 #ifndef BRICKS_GLSL
 #define BRICKS_GLSL
 #include "glow.glsl"
 
-// The axis that a ray is closest to, plus three for rays that go against it. O(1).
+// A grid as rays go along it or, plus `against`, against it: that is the side of a ray.
+const uint against = 64u;
+uint grid_of(uint side)
+{
+    return side & against - 1u;
+}
+// The side of a ray by the grid that is closest to it. O(1).
 uint side_of(vec3 ray)
 {
     vec3 size = abs(ray);
     uint axis = size.x >= max(size.y, size.z) ? 0u : size.y >= size.z ? 1u : 2u;
-    return axis + (ray[axis] < 0.0 ? 3u : 0u);
+    vec3 along = turned(ray, axis * leans * leans);
+    uvec2 lean = min(uvec2((along.xy / along.z + 1.0) * (0.5 * float(leans))), leans - 1u);
+    return (axis * leans + lean.y) * leans + lean.x + (along.z < 0.0 ? against : 0u);
 }
 // That of the ray through the middle of the area that a pixel is in, which counts for all of the area. O(1).
 uint side_at(ivec2 pixel)
 {
     return side_of(middle_ray(pixel / area * area, area));
 }
-// A direction along the axes as rays of a side have them: the two others, and how far it leads along that one. O(1).
-vec3 turned(vec3 way, uint side)
+// A direction along the edges of bricks as rays of a side have them, for which the one along the grid leads ahead. O(1).
+vec3 ahead(vec3 way, uint side)
 {
-    uint axis = side % 3u;
-    return vec3(way[(axis + 1u) % 3u], way[(axis + 2u) % 3u], side > 2u ? -way[axis] : way[axis]);
+    vec3 along = leaning(way, grid_of(side));
+    return vec3(along.xy, side >= against ? -along.z : along.z);
 }
-// How long a step along the axis is for a ray that goes aside so far with each.
-float step_length(vec2 aside)
+// The three axes of the image, so that a way as `ahead` has it times these leads to its place there. O(1).
+mat3 image_axes(uint side)
 {
-    return sqrt(1.0 + dot(aside, aside));
+    float forward = side >= against ? -1.0 : 1.0;
+    mat3 ways;
+    for (int i = 0; i < 3; ++i) {
+        ways[i] = across(frame.star_axes[i], grid_of(side)) * vec3(1.0, 1.0, forward);
+    }
+    return ways;
 }
-
-// Rays through voxels that look large are further apart than pixels: 2^n of these, with n for the size.
-const int sizes = 4;
-
-// Some layers of a brick that rays of one size go through, and which rays of the area may meet them. An area has a list
-// of them, in groups one behind the other.
+// How long a step along the axis of the grid is for a ray of length one.
+float step_length(vec3 along)
+{
+    return 1.0 / along.z;
+}
+// Some slabs of a brick, and which pixels of the area may be behind them. An area has a list of them, in groups one behind the
+// other.
 struct Piece {
-    // Its number, the first and the last layer, the size of the rays in bits 22 and 23, and then two bits for each other
-    // axis: whether it leaves out the first half of the brick along that, and whether it has the second one.
+    // Its number, the first and the last slab that rays meet from bits 16 and 19 on, and from bit 24 on two bits for each edge
+    // across the brick: whether it leaves out the first half along that, and whether it has the second one.
     uint brick;
-    uint rays;               // The first ones along both edges of the area, and how many follow: 5 bits each.
+    uint pixels;             // The first and the last ones along both edges of the area: 5 bits each.
     uint within;             // How much of the light in the group is in front of it, and the square of that: 16 bits each.
 };
 const uint piece_words = 3u;
@@ -47,28 +63,24 @@ uint index_of(Piece piece)
 {
     return piece.brick & 0xffffu;
 }
-ivec2 layers_of(Piece piece)
+ivec2 slabs_of(Piece piece)
 {
     return ivec2(piece.brick >> 16 & 7u, piece.brick >> 19 & 7u);
 }
-int size_of(Piece piece)
-{
-    return int(piece.brick >> 22 & 3u);
-}
 uint halves_of(Piece piece)
 {
-    return piece.brick >> 24 & 15u;
+    return piece.brick >> 24;
 }
 const uint both_halves = 10u;
-// The first and the last ones along both edges. O(1).
-ivec4 rays_of(Piece piece)
+// Whether it may be in front of any pixels from the first one to the last one. O(1).
+bool is_in_front(Piece piece, ivec2 first, ivec2 last)
 {
-    ivec2 first = ivec2(piece.rays & 31u, piece.rays >> 5 & 31u);
-    return ivec4(first, first + ivec2(piece.rays >> 10 & 31u, piece.rays >> 15 & 31u));
+    ivec4 pixels = ivec4(piece.pixels & 31u, piece.pixels >> 5 & 31u, piece.pixels >> 10 & 31u, piece.pixels >> 15);
+    return all(lessThanEqual(pixels.xy, last)) && all(greaterThanEqual(pixels.zw, first));
 }
 struct Group {
     float end;               // How deep it goes along the axis, in parsecs.
-    uint pieces;             // The first piece after it, and from bit 28 on a bit for each size of rays in it.
+    uint pieces;             // The first piece after it.
 };
 const uint group_words = 2u;
 // Each list has its groups first, and then all pieces.
@@ -83,38 +95,47 @@ Pieces pieces_at(TileGas list)
     return Pieces(uint64_t(frame.listed) + 4ul * uint64_t(list.first + group_words * list.count));
 }
 
-// The boundaries of a part of a brick as rays of a side have them, in its voxels. Depths are from the camera along the axis
-// of the side.
+// The boundaries of a part of a brick as rays of a side have them, in widths of its voxels from the camera.
 struct Bounds {
-    float front;             // How deep the first layer of the brick begins.
-    vec4 part;               // The faces of the part along both other axes, from the camera.
+    float front;             // How deep the first slab of the brick begins.
+    vec4 part;               // The faces of the part across the brick.
 };
 // O(1).
-Bounds bounds_of(uint index, uint side, uint halves)
+Bounds bounds_of(vec3 corner, uint side, uint halves)
 {
-    uint axis = side % 3u;
-    vec3 corner = vec3(gas.drawn[index].corner[axis + 1u], gas.drawn[index].corner[axis + 2u], gas.drawn[index].corner[axis + 3u]);
-    return Bounds(side > 2u ? -corner.z - 8.0 : corner.z,
+    return Bounds(side >= against ? -corner.z - float(slabs * longer) : corner.z,
         corner.xyxy + 4.0 * vec4(halves & 1u, halves >> 2 & 1u, 1u + (halves >> 1 & 1u), 1u + (halves >> 3)));
 }
-// Between which depths a ray is in some layers of a part of a brick, in voxels from the front of the brick. O(1).
-vec2 length_in(Bounds bounds, vec2 aside, ivec2 layers)
+// One for each step aside, for rays that go nowhere aside as well.
+vec2 inverse_of(vec2 aside)
 {
-    vec2 inverse = 1.0 / mix(aside, vec2(1e-20), equal(aside, vec2(0.0)));
-    vec2 one = bounds.part.xy * inverse;
-    vec2 other = bounds.part.zw * inverse;
-    vec2 near = min(one, other);
-    vec2 far = max(one, other);
-    // What is behind the camera does not count.
-    return vec2(clamp(max(near.x, near.y) - bounds.front, max(float(layers.x), -bounds.front), 8.0),
-        clamp(min(far.x, far.y) - bounds.front, 0.0, float(layers.y + 1)));
+    return 1.0 / mix(aside, vec2(1e-20), equal(aside, vec2(0.0)));
 }
-// How far a ray goes in the image of all bricks for each step along the axis of a side. O(1).
-vec3 way_in_image(vec2 aside, uint side)
+// From where to where a ray goes through some slabs of a part of a brick, counted in slabs from its front. O(1).
+vec2 slabs_met(Bounds bounds, vec2 inverse, ivec2 range)
 {
-    uint axis = side % 3u;
-    vec3 way = vec3(aside, side > 2u ? -1.0 : 1.0);
-    return 0.125 * across_samples * (axis == 0u ? way.zxy : axis == 1u ? way.yzx : way);
+    vec4 ends = (bounds.part * inverse.xyxy - bounds.front) / float(longer);
+    vec2 near = min(ends.xy, ends.zw);
+    vec2 far = max(ends.xy, ends.zw);
+    // What is behind the camera does not count.
+    return vec2(max(max(near.x, near.y), max(float(range.x), -bounds.front / float(longer))),
+        min(min(far.x, far.y), float(range.y + 1)));
+}
+// How much of a slab is between two such places.
+float share_met(vec2 met, int slab)
+{
+    return max(min(met.y, float(slab + 1)) - max(met.x, float(slab)), 0.0);
+}
+// How deep a slab has its middle.
+float middle_of(Bounds bounds, int slab)
+{
+    return bounds.front + float(longer) * (float(slab) + 0.5);
+}
+// What a ray meets in a slab. Beside the brick, its last voxel there counts. O(1).
+vec4 met_in(vec3 in_layers, vec3 corner, uint side, vec2 aside, int slab, float middle)
+{
+    vec2 place = clamp(fma(aside, vec2(middle), -corner.xy), 0.0, 8.0);
+    return samples_at(in_layers, place, side >= against ? slabs - 1 - slab : slab);
 }
 // How much the dust between the camera and some distance takes away, for the ray through a place in the image.
 // O(pieces in front of the area).
@@ -123,35 +144,41 @@ float dust_up_to(vec2 place, float away)
     ivec2 pixel = ivec2(place);
     TileGas list = frame.tiles_gas.lists[list_of(pixel)];
     uint side = side_at(pixel);
-    vec3 straight = turned(star_ray(place), side);
+    vec3 straight = ahead(star_ray(place), side);
     vec2 aside = straight.xy / straight.z;
-    float longer = step_length(aside);
-    float end = away / longer;
-    vec2 in_area = place - 0.5 - vec2(pixel / area * area);
+    vec2 inverse = inverse_of(aside);
+    float along = step_length(straight);
+    float end = away / along;
+    ivec2 in_area = pixel % area;
     Groups groups = groups_at(list);
     Pieces pieces = pieces_at(list);
-    uint count = list.count == 0u ? 0u : groups.at[list.count - 1u].pieces & 0xfffffffu;
     float taken = 0.0;
-    for (uint i = 0u; i < count; ++i) {
-        Piece piece = pieces.at[i];
-        ivec4 rays = rays_of(piece);
-        // Between two rays that meet it, or beside one.
-        vec2 near = in_area * exp2(-float(size_of(piece)));
-        if (any(lessThan(near, vec2(rays.xy) - 1.0)) || any(greaterThan(near, vec2(rays.zw) + 1.0))) {
-            continue;
+    uint next = 0u;
+    float begin = 0.0;
+    for (uint group = 0u; group < list.count && begin < end; ++group) {
+        uint after = groups.at[group].pieces;
+        for (; next < after; ++next) {
+            Piece piece = pieces.at[next];
+            // The place can be up to one pixel beside those of the piece.
+            if (!is_in_front(piece, in_area - 1, in_area + 1)) {
+                continue;
+            }
+            uint index = index_of(piece);
+            vec3 corner = gas.drawn[index].corner;
+            Bounds bounds = bounds_of(corner, side, halves_of(piece));
+            ivec2 range = slabs_of(piece);
+            vec2 inside = slabs_met(bounds, inverse, range);
+            inside.y = min(inside.y, (8.0 * end / gas.drawn[index].width - bounds.front) / float(longer));
+            float sum = 0.0;
+            for (int slab = range.x; slab <= range.y; ++slab) {
+                float share = share_met(inside, slab);
+                if (share > 0.0) {
+                    sum += share * met_in(gas.drawn[index].in_layers, corner, side, aside, slab, middle_of(bounds, slab)).w;
+                }
+            }
+            taken += sum * along * gas.drawn[index].dust;
         }
-        uint index = index_of(piece);
-        Bounds bounds = bounds_of(index, side, halves_of(piece));
-        vec3 way = way_in_image(aside, side);
-        vec2 inside = length_in(bounds, aside, layers_of(piece));
-        inside.y = min(inside.y, 8.0 * end / gas.drawn[index].width - bounds.front);
-        float sum = 0.0;
-        for (float layer = floor(inside.x); layer < inside.y; layer += 1.0) {
-            vec2 here = clamp(inside, layer, layer + 1.0);
-            float deep = bounds.front + 0.5 * (here.x + here.y);
-            sum += (here.y - here.x) * samples_at(fma(vec3(deep), way, gas.drawn[index].camera_in_image)).w;
-        }
-        taken += sum * longer * gas.drawn[index].dust / whole;
+        begin = groups.at[group].end;
     }
     return taken;
 }

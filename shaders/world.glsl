@@ -24,6 +24,7 @@ const int most_balls = 24;
 const int star_classes = 14;
 const int dot_lists = 24;        // Those of the classes of stars, and then of galaxies.
 const int most_galaxies = 128;
+const int most_roots = 512;
 const int wisps_sizes = 6;
 const int profile_steps = 16;
 const int slots = 64;            // Sectors along each edge of a level.
@@ -138,9 +139,6 @@ struct Galaxy {
     vec3 axes[3];            // Along those that count for stars.
     float bounds;            // Nothing that can be seen is further from its middle.
     vec3 camera;
-    // Where the camera is from a corner of its largest brick, along the axes that count for stars: numbers
-    // of 128 bits that count steps of 2^-32 metres.
-    uvec4 corner[3];
     float share;             // How much of its light it gives. The rest is that of a dot.
     // How much light a pixel shows for each parsec that is as full of old stars, of young ones, and
     // of shining hydrogen as the space around the sun, and from how many parsecs away half of that of
@@ -168,7 +166,7 @@ struct Galaxy {
 };
 // All bricks of gas, as in gas.glsl.
 layout(buffer_reference) buffer Gas;
-// The largest brick of a galaxy, as in src/gas.rs.
+// The largest brick of a grid of a galaxy, as in src/gas.rs.
 struct GasRoot {
     uint galaxy;             // Which one it is among those of the frame.
     uint life;               // Zero without any, and another number for each galaxy that takes its place.
@@ -178,6 +176,9 @@ struct GasRoot {
     // space around the sun, and how much of that is shown.
     vec3 brightness;
     float exposure;
+    uint grid;               // Which one, as in gas.glsl.
+    // Where the camera is from a corner of the brick, along its edges: numbers of 128 bits that count steps of 2^-32 metres.
+    uvec4 corner[3];
 };
 // What gas is in front of each tile of the image.
 struct TileGas {
@@ -230,7 +231,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Fra
     uint host;               // Which galaxy the stars belong to, or no number of one.
     float smallest_galaxy;   // Those that look no larger than so many radians are dots.
     Galaxy galaxies[most_galaxies]; // The closest one comes first.
-    GasRoot gas_roots[most_galaxies];
+    GasRoot gas_roots[most_roots];
     Gas gas_bricks;
     TilesGas tiles_gas;
     Listed listed;

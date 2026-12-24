@@ -13,8 +13,7 @@ void main()
         return;
     }
     Brick brick = gas.bricks[index];
-    GasRoot root = frame.gas_roots[brick.galaxy];
-    uint place = place_of(brick.galaxy, brick.level, brick.cell);
+    uint place = place_of(brick.root, brick.level, brick.cell);
     for (uint tries = 0u; tries < most_tries; ++tries) {
         if (atomicCompSwap(gas.places[(place + tries) % most_places], 0u, index) == 0u) {
             break;
@@ -22,22 +21,20 @@ void main()
     }
     ivec3 cells_away;
     vec3 rest;
-    find_camera(root.galaxy, brick.cell, brick.level, cells_away, rest);
+    find_camera(brick.root, brick.cell, brick.level, cells_away, rest);
     vec3 camera = vec3(cells_away) + rest;
     gas.drawn[index].camera = camera;
     // The corners of bricks of one size beside each other are whole numbers apart before `rest` rounds them all alike.
-    vec3 corner = -8.0 * vec3(cells_away) - 8.0 * rest;
-    for (uint axis = 0u; axis < 6u; ++axis) {
-        gas.drawn[index].corner[axis] = corner[axis % 3u];
-    }
-    gas.drawn[index].galaxy = root.galaxy;
-    if (index <= most_galaxies) {
+    gas.drawn[index].corner = -8.0 * brick_shape * vec3(cells_away) - 8.0 * brick_shape * rest;
+    gas.drawn[index].root = brick.root;
+    uint grid = frame.gas_roots[brick.root].grid;
+    if (index <= uint(most_roots)) {
         gas.drawn[index].within = 0u;
         gas.drawn[index].share = 1.0;
     }
     for (uint number = 0u; number < 8u; ++number) {
         uint child = brick.children[number];
-        float share = child == 0u ? 0.0 : child_share(brick.needs[number], number, camera);
+        float share = child == 0u ? 0.0 : child_share(brick.needs[number], number, camera, grid);
         gas.drawn[index].shown[number] = share > 0.0 ? child : 0u;
         if (child != 0u) {
             gas.drawn[child].within = index | number << 17;

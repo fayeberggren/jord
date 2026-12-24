@@ -1,348 +1,154 @@
 #version 460
-#extension GL_KHR_shader_subgroup_basic : require
 
-// Adds up the light of the gas in front of each pixel of an area that shows the sky, and what the dust in it takes away of
-// that. O(pieces in the list of the area * rays through each * layers + pixels * groups).
-//
-// Every voxel is met by at least `least_rays` rays along each axis, or by one for each pixel. Between them, what they have
-// added up changes evenly, as what voxels hold does.
+// Adds up the light of the gas in front of each pixel that shows the sky, and what the dust in it takes away of that.
+// O(pieces in the list of the area + slabs that the ray goes through) for each pixel.
 
 #define drawn_access readonly
-#include "image.glsl"
-#include "hit.glsl"
 #include "bricks.glsl"
+#include "hit.glsl"
+#include "image.glsl"
 #include "sky.glsl"
-layout(local_size_x = 256) in;
+layout(local_size_x = tile, local_size_y = tile) in;
 
-// How many rays of each size there are along an edge of the area, and the first of each.
-const int across[sizes] = int[](area, area / 2 + 1, area / 4 + 1, area / 8 + 1);
-const int first_ray[sizes] = int[](0, 1024, 1313, 1394);
-const int all_rays = 1419;
-const uint tiles = uint(area / tile * (area / tile));
-
-// What rays meet in a group of pieces, each: red, green, and blue light, dust, both of these times how much of the light in
-// the group is in front of them in the mean of the area, and dust times the square of that. They are whole numbers, so that it does not matter which piece is added first.
-const int parts = 7;
 // Behind dust that leaves less than that of all light, nothing can be seen.
 const float least_left = 1e-3;
 // Less than that of the light being that of stars drawn as dots makes no difference.
 const float least_drawn = 1e-3;
-shared uint met_by[all_rays][parts];
-shared uint most_left;         // The most red light that gets through to any pixel.
-shared uint shown_count[tiles];
-shared uint shown_light[tiles];
+shared uint shown_count;
+shared uint shown_light;
 
-// Light that gets out to a ray or a pixel, and how much of what is behind it the dust leaves.
-struct Seen {
+// What a ray meets in a group of pieces.
+struct Met {
     vec3 light;
-    vec3 left;
+    float dust;
+    // How much of the light in the group is in front of both, in the mean of the area, and the mean square of that for the
+    // dust. All times how much there is of each.
+    float light_within;
+    vec2 dust_within;
 };
-// Every invocation has a square of four pixels.
-Seen got[4] = Seen[](Seen(vec3(0.0), vec3(1.0)), Seen(vec3(0.0), vec3(1.0)), Seen(vec3(0.0), vec3(1.0)), Seen(vec3(0.0), vec3(1.0)));
-uint own = gl_LocalInvocationIndex;
-ivec2 corner = ivec2(gl_WorkGroupID.xy) * area;
-ivec2 square = ivec2(own & 15u, own >> 4);
-uint side = side_at(corner);
-// Where the ray through a pixel of the area goes, as `turned` has it, and how much further to the right and below.
-mat3 ways = mat3(turned(frame.star_axes[0], side), turned(frame.star_axes[1], side), turned(frame.star_axes[2], side));
-vec2 place_at_corner = (vec2(corner) + 0.5 - 0.5 * frame.image) * (frame.pixel * frame.pixel);
-vec3 way_at_corner = ways * vec3(place_at_corner, 1.0);
-vec3 way_right = frame.pixel * frame.pixel * ways[0];
-vec3 way_below = frame.pixel * frame.pixel * ways[1];
-
-// Has all rays of a piece go through it. O(rays * layers).
-void go_through(Piece piece)
+// How much of the light that a ray meets gets out, and what the dust leaves of what is behind it, as if the light were the
+// same everywhere in the group, and the dust as well from `low` to `high`. O(1).
+void add_group(Met met, float along, inout vec3 light, inout vec3 left)
 {
-    uint index = index_of(piece);
-    Bounds bounds = bounds_of(index, side, halves_of(piece));
-    ivec2 layers = layers_of(piece);
-    ivec4 rays = rays_of(piece);
-    int size = size_of(piece);
-    // Close to the camera, how much of the light is that of stars drawn as dots changes from voxel to voxel.
-    bool is_close = bounds.front + float(layers.x) < 16.0;
-    // Further away, one distance does for all layers of a ray, and none is needed where hardly any are drawn.
-    vec2 drawn = gas.drawn[index].drawn * pow(max(bounds.front + 0.5 * float(layers.x + layers.y + 1), 0.5), -undrawn_falloff);
-    bool has_drawn = max(drawn.x, drawn.y) > least_drawn;
-    vec2 within = unpackUnorm2x16(piece.within);
-    int columns = rays.z - rays.x + 1;
-    int count = columns * (rays.w - rays.y + 1);
-    float each_row = 1.0 / float(columns);
-    float apart = float(1 << size);
-    vec2 first_place = apart * vec2(rays.xy);
-    int first = first_ray[size] + rays.y * across[size] + rays.x;
-    int further = across[size] - columns;
-    vec3 camera_in_image = gas.drawn[index].camera_in_image;
-    for (int i = int(gl_SubgroupInvocationID); i < count; i += int(gl_SubgroupSize)) {
-        float row = floor((float(i) + 0.5) * each_row);
-        vec2 at = fma(vec2(fma(row, -float(columns), float(i)), row), vec2(apart), first_place);
-        vec3 straight = fma(vec3(at.y), way_below, fma(vec3(at.x), way_right, way_at_corner));
-        vec2 aside = straight.xy / straight.z;
-        vec2 inside = length_in(bounds, aside, layers);
-        // Rays beside it meet nothing.
-        inside.y = max(inside.x, inside.y);
-        vec3 way = way_in_image(aside, side);
-        vec4 sum = vec4(0.0);
-        if (is_close) {
-            for (float layer = floor(inside.x); layer < inside.y; layer += 1.0) {
-                vec2 here = clamp(inside, layer, layer + 1.0);
-                float deep = bounds.front + 0.5 * (here.x + here.y);
-                vec4 held = samples_at(fma(vec3(deep), way, camera_in_image));
-                held.xy /= 1.0 + gas.drawn[index].drawn * pow(max(deep * step_length(aside), 0.5), -undrawn_falloff);
-                sum = fma(vec4(here.y - here.x), held, sum);
-            }
-        } else {
-            vec3 front = fma(vec3(bounds.front), way, camera_in_image);
-            vec4 held[8];
-            float length_of[8];
-            // Looking takes long, so all looks begin before what the first one saw is needed.
-            for (int i = 0; i < 8; ++i) {
-                held[i] = vec4(0.0);
-                length_of[i] = 0.0;
-                if (i == 0 || layers.x + i <= layers.y) {
-                    float layer = float(layers.x + i);
-                    vec2 here = clamp(inside, layer, layer + 1.0);
-                    length_of[i] = here.y - here.x;
-                    held[i] = samples_at(fma(vec3(0.5 * (here.x + here.y)), way, front));
-                }
-            }
-            for (int i = 0; i < 4; ++i) {
-                sum = fma(vec4(length_of[i]), held[i], sum);
-            }
-            if (layers.x + 4 <= layers.y) {
-                for (int i = 4; i < 8; ++i) {
-                    sum = fma(vec4(length_of[i]), held[i], sum);
-                }
-            }
-            if (has_drawn) {
-                sum.xy /= 1.0 + drawn * pow(step_length(aside), -undrawn_falloff);
-            }
-        }
-        if (sum != vec4(0.0)) {
-            vec4 all = vec4(gas.drawn[index].colours * sum.xyz, gas.drawn[index].dust * sum.w);
-            float light = all.r + all.g + all.b;
-            int ray = first + i + int(row) * further;
-            atomicAdd(met_by[ray][0], uint(all.r));
-            atomicAdd(met_by[ray][1], uint(all.g));
-            atomicAdd(met_by[ray][2], uint(all.b));
-            atomicAdd(met_by[ray][3], uint(all.w));
-            atomicAdd(met_by[ray][4], uint(within.x * light));
-            atomicAdd(met_by[ray][5], uint(within.x * all.w));
-            atomicAdd(met_by[ray][6], uint(within.y * all.w));
-        }
-    }
-}
-// Adds what rays of a size have met to those of the next smaller one, for its rays between them. O(rays).
-void add_to_smaller(int size)
-{
-    int before = across[size];
-    int after = across[size - 1];
-    for (int i = int(own); i < after * after; i += int(gl_WorkGroupSize.x)) {
-        ivec2 at = ivec2(i % after, i / after);
-        ivec2 low = at >> 1;
-        ivec2 high = at + 1 >> 1;
-        for (int part = 0; part < parts; ++part) {
-            met_by[first_ray[size - 1] + i][part] += met_by[first_ray[size] + low.y * before + low.x][part]
-                + met_by[first_ray[size] + low.y * before + high.x][part]
-                + met_by[first_ray[size] + high.y * before + low.x][part]
-                + met_by[first_ray[size] + high.y * before + high.x][part] + 2u >> 2;
-        }
-    }
-    barrier();
-}
-// How long a step along the axis is for the ray through a pixel of the area.
-float longer_at(vec2 pixel)
-{
-    vec3 straight = fma(vec3(pixel.y), way_below, fma(vec3(pixel.x), way_right, way_at_corner));
-    return step_length(straight.xy / straight.z);
-}
-// What a ray sees of all that it has met in the group, as if the light were the same everywhere in it, and the dust as well
-// from `low` to `high`. O(1).
-Seen seen_by(uint met[parts], float longer)
-{
-    vec4 all = vec4(met[0], met[1], met[2], met[3]);
-    vec3 deep = vec3(met[4], met[5], met[6]);
-    deep.yz /= max(all.w, 1.0);
-    float half_width = sqrt(3.0 * max(deep.z - deep.y * deep.y, 0.0));
-    float middle = deep.y + 0.5 - deep.x / max(all.r + all.g + all.b, 1.0);
+    vec2 deep = met.dust_within / max(met.dust, 1e-30);
+    float half_width = sqrt(3.0 * max(deep.y - deep.x * deep.x, 0.0));
+    float middle = deep.x + 0.5 - met.light_within / max(met.light.r + met.light.g + met.light.b, 1e-30);
     float low = clamp(middle - half_width, 0.0, 1.0);
     float high = clamp(middle + half_width, 0.0, 1.0);
-    all *= longer / whole;
-    float dust = max(all.w, 1e-3);
-    vec3 left = left_behind(dust);
+    float dust = max(met.dust * along, 1e-3);
+    vec3 after = left_behind(dust);
     vec3 between = (high - low) / dust / dimming;
-    return Seen(all.rgb * fma(left, 1.0 - high - between, low + between), left);
-}
-Seen kept_seen(int ray)
-{
-    return Seen(vec3(uintBitsToFloat(met_by[ray][0]), uintBitsToFloat(met_by[ray][1]), uintBitsToFloat(met_by[ray][2])),
-        vec3(uintBitsToFloat(met_by[ray][3]), uintBitsToFloat(met_by[ray][4]), uintBitsToFloat(met_by[ray][5])));
-}
-void keep_seen(int ray, Seen seen)
-{
-    for (int i = 0; i < 3; ++i) {
-        met_by[ray][i] = floatBitsToUint(seen.light[i]);
-        met_by[ray][i + 3] = floatBitsToUint(seen.left[i]);
-    }
-}
-Seen middle_of(Seen one, Seen other)
-{
-    return Seen(0.5 * (one.light + other.light), 0.5 * (one.left + other.left));
-}
-// Puts all that rays have met behind what is there already. O(rays).
-void join_rays(uint sizes_met, vec4 longer)
-{
-    int smallest = findLSB(sizes_met);
-    for (int size = sizes - 1; size > max(smallest, 1); --size) {
-        if (sizes_met >> size != 0u) {
-            add_to_smaller(size);
-        }
-    }
-    int first = first_ray[1] + square.y * across[1] + square.x;
-    Seen seen[4];
-    if (smallest == 0) {
-        uint met[4][parts];
-        int pixel = 2 * (square.y * area + square.x);
-        for (int part = 0; part < parts; ++part) {
-            met[0][part] = met_by[pixel][part];
-            met[1][part] = met_by[pixel + 1][part];
-            met[2][part] = met_by[pixel + area][part];
-            met[3][part] = met_by[pixel + area + 1][part];
-        }
-        if (sizes_met > 1u) {
-            for (int part = 0; part < parts; ++part) {
-                uint here = met_by[first][part];
-                uint right = here + met_by[first + 1][part];
-                uint below = met_by[first + across[1]][part];
-                met[0][part] += here;
-                met[1][part] += right >> 1;
-                met[2][part] += here + below >> 1;
-                met[3][part] += right + below + met_by[first + across[1] + 1][part] >> 2;
-            }
-        }
-        for (int i = 0; i < 4; ++i) {
-            seen[i] = seen_by(met[i], longer[i]);
-        }
-    } else {
-        // Between rays, what they see changes as evenly as what they meet.
-        int edge = across[smallest];
-        for (int i = int(own); i < edge * edge; i += int(gl_WorkGroupSize.x)) {
-            keep_seen(first_ray[smallest] + i, seen_by(met_by[first_ray[smallest] + i], longer_at(vec2((ivec2(i % edge, i / edge)) << smallest))));
-        }
-        barrier();
-        for (int size = smallest; size > 1; --size) {
-            int before = across[size];
-            int after = across[size - 1];
-            for (int i = int(own); i < after * after; i += int(gl_WorkGroupSize.x)) {
-                ivec2 at = ivec2(i % after, i / after);
-                ivec2 low = at >> 1;
-                ivec2 high = at + 1 >> 1;
-                keep_seen(first_ray[size - 1] + i, middle_of(
-                    middle_of(kept_seen(first_ray[size] + low.y * before + low.x), kept_seen(first_ray[size] + low.y * before + high.x)),
-                    middle_of(kept_seen(first_ray[size] + high.y * before + low.x), kept_seen(first_ray[size] + high.y * before + high.x))));
-            }
-            barrier();
-        }
-        seen[0] = kept_seen(first);
-        Seen right = kept_seen(first + 1);
-        Seen below = kept_seen(first + across[1]);
-        seen[1] = middle_of(seen[0], right);
-        seen[2] = middle_of(seen[0], below);
-        seen[3] = middle_of(seen[1], middle_of(below, kept_seen(first + across[1] + 1)));
-    }
-    float most = 0.0;
-    for (int i = 0; i < 4; ++i) {
-        got[i].light = fma(got[i].left, seen[i].light, got[i].light);
-        got[i].left *= seen[i].left;
-        most = max(most, got[i].left.r);
-    }
-    atomicMax(most_left, floatBitsToUint(most));
+    light += left * along * met.light * fma(after, 1.0 - high - between, low + between);
+    left *= after;
 }
 
 void main()
 {
-    if (own < tiles) {
-        shown_count[own] = 0u;
-        shown_light[own] = 0u;
+    ivec2 corner = ivec2(gl_WorkGroupID.xy) * tile;
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 first = corner % area;
+    // Pixels beside those that show the sky have some of its light on their edges.
+    if (!shows_sky(max(corner - 1, 0), min(corner + tile, ivec2(frame.image) - 1))) {
+        if (gl_LocalInvocationIndex == 0u) {
+            frame.tiles_gas.lists[list_of(corner)].light = -1.0;
+        }
+        return;
     }
+    if (gl_LocalInvocationIndex == 0u) {
+        shown_count = 0u;
+        shown_light = 0u;
+    }
+    barrier();
     TileGas list = frame.tiles_gas.lists[list_of(corner)];
     Groups groups = groups_at(list);
     Pieces pieces = pieces_at(list);
-    // The one that has the pixel in the middle of a tile keeps the slices of the dust of that.
-    ivec2 own_tile = 2 * square / tile;
-    bool has_tile = 2 * square == own_tile * tile + tile / 2 && is_in_image(corner + own_tile * tile);
-    ivec3 own_place = ivec3(corner / tile + own_tile, 0);
-    vec4 longer;
-    for (int i = 0; i < 4; ++i) {
-        longer[i] = longer_at(vec2(2 * square + ivec2(i & 1, i >> 1)));
-    }
+    uint side = side_at(corner);
+    vec3 straight = ahead(star_ray(vec2(pixel) + 0.5), side);
+    vec2 aside = straight.xy / straight.z;
+    vec2 inverse = inverse_of(aside);
+    float along = step_length(straight);
+    float undrawn = pow(along, -undrawn_falloff);
+    // The one in the middle keeps the slices of the dust of the tile.
+    bool is_middle = pixel == corner + tile / 2;
     int kept = 0;
+    vec3 light = vec3(0.0);
+    vec3 left = vec3(1.0);
     uint next = 0u;
     float begin = 0.0;
     for (uint group = 0u; group < list.count; ++group) {
+        uint after = groups.at[group].pieces;
         float end = groups.at[group].end;
-        uint after = groups.at[group].pieces & 0xfffffffu;
-        uint sizes_met = groups.at[group].pieces >> 28;
-        // Without any piece, there is nothing to add.
-        if (sizes_met == 0u) {
-            begin = end;
-            continue;
+        Met met = Met(vec3(0.0), 0.0, 0.0, vec2(0.0));
+        for (; next < after; ++next) {
+            Piece piece = pieces.at[next];
+            if (!is_in_front(piece, first, first + tile - 1)) {
+                continue;
+            }
+            uint index = index_of(piece);
+            vec3 brick_corner = gas.drawn[index].corner;
+            Bounds bounds = bounds_of(brick_corner, side, halves_of(piece));
+            ivec2 range = slabs_of(piece);
+            vec2 inside = slabs_met(bounds, inverse, range);
+            if (inside.x >= inside.y) {
+                continue;
+            }
+            // Close to the camera, much of the light is that of stars drawn as dots.
+            vec2 drawn = gas.drawn[index].drawn * undrawn;
+            bool has_drawn = max(drawn.x, drawn.y) * pow(max(middle_of(bounds, range.x), 0.5), -undrawn_falloff) > least_drawn;
+            vec3 in_layers = gas.drawn[index].in_layers;
+            vec4 sum = vec4(0.0);
+            for (int slab = range.x; slab <= range.y; ++slab) {
+                float share = share_met(inside, slab);
+                if (share > 0.0) {
+                    float middle = middle_of(bounds, slab);
+                    vec4 held = met_in(in_layers, brick_corner, side, aside, slab, middle);
+                    if (has_drawn) {
+                        float away = bounds.front + 0.5 * float(longer) * (max(inside.x, float(slab)) + min(inside.y, float(slab + 1)));
+                        held.xy /= 1.0 + drawn * pow(max(away, 0.5), -undrawn_falloff);
+                    }
+                    sum = fma(vec4(share), held, sum);
+                }
+            }
+            vec3 more = gas.drawn[index].colours * sum.xyz;
+            float dust = gas.drawn[index].dust * sum.w;
+            vec2 within = unpackUnorm2x16(piece.within);
+            met.light += more;
+            met.dust += dust;
+            met.light_within += within.x * (more.r + more.g + more.b);
+            met.dust_within += within * dust;
         }
-        for (int i = first_ray[findLSB(sizes_met)] + int(own); i < all_rays; i += int(gl_WorkGroupSize.x)) {
-            for (int part = 0; part < parts; ++part) {
-                met_by[i][part] = 0u;
+        float before = left.g;
+        add_group(met, along, light, left);
+        if (is_middle) {
+            for (; kept < slices && slice_end(kept) < along * end; ++kept) {
+                float share = clamp((slice_end(kept) / along - begin) / (end - begin), 0.0, 1.0);
+                imageStore(written_dust, ivec3(gl_WorkGroupID.xy, kept), vec4(-log(max(mix(before, left.g, share), 1e-30))));
             }
         }
-        barrier();
-        // All have read it before that, and nobody adds to it before the next.
-        if (own == 0u) {
-            most_left = 0u;
-        }
-        for (uint i = next + gl_SubgroupID; i < after; i += gl_NumSubgroups) {
-            go_through(pieces.at[i]);
-        }
-        barrier();
-        float before = got[0].left.g;
-        join_rays(sizes_met, longer);
-        if (has_tile) {
-            for (; kept < slices && slice_end(kept) < longer.x * end; ++kept) {
-                float share = clamp((slice_end(kept) / longer.x - begin) / (end - begin), 0.0, 1.0);
-                imageStore(written_dust, own_place + ivec3(0, 0, kept), vec4(-log(max(mix(before, got[0].left.g, share), 1e-30))));
-            }
-        }
-        barrier();
+        begin = end;
         // Nothing can be seen behind that.
-        if (uintBitsToFloat(most_left) < least_left) {
+        if (left.r <= least_left) {
             break;
         }
-        next = after;
-        begin = end;
     }
-    if (has_tile) {
+    if (is_middle) {
         for (; kept < slices; ++kept) {
-            imageStore(written_dust, own_place + ivec3(0, 0, kept), vec4(-log(max(got[0].left.g, 1e-30))));
+            imageStore(written_dust, ivec3(gl_WorkGroupID.xy, kept), vec4(-log(max(left.g, 1e-30))));
         }
     }
-    barrier();
-    for (int i = 0; i < 4; ++i) {
-        ivec2 at = 2 * square + ivec2(i & 1, i >> 1);
-        ivec2 pixel = corner + at;
-        if (is_in_image(pixel) && shows_sky(max(pixel - 1, 0), min(pixel + 1, ivec2(frame.image)) - 1)) {
-            vec3 light = got[i].light;
-            show_glow(pixel, shown_glow(light));
-            // The mean of the tile stays the same when smaller voxels show, while single pixels do not.
-            int number = own_tile.y * (area / tile) + own_tile.x;
-            atomicAdd(shown_count[number], 1u);
-            atomicAdd(shown_light[number], uint(1e4 * clamp(dot(light, vec3(0.2126, 0.7152, 0.0722)), 0.0, 6e3)));
-        }
+    if (is_in_image(pixel) && shows_sky(max(pixel - 1, 0), min(pixel + 1, ivec2(frame.image) - 1))) {
+        show_glow(pixel, shown_glow(light));
+        // The mean of the tile stays the same when smaller voxels show, while single pixels do not.
+        atomicAdd(shown_count, 1u);
+        atomicAdd(shown_light, uint(1e4 * clamp(dot(light, vec3(0.2126, 0.7152, 0.0722)), 0.0, 6e3)));
     }
     barrier();
-    if (has_tile) {
-        int number = own_tile.y * (area / tile) + own_tile.x;
-        float light = shown_count[number] == 0u ? -1.0 : 1e-4 * float(shown_light[number]) / float(shown_count[number]);
-        frame.tiles_gas.lists[list_of(corner + own_tile * tile)].light = light;
-        if (light >= 0.0) {
+    if (is_middle) {
+        float mean = shown_count == 0u ? -1.0 : 1e-4 * float(shown_light) / float(shown_count);
+        frame.tiles_gas.lists[list_of(corner)].light = mean;
+        if (mean >= 0.0) {
             atomicAdd(gas.shown_count, 1u);
-            atomicAdd(gas.shown_light, uint(256.0 * min(light, 8.0)));
+            atomicAdd(gas.shown_light, uint(256.0 * min(mean, 8.0)));
         }
     }
 }

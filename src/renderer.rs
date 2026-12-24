@@ -278,14 +278,7 @@ impl Renderer {
         )?;
         let mut shaders = Shaders::new(include_bytes!(concat!(env!("OUT_DIR"), "/shaders")));
         let pipeline = |words: &[u32]| Pipeline::compute(&bindings, words, mode as u32);
-        let mut compute = |name| {
-            let words = shaders.words(name);
-            if name == "draw_gas.comp" {
-                Pipeline::in_subgroups(&bindings, words, mode as u32)
-            } else {
-                pipeline(words)
-            }
-        };
+        let mut compute = |name| pipeline(shaders.words(name));
         let compute = Compute {
             fill_openness: compute("openness.comp")?,
             place_gas: compute("place_gas.comp")?,
@@ -730,7 +723,7 @@ impl Recording<'_> {
                 self.over_image(trace);
                 self.timestamp(2, COMPUTE_WRITE.0);
                 self.over(list_gas, areas(self.targets.extent), 0);
-                self.over(draw_gas, areas(self.targets.extent), 0);
+                self.over_image(draw_gas);
                 self.over_dots(draw_dots);
                 self.over_bricks(update_gas);
                 self.make_gas(plan_gas, make_gas);
