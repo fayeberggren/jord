@@ -9,6 +9,10 @@ layout(local_size_x = 64) in;
 // The share of the light in a pixel that can just be seen, and how much light there is in one that looks black.
 const float least_seen = 0.02;
 const float dark = 0.05;
+// Eyes add up the light of a small patch, so what is lost of voxels that look n times as wide is seen n^2 times as
+// easily. That is Ricco's law. It ends at some width.
+const float ease = 0.25;
+const float most_ease = 40.0;
 // Where the image does not show a brick, so many times as much has to be lost before it is needed. So voxels are
 // larger there, but there when the camera turns.
 const float unseen = 4.0;
@@ -114,8 +118,10 @@ void main()
         uint child = brick.children[number];
         float before = brick.needs[number];
         float need = 0.0;
-        if (child_need(1e30, number, camera) > still_needed) {
-            float lost = seen_loss(brick, number, camera, width, root.exposure) / gas.strictness;
+        float wide = child_need(1e30, number, camera);
+        if (wide > still_needed) {
+            float lost = clamp(ease * wide * wide, 1.0, most_ease)
+                * seen_loss(brick, number, camera, width, root.exposure) / gas.strictness;
             float within = uintBitsToFloat(brick.needed_within[number]);
             change = max(change, abs(clamp(max(lost, within), 0.8, 2.0) - clamp(before, 0.8, 2.0)));
             // What shows depends on this, and this on what shows. Going only a part of the way each time, it settles.

@@ -168,7 +168,8 @@ The graphics card makes these bricks while you fly.
 
 After each image, [update_gas.comp](../shaders/update_gas.comp) works out how much of that the image
 shows: how much gets through the dust in front of it, and how bright the sky is there. If an eighth
-loses more than about a fiftieth of the light in a pixel, it gets a brick. Voxels that look
+loses more than about a fiftieth of the light in a pixel, it gets a brick. Eyes see a faint patch more
+easily the more of the image it covers, so voxels that look large may lose less. Voxels that look
 narrower than 1,5 pixels are never needed. So the bricks follow from where you are, where you look,
 the size of the window, and the field of view. Those outside the image have to lose four times as
 much, so voxels there are larger but already there when you turn.
