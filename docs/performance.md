@@ -104,6 +104,30 @@ At the reference settings the game uses about 1,8 gigabytes of graphics memory a
 [Memory](loading.md#memory) in the page about loading says what happens when it runs out. In main
 memory, each edited chunk takes about 76 kilobytes.
 
+## Size of the binary
+
+The release binary takes 0,99 megabytes and has to stay below 1 MiB, which is 1,05:
+
+| What | Kilobytes |
+| --- | --- |
+| Code | 774 |
+| [Packed shaders](code.md#shaders-in-the-binary) | 78 |
+| Messages, names of Vulkan functions, and constants | 57 |
+| Which function called which, for debuggers | 53 |
+| Addresses, and what Linux needs to load it | 32 |
+
+Generic code is what makes it grow fastest, because the compiler repeats it for each type that it is
+used with. Sorting a list takes 5 to 9 kilobytes for each type, or nothing more with
+[order.rs](../src/order.rs). Writing a fraction as text takes 30 once anything does it, which a panic
+that shows one is enough for.
+
+To see how large each function is, build a binary that still has their names:
+
+```sh
+CARGO_PROFILE_RELEASE_STRIP=false cargo build --release --target-dir target/names
+nm --demangle --size-sort --print-size target/names/release/jord | tail -n 40
+```
+
 ## What the cost of each algorithm grows with
 
 On the graphics card, for each frame:
