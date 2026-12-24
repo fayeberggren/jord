@@ -200,7 +200,8 @@ impl Layer {
     /// At a place on the map, between the four closest texels. O(1).
     pub fn at(&self, place: [f64; 2]) -> f32 {
         let most = self.edge as f32 - 1.001;
-        let [x, y] = self.texel(place).map(|way| (way - 0.5).clamp(0.0, most));
+        // Not `clamp`, whose check of a limit that varies writes both as text.
+        let [x, y] = self.texel(place).map(|way| (way - 0.5).max(0.0).min(most));
         let first = y as usize * self.edge + x as usize;
         let [above, below] = [first, first + self.edge].map(|row| {
             let [left, right] = [self.values[row], self.values[row + 1]];

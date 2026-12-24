@@ -697,7 +697,11 @@ impl Chart {
             corner.scale = divide(way, corner.series(known.0));
             found.push(corner);
         }
-        found.try_into().expect("a cube has eight corners")
+        // `expect` would bring in all that it takes to write corners as text.
+        let Ok(corners) = found.try_into() else {
+            unreachable!("a cube has eight corners");
+        };
+        corners
     }
 }
 

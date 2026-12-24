@@ -136,7 +136,8 @@ impl Anatomy {
         let reach = self.build.reach();
         let [x, y] = on_map(place, reach).map(|way| {
             let texel = (0.5 + 0.5 * way / reach) * texels as f64 - 0.5;
-            texel.clamp(0.0, texels as f64 - 1.001)
+            // Not `clamp`, whose check of a limit that varies writes both as text.
+            texel.max(0.0).min(texels as f64 - 1.001)
         });
         let [column, row] = [x, y].map(|axis| axis as usize);
         let [right, down] = [x.fract(), y.fract()];

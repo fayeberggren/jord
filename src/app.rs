@@ -87,9 +87,9 @@ impl Timing {
         let [interval, cpu, gpu] = self.samples.each_mut().map(|samples| {
             order::sort_by_key(samples, |time| order::rank(*time));
             let at = |share: f64| samples[((frames - 1) as f64 * share).round() as usize];
-            let text = format!("{:.2} / {:.2} / {:.2}", at(0.5), at(0.995), at(1.0));
+            let [median, most, worst] = [0.5, 0.995, 1.0].map(at).map(hundredths);
             samples.clear();
-            text
+            format!("{median} / {most} / {worst}")
         });
         let state = if is_settled { "loaded" } else { "loading" };
         eprintln!(
@@ -98,6 +98,13 @@ impl Timing {
         );
         self.since = Instant::now();
     }
+}
+
+/// A number with two decimals. What the standard library has for this gets any number of them
+/// right, but takes several kilobytes of code. O(1).
+fn hundredths(value: f64) -> String {
+    let count = (value * 100.0).round() as u64;
+    format!("{}.{:02}", count / 100, count % 100)
 }
 
 /// Leaves most of the processor to other programs.
