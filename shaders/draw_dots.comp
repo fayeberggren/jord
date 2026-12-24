@@ -22,14 +22,15 @@ vec2 place_in_image(vec3 way)
 }
 void add_dot(vec2 place, float width, vec3 brightness)
 {
-    ivec2 first = ivec2(floor(place - 0.5 * width));
-    ivec2 last = ivec2(floor(place + 0.5 * width));
+    // Only pixels of the image. A place can also be so far beside it that no whole number is large enough for it, and with the
+    // largest one as its end, a loop would never end.
+    ivec2 first = ivec2(clamp(floor(place - 0.5 * width), vec2(0.0), frame.image));
+    ivec2 last = ivec2(clamp(floor(place + 0.5 * width), vec2(-1.0), frame.image - 1.0));
     for (int y = first.y; y <= last.y; ++y) {
         for (int x = first.x; x <= last.x; ++x) {
             ivec2 pixel = ivec2(x, y);
             uvec3 light = uvec3(brightness * dot_coverage(width, vec2(pixel) + 0.5 - place));
-            if (light != uvec3(0u) && all(greaterThanEqual(pixel, ivec2(0))) && is_in_image(pixel)
-                && !is_hit(imageLoad(hits, pixel))) {
+            if (light != uvec3(0u) && !is_hit(imageLoad(hits, pixel))) {
                 imageAtomicAdd(starlight[0], pixel, light.r);
                 imageAtomicAdd(starlight[1], pixel, light.g);
                 imageAtomicAdd(starlight[2], pixel, light.b);
