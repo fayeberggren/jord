@@ -33,12 +33,16 @@ float seen_loss(Brick brick, uint number, vec3 camera, float width, float exposu
     vec2 aside = vec2(dot(way, frame.star_axes[0]), dot(way, frame.star_axes[1]));
     // Of what is behind the camera, only the side counts on which it is.
     vec2 middle = 0.5 * frame.image + (depth > 0.1 * distance ? aside / depth : 10.0 * aside / distance);
+    // Any part of the ball around it that is in the image counts.
+    vec2 edge = 0.5 * frame.image;
+    bool is_in_image = depth > -eighth_radius
+        && all(lessThan(abs(aside) - edge * depth, eighth_radius * sqrt(1.0 / (frame.pixel * frame.pixel) + edge * edge)));
     float most = 0.0;
     int places = size < 8.0 ? 1 : 5;
     for (int i = 0; i < places; ++i) {
         vec2 place = middle + (i == 0 ? vec2(0.0) : 0.6 * size * vec2(i & 1, i >> 1 & 1) * 2.0 - 0.6 * size);
         vec2 inside = clamp(place, vec2(0.5), frame.image - 0.5);
-        float shown = place == inside && depth > 0.0 || distance < 2.0 * eighth_radius ? 1.0 : 1.0 / unseen;
+        float shown = is_in_image ? 1.0 : 1.0 / unseen;
         float all = frame.tiles_gas.lists[list_of(ivec2(inside))].light;
         // What dust hides, or what brighter light is around, does not look like much.
         float left = 1.0;
