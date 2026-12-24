@@ -24,8 +24,7 @@ To leave the game, close its window.
 ## How it works
 
 Jord draws no triangles: for each pixel, the graphics card follows a ray through trees of
-voxels. Nested boxes of voxels surround the camera, each twice as coarse as the one inside
-it, up to beyond the horizon. The [wiki](docs/README.md) describes all of it: the world,
+voxels. Voxels far away are larger, but always smaller than a pixel. The [wiki](docs/README.md) describes all of it: the world,
 loading, rendering, light, movement, the window, performance, the source code, and what is
 planned.
 

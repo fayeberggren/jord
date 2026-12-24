@@ -1,8 +1,9 @@
 use std::{env, path::PathBuf, process::Command};
 
-const SHADERS: [&str; 17] = [
+const SHADERS: [&str; 18] = [
     "openness.comp",
-    "trace_beams.comp",
+    "place_ground.comp",
+    "list_ground.comp",
     "trace.comp",
     "place_gas.comp",
     "link_gas.comp",

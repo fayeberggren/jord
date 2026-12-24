@@ -9,7 +9,6 @@ use crate::{
 use std::{
     cmp::Ordering,
     collections::BTreeMap,
-    ops::Range,
     sync::{Arc, OnceLock},
 };
 
@@ -65,6 +64,17 @@ pub struct ChunkPosition {
     pub x: i64,
     pub y: i64,
     pub z: i64,
+}
+impl ChunkPosition {
+    pub fn lowest_voxel(self) -> VoxelCoordinate {
+        let [x, y, z] = [self.x, self.y, self.z].map(|axis| axis * CHUNK_EDGE as i64);
+        VoxelCoordinate {
+            face: self.face,
+            x,
+            y,
+            z,
+        }
+    }
 }
 impl Ord for ChunkPosition {
     fn cmp(&self, other: &Self) -> Ordering {
@@ -260,15 +270,19 @@ impl World {
         }
         true
     }
-    /// Edited chunks at heights `y` in a square of 2^`shift` chunks along x and z on a face,
-    /// whose position counts such squares.
-    /// O(log edited chunks + edited chunks in the square, whatever their y).
+    pub fn all_edited_chunks(&self) -> impl Iterator<Item = (ChunkPosition, &EditSnapshot)> {
+        self.edits.iter().map(|(p, chunk)| (*p, chunk))
+    }
+    pub fn is_edited(&self) -> bool {
+        !self.edits.is_empty()
+    }
+    /// Edited chunks in a square of 2^`shift` chunks along x and z on a face, whose position counts
+    /// such squares. O(log edited chunks + edited chunks in the square).
     pub fn edited_chunks(
         &self,
         face: Face,
         square: [i64; 2],
         shift: u32,
-        y: Range<i64>,
     ) -> impl Iterator<Item = (ChunkPosition, &EditSnapshot)> {
         let [x, z] = square.map(|axis| axis << shift);
         let last = (1 << shift) - 1;
@@ -284,9 +298,7 @@ impl World {
             y: i64::MAX,
             z: z + last,
         };
-        (self.edits.range(first..=last))
-            .filter(move |(p, _)| y.contains(&p.y))
-            .map(|(p, chunk)| (*p, chunk))
+        (self.edits.range(first..=last)).map(|(p, chunk)| (*p, chunk))
     }
 }
 
@@ -344,8 +356,8 @@ mod tests {
     /// The edited chunk whose lowest voxel is at x 0, y [`SKY`], z 0.
     fn snapshot_at_sky(world: &World) -> EditSnapshot {
         let y = at(0, SKY, 0).chunk().y;
-        let mut chunks = world.edited_chunks(face(), [0, 0], 0, y..y + 1);
-        chunks.next().unwrap().1.clone()
+        let mut chunks = world.edited_chunks(face(), [0, 0], 0);
+        chunks.find(|(p, _)| p.y == y).unwrap().1.clone()
     }
 
     #[test]
@@ -424,10 +436,10 @@ mod tests {
             let square = |p: &ChunkPosition| [p.x >> shift, p.z >> shift];
             for of in &chunks {
                 let mut expected: Vec<_> = (chunks.iter().copied())
-                    .filter(|p| square(p) == square(of) && p.y > sky)
+                    .filter(|p| square(p) == square(of))
                     .collect();
                 expected.sort();
-                let found = world.edited_chunks(face(), square(of), shift, sky + 1..sky + 9);
+                let found = world.edited_chunks(face(), square(of), shift);
                 assert_eq!(found.map(|(p, _)| p).collect::<Vec<_>>(), expected);
             }
         }

@@ -14,14 +14,15 @@ flowchart LR
     O[Openness] --> S
     P[Places of gas] --> G
     G --> N[New gas]
-    B[Beams] --> R[Rays] --> G[Gas] --> D[Dots] --> S[Shading] --> F[Finding edges] --> M[Smoothing edges] --> T[Tracing edges] --> C[Copy to the window]
+    B[Placing ground] --> L[Listing ground] --> R[Rays] --> G[Gas] --> D[Dots] --> S[Shading] --> F[Finding edges] --> M[Smoothing edges] --> T[Tracing edges] --> C[Copy to the window]
 ```
 
 | Step | Shader | What it does |
 | --- | --- | --- |
 | Places of gas | [place_gas.comp](../shaders/place_gas.comp), [link_gas.comp](../shaders/link_gas.comp) | Finds out where the voxels of [gas](galaxies.md#voxels-of-gas) are from the camera |
 | Openness | [openness.comp](../shaders/openness.comp) | Measures how much of the space around the camera is solid, only where that has changed |
-| Beams | [trace_beams.comp](../shaders/trace_beams.comp) | Finds the stretch of each ray on which it could meet anything |
+| Placing ground | [place_ground.comp](../shaders/place_ground.comp) | Works out where each piece of ground in view is from the camera |
+| Listing ground | [list_ground.comp](../shaders/list_ground.comp) | Lists the pieces behind each area of 32×32 pixels, closest first |
 | Rays | [trace.comp](../shaders/trace.comp) | Finds the voxel face behind each pixel |
 | Gas | [list_gas.comp](../shaders/list_gas.comp), [gather_gas.comp](../shaders/gather_gas.comp), [draw_gas.comp](../shaders/draw_gas.comp) | Adds up the [light of galaxies](galaxies.md#the-light-of-a-galaxy) and their dust for the pixels without a face |
 | Dots | [draw_dots.comp](../shaders/draw_dots.comp) | Adds up the light of single [stars](space.md#how-stars-look), and of galaxies too small to show more, in the same pixels |
@@ -41,56 +42,61 @@ materials can become steps of their own.
 
 ## Following a ray
 
-`trace` in [trace.glsl](../shaders/trace.glsl) walks a ray through the trees of the
-loaded sectors. Where a part of the tree is empty, the ray crosses it in one step, so open
-air costs little. Above the trees, one step crosses up to 64 empty
-[sectors](loading.md#how-a-sector-is-found). Three things shorten the way further.
+The ground consists of *pieces*. A piece is a chunk of 64×64×64 voxels with a surface, or a part of
+one, of whichever [level](loading.md#levels) its place shows. There are about 150.000 of them around
+you, and about 50.000 in view when you stand on the ground. Most pixels need one to four.
 
-The cost of a ray is O(cubes of any size crossed), from 1.024 voxels wide down to single ones.
+So the graphics card first finds out which pieces lie behind which pixels, and only then follows rays:
+
+1. The processor lists the columns that are in view, closest first.
+2. *Placing ground* turns each of their pieces into the view of the camera. After that, the way of any
+   ray through a piece is a start and two additions.
+3. *Listing ground* compares every column with each area of 32×32 pixels, and then the pieces of
+   those that are behind it. A piece only counts if a ray could get down to its surface: the sky above a
+   hill is in no list.
+4. *Rays* does the same for each tile of 8×8 pixels with the list of its area, and sorts what is left.
+   Then each pixel follows its own ray through these pieces, until it has met something closer than all
+   that follow.
+
+The lists only leave out pieces that no ray of the area can meet. They never change what a pixel
+shows, and a list has no greatest length: blocks of 64 pieces are chained, and if there is no
+block left, the rays go through all pieces in view.
+
+All 64 pixels of a tile look into the same piece at the same time. The graphics card therefore reads
+it once for all of them.
+
+### Rays through pieces
+
+Within a piece, the ray is a straight line through a tree. `find_solid` in
+[search.glsl](../shaders/search.glsl) follows it:
+
+- Where a part of the tree is empty, the ray crosses it in one step: 16, 4, or a single voxel wide,
+  or 2 or 4 of these at once if all of them are empty.
+- Where a part is not empty, it looks at the smaller ones inside.
+- The first solid voxel is what the pixel shows.
+
+No step has a length of its own. The ray always goes exactly to where the next part begins, so it
+misses nothing, however thin.
 
 **Slabs.** Every node of the tree stores two parallel planes that enclose its part of the ground.
-The ray jumps straight to where it passes between them. If it never does, it skips the node. This
-more than halves the number of steps. The table that says where each sector's tree is also holds the
-planes around the whole sector, so a ray skips a sector without reading its tree. The idea comes
-from the contours in [Efficient Sparse Voxel
+The ray jumps straight to where it passes between them. If it never does, it skips the node. The idea
+comes from the contours in [Efficient Sparse Voxel
 Octrees](https://research.nvidia.com/publication/2010-02_efficient-sparse-voxel-octrees) by Laine
 and Karras.
 
-**Beams.** Neighbouring rays take almost the same way. One beam for each corner of every
-8×8-pixel tile looks for the first place where any ray around it could meet something, and
-for the last one. A beam stops at any cube of the tree that is not empty and appears less than
-about 50 pixels wide, so it takes far fewer steps than a ray. The rays of the tile search only
-between the nearest and the furthest place that the 4×4 beams around it have found. A tile with
-nothing in between is sky, or black if its beams never leave solid ground.
+**Bent pieces.** The planet's [grid](world.md#the-grid) is bent, but a piece of 64 voxels is so small
+that a straight grid hardly differs from it. On level 0, pieces that would be off by more than 1/500 of
+a voxel also store their bend. The ray then goes straight from where it really enters the piece to where
+it really leaves it. Pieces are cut smaller until its way in between is off by at most 1/8 of a
+voxel, or 1/4 on coarser levels, whose voxels are smaller than a pixel. That happens near the corners of the
+grid, on small moons, and with voxels that are hundreds of metres wide.
 
-**Summit and bedrock.** The game knows the highest solid voxel that is loaded, and the depth
-below which nothing loaded holds air. A ray that is above the first and does not descend is sky.
-A ray that is [inside the ground](#inside-the-ground) and stays below the second shows nothing.
-Both end at once. A ray that comes down from above the first starts there.
+**Borders.** Two pieces next to each other may disagree by a tiny part of a voxel about where they
+meet. So that no ray slips through between them, each one reaches 0,02 voxels further than it is,
+and 0,15 voxels on coarser levels.
 
-## Curved rays
-
-The search knows only the [map](world.md#coordinates), on which the planet's
-[grid](world.md#the-grid) lies flat. A view ray, which is straight in space, is a curve there.
-`ray_path` in [rays.glsl](../shaders/rays.glsl) returns where a ray is on the map after a given
-distance:
-
-- The height is the logarithm of the distance from the planet's centre, so that voxels are cubes at
-  any height.
-- The place along the ground is a power series with 7 terms around the camera. The processor works
-  the terms out for each frame, since they depend on where the camera is.
-- Beyond a quarter of the way to the nearest corner of the grid, the place comes from another series
-  of 8 terms, around the corner that is closest to it. Only a camera that can see that far needs
-  this: one within about 850 kilometres of a corner, or one high above the ground.
-
-All of these start at the camera and count from it, so nothing loses digits far from the planet's
-centre.
-
-The search covers the curve with short straight lines that never stray from it by more
-than an eighth of a voxel of the level they cross. They are up to 631 metres long on level 0 and
-29 kilometres on level 11, so a box takes only a few of them. Near a corner they are shorter,
-because the grid itself bends there. Where that alone bends a ray, a seventh of a pixel is allowed
-as well.
+The cost of a ray is O(pieces behind its tile + parts of any size crossed). How far you see, how much
+is loaded, and how large the planet is do not matter to it.
 
 ## Inside the ground
 
@@ -99,10 +105,12 @@ air, at least a whole leaf of 4×4×4 voxels. You therefore see out of the groun
 surface never fills the screen. A ray that goes down and is still in the ground at its lowest
 point shows nothing. It would come out only on another side of the planet.
 
-Such a ray meets many surfaces from behind before it meets one from the front. Each node
-also stores how far the directions of its surfaces differ. If all of them face away from a
-beam, the beam passes the node without looking inside. A ray that meets a single voxel asks its
-leaf's plane instead, and goes on through the ground if that faces away.
+Each piece can tell by itself where a ray in it comes out of the ground: it jumps to the lower
+plane of its slab, below which all is solid, and goes on through the masks of its tree from there. Pieces
+of ground without any surface are not stored at all, so kilometres of rock cost nothing.
+
+A ray that meets a single voxel from behind asks its leaf's plane, and goes on through the ground if
+that faces away.
 
 ## Edges
 
@@ -131,8 +139,9 @@ on, and the pixel becomes their average.
 
 [trace_edges.comp](../shaders/trace_edges.comp) takes the pixels that this leaves: small far
 voxels, the sky line, and places where something else lies between the two faces. Each gets four
-more rays. The five rays divide the pixel's width and its height evenly, so an upright or level
-edge gets four shades between the colours on its two sides. A ray gives up after 64 steps,
+more rays. They begin a little before what the pixels around have met, and only look into the
+pieces that their tile has listed. The five rays divide the pixel's width and its height evenly, so an
+upright or level edge gets four shades between the colours on its two sides. A ray gives up after 64 steps,
 because a few long rays would hold up the whole image. It then takes the colour of the furthest
 thing around the pixel. If all four give up, the pixel remains as it was.
 

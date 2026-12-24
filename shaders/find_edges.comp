@@ -56,7 +56,7 @@ void main()
             if (is_between) {
                 is_edge = true;
                 has_gap = has_gap || is_apart;
-                is_clear = is_clear && is_face(hit) && is_face(next_hits[i]);
+                is_clear = is_clear && are_faces(hit, next_hits[i]);
             }
         }
     }

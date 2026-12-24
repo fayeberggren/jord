@@ -4,12 +4,11 @@ use crate::{
     camera::Movement,
     clock::FrameClock,
     gpu::{Gpu, GpuBlocks, Instance, Result},
-    level::Update,
     presentation::Presenter,
     renderer::{FRAMES_IN_FLIGHT, Mode, Renderer},
     start::Start,
     storage::SectorStorage,
-    streaming::Streamer,
+    streaming::{Streamer, Update},
     system::processor_time,
     traveller::Traveller,
     view::View,
@@ -177,15 +176,8 @@ pub fn run() -> Result<()> {
         if is_new {
             drawn = None;
         }
-        let view = View {
-            speed: traveller.speed() / VOXEL_EDGE,
-            ..View::new(
-                &traveller.eye(),
-                traveller.terrain().globe(),
-                streamer.range(),
-                extent.height,
-            )
-        };
+        let mut view = View::new(&traveller.eye(), [extent.width, extent.height]);
+        view.speed = traveller.speed() / VOXEL_EDGE;
         update.merge(streamer.update(view, renderer.progress()?));
         let is_changed = traveller.update_stars()
             || traveller.is_passing()

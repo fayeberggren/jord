@@ -46,15 +46,15 @@ pub struct Ground {
 }
 
 /// Describes all balls that can be seen in an image of that many pixels, furthest first, and
-/// counts them. `on_map` turns directions to the axes that the shaders use. O(balls * log balls).
+/// counts them. O(balls * log balls).
 pub fn balls(
     sky: &Sky,
     ground: Ground,
     camera: &Camera,
     image: [u32; 2],
-    on_map: impl Fn(Vector) -> [f32; 3],
 ) -> (u32, [BallUniform; MOST_BODIES]) {
     let [width, height] = image.map(f64::from);
+    let single = |way: Vector| way.map(|axis| axis as f32);
     // Pixels covered by something as large as it is far away.
     let focal = 0.5 * height / f64::from(camera.half_height());
     // All of the image lies within this angle around its middle, with some pixels to spare.
@@ -87,9 +87,9 @@ pub fn balls(
                 [f32::MAX; 2]
             };
             let uniform = BallUniform {
-                way: on_map(ball.way),
+                way: single(ball.way),
                 radius: ball.radius as f32,
-                sun: ball.sun.map_or([0.0; 3], &on_map),
+                sun: ball.sun.map_or([0.0; 3], single),
                 tangent: tangent as f32,
                 pixel,
                 size: size as f32,
@@ -173,8 +173,7 @@ mod tests {
             },
             galaxies: GalaxiesInView::none(),
         };
-        let single = |way: Vector| way.map(|axis| axis as f32);
-        let (count, balls) = super::balls(&sky, ground, &camera(), [200, 100], single);
+        let (count, balls) = super::balls(&sky, ground, &camera(), [200, 100]);
         balls[..count as usize].to_vec()
     }
     fn body(way: Vector, radius: f64, light: f64) -> Ball {

@@ -121,9 +121,6 @@ const FLAT_ROUGHNESS: f32 = 0.247;
 /// Planets with a smaller radius than this, in metres, have smaller hills too.
 const LARGE_RADIUS: f64 = 10_000.0;
 
-/// The height of columns that have no ground at all.
-pub const NO_GROUND: f32 = -((1u32 << 28) as f32);
-
 /// Columns along each edge of a block.
 pub const BLOCK_EDGE: usize = 256;
 
@@ -976,7 +973,7 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
 #[inline(always)]
 pub fn solid_top(height: f32, level: u32) -> i32 {
     let voxels = height * (1.0 / (1u32 << level) as f32) + 0.5;
-    // SAFETY: all heights of the terrain lie between [`NO_GROUND`] and [`MAXIMUM_HEIGHT`].
+    // SAFETY: all heights of the terrain lie between [`MINIMUM_HEIGHT`] and [`MAXIMUM_HEIGHT`].
     unsafe { voxels.floor().to_int_unchecked() }
 }
 

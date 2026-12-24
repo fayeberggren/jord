@@ -1,52 +1,134 @@
 #version 460
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_vote : require
 
-// Finds what the ray through each pixel's centre hits.
+// Finds what the ray through each pixel's centre hits. O(pieces listed for the area) for each tile,
+// and O(children of any size crossed) for each pixel and piece on its ray.
 
-#include "beams.glsl"
+#include "hit.glsl"
 #include "image.glsl"
 #include "trace.glsl"
 
 layout(local_size_x = tile, local_size_y = tile) in;
+const uint lanes = ground_block_pieces;
 
-shared vec2 beams_around[beams_per_tile * beams_per_tile];
+// The pieces of a block that rays through the tile may meet and the depths where that may be, as they
+// are found and then in the order of these.
+shared uint found;
+shared uint found_pieces[lanes];
+shared float found_depths[lanes];
+shared uint pieces[lanes];
+shared float depths[lanes];
+// The longest way to what a ray has met, in metres.
+shared uint furthest;
+shared uint is_open;
 
-// `tile_range` of this group's tile. O(beams).
-vec2 group_range()
+// Finds the pieces of a block that rays through a tile may meet, and sorts them. Returns how many
+// there are. O(pieces of the block).
+uint sort_pieces(uint block, Part part, bool starts_inside)
 {
-    int invocation = int(gl_LocalInvocationIndex);
-    if (invocation < beams_around.length()) {
-        beams_around[invocation] = beam_around(ivec2(gl_WorkGroupID.xy), invocation);
+    uint lane = gl_LocalInvocationIndex;
+    uint index = piece_in(block, lane);
+    if (index != no_block) {
+        vec2 crossing = crossing_of(frame.placed.at[index], part, starts_inside);
+        if (crossing.x <= crossing.y) {
+            uint slot = atomicAdd(found, 1u);
+            found_pieces[slot] = index;
+            found_depths[slot] = crossing.x;
+        }
     }
     barrier();
-    vec2 range = empty_range;
-    for (int i = 0; i < beams_around.length(); ++i) {
-        range = widened(range, beams_around[i]);
+    uint count = found;
+    if (lane < count) {
+        float depth = found_depths[lane];
+        uint before = 0u;
+        [[dont_unroll]] for (uint i = 0u; i < count; ++i) {
+            float other = found_depths[i];
+            before += other < depth || other == depth && i < lane ? 1u : 0u;
+        }
+        pieces[before] = found_pieces[lane];
+        depths[before] = depth;
     }
-    return range;
+    barrier();
+    return count;
 }
-
-shared uint is_open;
 
 void main()
 {
-    if (gl_LocalInvocationIndex == 0u) {
+    uint lane = gl_LocalInvocationIndex;
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 corner = ivec2(gl_WorkGroupID.xy) * tile;
+    uint own_tile = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    Part part = part_at(corner, tile);
+    bool starts_inside = results.is_camera_inside != 0u;
+    bool is_there = is_in_image(pixel);
+    vec2 place = vec2(pixel) + 0.5 - 0.5 * frame.image;
+    vec3 ray = ray_through(vec2(pixel) + 0.5);
+    float slant = length(ray);
+    Trail trail = new_trail(is_there ? endless : 0.0);
+    uint steps_left = ample_steps;
+
+    uint block = block_around(corner);
+    float near_of_rest = 0.0;
+    // What rays beside those of the pixels find again: as many pieces as fit, and then the block of
+    // the first one that does not.
+    uint listed = 0u;
+    uint rest = no_block;
+    float near_of_listed = endless;
+    [[dont_unroll]] while (block != no_block) {
+        if (lane == 0u) {
+            found = 0u;
+            furthest = 0u;
+        }
+        barrier();
+        uint count = sort_pieces(block, part, starts_inside);
+        if (rest == no_block) {
+            if (listed + count <= tile_pieces) {
+                if (lane < count) {
+                    frame.tiles_ground.at[own_tile].pieces[listed + lane] = pieces[lane];
+                }
+                listed += count;
+            } else {
+                rest = block;
+                near_of_listed = near_of_rest;
+            }
+        }
+        [[dont_unroll]] for (uint i = 0u; i < count; ++i) {
+            if (subgroupAll(depths[i] >= trail.depth)) {
+                break;
+            }
+            // All rays look into the same piece, which is read once for them.
+            uint index = subgroupBroadcastFirst(pieces[i]);
+            look_into(index, frame.placed.at[index], place, 0.0, starts_inside, trail, steps_left);
+        }
+        near_of_rest = next_block_of(block);
+        atomicMax(furthest, floatBitsToUint(min(trail.depth * slant, endless)));
+        barrier();
+        bool is_over = uintBitsToFloat(furthest) <= near_of_rest;
+        barrier();
+        if (is_over) {
+            break;
+        }
+    }
+    if (lane == 0u) {
+        if (rest == no_block) {
+            rest = block;
+            near_of_listed = near_of_rest;
+        }
+        frame.tiles_ground.at[own_tile].count = listed;
+        frame.tiles_ground.at[own_tile].rest = rest;
+        frame.tiles_ground.at[own_tile].near_of_rest = near_of_listed;
         is_open = 0u;
     }
-    vec2 range = group_range();
-    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
-    if (is_in_image(pixel)) {
-        Hit hit = no_hit(range == buried_range);
-        if (range.x < range.y) {
-            uint steps_left = ample_steps;
-            hit = trace(view_ray(vec2(pixel) + 0.5), range.x, range.y, steps_left);
-        }
-        imageStore(hits, pixel, packed_hit(hit));
-        if (!hit.is_found) {
+    barrier();
+    if (is_there) {
+        imageStore(hits, pixel, packed_hit(trail, ray, starts_inside));
+        if (!trail.is_found) {
             atomicOr(is_open, 1u);
         }
     }
     barrier();
-    if (gl_LocalInvocationIndex == 0u) {
+    if (lane == 0u) {
         imageStore(open_tiles, ivec2(gl_WorkGroupID.xy), uvec4(is_open));
     }
 }

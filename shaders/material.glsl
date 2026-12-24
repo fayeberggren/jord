@@ -12,6 +12,7 @@ vec3 base_colour()
     return vec3(1.0);
 }
 
+const int cell_limit = 16384;
 // Brightness of a full-size voxel relative to its material: random, but always the same
 // for the same voxel, whose place `world_voxel` gives.
 float grain(ivec3 voxel)

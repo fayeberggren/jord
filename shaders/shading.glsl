@@ -31,8 +31,10 @@ vec3 light_position(Hit hit, Plane plane)
         vec3 from_middle = vec3(hit.cell & 3) + inside - 2.0;
         inside[axis] += (plane.distance - dot(plane.normal, from_middle)) / plane.normal[axis];
     }
-    Level level = frame.levels[hit.level];
-    return (vec3(hit.cell - level.camera_cell) + inside - level.camera_fraction) * level.voxel;
+    Eye eye = frame.eyes[hit.eye];
+    vec3 way = vec3(world_voxel(hit) - eye.voxel) + inside * float(1 << hit.level) - eye.fraction;
+    way.xz = turned(eye.turn, way.xz);
+    return way;
 }
 
 // The pixel filter is a tent this many pixels wide on either side: narrow enough to
@@ -43,23 +45,22 @@ const float filter_radius = 0.8;
 struct Footprint {
     vec3 normal;
     ivec3 origin;            // The world voxel that positions count from.
-    vec3 view;               // Direction of the pixel's ray on the map.
+    vec3 view;               // Direction of the pixel's ray.
     vec3 centre;             // Where the ray meets the plane.
     vec3 right;              // How far the pixel's filter reaches from there, to the right
     vec3 up;                 // and upwards.
     vec3 to_sun;             // As for `face_lights`.
 };
 // For a plane through `centre` that faces the ray, where that has met something.
-Footprint make_footprint(vec3 normal, ivec3 origin, vec3 centre, vec3 view, vec3 direction, Hit hit)
+Footprint make_footprint(vec3 normal, ivec3 origin, vec3 centre, vec3 view, Hit hit)
 {
-    float reach = dot(direction, frame.forward) * hit.t * filter_radius * 2.0;
+    float reach = hit.depth * filter_radius;
     float slant = min(dot(normal, view), -1e-6);
-    vec3 right = on_map(hit.ground, frame.right) * (reach / frame.image.x);
-    vec3 up = on_map(hit.ground, frame.up) * (reach / frame.image.y);
+    vec3 right = hit.right * reach;
+    vec3 up = hit.down * -reach;
     right -= view * (dot(normal, right) / slant);
     up -= view * (dot(normal, up) / slant);
-    return Footprint(normal, origin, view, centre, right, up,
-        towards_faces(hit.ground, frame.sun));
+    return Footprint(normal, origin, view, centre, right, up, hit.to_sun);
 }
 
 // Of the variance of what changes with waves of some width along the ground, the share that is left
@@ -79,22 +80,21 @@ float variance_between(Footprint footprint, float waves)
 // Light on the face a ray hit, times the grain of its voxel. O(1).
 float face_light(Hit hit, float shade, float openness)
 {
-    vec3 to_sun = towards_faces(hit.ground, frame.sun);
-    return shade * face_lights(bvec3(hit.is_upper), to_sun, openness)[hit.axis]
-        * contact_light(hit.level, hit.cell, hit.axis, hit.is_upper ? 1 : -1);
+    return shade * face_lights(bvec3(hit.is_upper), hit.to_sun, openness)[hit.axis]
+        * contact_light(hit.piece, hit.cell, hit.axis, hit.is_upper ? 1 : -1);
 }
 
 // Mean grain over a pixel on the face a ray hit. Beyond the face's sides, the grain of the
 // voxels next to it counts, as if they lay in the same plane. O(1).
-float face_grain(Hit hit, vec3 view, vec3 direction)
+float face_grain(Hit hit, vec3 view)
 {
     if (hit.level > 0) {
         return mean_grain;
     }
     vec3 normal = vec3(0.0);
     normal[hit.axis] = -sign(view[hit.axis]);
-    ivec3 voxel = world_voxel(0, hit.cell);
-    Footprint footprint = make_footprint(normal, voxel, hit.position, view, direction, hit);
+    ivec3 voxel = world_voxel(hit);
+    Footprint footprint = make_footprint(normal, voxel, hit.position, view, hit);
     vec3 width = max(abs(footprint.right) + abs(footprint.up), vec3(1e-6));
     bvec3 is_upper = greaterThan(hit.position, vec3(0.5));
     vec3 to_side = mix(hit.position, 1.0 - hit.position, is_upper);
@@ -285,14 +285,14 @@ float plane_light(Footprint footprint, float openness)
 // shows of the slope that its ray met. O(1).
 float rough_light(Footprint footprint, Hit hit, float roughness, float openness)
 {
-    float slopes = variance_between(footprint, frame.levels[hit.level].waves);
+    float slopes = variance_between(footprint, frame.waves[hit.level]);
     float heights = variance_between(footprint, frame.broadest_waves);
     vec2 slope = slope_of(footprint.normal);
     // The slope is one of many that are spread like this along each axis, and all others count as
     // roughness. How rough the ground is depends on its height, which changes over the widest
     // waves: beyond them, a pixel shows the ground as rough as all of the planet.
     float variance = 0.5 * dot(slope, slope);
-    vec2 rough = steepness(hit.ground) * vec2(frame.roughness, roughness);
+    vec2 rough = hit.steepness * vec2(frame.roughness, roughness);
     float whole = mix(rough.x * rough.x, rough.y * rough.y + variance, heights);
     // Rays meet slopes that face the view more often than others, on average by `variance` for each
     // unit that the view goes along the ground on its way down, less where hills hide others.
@@ -391,11 +391,10 @@ vec3 surface_colour(Hit hit, vec3 direction, out float sharpness)
     if (!hit.is_found) {
         return colour_beyond(hit, direction);
     }
-    float pixels = 1.0
-        / (crowding(hit.ground) * hit.t * dot(direction, frame.forward) * frame.pixel);
+    float pixels = 1.0 / (hit.crowding * hit.depth * frame.pixel);
     float distinct = smoothstep(distinct_width.x, distinct_width.y, pixels);
     Plane plane = hit_plane(hit);
-    vec3 view = normalize(hit.velocity);
+    vec3 view = normalize(hit.way);
     float slant = dot(plane.normal, view);
     float single_face = hit.level > 0 ? 0.0
         : smoothstep(single_face_width.x, single_face_width.y, pixels);
@@ -409,7 +408,7 @@ vec3 surface_colour(Hit hit, vec3 direction, out float sharpness)
     float openness = openness_at(light_position(hit, plane));
     float light = 0.0;
     if (single_face > 0.0) {
-        light = single_face * face_light(hit, face_grain(hit, view, direction), openness);
+        light = single_face * face_light(hit, face_grain(hit, view), openness);
     }
     if (single_face < 1.0) {
         vec3 position = vec3(hit.cell & 3) + hit.position - 2.0;
@@ -421,9 +420,9 @@ vec3 surface_colour(Hit hit, vec3 direction, out float sharpness)
             // front can be seen, not the one behind.
             normal = slope_in_front(normal, view);
         }
-        ivec3 origin = world_voxel(hit.level, (hit.cell & ~3) + 2);
+        ivec3 origin = (hit.cell & ~3) + 2 << hit.level;
         Footprint footprint = make_footprint(normal, origin, position * float(1 << hit.level), view,
-            direction, hit);
+            hit);
         float stepped = distinct * smoothstep(stepped_slant.x, stepped_slant.y, abs(slant));
         if (stepped > 0.0) {
             light += (1.0 - single_face) * stepped * stepped_light(footprint, openness);

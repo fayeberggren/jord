@@ -15,12 +15,11 @@ use jord::{
     camera::Camera,
     galaxies::Galaxies,
     gpu::{Buffer, Gpu, GpuBlocks, Image, Instance, Reader, Result},
-    level::Update,
     renderer::{COLOUR_FORMAT, FRAMES_IN_FLIGHT, GpuTime, Mode, Output, Renderer},
     stars::Stars,
     start::Start,
     storage::SectorStorage,
-    streaming::Streamer,
+    streaming::{Streamer, Update},
     universe::System,
     vector::{Vector, cross, length},
     view::View,
@@ -133,8 +132,7 @@ impl Headless {
         World::new(self.streamer.terrain())
     }
     fn stream(&mut self, camera: &Camera) -> Result<()> {
-        let (globe, range) = (self.streamer.terrain().globe(), self.streamer.range());
-        let view = View::new(camera, globe, range, self.extent.height);
+        let view = View::new(camera, [self.extent.width, self.extent.height]);
         let update = self.streamer.update(view, self.renderer.progress()?);
         self.update.merge(update);
         Ok(())

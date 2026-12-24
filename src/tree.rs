@@ -54,20 +54,6 @@ pub fn node_words(masks: [u64; 2], children: usize, slab: &Slab, centre: i32) ->
     ]
 }
 
-/// Steps in which the table holds the slabs of roots, for each voxel.
-pub const TABLE_SLAB_SCALE: f32 = 128.0;
-
-/// The slab of a tree's root in one word: the cone, then both planes rounded outwards.
-/// O(1).
-///
-/// The planes lose nothing by staying within 256 voxels: as the normal's components add
-/// up to one, no point of a sector is further than 128 from its middle along it.
-pub fn root_slab(words: &[u64]) -> u64 {
-    let bound = |shift: u32| f32::from_bits((words[3] >> shift) as u32) * TABLE_SLAB_SCALE;
-    let [air, solid] = [bound(0).floor(), bound(32).ceil()].map(|bound| bound as i16 as u16);
-    words[2] >> 32 | u64::from(air) << 32 | u64::from(solid) << 48
-}
-
 /// The generated surface as one chunk sees it.
 pub struct Surface<'a> {
     /// Starts at the chunk's first tile inside a sector-wide grid.
@@ -229,50 +215,11 @@ fn gather(flags: u64) -> u64 {
 }
 
 /// Word offset of a mixed child of a node, whose own children are 2^`shift` voxels wide.
+#[cfg(test)]
 pub fn child_offset(node: &[u64], child: u32, shift: u32) -> usize {
     let rank = (node[1] & low_bits(child)).count_ones() as usize;
     let size = if shift == 0 { 1 } else { NODE_WORDS };
     (node[2] & 0xffff_ffff) as usize + rank * size
-}
-
-/// Lowest solid voxel and the end of the highest one in a stored sector.
-/// O(nodes along its lowest and highest rows).
-pub fn vertical_extent(words: &[u64]) -> [u32; 2] {
-    /// Children whose y equals the lowest or highest occupied one, and that y.
-    fn outermost(occupied: u64, highest: bool) -> (u64, u32) {
-        let mut rows = (0..4).filter(|y| occupied & (NIBBLES << y) != 0);
-        let y = if highest {
-            rows.next_back()
-        } else {
-            rows.next()
-        }
-        .unwrap_or(0);
-        (occupied & (NIBBLES << y), y)
-    }
-    fn descend(words: &[u64], node: usize, scale: u32, highest: bool) -> u32 {
-        if scale == 0 {
-            return outermost(words[node], highest).1 + u32::from(highest);
-        }
-        let [occupied, mixed] = [words[node], words[node + 1]];
-        let (candidates, y) = outermost(occupied, highest);
-        let inside = if candidates & !mixed != 0 {
-            // A solid child reaches its own border.
-            if highest { 1 << scale } else { 0 }
-        } else {
-            let extents = set_bits(candidates).map(|child| {
-                let inner = child_offset(&words[node..], child, scale - 2);
-                descend(words, inner, scale - 2, highest)
-            });
-            if highest {
-                extents.max()
-            } else {
-                extents.min()
-            }
-            .unwrap_or(0)
-        };
-        (y << scale) + inside
-    }
-    [descend(words, 0, 6, false), descend(words, 0, 6, true)]
 }
 
 /// Reads one voxel of a stored sector: the CPU counterpart of the shader's
@@ -293,15 +240,4 @@ pub fn tree_voxel(words: &[u64], voxel: [usize; 3]) -> bool {
 #[cfg(test)]
 pub fn child_index([x, y, z]: [usize; 3], scale: u32) -> u32 {
     ((y >> scale & 3) | (x >> scale & 3) << 2 | (z >> scale & 3) << 4) as u32
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::glsl;
-
-    #[test]
-    fn the_steps_of_slabs_match_the_shaders() {
-        glsl::assert_constants(&[("table_slab_scale", TABLE_SLAB_SCALE.into())]);
-    }
 }

@@ -1,0 +1,56 @@
+#version 460
+
+// Finds out where each piece of ground is as the camera sees it, and whether that is in the ground.
+// O(1) for each piece.
+
+#include "image.glsl"
+#include "rays.glsl"
+#include "world.glsl"
+
+layout(local_size_x = 2 * column_poses) in;
+layout(buffer_reference, scalar, buffer_reference_align = 8) writeonly buffer NewPieces { Placed at[]; };
+
+Placed placed(Column column, uint index)
+{
+    Pose pose = Poses(column.address + uint64_t(column.first_pose) * 8ul).at[index];
+    int level = kind_level(column.kind);
+    mat3 cells = mat3(pose.cells[0], pose.cells[1], pose.cells[2]);
+    vec3 from_middle = vec3(frame.place - pose.place) / place_scale;
+    Placed piece;
+    piece.eye = from_middle * cells
+        + 0.5 * vec3(unpacked_cell(pose.least) + unpacked_cell(pose.most));
+    piece.kind = column.kind | (pose.bend == 0u ? 0u : is_bent);
+    piece.ahead = frame.forward * cells;
+    piece.least = pose.least;
+    piece.right = frame.right * cells * (2.0 / frame.image.x);
+    piece.most = pose.most;
+    piece.down = frame.up * cells * (-2.0 / frame.image.y);
+    Node node = node_at(column.address, pose.node);
+    piece.children = node.children;
+    piece.occupied = node.contents.occupied;
+    piece.mixed = node.contents.mixed;
+    piece.tree = column.address + uint64_t(pose.tree) * 8ul;
+    piece.pose = column.address + uint64_t(column.first_pose) * 8ul + uint64_t(index * 120u);
+    piece.normal = cone_normal(node.cone);
+    piece.air = node.slab.y;
+    piece.origin = pose.origin + (ivec3(column.x, 0, column.z) << sector_shift);
+    piece.bend = pose.tree - pose.bend;
+    return piece;
+}
+
+void main()
+{
+    uint entry = gl_GlobalInvocationID.x / column_poses;
+    uint index = gl_GlobalInvocationID.x % column_poses;
+    if (entry < frame.column_count) {
+        Column column = frame.columns.at[entry];
+        if (index < column.pose_count) {
+            NewPieces(uint64_t(frame.placed)).at[entry * column_poses + index] = placed(column, index);
+        }
+    }
+    if (gl_GlobalInvocationID.x == 0u && frame.own_column != 0ul) {
+        Place place = place_in(frame.own_column, frame.own_cell);
+        bool is_inside = has_bit(leaf_at(place, frame.own_cell), child_index(frame.own_cell, 0));
+        results.is_camera_inside = is_inside ? 1u : 0u;
+    }
+}

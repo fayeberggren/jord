@@ -13,8 +13,8 @@ void main()
     if (!is_in_image(pixel)) {
         return;
     }
-    vec3 direction = view_ray(vec2(pixel) + 0.5);
+    vec2 place = vec2(pixel) + 0.5;
     float sharpness;
-    vec3 colour = surface_colour(unpacked_hit(imageLoad(hits, pixel), direction), direction, sharpness);
+    vec3 colour = surface_colour(unpacked_hit(imageLoad(hits, pixel), place), view_ray(place), sharpness);
     imageStore(colours, pixel, vec4(encoded(colour), sharpness));
 }

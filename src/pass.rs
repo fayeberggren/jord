@@ -46,8 +46,8 @@ impl Bindings {
     /// `kinds` gives the images of each binding and how many there are.
     pub fn new(gpu: &Arc<Gpu>, kinds: &[(Kind, u32)], push_bytes: usize) -> Result<Self> {
         let stage = vk::ShaderStageFlags::COMPUTE;
-        let sizes: Vec<_> = kinds
-            .iter()
+        let sizes: Vec<_> = (kinds.iter())
+            .filter(|(_, count)| *count > 0)
             .map(|(kind, count)| vk::DescriptorPoolSize {
                 ty: kind.descriptor(),
                 descriptor_count: *count,

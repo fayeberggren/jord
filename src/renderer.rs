@@ -3,15 +3,15 @@
 
 use crate::{
     camera::Camera,
-    frame::{Beyond, FRAME_BYTES, FrameUniform, GROUPS_OFFSET, JOBS_OFFSET},
+    frame::{Beyond, FRAME_BYTES, FrameUniform, JOBS_OFFSET, Shown},
     gas::{BRICKS, Gas},
     glow::Glow,
     gpu::{Buffer, COLOUR, Gpu, Image, Reader, Result, STORAGE_IMAGES},
-    level::{LEVELS, Patches, TABLE_ENTRIES, TableEntry, Update},
+    ground::{self, COLUMN_POSES, ColumnUniform, KnownUniform},
     openness::{self, CUBE_EDGE, FillJob, Openness},
     pass::{Bindings, Kind, Pipeline, Sampler, shader},
     starlight::{DotListUniform, LISTS, Starlight},
-    streaming::{FrameProgress, Streamer},
+    streaming::{FrameProgress, Streamer, Update},
     textures::{Copies, Textures},
     universe::Sky,
     wisps::WISPS,
@@ -82,10 +82,11 @@ struct Compute {
     fill_openness: Pipeline,
     place_gas: Pipeline,
     link_gas: Pipeline,
-    trace_beams: Pipeline,
+    place_ground: Pipeline,
+    list_ground: Pipeline,
     draw: Draw,
 }
-/// What draws the image once the beams are there.
+/// What draws the image once the ground is listed.
 enum Draw {
     /// For [`Mode::Normal`].
     InSteps {
@@ -110,7 +111,6 @@ const COLOUR_BINDING: u32 = 0;
 const HITS_BINDING: u32 = 1;
 const SAMPLED_CUBES_BINDING: u32 = 2;
 const WRITTEN_CUBES_BINDING: u32 = 3;
-const BEAMS_BINDING: u32 = 4;
 const SMOOTHED_BINDING: u32 = 5;
 const STARLIGHT_BINDING: u32 = 6;
 const WRITTEN_BRICKS_BINDING: u32 = 7;
@@ -124,14 +124,27 @@ const WAYS_BINDING: u32 = 14;
 const WISPS_BINDING: u32 = 15;
 const WRITTEN_DUST_BINDING: u32 = 16;
 const SMALL_WAYS_BINDING: u32 = 17;
-const _: () = assert!(openness::SCALES as u32 + 12 == STORAGE_IMAGES);
+const _: () = assert!(openness::SCALES as u32 + 11 == STORAGE_IMAGES);
 
 /// Pixels along each edge of the squares that share what large voxels of gas send, and how many slices of
 /// their ways [`Targets::ways`] has.
 const SQUARE: u32 = 4;
 const SLICES: u32 = 16;
-/// Pixels along each edge of the areas that share a list of large voxels of gas.
+/// Pixels along each edge of the areas that share a list of large voxels of gas, and one of pieces of
+/// ground.
 const AREA: u32 = 32;
+/// Blocks of pieces of ground that there are besides the first one of each area. Rays do without
+/// if there are not enough.
+const MORE_GROUND_BLOCKS: u32 = 1 << 15;
+/// What comes first in [`Targets::ground_blocks`], a block there, and what each tile has in
+/// [`Targets::tiles_ground`].
+const GROUND_BLOCKS_BYTES: u64 = 8;
+const GROUND_BLOCK_BYTES: u64 = 268;
+const TILE_GROUND_BYTES: u64 = 64;
+/// A piece of ground as the camera sees it, and how many entries for columns there is room for at
+/// first.
+const PLACED_BYTES: u64 = 128;
+const FIRST_COLUMNS: usize = 1 << 12;
 /// Pieces of gas in a block of [`Targets::pieces`], and how many blocks there are: so many for each tile, which
 /// may take more or fewer, and others for images with few tiles.
 const BLOCK_PIECES: u32 = 64;
@@ -151,7 +164,6 @@ struct Targets {
     colour: Image,
     smoothed: Image,
     hits: Image,
-    beams: Image,
     /// One where any pixel of a tile shows no voxel.
     open_tiles: Image,
     /// The light of everything beyond the bodies around the camera: red, green, and blue.
@@ -164,16 +176,24 @@ struct Targets {
     /// Which voxels of gas are in front of each tile, in blocks of `pieces`.
     tiles_gas: Buffer,
     pieces: Buffer,
+    /// Which pieces of ground rays through each area may meet, in blocks, and the first of them for
+    /// each tile.
+    ground_blocks: Buffer,
+    tiles_ground: Buffer,
     /// What passes leave for later ones, ending in lists of pixels on edges.
     results: Buffer,
 }
 
 /// What each of the frames in flight has of its own.
 struct Slot {
-    /// A [`FrameUniform`], the groups of all levels, and jobs.
+    /// A [`FrameUniform`] and jobs.
     frame: Buffer,
-    /// Versions of the levels' groups in it.
-    written: [u64; LEVELS],
+    /// The columns of ground that may be in view.
+    columns: Buffer,
+    /// All that are loaded, and in which version of the streamer's cut.
+    known: Buffer,
+    known_places: usize,
+    known_version: Option<u64>,
     /// What the frame copies to the maps of galaxies.
     pieces: Buffer,
     commands: vk::CommandBuffer,
@@ -187,8 +207,8 @@ pub struct Renderer {
     openness: Openness,
     targets: Option<Targets>,
     slots: Vec<Slot>,
-    /// A [`TableEntry`] for each slot of every level.
-    table: Buffer,
+    /// The pieces of the columns of ground as the camera sees them.
+    placed: Buffer,
     starlight: Starlight,
     /// Those of galaxies.
     textures: Textures,
@@ -247,9 +267,17 @@ fn areas(image: vk::Extent2D) -> [u32; 2] {
 fn blocks(image: vk::Extent2D) -> u32 {
     tiles(image).iter().product::<u32>() * BLOCKS_PER_TILE + MORE_BLOCKS
 }
-/// Beams through the corners of an image's tiles and one more on every side.
-fn beams(image: vk::Extent2D) -> [u32; 2] {
-    tiles(image).map(|tiles| tiles + 3)
+/// Blocks of pieces of ground that there are for an image, and how many belong to its areas.
+fn ground_blocks(image: vk::Extent2D) -> [u32; 2] {
+    let areas = areas(image).iter().product::<u32>();
+    [areas + MORE_GROUND_BLOCKS, areas]
+}
+/// Makes a buffer larger if it has less than so many bytes. No frame in flight may use it.
+fn make_room(gpu: &Arc<Gpu>, buffer: &mut Buffer, bytes: u64) -> Result<()> {
+    if buffer.size < bytes {
+        *buffer = Buffer::new(gpu, bytes.next_power_of_two(), Reader::Gpu)?;
+    }
+    Ok(())
 }
 
 impl Renderer {
@@ -270,7 +298,8 @@ impl Renderer {
                 (Kind::Storage, 1),
                 (repeated, openness::SCALES as u32),
                 (Kind::Storage, openness::SCALES as u32),
-                (Kind::Storage, 1),
+                // Nothing uses this one.
+                (Kind::Storage, 0),
                 (Kind::Storage, 1),
                 (Kind::Storage, 3),
                 (Kind::Storage, 1),
@@ -292,7 +321,8 @@ impl Renderer {
             fill_openness: compute(shader!("openness.comp"))?,
             place_gas: compute(shader!("place_gas.comp"))?,
             link_gas: compute(shader!("link_gas.comp"))?,
-            trace_beams: compute(shader!("trace_beams.comp"))?,
+            place_ground: compute(shader!("place_ground.comp"))?,
+            list_ground: compute(shader!("list_ground.comp"))?,
             draw: match mode {
                 Mode::Normal => Draw::InSteps {
                     trace: compute(shader!("trace.comp"))?,
@@ -358,18 +388,21 @@ impl Renderer {
                 (compute.bindings).write(binding, &[image.view]);
             }
             (compute.bindings).write(BRICKS_BINDING, &[gas.read.handle]);
+            let room = |bytes: usize| Buffer::new(&gpu, bytes as u64, Reader::Gpu);
             let slots = (commands.into_iter())
                 .map(|commands| {
                     Ok(Slot {
                         frame: Buffer::zeroed(&gpu, FRAME_BYTES as u64)?,
-                        written: Default::default(),
+                        columns: room(FIRST_COLUMNS * size_of::<ColumnUniform>())?,
+                        known: room(FIRST_COLUMNS * size_of::<KnownUniform>())?,
+                        known_places: 0,
+                        known_version: None,
                         pieces: Textures::buffer(&gpu)?,
                         commands,
                     })
                 })
                 .collect::<Result<_>>()?;
-            let bytes = TABLE_ENTRIES * size_of::<TableEntry>();
-            let table = Buffer::zeroed(&gpu, bytes as u64)?;
+            let placed = room(FIRST_COLUMNS * COLUMN_POSES as usize * PLACED_BYTES as usize)?;
             Ok(Self {
                 compute,
                 _samplers: samplers,
@@ -377,7 +410,7 @@ impl Renderer {
                 openness: Openness::default(),
                 targets: None,
                 slots,
-                table,
+                placed,
                 starlight: Starlight::new(gpu.clone()),
                 textures,
                 gas,
@@ -455,7 +488,6 @@ impl Renderer {
             colour: image(COLOUR_FORMAT, storage)?,
             smoothed: image(COLOUR_FORMAT, storage | vk::ImageUsageFlags::TRANSFER_SRC)?,
             hits: image(vk::Format::R32G32B32A32_UINT, storage)?,
-            beams: small(beams(extent), vk::Format::R32G32_SFLOAT)?,
             open_tiles: small(tiles(extent), vk::Format::R32_UINT)?,
             starlight: [starlight()?, starlight()?, starlight()?],
             ways: [
@@ -473,6 +505,12 @@ impl Renderer {
                 u64::from(blocks(extent)) * BLOCK_BYTES,
                 Reader::Gpu,
             )?,
+            ground_blocks: Buffer::new(
+                &self.gpu,
+                GROUND_BLOCKS_BYTES + u64::from(ground_blocks(extent)[0]) * GROUND_BLOCK_BYTES,
+                Reader::Gpu,
+            )?,
+            tiles_ground: Buffer::new(&self.gpu, tile_count * TILE_GROUND_BYTES, Reader::Gpu)?,
             results: Buffer::new(
                 &self.gpu,
                 size_of_val(&NO_RESULTS) as u64 + listed * size_of::<u32>() as u64,
@@ -484,7 +522,6 @@ impl Renderer {
         let bindings = [
             (COLOUR_BINDING, &[targets.colour.view][..]),
             (HITS_BINDING, &[targets.hits.view]),
-            (BEAMS_BINDING, &[targets.beams.view]),
             (OPEN_TILES_BINDING, &[targets.open_tiles.view]),
             (SMOOTHED_BINDING, &[targets.smoothed.view]),
             (STARLIGHT_BINDING, &starlight),
@@ -508,7 +545,7 @@ impl Renderer {
         self.wait_until_unfinished(0)?;
         self.openness = Openness::default();
         for slot in &mut self.slots {
-            slot.written = [u64::MAX; LEVELS];
+            slot.known_version = None;
         }
         Ok(())
     }
@@ -516,8 +553,8 @@ impl Renderer {
     /// Submits one frame of the current output size. `update` holds everything that the
     /// streamer returned since the last submitted frame, and is empty afterwards.
     ///
-    /// On the CPU this takes O(patches + groups of the levels that have changed), besides
-    /// [`Openness::advance`] and [`Openness::uniform`].
+    /// On the CPU this takes O(shown columns + visible ones * log of these), and O(loaded columns)
+    /// when these have changed, besides [`Openness::advance`] and [`Openness::uniform`].
     ///
     /// # Safety
     /// The output's image and semaphores belong to the renderer's device and live until the frame
@@ -539,20 +576,62 @@ impl Renderer {
             let pieces = &self.slots[index].pieces;
             self.textures.copy(&sky.galaxies.maps, progress, pieces)
         };
+        let extent = (self.targets.as_ref()).map(|targets| targets.extent);
+        let extent = extent.ok_or("The renderer has no size yet")?;
+        let image = [extent.width, extent.height];
+        let columns = ground::visible(streamer.cut(), camera, image);
+        let bytes = |count: usize, each: usize| (count * each) as u64;
+        let pieces = columns.len() * COLUMN_POSES as usize;
+        if self.placed.size < bytes(pieces, PLACED_BYTES as usize) {
+            self.wait_until_unfinished(0)?;
+            make_room(
+                &self.gpu,
+                &mut self.placed,
+                bytes(pieces, PLACED_BYTES as usize),
+            )?;
+        }
+        let slot = &mut self.slots[index];
+        make_room(
+            &self.gpu,
+            &mut slot.columns,
+            size_of_val(&columns[..]) as u64,
+        )?;
+        // SAFETY: the wait above means that no frame reads this slot's buffers.
+        unsafe { slot.columns.write(0, &columns) };
+        if slot.known_version != Some(streamer.cut().version()) {
+            let known = ground::known(streamer.cut());
+            make_room(&self.gpu, &mut slot.known, size_of_val(&known[..]) as u64)?;
+            // SAFETY: as above.
+            unsafe { slot.known.write(0, &known) };
+            (slot.known_places, slot.known_version) = (known.len(), Some(streamer.cut().version()));
+        }
         let targets = (self.targets.as_ref()).ok_or("The renderer has no size yet")?;
         let position = streamer.camera();
-        let visible = |level| streamer.visible(level);
-        let jobs = self.openness.advance(position, visible, &update.replaced);
-        let image = [targets.extent.width, targets.extent.height];
+        let loaded = |level| streamer.loaded(level);
+        let (globe, map) = (streamer.terrain().globe(), streamer.map());
+        self.openness.change_map(globe, *map);
+        let jobs = self.openness.advance(position, loaded, &update.replaced);
         let shown = |galaxy| self.textures.shown(galaxy);
         let glow = Glow::new(camera, sky, image, shown, &mut self.gas.roots);
         let gas = [&self.gas.buffer, &targets.tiles_gas, &targets.pieces];
+        let slot = &self.slots[index];
+        let ground = [
+            &slot.columns,
+            &slot.known,
+            &self.placed,
+            &targets.ground_blocks,
+            &targets.tiles_ground,
+        ];
         let uniform = FrameUniform::new(
             camera,
             sky,
             image,
             streamer,
-            self.table.address,
+            Shown {
+                columns: columns.len() as u32,
+                known: slot.known_places as u32,
+                addresses: ground.map(|buffer| buffer.address),
+            },
             self.openness.uniform(position),
             Beyond {
                 dots,
@@ -560,19 +639,12 @@ impl Renderer {
                 gas: gas.map(|buffer| buffer.address),
             },
         );
-        let slot = &mut self.slots[index];
+        let list: Vec<_> = (jobs.iter())
+            .map(|(scale, job)| ground::on_face(globe, map, openness::level(*scale), *job))
+            .collect();
         // SAFETY: the wait above means that no frame reads this slot's buffer.
         unsafe {
             slot.frame.write(0, std::slice::from_ref(&uniform));
-            for (level, written) in slot.written.iter_mut().enumerate() {
-                let contents = streamer.contents(level);
-                if *written != contents.version {
-                    let groups = &*contents.groups;
-                    (slot.frame).write(GROUPS_OFFSET + level * size_of_val(groups), groups);
-                    *written = contents.version;
-                }
-            }
-            let list: Vec<_> = jobs.iter().map(|(_, job)| *job).collect();
             slot.frame.write(JOBS_OFFSET, &list);
         }
         let (commands, frame) = (slot.commands, slot.frame.address);
@@ -593,10 +665,11 @@ impl Renderer {
                 commands,
                 frame,
                 pieces,
+                columns: columns.len() as u32,
                 dots,
                 first_timestamp: index as u32 * TIMESTAMPS,
             };
-            recording.record(&update.patches, &copies, &jobs, output);
+            recording.record(&copies, &jobs, output);
             device.end_command_buffer(commands)?;
 
             let all = vk::PipelineStageFlags2::ALL_COMMANDS;
@@ -689,18 +762,14 @@ struct Recording<'a> {
     frame: u64,
     /// The buffer that maps of galaxies are copied from.
     pieces: vk::Buffer,
+    /// Entries for columns of ground.
+    columns: u32,
     dots: [DotListUniform; LISTS],
     first_timestamp: u32,
 }
 impl Recording<'_> {
-    /// O(patches + copies + jobs).
-    fn record(
-        &self,
-        patches: &Patches,
-        copies: &Copies,
-        jobs: &[(usize, FillJob)],
-        output: Output,
-    ) {
+    /// O(copies + jobs).
+    fn record(&self, copies: &Copies, jobs: &[(usize, FillJob)], output: Output) {
         let Renderer {
             gpu,
             queries,
@@ -716,12 +785,12 @@ impl Recording<'_> {
             device.cmd_bind_descriptor_sets(self.commands, point, layout, 0, &[set], &[]);
         }
         self.timestamp(0, vk::PipelineStageFlags2::TOP_OF_PIPE);
-        self.prepare(patches, copies);
+        self.prepare(copies);
         self.over_bricks(&compute.place_gas);
         self.over_bricks(&compute.link_gas);
         self.fill_openness(jobs);
         self.timestamp(1, COMPUTE_WRITE.0);
-        self.find_ranges();
+        self.list_ground();
         match &compute.draw {
             Draw::InSteps {
                 trace,
@@ -762,20 +831,14 @@ impl Recording<'_> {
         self.timestamp(5, vk::PipelineStageFlags2::ALL_COMMANDS);
     }
 
-    /// Changes entries of the sector table and maps of galaxies, and empties the results of the last
-    /// frame.
-    fn prepare(&self, patches: &Patches, copies: &Copies) {
+    /// Changes maps of galaxies, and empties the results of the last frame.
+    fn prepare(&self, copies: &Copies) {
         self.memory(&[COMPUTE_WRITE, DISPATCH_READ], &[COPY_WRITE]);
         let write = |buffer: &Buffer, offset: u64, bytes: &[u8]| {
             let device = &self.renderer.gpu.device;
             // SAFETY: guaranteed by the maker.
             unsafe { device.cmd_update_buffer(self.commands, buffer.handle, offset, bytes) };
         };
-        for (index, entry) in patches {
-            let offset = u64::from(*index) * size_of::<TableEntry>() as u64;
-            let words = [entry.tree, entry.slab].map(u64::to_ne_bytes);
-            write(&self.renderer.table, offset, words.as_flattened());
-        }
         for (image, region) in &copies.regions {
             // SAFETY: guaranteed by the maker.
             unsafe {
@@ -793,6 +856,9 @@ impl Recording<'_> {
         // No blocks of pieces are taken yet, of those that there are.
         let blocks = [0, blocks(self.targets.extent)].map(u32::to_ne_bytes);
         write(&self.targets.tiles_gas, 0, blocks.as_flattened());
+        let [there, taken] = ground_blocks(self.targets.extent);
+        let blocks = [taken, there].map(u32::to_ne_bytes);
+        write(&self.targets.ground_blocks, 0, blocks.as_flattened());
         self.memory(&[COPY_WRITE], &[COMPUTE_READ, COMPUTE_WRITE]);
     }
 
@@ -830,8 +896,10 @@ impl Recording<'_> {
         }
     }
 
-    /// Discards the last frame's images and follows a beam around every corner of the tiles.
-    fn find_ranges(&self) {
+    /// Discards the last frame's images, and finds out which pieces of ground are in each area.
+    fn list_ground(&self) {
+        /// Entries for columns in a group. Matches the shader.
+        const GROUP: u32 = 2;
         self.memory(&[COMPUTE_WRITE], &[COMPUTE_READ]);
         let new = [vk::ImageLayout::UNDEFINED, vk::ImageLayout::GENERAL];
         let targets = self.targets;
@@ -840,7 +908,6 @@ impl Recording<'_> {
                 (&targets.smoothed, COPY_READ),
                 (&targets.colour, COMPUTE_READ),
                 (&targets.hits, COMPUTE_READ),
-                (&targets.beams, COMPUTE_READ),
                 (&targets.open_tiles, COMPUTE_READ),
                 (&targets.ways[0], COMPUTE_READ),
                 (&targets.ways[1], COMPUTE_READ),
@@ -849,8 +916,14 @@ impl Recording<'_> {
             .map(|(image, before)| image_barrier(image.handle, new, before, COMPUTE_WRITE)),
         );
         self.empty_starlight();
-        self.bind(&self.renderer.compute.trace_beams, 0, 0);
-        self.dispatch(beams(self.targets.extent).map(|beams| beams.div_ceil(TILE)));
+        let Compute {
+            place_ground,
+            list_ground,
+            ..
+        } = &self.renderer.compute;
+        self.bind(place_ground, 0, 0);
+        self.dispatch([self.columns.div_ceil(GROUP).max(1), 1]);
+        self.over(list_ground, areas(self.targets.extent), 0);
     }
 
     /// Leaves none of the light that the last frame has seen beyond the bodies.
@@ -1074,6 +1147,7 @@ mod tests {
             ("tile", TILE.into()),
             ("square", SQUARE.into()),
             ("area", AREA.into()),
+            ("ground_area", AREA.into()),
             ("slices", SLICES.into()),
             ("block_pieces", BLOCK_PIECES.into()),
             ("reference_mode", Mode::Reference as u32 as f64),
@@ -1089,5 +1163,9 @@ mod tests {
         assert_eq!(glsl::layout("TilesGas").1 as u64, TILES_GAS_BYTES);
         assert_eq!(glsl::layout("TileGas").1 as u64, TILE_GAS_BYTES);
         assert_eq!(glsl::layout("Block").1 as u64, BLOCK_BYTES);
+        assert_eq!(glsl::layout("GroundBlocks").1 as u64, GROUND_BLOCKS_BYTES);
+        assert_eq!(glsl::layout("GroundBlock").1 as u64, GROUND_BLOCK_BYTES);
+        assert_eq!(glsl::layout("TileGround").1 as u64, TILE_GROUND_BYTES);
+        assert_eq!(glsl::layout("Placed").1 as u64, PLACED_BYTES);
     }
 }

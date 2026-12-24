@@ -159,6 +159,10 @@ impl Camera {
     pub fn half_height(&self) -> f32 {
         (self.fov.to_radians() * 0.5).tan()
     }
+    /// The same for a player who neither sprints nor zooms.
+    pub fn usual_half_height() -> f32 {
+        (FOV[0].to_radians() * 0.5).tan()
+    }
     /// Where the camera faces if it looks neither up nor down there, with length one.
     pub fn heading(&self) -> Vector {
         let up = self.up();

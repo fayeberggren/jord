@@ -19,7 +19,7 @@ vec3 grid_way(vec3 up)
     vec3 across = cross(up, along);
     vec2 sum = vec2(0.0);
     for (int i = 0; i < 3; ++i) {
-        vec2 square = vec2(dot(frame.axes[i], along), dot(frame.axes[i], across));
+        vec2 square = vec2(along[i], across[i]);
         square = product(square, square);
         sum += product(square, square);
     }

@@ -16,21 +16,23 @@ shared float shares[edge * edge * edge];
 
 // Share of a leaf that is solid. Next to a generated surface that is the share below its
 // plane, which has no steps. It exceeds the leaf a little where the plane does, since the
-// leaf beyond then holds nothing.
+// leaf beyond then holds nothing. It does hold something where the plane is more than half a
+// voxel further, as heights are rounded by no more than that.
 float leaf_share(Words sector, uint leaf, uint leaves)
 {
     uvec2 plane = sector.at[leaf + leaves];
     if (plane.x != no_plane) {
-        return clamp(0.5 + uintBitsToFloat(plane.y) * 0.25, -0.125, 1.125);
+        float share = 0.5 + uintBitsToFloat(plane.y) * 0.25;
+        return abs(share - 0.5) > 0.625 ? step(0.5, share) : share;
     }
     return float(count_bits(sector.at[leaf])) / 64.0;
 }
 
 // Share of the 2^size cells wide cube around a cell that is solid, for sizes 2 to 4. O(1): it
 // adds up at most 64 leaves.
-float cube_share(int level, uint origin_slot, ivec3 cell, int size)
+float cube_share(uint face, int level, ivec3 cell, int size)
 {
-    Place place = find_place(level, origin_slot, cell);
+    Place place = find_place(face, level, cell);
     uvec2 mixed = place.contents.mixed;
     uint child = child_index(cell, place.shift);
     if (place.shift > 2) {
@@ -45,7 +47,7 @@ float cube_share(int level, uint origin_slot, ivec3 cell, int size)
     for (uint half_index = 0u; half_index < 2u; ++half_index) {
         for (uint left = mixed[half_index] & wanted[half_index]; left != 0u; left &= left - 1u) {
             uint leaf = uint(findLSB(left)) + 32u * half_index;
-            sum += leaf_share(Words(place.sector), place.children + rank(mixed, leaf), count_bits(mixed));
+            sum += leaf_share(Words(place.tree), place.children + rank(mixed, leaf), count_bits(mixed));
         }
     }
     return sum / float(1 << 3 * (size - 2));
@@ -58,10 +60,12 @@ void main()
     // `Scale::new` in src/openness.rs.
     int level = max(int(scale_index) - 2, 0);
     int size = 2 + min(int(scale_index), 2);
-    uint origin_slot = frame.levels[level].origin_slot;
     for (uint i = gl_LocalInvocationIndex; i < shares.length(); i += texels) {
         ivec3 texel = ivec3(i % edge, i / edge % edge, i / (edge * edge)) - 1;
-        shares[i] = cube_share(level, origin_slot, job.cell + (texel << size), size);
+        texel.xz = turned(job.turn, texel.xz);
+        // Beside the map, there is nothing at all.
+        shares[i] = job.turn == no_face ? 0.0
+            : cube_share(job.turn >> 8, level, job.cell + (texel << size), size);
     }
     barrier();
 

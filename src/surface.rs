@@ -172,8 +172,7 @@ pub fn fit_tiles(
             let share = 1.0 / (slope_x.abs() + 1.0 + slope_z.abs());
             // Neighbouring columns can be lower by the slope, rounded up.
             let steepest = slope_x.abs().max(slope_z.abs());
-            // SAFETY: heights of the terrain differ by little more than that of columns without
-            // ground, so slopes are numbers far below 2^31.
+            // SAFETY: all heights of the terrain are numbers far below 2^30, and so are slopes.
             let hidden: i32 = unsafe { steepest.to_int_unchecked() };
             let (low, high) = (lowest[x], highest[x]);
             let height = (a + b) * 0.25;
@@ -189,6 +188,29 @@ pub fn fit_tiles(
         }
     }
 }
+}
+
+/// Lowers the rows that count as surface at the sides of a sector, where the next one can show
+/// larger or smaller voxels whose tops are up to a voxel and what the slope adds lower.
+/// O(SECTOR_LEAVES).
+pub fn lower_sides(tiles: &mut [Tile]) {
+    const LAST: usize = SECTOR_LEAVES - 1;
+    let mut lower = |index: usize| {
+        let tile = &mut tiles[index];
+        let [x, up, z] = tile.normal;
+        let steepest = x.abs().max(z.abs()) / up;
+        tile.rows[0] -= 2 * (1 + steepest.ceil() as i32);
+    };
+    for i in 0..SECTOR_LEAVES {
+        for index in [
+            i,
+            LAST * SECTOR_LEAVES + i,
+            i * SECTOR_LEAVES,
+            i * SECTOR_LEAVES + LAST,
+        ] {
+            lower(index);
+        }
+    }
 }
 
 vectorised! {

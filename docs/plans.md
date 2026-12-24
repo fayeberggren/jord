@@ -93,7 +93,7 @@ Not solved, or not tried:
 
 - light through small openings far away, which gets blotches or comes out too dark
 - many lamps, as each one has to be checked from every face it reaches
-- the borders between the boxes of voxels, where the light must not jump
+- the borders between voxels of different sizes, where the light must not jump
 - the time that either way takes on a graphics card
 
 ## Ideas that passed a first test

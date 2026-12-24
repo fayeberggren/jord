@@ -1,12 +1,12 @@
-//! Which ground the sectors of the flat map show.
+//! Which ground the sectors of a flat map show, and where it shows that of a face.
 
 use crate::{
-    globe::{Face, Globe, Map},
+    globe::{Globe, Map},
     sector::SectorColumn,
     terrain::{BLOCK_EDGE, Block},
     world::SECTOR_EDGE,
 };
-use std::ops::Range;
+use std::{collections::BTreeSet, ops::Range};
 
 /// From the columns of a block, or of a part of it, to those of a sector.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,53 +52,40 @@ impl Piece {
     }
 }
 
-/// The squares of a map that a column of sectors is part of: a single one, unless the column
-/// lies on the edge of a face or the planet is small. O(squares).
-fn squares(globe: Globe, column: SectorColumn) -> impl Iterator<Item = [i64; 2]> {
-    let edge = globe.edge >> column.level;
-    let sector = SECTOR_EDGE as i64;
-    let [across, down] = [column.x, column.z].map(|axis| {
-        (axis * sector).div_euclid(edge)..=(axis * sector + sector - 1).div_euclid(edge)
-    });
+/// The squares of a map that a column of sectors is part of, which some sectors along x and z lead
+/// to: a single one, unless the column lies on the edge of a face or the planet is small.
+/// O(squares).
+fn squares(globe: Globe, level: u32, sector: [i64; 2]) -> impl Iterator<Item = [i64; 2]> {
+    let edge = globe.edge >> level;
+    let cells = SECTOR_EDGE as i64;
+    let [across, down] = sector
+        .map(|axis| (axis * cells).div_euclid(edge)..=(axis * cells + cells - 1).div_euclid(edge));
     down.flat_map(move |z| across.clone().map(move |x| [x, z]))
 }
-/// Whether two maps show the same in a column of sectors. O(squares that it is part of).
-pub fn is_shown_alike(globe: Globe, maps: [&Map; 2], column: SectorColumn) -> bool {
-    squares(globe, column).all(|square| maps[0].tile(square) == maps[1].tile(square))
-}
 
-/// Whether a column of sectors shows some ground, and whether it does so everywhere.
-/// O(squares that it is part of).
-pub fn is_shown(globe: Globe, map: &Map, column: SectorColumn) -> [bool; 2] {
-    squares(globe, column).fold([false, true], |[some, all], square| {
-        let is_shown = map.tile(square).is_some();
-        [some || is_shown, all && is_shown]
-    })
-}
-
-/// What a column of sectors shows: a single block on large planets. Columns that no piece has
-/// are out of sight. O(pieces).
-pub fn pieces(globe: Globe, map: &Map, column: SectorColumn) -> Vec<Piece> {
-    let edge = globe.edge >> column.level;
-    let sector = SECTOR_EDGE as i64;
-    let first = [column.x, column.z].map(|axis| axis * sector);
+/// What a column of a map's sectors shows: a single block on large planets. Columns that no piece
+/// has are out of sight. O(pieces).
+pub fn pieces(globe: Globe, map: &Map, level: u32, sector: [i64; 2]) -> Vec<Piece> {
+    let edge = globe.edge >> level;
+    let cells = SECTOR_EDGE as i64;
+    let first = sector.map(|axis| axis * cells);
     let mut pieces = Vec::new();
-    for square in squares(globe, column) {
+    for square in squares(globe, level, sector) {
         let Some(tile) = map.tile(square) else {
             continue;
         };
         // The part of the square that lies in the sector, and the same on the face.
         let corner = square.map(|axis| axis * edge);
         let start = [0, 1].map(|i| (first[i] - corner[i]).max(0));
-        let last = [0, 1].map(|i| (first[i] + sector - corner[i]).min(edge) - 1);
+        let last = [0, 1].map(|i| (first[i] + cells - corner[i]).min(edge) - 1);
         let ends = [start, last].map(|column| tile.kept(edge, column));
         let columns = [0, 1].map(|i| ends[0][i].min(ends[1][i])..ends[0][i].max(ends[1][i]) + 1);
         let blocks = |i: usize| {
             let Range { start, end } = columns[i];
-            start.div_euclid(sector)..=(end - 1).div_euclid(sector)
+            start.div_euclid(cells)..=(end - 1).div_euclid(cells)
         };
         for position in blocks(1).flat_map(|z| blocks(0).map(move |x| [x, z])) {
-            let origin = position.map(|axis| axis * sector);
+            let origin = position.map(|axis| axis * cells);
             let place = |[x, z]: [i64; 2]| {
                 let shown = tile.shown(edge, [origin[0] + x, origin[1] + z]);
                 [0, 1].map(|i| corner[i] + shown[i] - first[i])
@@ -107,12 +94,12 @@ pub fn pieces(globe: Globe, map: &Map, column: SectorColumn) -> Vec<Piece> {
             pieces.push(Piece {
                 block: Block {
                     face: tile.face(),
-                    level: column.level,
+                    level,
                     position,
                 },
                 columns: [0, 1].map(|i| {
                     let Range { start, end } = columns[i];
-                    (start - origin[i]).max(0)..(end - origin[i]).min(sector)
+                    (start - origin[i]).max(0)..(end - origin[i]).min(cells)
                 }),
                 placement: Placement {
                     first: zero,
@@ -124,24 +111,22 @@ pub fn pieces(globe: Globe, map: &Map, column: SectorColumn) -> Vec<Piece> {
     pieces
 }
 
-/// The columns of sectors that show a full-size column of a face at a level. O(1).
-pub fn columns_with(
-    globe: Globe,
-    map: &Map,
-    face: Face,
-    column: [i64; 2],
-    level: u32,
-) -> impl Iterator<Item = SectorColumn> {
-    let edge = globe.edge >> level;
-    let column = column.map(|axis| axis >> level);
-    (map.tiles())
-        .filter(move |(_, tile)| tile.face() == face)
-        .map(move |(square, tile)| {
-            let shown = tile.shown(edge, column);
-            let [x, z] =
-                [0, 1].map(|i| (square[i] * edge + shown[i]).div_euclid(SECTOR_EDGE as i64));
-            SectorColumn { level, x, z }
-        })
+/// The columns of a map's sectors that show some of a face's one. O(those).
+pub fn sectors_with(globe: Globe, map: &Map, column: SectorColumn) -> BTreeSet<[i64; 2]> {
+    let edge = globe.edge >> column.level;
+    let cells = SECTOR_EDGE as i64;
+    let first = [column.x, column.z].map(|axis| axis * cells);
+    let last = first.map(|axis| (axis + cells).min(edge) - 1);
+    let mut found = BTreeSet::new();
+    for (square, tile) in map.tiles().filter(|(_, tile)| tile.face() == column.face) {
+        let ends = [first, last].map(|column| tile.shown(edge, column));
+        let [across, down] = [0, 1].map(|i| {
+            let sector = |shown: i64| (square[i] * edge + shown).div_euclid(cells);
+            sector(ends[0][i].min(ends[1][i]))..=sector(ends[0][i].max(ends[1][i]))
+        });
+        found.extend(down.flat_map(|z| across.clone().map(move |x| [x, z])));
+    }
+    found
 }
 
 #[cfg(test)]
@@ -163,9 +148,8 @@ mod tests {
                     .clone()
                     .flat_map(|z| places.clone().map(move |x| [x, z]))
                 {
-                    let column = SectorColumn { level, x, z };
                     let mut shown = vec![None; SECTOR_EDGE * SECTOR_EDGE];
-                    for piece in pieces(globe, &map, column) {
+                    for piece in pieces(globe, &map, level, [x, z]) {
                         let [xs, zs] = piece.columns.clone();
                         for [i, j] in zs.flat_map(|j| xs.clone().map(move |i| [i, j])) {
                             let place = piece.placement.column([i, j]);
@@ -187,10 +171,14 @@ mod tests {
                         });
                         assert_eq!(shown, expected);
                         if let Some((face, kept)) = shown {
-                            let full = kept.map(|axis| (axis << level) + (1 << level) / 2);
-                            let found: Vec<_> =
-                                columns_with(globe, &map, face, full, level).collect();
-                            assert!(found.contains(&SectorColumn { level, x, z }));
+                            let [i, j] = kept.map(|axis| axis.div_euclid(256));
+                            let column = SectorColumn {
+                                face,
+                                level,
+                                x: i,
+                                z: j,
+                            };
+                            assert!(sectors_with(globe, &map, column).contains(&[x, z]));
                         }
                     }
                 }

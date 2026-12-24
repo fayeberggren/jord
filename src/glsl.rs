@@ -4,7 +4,7 @@
 const SOURCES: &[&str] = &[
     include_str!("../shaders/world.glsl"),
     include_str!("../shaders/rays.glsl"),
-    include_str!("../shaders/beams.glsl"),
+    include_str!("../shaders/pieces.glsl"),
     include_str!("../shaders/lists.glsl"),
     include_str!("../shaders/image.glsl"),
     include_str!("../shaders/openness.glsl"),
@@ -150,12 +150,12 @@ fn size_alignment_and_element(kind: &str) -> (usize, usize, &'static str) {
         "uvec2" => (8, 4, "u64"),
         "ivec3" => (12, 4, "i32"),
         "uvec3" => (12, 4, "u32"),
+        "i64vec3" => (24, 8, "i64"),
         "vec3" => (12, 4, "f32"),
         "vec4" => (16, 4, "f32"),
         "uvec4" => (16, 4, "u32"),
-        "uint64_t" | "Frame" | "Results" | "Table" | "Dots" | "Gas" | "TilesGas" | "Pieces" => {
-            (8, 8, "u64")
-        }
+        "uint64_t" | "Frame" | "Results" | "Columns" | "KnownColumns" | "PlacedPieces"
+        | "GroundBlocks" | "TilesGround" | "Dots" | "Gas" | "TilesGas" | "Pieces" => (8, 8, "u64"),
         name => {
             let (_, size, alignment) = measured(name);
             (size, alignment, "struct")

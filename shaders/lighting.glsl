@@ -28,19 +28,49 @@ vec3 face_lights(bvec3 is_positive, vec3 to_sun, float openness)
     return direct + indirect * openness;
 }
 
-// Darkening of a whole face at `cell` by the eight cells around the one in front of it.
-// O(1).
-float contact_light(int level, ivec3 cell, int axis, int facing)
+// Around a cell in or near a piece. O(1) in its chunk, and O(rows) elsewhere.
+Place place_near(Placed piece, ivec3 cell)
+{
+    if (cell >> 6 != piece.origin >> 6) {
+        return place_in(column_at(kind_face(piece.kind), kind_level(piece.kind), cell.xz >> sector_shift),
+            cell);
+    }
+    Place place = Place(piece.tree, Contents(piece.occupied, piece.mixed), piece.children, 4);
+    descend(place, cell);
+    return place;
+}
+// The cells around one, where `place` is around another one, `near`. As `place_near`.
+uvec2 leaf_near(Placed piece, Place place, ivec3 near, ivec3 cell)
+{
+    if (cell >> 4 != near >> 4) {
+        place = place_near(piece, cell);
+    }
+    return leaf_at(place, cell);
+}
+// Darkening of a whole face of a cell in a piece by the eight cells around the one in front of it.
+// As `place_near`.
+float contact_light(uint index, ivec3 cell, int axis, int facing)
 {
     int u = face_axes(axis).x;
     int v = face_axes(axis).y;
-    ivec3 front = cell;
-    front[axis] += facing;
-    uint origin_slot = frame.levels[level].origin_slot;
-    // The cells lie in up to 2x2 leaves.
-    ivec3 first = front;
+    ivec3 first = cell;
+    first[axis] += facing;
     first[u] -= 1;
     first[v] -= 1;
+    Placed piece = frame.placed.at[index];
+    uint count = 0u;
+    int edge = frame.edge >> kind_level(piece.kind);
+    if (min(first.x, first.z) < 0 || max(first.x, first.z) + 2 >= edge) {
+        // Some of the cells may lie on another face, where the axes can be others.
+        [[dont_unroll]] for (int i = 0; i < 9; ++i) {
+            ivec3 around = first;
+            around[u] += i % 3;
+            around[v] += i / 3;
+            count += i != 4 && is_solid(kind_face(piece.kind), kind_level(piece.kind), around) ? 1u : 0u;
+        }
+        return 1.0 - contact_strength / 8.0 * float(count);
+    }
+    // The cells lie in up to 2x2 leaves.
     bool is_split_u = (first[u] & 3) >= 2;
     bool is_split_v = (first[v] & 3) >= 2;
     ivec3 beside_u = first;
@@ -50,13 +80,12 @@ float contact_light(int level, ivec3 cell, int axis, int facing)
     ivec3 across = beside_u;
     across[v] += 2;
     uvec2 leaves[4];
-    Place place = find_place(level, origin_slot, first);
+    Place place = place_near(piece, first);
     leaves[0] = leaf_at(place, first);
-    leaves[1] = is_split_u ? read_leaf_near(place, first, level, origin_slot, beside_u) : leaves[0];
-    leaves[2] = is_split_v ? read_leaf_near(place, first, level, origin_slot, beside_v) : leaves[0];
-    leaves[3] = is_split_u && is_split_v ? read_leaf_near(place, first, level, origin_slot, across)
+    leaves[1] = is_split_u ? leaf_near(piece, place, first, beside_u) : leaves[0];
+    leaves[2] = is_split_v ? leaf_near(piece, place, first, beside_v) : leaves[0];
+    leaves[3] = is_split_u && is_split_v ? leaf_near(piece, place, first, across)
         : is_split_u ? leaves[1] : leaves[2];
-    uint count = 0u;
     for (int i = 0; i < 9; ++i) {
         ivec3 around = first;
         around[u] += i % 3;

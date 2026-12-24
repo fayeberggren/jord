@@ -49,15 +49,15 @@ sphere to the grid and back, exact to far less than a voxel.
 | Camera | Metres from the planet's centre along three axes, as 64-bit floating-point numbers. On the surface they are exact to a nanometre |
 | What the graphics card gets | Only places relative to the camera |
 
-The six faces only matter for storing the world. Loading and drawing see the grid around the camera
-as a flat map that continues in all directions, however often you cross an edge or go around the
-planet. `Map` in [globe.rs](../src/globe.rs) says which face lies where on it, and
-[placement.rs](../src/placement.rs) which columns of it a part of the map shows.
+The ground is generated, stored, and drawn for each face on its own. What lies beside something, across
+the edge of a face, comes from the *map*: the grid around the camera or around a face, rolled out flat, which
+continues in all directions. `Map` in [globe.rs](../src/globe.rs) says which face lies where on it, and
+[placement.rs](../src/placement.rs) which columns of it a part of the map shows. The generator uses it for
+the edges of faces, and the [openness cubes](light.md#light-from-all-around) for what is around you.
 
 Around a corner, the map has a quarter too much: four faces fit around a point in the plane, but
-only three around a corner. The missing part always lies behind the corner as seen from you, where
-no line of sight leads. When you pass a corner, the part moves on, and the ground there is
-loaded anew before it comes into view.
+only three around a corner. The missing part always lies behind the corner as seen from you. Rays do not
+need the map: they go through each piece of ground [where it really is](rendering.md#following-a-ray).
 
 ## Terrain
 

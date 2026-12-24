@@ -10,31 +10,31 @@
 #include "rays.glsl"
 #include "world.glsl"
 
-// What surrounds the middle of a pixel, as if the planet were flat there and its map without a
-// bend up to the camera: right at the face that the pixel shows, and good enough for the pixels
-// next to it. Ways and rays on the map are in full-size voxels.
+// What surrounds the middle of a pixel, as if the planet were flat there up to the camera: right at
+// the face that the pixel shows, and good enough for the pixels next to it. Cells are full-size
+// voxels, counted on a face of the cube.
 struct Scene {
     ivec3 cell;              // The one that places count from.
     vec3 eye;                // Where the camera would be.
-    Ground ground;
+    vec2 pixel;              // The middle of the pixel,
+    vec3 ray;                // and its ray, which reaches one metre deep.
     // From one pixel's ray to the next, to the right and downwards.
     vec3 step_right;
     vec3 step_down;
 };
+// The cell of a stored hit on its face of the cube.
+ivec3 cell_of(uvec4 stored)
+{
+    return frame.placed.at[stored.x].origin + hit_cell(stored);
+}
 // For a stored hit on a face of a full-size voxel. O(1).
 Scene scene_around(ivec2 pixel, uvec4 stored)
 {
-    vec3 direction = view_ray(vec2(pixel) + 0.5);
-    float t = hit_distance(stored);
-    Level level = frame.levels[0];
-    Scene scene;
-    scene.cell = hit_cell(stored);
-    scene.ground = ground_at(direction, t);
-    scene.eye = ray_path(direction, t) + level.camera_fraction + vec3(level.camera_cell - scene.cell)
-        - on_map(scene.ground, direction * t);
-    scene.step_right = on_map(scene.ground, frame.right * 2.0 / frame.image.x);
-    scene.step_down = on_map(scene.ground, -frame.up * 2.0 / frame.image.y);
-    return scene;
+    vec2 middle = vec2(pixel) + 0.5;
+    Placed piece = frame.placed.at[stored.x];
+    View view = view_of(piece, middle, hit_distance(stored) / length(ray_through(middle)));
+    ivec3 inside = hit_cell(stored);
+    return Scene(piece.origin + inside, view.eye - vec3(inside), middle, view.way, view.right, view.down);
 }
 
 // A face of a full-size voxel.
@@ -43,7 +43,7 @@ struct Face {
     int axis;
     vec3 ray;                // Through the middle of the pixel that shows it.
     float side;              // Its place along `axis`, counted from the camera.
-    uint plane;              // As in `Hit`.
+    uvec4 stored;
 };
 
 // A side of a cell along an axis, counted from the camera.
@@ -51,19 +51,25 @@ float cell_side(Scene scene, ivec3 cell, int axis, bool is_upper)
 {
     return float(cell[axis] + (is_upper ? 1 : 0) - scene.cell[axis]) - scene.eye[axis];
 }
-// Whether a stored hit is on a face of a full-size voxel.
+// Whether a stored hit is on a face of a full-size voxel, and another as well, on the same face of
+// the cube.
 bool is_face(uvec4 stored)
 {
     return is_hit(stored) && hit_level(stored) == 0;
 }
+bool are_faces(uvec4 stored, uvec4 next)
+{
+    return is_face(stored) && is_hit(next) && hit_kind(stored) == hit_kind(next);
+}
 Face face_at(Scene scene, ivec2 pixel, uvec4 stored)
 {
     Face face;
-    face.cell = hit_cell(stored);
+    face.cell = cell_of(stored);
     face.axis = hit_axis(stored);
-    face.ray = on_map(scene.ground, ray_through(vec2(pixel) + 0.5));
+    vec2 step = vec2(pixel) + 0.5 - scene.pixel;
+    face.ray = scene.ray + step.x * scene.step_right + step.y * scene.step_down;
     face.side = cell_side(scene, face.cell, face.axis, face.ray[face.axis] < 0.0);
-    face.plane = stored.w;
+    face.stored = stored;
     return face;
 }
 // How many times as long as `ray` the way to the plane of a face is: endless if there is none.
@@ -86,9 +92,9 @@ ivec3 cells_beside(Scene scene, Face face, vec3 ray)
 bool can_have_wall(vec4 colour, uvec4 stored, vec4 next_colour, uvec4 next)
 {
     int axis = hit_axis(stored);
-    return colour.a > 0.0 && next_colour.a > 0.0 && is_face(stored) && is_face(next)
+    return colour.a > 0.0 && next_colour.a > 0.0 && are_faces(stored, next)
         && axis == hit_axis(next) && is_hit_upper(stored) == is_hit_upper(next)
-        && hit_cell(stored)[axis] != hit_cell(next)[axis];
+        && cell_of(stored)[axis] != cell_of(next)[axis];
 }
 // Whether that wall can be seen. It can be too thin for a ray to have met it. O(1).
 bool is_wall_visible(Scene scene, Face face, Face next)
@@ -106,10 +112,7 @@ struct Border {
     // Between the line and what the next pixel shows, there can be a wall that no ray has met.
     bool has_wall;
     vec3 wall_end;           // The wall is on the positive side.
-    int wall_axis;
-    bool is_wall_upper;      // As in `Hit`.
-    ivec3 wall_cell;
-    uint wall_plane;
+    uvec4 wall;              // As a hit.
 };
 const int no_border = 0;
 const int clear_border = 1;
@@ -197,10 +200,8 @@ int border_between(Scene scene, Face face, Face next, ivec2 step, out Border bor
         return unclear_border;
     }
     border.has_wall = true;
-    border.wall_axis = across;
-    border.is_wall_upper = beside[across] > 0;
-    border.wall_cell = front.cell;
-    border.wall_plane = front.plane;
+    border.wall = front.stored;
+    border.wall.y = packed_face(hit_cell(front.stored), across, beside[across] > 0, hit_kind(front.stored));
     vec3 foot = edge_line(scene, face.ray, back.axis, back.side, across, side);
     if (is_hidden) {
         // The wall stands between this face and the edge of the front one.

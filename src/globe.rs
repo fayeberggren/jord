@@ -11,12 +11,12 @@
 
 use crate::{
     vector::{
-        Complex, Vector, conjugate, cross, divide, dot, length, multiply, power, scaled, series,
+        Complex, Vector, cross, divide, dot, length, multiply, power, scaled, series,
         square_length, sum, turned, unit,
     },
     world::{CHUNK_EDGE, VOXEL_EDGE},
 };
-use std::f64::consts::{FRAC_1_SQRT_2, PI, SQRT_2};
+use std::f64::consts::{FRAC_1_SQRT_2, SQRT_2};
 
 /// Metres along a cube's edge for each metre of the planet's radius. Half of all cells are
 /// wider than they are high then, and most others are nearly as wide.
@@ -65,12 +65,6 @@ const fn integral(first: f64, second: f64, step: f64, offset: f64) -> [f64; TERM
 /// How far the cap around a corner reaches, as a share of the cube's edge.
 const CAP_SHARE: f64 = 0.1;
 
-/// The angle between a corner and the end of its cap, as seen from the planet's centre.
-pub fn cap_angle() -> f64 {
-    // Other terms of the series only matter further away.
-    let point = CAP_SHARE * 2.0 * HALF_EDGE_W / (CORNER_SCALE * CORNER[0]);
-    2.0 * point.powf(4.0 / 3.0).atan()
-}
 /// Where a way from a corner leads on the grid, if the cells were square everywhere, and the cap
 /// reaches as far as `cap`. Straight lines through the corner stay so. O(1).
 fn capped(way: Complex, cap: f64) -> Complex {
@@ -174,6 +168,10 @@ fn rounded(w: Complex) -> Complex {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Face(u8);
 impl Face {
+    pub const ALL: [Self; 6] = [Self(0), Self(1), Self(2), Self(3), Self(4), Self(5)];
+    pub fn index(self) -> usize {
+        self.0.into()
+    }
     /// The face that a direction from the planet's centre leads through.
     pub fn of(direction: Vector) -> Self {
         let sizes = direction.map(f64::abs);
@@ -223,13 +221,15 @@ impl Tile {
     fn moved(from: Self, to: Self, edge: i64, column: [i64; 2]) -> [i64; 2] {
         // Twice the way from the middle, so that it is a whole number.
         let [x, z] = column.map(|axis| 2 * axis + 1 - edge);
-        [to.x, to.z].map(|axis| {
-            let along = |side: [i8; 3]| (0..3).map(|i| i64::from(side[i] * axis[i])).sum::<i64>();
-            (x * along(from.x) + z * along(from.z) + edge - 1) / 2
-        })
+        (from.turn_to(to)).map(|row| (x * row[0] + z * row[1] + edge - 1) / 2)
+    }
+    /// How ways along x and z of this tile lead along those of another that shows the same face.
+    pub fn turn_to(self, to: Self) -> [[i64; 2]; 2] {
+        let along = |a: [i8; 3], b: [i8; 3]| (0..3).map(|i| i64::from(a[i] * b[i])).sum::<i64>();
+        [to.x, to.z].map(|axis| [along(self.x, axis), along(self.z, axis)])
     }
     /// The tile that continues this one one step along x or z.
-    fn next(self, [x, z]: [i64; 2]) -> Self {
+    pub fn next(self, [x, z]: [i64; 2]) -> Self {
         let Self {
             up,
             x: along_x,
@@ -344,6 +344,19 @@ impl Globe {
         self.radius + self.radius * (height * VOXEL_EDGE / self.radius).exp_m1()
     }
 
+    /// The column of a face that a column beside another face, or on it, is. No further away than
+    /// a face is wide, and not across a corner. O(1).
+    pub fn beside(self, face: Face, [x, z]: [i64; 2]) -> (Face, [i64; 2]) {
+        let square = [x, z].map(|axis| axis.div_euclid(self.edge));
+        let tile = match square {
+            [0, 0] => return (face, [x, z]),
+            [_, 0] | [0, _] => face.tile().next(square),
+            _ => face.tile().next([square[0], 0]).next([0, square[1]]),
+        };
+        let inside = [x, z].map(|axis| axis.rem_euclid(self.edge));
+        (tile.face(), tile.kept(self.edge, inside))
+    }
+
     /// Voxels along a face for each unit of w.
     fn scale(self) -> f64 {
         self.edge as f64 * 0.5 / HALF_EDGE_W
@@ -418,11 +431,9 @@ impl Globe {
             ]
         });
         Chart {
-            tile,
             axes,
             width,
             radius: self.radius,
-            edge: self.edge,
             corners,
         }
     }
@@ -435,14 +446,11 @@ impl Globe {
 /// of the other, as far as the closest corner of the cube. All of this is about a grid whose
 /// cells are square even in the caps around corners, unless something else is said.
 pub struct Chart {
-    tile: Tile,
     /// Directions at the place: along x, up, and along z.
     pub axes: [Vector; 3],
     /// Metres across a voxel at height zero.
     pub width: f64,
     radius: f64,
-    /// Voxels along a face.
-    edge: i64,
     /// The reciprocals of the points where the cube's corners lie.
     corners: [Complex; 8],
 }
@@ -456,42 +464,9 @@ impl Chart {
         let closest = (self.corners.iter().copied().map(square_length)).fold(0.0, f64::max);
         self.scale() / closest.sqrt()
     }
-    /// How many voxels along x or z anything can be away that is at most `angle` away as seen
-    /// from the planet's centre, with and without caps.
-    pub fn furthest(&self, angle: f64) -> f64 {
-        let end = (0.5 * angle.min(0.99 * PI)).tan();
-        // Each corner is as far away on the way there as it could be, and the closest one lies
-        // right on it.
-        let mut corners = self.corners.map(|corner| square_length(corner).sqrt());
-        corners.sort_by(f64::total_cmp);
-        let [others @ .., closest] = corners;
-        let others = others.map(|corner| (1.0 - corner * end).max(0.0).powf(-0.25));
-        let past = 1.0 - closest * end;
-        let way = (1.0 - past.abs().powf(0.75).copysign(past)) / (0.75 * closest);
-        let way = self.scale() * way * others.iter().product::<f64>();
-        // Between the middle of a cap and its end, the grid is spaced out by at most as much.
-        let is_near_cap = way + CAP_SHARE * self.edge as f64 > self.reach();
-        let way = if is_near_cap { 1.15 * way } else { way };
-        // Nothing lies further away than the squares of the map.
-        way.min(3.0 * self.edge as f64)
-    }
-    /// How many of the [`corners`](Self::corners) can be the closest one of something that is at
-    /// most `angle` away as seen from the planet's centre. None if that is within a share of the
-    /// way to the closest corner, and outside of its cap. O(1).
-    pub fn corners_within(&self, angle: f64, share: f64) -> usize {
-        let up = self.axes[1];
-        let angles = corners().map(|corner| dot(corner, up).clamp(-1.0, 1.0).acos());
-        let closest = angles.into_iter().fold(PI, f64::min);
-        let is_close = (0.5 * angle).tan() < share * (0.5 * closest).tan();
-        if is_close && angle + 1.001 * cap_angle() < closest {
-            return 0;
-        }
-        // Nothing is further from its closest corner than the middle of a face.
-        let furthest = (closest + 2.0 * angle).min(angle + (1.0 / 3.0f64.sqrt()).acos());
-        angles.iter().filter(|corner| **corner <= furthest).count()
-    }
     /// The terms from the first power on that lead from a point to voxels. O(N^2).
-    pub fn outward<const N: usize>(&self) -> [Complex; N] {
+    #[cfg(test)]
+    fn outward<const N: usize>(&self) -> [Complex; N] {
         let scale = self.scale();
         self.relative().map(|term| scaled(term, scale))
     }
@@ -543,162 +518,8 @@ impl Chart {
     }
 }
 
-/// The grid around a corner of the cube, as it is seen from a place that a [`Chart`] describes.
-///
-/// Only three faces lie around a corner, where the flat grid has room for four. What a straight
-/// way from the place shows therefore depends on which side it passes the corner: behind it, the
-/// grids of the two sides are a quarter turn apart.
-#[derive(Clone, Copy, Debug)]
-pub struct Corner {
-    /// The corner as a point, as [`Chart`] has them.
-    pub point: Complex,
-    /// Where it is on the grid, in voxels from the place.
-    pub place: Complex,
-    /// From the first term of the series around the corner to voxels.
-    pub scale: Complex,
-    /// What the third power of a point around the corner has to be multiplied with.
-    pub cube: Complex,
-    /// The corner that lies between the place and some of what is closest to this one: its point
-    /// and place.
-    gate: Option<[Complex; 2]>,
-    /// How far the cap around it reaches, in voxels.
-    cap: f64,
-}
-impl Corner {
-    /// The way from the corner to the place if cells were square everywhere, in voxels, unless
-    /// another corner lies between them.
-    pub fn uncapped_way(&self) -> Complex {
-        uncapped(scaled(self.place, -1.0), self.cap)
-    }
-    /// A point as it is seen from the corner: one at the place, and zero at the corner.
-    fn seen(&self, point: Complex) -> Complex {
-        let share = divide(point, self.point);
-        let across = scaled(share, square_length(self.point));
-        divide([1.0 - share[0], -share[1]], [1.0 + across[0], across[1]])
-    }
-    /// The way from the corner to a point, but for the scale. O(TERMS).
-    fn series(&self, point: Complex) -> Complex {
-        let seen = self.seen(point);
-        let cube = multiply(multiply(multiply(seen, seen), seen), self.cube);
-        multiply(power(seen, 0.75), series(&CORNER, cube))
-    }
-    /// What a straight way to some points passes on the other side than one that leads close to
-    /// this corner first.
-    pub fn gate(&self) -> Option<Gate> {
-        let [gate, pivot] = self.gate?;
-        let side = multiply(conjugate(self.point), gate)[1].signum();
-        Some(Gate {
-            sides: [gate, self.point].map(|[x, y]| scaled([-y, x], side)),
-            pivot,
-            turn: [0.0, side],
-        })
-    }
-    /// Where a straight way to a point that is closest to this corner leads on the grid, in
-    /// voxels from the place. O(TERMS).
-    pub fn way(&self, point: Complex) -> Complex {
-        let way = multiply(self.scale, self.series(point));
-        let way = added(self.place, capped(way, self.cap));
-        match self.gate().filter(|gate| gate.is_beyond(point)) {
-            Some(gate) => gate.turned(way, gate.turn),
-            None => way,
-        }
-    }
-}
-/// Another corner that lies between a place and some of what is closest to a [`Corner`].
-pub struct Gate {
-    /// Points behind it, whose real products with both of these are positive.
-    pub sides: [Complex; 2],
-    /// Where the other corner is on the grid, in voxels from the place.
-    pub pivot: Complex,
-    /// By how much the grid is turned around that for points behind it.
-    pub turn: Complex,
-}
-impl Gate {
-    fn is_beyond(&self, point: Complex) -> bool {
-        (self.sides.iter()).all(|side| side[0] * point[0] + side[1] * point[1] > 0.0)
-    }
-    fn turned(&self, place: Complex, turn: Complex) -> Complex {
-        let way = [place[0] - self.pivot[0], place[1] - self.pivot[1]];
-        added(self.pivot, multiply(turn, way))
-    }
-}
 fn added(a: Complex, b: Complex) -> Complex {
     [a[0] + b[0], a[1] + b[1]]
-}
-impl Chart {
-    /// A direction as a point, which is never endlessly far away.
-    fn point(&self, direction: Vector) -> Complex {
-        let [x, up, z] = self.axes.map(|axis| dot(axis, direction));
-        scaled([x, z], (1.0 + up).max(CLOSEST).recip())
-    }
-    /// The corners of the cube, closest first, for a place on the tile of the chart, in voxels
-    /// from its middle. The place must not be right [at one](beside_corner). O(TERMS).
-    pub fn corners(&self, place: [f64; 2]) -> [Corner; 8] {
-        let mut directions = corners();
-        directions.sort_by(|a, b| dot(*b, self.axes[1]).total_cmp(&dot(*a, self.axes[1])));
-        let mut found: Vec<Corner> = Vec::with_capacity(8);
-        for (index, direction) in directions.into_iter().enumerate() {
-            let point = self.point(direction);
-            // The middle of any of the three faces around it.
-            let middle = [0, 1, 2]
-                .map(|axis| {
-                    let mut middle = [0.0; 3];
-                    middle[axis] = direction[axis].signum();
-                    middle
-                })
-                .into_iter()
-                .max_by(|a, b| dot(*a, self.axes[1]).total_cmp(&dot(*b, self.axes[1])))
-                .expect("three faces lie around it");
-            let angle = |other: &Corner| divide(other.point, point);
-            let mut corner = Corner {
-                point,
-                place: [0.0; 2],
-                scale: [1.0, 0.0],
-                cube: [0.0; 2],
-                gate: (found.iter())
-                    .min_by(|a, b| {
-                        let [a, b] = [a, b].map(|other| angle(other)[1].atan2(angle(other)[0]));
-                        a.abs().total_cmp(&b.abs())
-                    })
-                    .map(|gate| [gate.point, gate.place]),
-                cap: CAP_SHARE * self.edge as f64,
-            };
-            let seen = corner.seen(self.point(middle));
-            let turn = scaled(
-                conjugate(seen),
-                (square_length(point) / square_length(seen)).sqrt(),
-            );
-            corner.cube = multiply(multiply(turn, turn), turn);
-            // Something whose place is known.
-            let mut known = ([0.0; 2], [0.0; 2]);
-            if index == 0 {
-                let half = 0.5 * self.edge as f64;
-                let axes = [self.tile.x, self.tile.z].map(|axis| axis.map(f64::from));
-                corner.place = [0, 1].map(|i| half.copysign(dot(axes[i], direction)) - place[i]);
-            } else {
-                // Halfway along an edge of the cube to a corner before this one.
-                let (halfway, other) = (0..index)
-                    .filter(|other| dot(directions[*other], direction) > 0.0)
-                    .map(|other| {
-                        let halfway = unit(sum([(1.0, directions[other]), (1.0, direction)]));
-                        (halfway, other)
-                    })
-                    .max_by(|a, b| dot(a.0, self.axes[1]).total_cmp(&dot(b.0, self.axes[1])))
-                    .expect("the closest corners are neighbours");
-                let halfway = self.point(halfway);
-                known = (halfway, found[other].way(halfway));
-                corner.place = added(scaled(known.1, 2.0), scaled(found[other].place, -1.0));
-            }
-            let mut way = known.1;
-            if let Some(gate) = (corner.gate()).filter(|gate| gate.is_beyond(known.0)) {
-                way = gate.turned(way, conjugate(gate.turn));
-            }
-            let way = uncapped(added(way, scaled(corner.place, -1.0)), corner.cap);
-            corner.scale = divide(way, corner.series(known.0));
-            found.push(corner);
-        }
-        found.try_into().expect("a cube has eight corners")
-    }
 }
 
 /// How the planet is rolled out into the flat map that is loaded and drawn.
@@ -726,6 +547,14 @@ impl Map {
         };
         map.follow(globe, direction);
         map
+    }
+    /// The map around the middle of a face, which its square 0, 0 shows as its own voxels count.
+    pub fn around(face: Face) -> Self {
+        Self {
+            square: [0; 2],
+            tile: face.tile(),
+            side: [1, 0],
+        }
     }
     /// Goes along with the camera, and returns its place on the map in voxels. The place never
     /// jumps unless the camera does so by a quarter of the planet. O(TERMS).
@@ -777,6 +606,40 @@ impl Map {
         let tile = steps(tile, across, [-side_z, side_x]);
         Some(steps(tile, along - first, self.side))
     }
+    /// Which straight ways from the camera's place in space get to a square that touches the one
+    /// below it only at a corner: those on this side of a plane through both. Others get to what it
+    /// shows through the square beside. `None` for all other squares. O(1).
+    pub fn beyond(&self, square: [i64; 2], camera: Vector) -> Option<Vector> {
+        let [x, z] = [square[0] - self.square[0], square[1] - self.square[1]];
+        if x.abs() != 1 || z.abs() != 1 || self.tile(square).is_none() {
+            return None;
+        }
+        let corner = |x: i64, z: i64| {
+            let Tile {
+                up,
+                x: along_x,
+                z: along_z,
+            } = self.tile;
+            let part = |i: usize| [up, along_x, along_z].map(|axis| f64::from(axis[i]));
+            [0, 1, 2].map(|i| dot(part(i), [1.0, x as f64, z as f64]))
+        };
+        // As in `tile`: ways lead across the closest edge first if they lead that way at all.
+        let is_closest = x * self.side[0] + z * self.side[1] == 1;
+        let is_first_along_x = (self.side[0] != 0) == is_closest;
+        let ends = [corner(x, -z), corner(-x, z)];
+        let [first, other] = if is_first_along_x {
+            ends
+        } else {
+            [ends[1], ends[0]]
+        };
+        let plane = unit(cross(corner(x, z), unit(camera)));
+        let is_right = dot(plane, first) > dot(plane, other);
+        Some(if is_right {
+            plane
+        } else {
+            plane.map(|axis| -axis)
+        })
+    }
     /// The squares that show anything, with that. O(1).
     pub fn tiles(&self) -> impl Iterator<Item = ([i64; 2], Tile)> {
         (-2..=2).flat_map(move |z| {
@@ -787,12 +650,12 @@ impl Map {
         })
     }
 }
-const STEPS: [[i64; 2]; 4] = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+/// To the squares beside one: on its lower and upper side along x, and then along z.
+pub const STEPS: [[i64; 2]; 4] = [[-1, 0], [1, 0], [0, -1], [0, 1]];
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::glsl;
 
     /// Directions spread evenly over the sphere.
     fn directions(count: usize) -> impl Iterator<Item = Vector> {
@@ -894,26 +757,11 @@ mod tests {
         for apart in [0.0, 1e-16, 1e-14, 1e-12, 1e-9, 1e-7] {
             for direction in [corner, corner.map(|axis| -axis)] {
                 let direction = unit(sum([(1.0, direction), (apart, [0.3, 0.9, 0.1])]));
-                let map = Map::new(globe, direction);
-                let direction = beside_corner(direction);
-                assert_eq!(map, Map::new(globe, direction));
-                let tile = Face::of(direction).tile();
-                let chart = globe.chart(tile, direction);
-                let corners = chart.corners(globe.locate(tile, direction));
-                for corner in &corners {
-                    let way = corner.way(scaled(corner.point, 0.9));
-                    let parts = [corner.point, corner.scale, corner.cube, corner.place, way];
-                    let is_finite = |part: &f64| (*part as f32).is_finite();
-                    assert!(
-                        parts.as_flattened().iter().all(is_finite),
-                        "{apart} {corner:?}"
-                    );
-                    let square = square_length(corner.point) as f32;
-                    assert!(square > 0.0 && square < 1e30);
-                }
-                // A metre away, where voxels are narrow.
-                let way = square_length(corners[0].way([0.5 / globe.radius, 0.0])).sqrt();
-                assert!((30.0..40.0).contains(&way), "{apart} {way}");
+                let beside = beside_corner(direction);
+                assert_eq!(Map::new(globe, direction), Map::new(globe, beside));
+                // Voxels are narrow there, but have some width.
+                let width = globe.chart(Face::of(beside).tile(), beside).width;
+                assert!(width > 1e-3 * VOXEL_EDGE, "{apart} {width}");
             }
         }
     }
@@ -967,18 +815,6 @@ mod tests {
     }
 
     #[test]
-    fn shaders_use_the_same_series_around_corners() {
-        let terms = glsl::constant_array("corner_series");
-        for (shown, exact) in terms.iter().zip(CORNER) {
-            assert!((shown / exact - 1.0).abs() < 1e-7, "{shown} {exact}");
-        }
-        glsl::assert_constants(&[
-            ("corner_terms", terms.len() as f64),
-            ("corner_share", CORNER_SHARE),
-        ]);
-    }
-
-    #[test]
     fn straight_ways_lead_to_what_the_map_shows() {
         let globe = Globe::new(1000.0, 4);
         let mut seen = std::collections::BTreeSet::new();
@@ -994,10 +830,6 @@ mod tests {
             let start = Map::new(globe, direction);
             assert_eq!(start.tile([0; 2]), Some(start.tile));
             assert_eq!(start.tiles().count(), 14);
-            let first = start.clone().follow(globe, direction);
-            let half = globe.edge as f64 / 2.0;
-            let chart = globe.chart(start.tile, direction);
-            let corners = chart.corners(first.map(|axis| axis - half));
             for goal in directions(150 + i % 7) {
                 // As far as the horizon from any height, and a little further.
                 let far = dot(direction, goal).clamp(-1.0, 1.0).acos();
@@ -1019,25 +851,6 @@ mod tests {
                     Some(map.tile),
                     "{direction:?} {goal:?}"
                 );
-                // The series around the closest corner lead to the same place.
-                let point = chart.point(goal);
-                let closest = (corners.iter())
-                    .min_by(|a, b| {
-                        let [a, b] = [a, b].map(|corner| {
-                            let way = [corner.point[0] - point[0], corner.point[1] - point[1]];
-                            square_length(way) / (1.0 + square_length(corner.point))
-                        });
-                        a.total_cmp(&b)
-                    })
-                    .unwrap();
-                // The steps above can pass a corner on the wrong side.
-                let across = cross(direction, side);
-                let is_close = |corner: Vector| dot(corner, across).abs() < 0.01;
-                if far < 0.5 * PI && !super::corners().into_iter().any(is_close) {
-                    let place = added(first, closest.way(point));
-                    let error = apart(place, last);
-                    assert!(error < 1e-3, "{direction:?} {goal:?}: {error}");
-                }
                 let mut steps = map.square.map(i64::abs);
                 steps.sort();
                 seen.insert(steps);

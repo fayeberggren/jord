@@ -118,5 +118,5 @@ It follows eight fixed paths of 600 frames each and prints the graphics card's t
 | `underground` | 10 m deep in solid ground |
 | `in a cave` | At the same depth, in a cave that the benchmark digs first |
 
-`trace` is the time for [beams and rays](rendering.md#following-a-ray). `frame` is the time for
+`trace` is the time for [listing the ground and following rays](rendering.md#following-a-ray). `frame` is the time for
 everything.

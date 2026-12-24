@@ -41,8 +41,28 @@ vec2 range_around(ivec2 pixel, out ivec2 furthest_pixel)
             furthest_pixel = beside;
         }
     }
-    return vec2(max(nearest * (1.0 - range_share) - range_margin, 0.0),
+    return vec2(nearest < endless ? max(nearest * (1.0 - range_share) - range_margin, 0.0) : 0.0,
         furthest * (1.0 + range_share) + range_margin);
+}
+
+// What a ray through a place in a pixel hits between two distances. O(pieces that the pixel's tile may
+// meet + children of any size crossed).
+uvec4 traced(ivec2 pixel, vec2 place, vec2 range, inout uint steps_left)
+{
+    vec3 ray = ray_through(place);
+    float slant = length(ray);
+    vec2 from_middle = place - 0.5 * frame.image;
+    bool starts_inside = results.is_camera_inside != 0u;
+    Trail trail = new_trail(range.y / slant);
+    int across = (int(frame.image.x) + tile - 1) / tile;
+    uint own_tile = uint(pixel.y / tile * across + pixel.x / tile);
+    float begin = range.x / slant;
+    // Rays beside it have come out of the ground before. So has this one, unless the first piece
+    // that it meets says otherwise.
+    trail.outside = begin > 0.0 ? 0.0 : endless;
+    look_through(own_tile, frame.tiles_ground.at[own_tile].rest, from_middle, slant, begin,
+        starts_inside, trail, steps_left);
+    return packed_hit(trail, ray, starts_inside);
 }
 
 void main()
@@ -54,13 +74,13 @@ void main()
     if (is_there) {
         ivec2 furthest_pixel;
         vec2 range = range_around(pixel, furthest_pixel);
-        vec3 direction = view_ray(vec2(pixel) + 0.5 + offsets[invocation % sample_count]);
+        vec2 place = vec2(pixel) + 0.5 + offsets[invocation % sample_count];
         uint steps_left = sample_steps;
-        Hit hit = trace(direction, range.x, range.y, steps_left);
+        uvec4 stored = traced(pixel, place, range, steps_left);
         float sharpness;
         // Rays that give up mostly pass close to something on their way to what is behind it.
-        lights[invocation] = hit.is_found || steps_left > 0u
-            ? vec4(surface_colour(hit, direction, sharpness), 1.0)
+        lights[invocation] = is_hit(stored) || steps_left > 0u
+            ? vec4(surface_colour(unpacked_hit(stored, place), view_ray(place), sharpness), 1.0)
             : vec4(decoded(imageLoad(colours, furthest_pixel).rgb), 0.0);
     }
     barrier();

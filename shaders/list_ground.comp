@@ -1,0 +1,135 @@
+#version 460
+
+// Lists the pieces of ground that rays through each area of the image may meet, roughly from front
+// to back. O(columns + pieces of those in view of the area).
+
+#include "image.glsl"
+#include "pieces.glsl"
+#include "rays.glsl"
+#include "world.glsl"
+
+const uint lanes = 64u;
+layout(local_size_x = lanes) in;
+// The pieces of up to as many columns as there are lanes.
+shared uint queue[lanes * column_poses];
+shared uint queued;
+// How many of the pieces at hand have been found.
+shared uint found;
+shared uint block;
+shared uint next_block;
+
+// The area as four planes through the camera, which all face inwards.
+vec3 planes[4];
+void find_planes(Part part)
+{
+    // From one pixel to the next, one metre deep.
+    vec3 right = frame.right * (2.0 / frame.image.x);
+    vec3 down = frame.up * (-2.0 / frame.image.y);
+    float inverse = 1.0 / dot(right, right);
+    planes[0] = normalize(right * inverse - part.first.x * frame.forward);
+    planes[1] = normalize(part.last.x * frame.forward - right * inverse);
+    planes[2] = normalize(down * inverse - part.first.y * frame.forward);
+    planes[3] = normalize(part.last.y * frame.forward - down * inverse);
+}
+bool is_in_view(vec3 middle, float radius)
+{
+    float least = dot(frame.forward, middle);
+    [[unroll]] for (int i = 0; i < 4; ++i) {
+        least = min(least, dot(planes[i], middle));
+    }
+    return least >= -radius;
+}
+
+// Takes one more block, or goes on without any if there is none.
+uint take_block(uint column)
+{
+    uint index = atomicAdd(frame.ground_blocks.count, 1u);
+    if (index >= frame.ground_blocks.there) {
+        return is_direct | column;
+    }
+    frame.ground_blocks.at[index].next = no_block;
+    frame.ground_blocks.at[index].near_of_rest = endless;
+    return index;
+}
+
+void main()
+{
+    uint lane = gl_LocalInvocationIndex;
+    ivec2 corner = ivec2(gl_WorkGroupID.xy) * ground_area;
+    Part part = part_at(corner, ground_area);
+    find_planes(part);
+    bool starts_inside = results.is_camera_inside != 0u;
+    uint in_block = 0u;
+    if (lane == 0u) {
+        block = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+        frame.ground_blocks.at[block].next = no_block;
+        frame.ground_blocks.at[block].near_of_rest = endless;
+    }
+    [[dont_unroll]] for (uint first = 0u; first < frame.column_count; first += lanes) {
+        if (lane == 0u) {
+            queued = 0u;
+            found = 0u;
+        }
+        barrier();
+        uint own = first + lane;
+        if (own < frame.column_count) {
+            Column column = frame.columns.at[own];
+            if (is_in_view(column.middle, column.radius)) {
+                uint start = atomicAdd(queued, column.pose_count);
+                [[dont_unroll]] for (uint i = 0u; i < column.pose_count; ++i) {
+                    queue[start + i] = own * column_poses + i;
+                }
+            }
+        }
+        barrier();
+        uint pieces = queued;
+        [[dont_unroll]] for (uint start = 0u; start < pieces; start += lanes) {
+            uint piece = no_block;
+            uint slot = 0u;
+            if (start + lane < pieces) {
+                uint index = queue[start + lane];
+                vec2 crossing = crossing_of(frame.placed.at[index], part, starts_inside);
+                if (crossing.x <= crossing.y) {
+                    piece = index;
+                    slot = in_block + atomicAdd(found, 1u);
+                }
+            }
+            barrier();
+            uint end = in_block + found;
+            barrier();
+            if (lane == 0u) {
+                found = 0u;
+                if (end > ground_block_pieces) {
+                    next_block = take_block(first);
+                    frame.ground_blocks.at[block].count = ground_block_pieces;
+                    frame.ground_blocks.at[block].next = next_block;
+                    frame.ground_blocks.at[block].near_of_rest = frame.columns.at[first].near;
+                }
+            }
+            barrier();
+            if (piece != no_block && slot < ground_block_pieces) {
+                frame.ground_blocks.at[block].pieces[slot] = piece;
+            }
+            if (end > ground_block_pieces) {
+                if ((next_block & is_direct) != 0u) {
+                    // All that comes from here on is looked at anyway.
+                    return;
+                }
+                if (piece != no_block && slot >= ground_block_pieces) {
+                    frame.ground_blocks.at[next_block].pieces[slot - ground_block_pieces] = piece;
+                }
+                in_block = end - ground_block_pieces;
+                barrier();
+                if (lane == 0u) {
+                    block = next_block;
+                }
+            } else {
+                in_block = end;
+            }
+            barrier();
+        }
+    }
+    if (lane == 0u) {
+        frame.ground_blocks.at[block].count = in_block;
+    }
+}

@@ -1,13 +1,10 @@
 // The loaded world as the GPU sees it, and lookups into it. The layouts match
-// src/frame.rs, src/openness.rs, src/renderer.rs, src/streaming.rs, src/sector.rs, src/surface.rs,
-// src/starlight.rs, src/glow.rs, and src/gas.rs.
+// src/frame.rs, src/ground.rs, src/column.rs, src/pose.rs, src/openness.rs, src/renderer.rs,
+// src/surface.rs, src/starlight.rs, src/glow.rs, and src/gas.rs.
 //
-// The planet lies in memory as a flat map, on which full-size voxels are cubes of size one.
-// Positions there count from the camera, along x and z of the map and upwards along y. The
-// camera's own directions have the same axes, but lead through space, in metres.
-//
-// Positions inside a level are "cells": voxels of that level, counted from the
-// level box's origin, always in 0..cell_limit.
+// Places in space lie along the axes of the cube that the planet's grid comes from, in metres. The
+// grid itself has a flat part for each face of that cube. A "cell" is a voxel of some level there,
+// counted along x and z from the face's lowest corner and along y from sea level.
 #ifndef WORLD_GLSL
 #define WORLD_GLSL
 #extension GL_EXT_buffer_reference2 : require
@@ -17,36 +14,136 @@
 
 const int level_count = 14;
 const int scale_count = 14;
-const int path_terms = 7;
-const float path_reach = 0.25;
-const int corner_terms = 8;
 const int most_balls = 24;
 const int star_classes = 14;
 const int dot_lists = 24;        // Those of the classes of stars, and then of galaxies.
 const int most_galaxies = 128;
 const int wisps_sizes = 6;
 const int profile_steps = 16;
-const int slots = 64;            // Sectors along each edge of a level.
-const int groups = slots / 4;
-const int cell_limit = slots * 256;
+const int sector_shift = 8;      // Sectors are 2^8 cells wide,
+const int chunk_edge = 64;       // and chunks so many.
+const int face_count = 6;
 
-struct Level {
-    ivec3 camera_cell;
-    float voxel;             // Edge in full-size voxels.
-    vec3 camera_fraction;    // Camera position inside its cell.
-    // How far a ray is as good as straight, as a share of its distance from the planet's centre.
-    float chord;
-    ivec3 minimum;           // Cells that are safe to read, with room for neighbours.
-    float summit;            // Highest solid of this and all coarser levels.
-    ivec3 maximum;
-    uint origin_slot;        // Table slot of the origin: y, x, z in one byte each.
-    int lowest;              // Rows that hold everything solid.
-    int highest;
-    int buried;              // Rows below this one hold no air.
-    float bedrock;           // Lowest air of this and all coarser levels.
-    uint loaded;
-    float waves;             // The shortest of the ground that it shows, in full-size voxels.
+// Where a piece of ground is, as `Pose` in src/pose.rs.
+struct Pose {
+    i64vec3 place;           // The middle of the piece, from the planet's centre, as `Frame.place`.
+    vec3 cells[3];           // Cells along x, y, and z for each metre.
+    // Word offsets in the column: of the tree of its sector, of its chunk's node there, and of its
+    // bend, or zero.
+    uint tree;
+    uint node;
+    uint bend;
+    ivec3 origin;            // The chunk's lowest cell. Its x and z count from the column's.
+    uint least;              // The piece's lowest cell in the chunk: x, y, z in one byte each,
+    uint most;               // and the one behind its highest.
+    // Where faces that look along x do so, as if cells were cubes, and by how much that turns around
+    // what is up there for each cell along x and z from the middle.
+    vec3 face_x;
+    vec2 twist;
+    float crowding;          // The most full-size voxels that a metre can lead across.
+    // How many voxels upwards a rise of one metre for each along the ground is for each along it.
+    float steepness;
 };
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Poses { Pose at[]; };
+// By how much the grid is bent away from where the matrix of a pose leads, as in src/pose.rs.
+struct Bend {
+    vec3 xx;
+    vec3 zz;
+    vec3 xz;
+    float rise;
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Bends { Bend bend; };
+// Steps of places for each metre.
+const float place_scale = 16777216.0;
+
+// A column of ground that is shown and may be in view, or a part of its pieces.
+const uint column_poses = 32u;
+struct Column {
+    uint64_t address;
+    uint first_pose;         // As word offset.
+    uint pose_count;         // Up to `column_poses`.
+    // A ball around all of it, from the camera.
+    vec3 middle;
+    float radius;
+    float near;              // Metres to the ball. Those further back come later.
+    uint kind;               // As `kind_of` makes it.
+    int x;                   // In sectors.
+    int z;
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Columns { Column at[]; };
+// Any column that is loaded, or none if its address is zero.
+struct Known {
+    uint64_t address;
+    uint kind;
+    int x;
+    int z;
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer KnownColumns { Known at[]; };
+
+// A piece of a chunk as this frame sees it. Depths are metres along the camera's `forward`.
+struct Placed {
+    vec3 eye;                // Where the camera is, in the chunk's cells from its lowest corner.
+    uint kind;               // As `kind_of` makes it, and `is_bent`.
+    // What a ray crosses for each metre of depth, in cells: in the middle of the image, and what each
+    // pixel to the right and down adds to that.
+    vec3 ahead;
+    uint least;              // As in the pose.
+    vec3 right;
+    uint most;
+    vec3 down;
+    uint children;           // As the chunk's node has these.
+    uvec2 occupied;
+    uvec2 mixed;
+    uint64_t tree;           // Of its sector.
+    uint64_t pose;
+    vec3 normal;             // Of the slab around the surface,
+    float air;               // above which the chunk only has air, as `Node.slab.y`.
+    ivec3 origin;            // Its lowest cell.
+    uint bend;               // How many words the bend is before the tree, if it has one.
+};
+const uint is_bent = 256u;
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer PlacedPieces { Placed at[]; };
+
+// The pieces that rays through each area of the image may meet, in blocks. The first ones belong to
+// the areas in their order.
+const uint ground_block_pieces = 64u;
+struct GroundBlock {
+    uint pieces[ground_block_pieces];
+    uint count;
+    uint next;               // The one with those after these, or as below.
+    float near_of_rest;      // How close these can be, in metres.
+};
+// The next pieces are in no block, but all those of the columns from one on.
+const uint is_direct = 0x80000000u;
+const uint no_block = 0xffffffffu;
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer GroundBlocks {
+    uint count;              // Those that are taken,
+    uint there;              // and those that there are.
+    GroundBlock at[];
+};
+// The first pieces that rays through a tile of the image may meet, closest first, and in which
+// block those after them are.
+const uint tile_pieces = 13u;
+struct TileGround {
+    uint count;
+    uint rest;
+    float near_of_rest;
+    uint pieces[tile_pieces];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer TilesGround { TileGround at[]; };
+
+// Where the camera is on a face of the cube as a square of the map around the camera shows it, and
+// how the face lies there. Light from all around is measured along the axes of that map.
+struct Eye {
+    ivec3 voxel;             // Full-size ones,
+    vec3 fraction;           // and the place inside of it.
+    uint turn;               // From the face to the map.
+    vec3 side;               // Rays on this side of the camera get to the face there. Zero for the
+                             // first one of a face, which all others do.
+};
+// Squares that may show the same face, and those of all faces.
+const int face_eyes = 3;
+const int eye_count = 18;
 
 // A cube of texels that hold the share of space around the camera that is solid. Those of
 // scale n are 4 * 2^n full-size voxels wide.
@@ -55,45 +152,25 @@ struct Scale {
     float reach;             // Texels in every direction that are filled.
 };
 struct OpennessJob {
-    ivec3 cell;              // First cell to look at, in the box of the scale's level.
+    ivec3 cell;              // First cell to look at, of the scale's level.
     uint texel;              // First texel to write: x, y, z in one byte each.
+    uint turn;               // From the texels to the face. `no_face` where there is none.
 };
 
 layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Words { uvec2 at[]; };
-// What the 4x4x4 children of a tree node, or the sectors of a group, contain.
+// What the 4x4x4 children of a tree node contain.
 struct Contents {
     uvec2 occupied;          // Children that are not air.
     uvec2 mixed;             // Children that also hold air. Other occupied ones are solid.
 };
 layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Node {
     Contents contents;
-    uint children;           // Word offset of the mixed children inside the sector.
+    uint children;           // Word offset of the mixed children inside the sector's tree.
     uint cone;               // Holds a normal and the spread around it.
     // Two planes at right angles to the normal, measured from the node's middle in cells:
     // all is solid where dot(normal, p) is below `slab.x`, and all is air where it is
     // above `slab.y`.
     vec2 slab;
-};
-// What rays need to know about a mixed sector before they look inside.
-struct Sector {
-    uint64_t tree;
-    uint cone;               // As in the root of the tree.
-    uint slab;               // The root's, in steps of 1/128, as signed numbers of 16 bits.
-};
-layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Table { Sector at[]; };
-// The map around a corner of the cube, as `Corner` in src/globe.rs. Points are as in `Sight`,
-// and other lengths are in voxels.
-struct Corner {
-    vec2 point;
-    vec2 closeness;          // One divided by the point.
-    float size2;             // Square of its length.
-    vec2 cube;
-    vec2 scale;
-    vec2 place;
-    // Points for which the products with both are positive lie behind another corner.
-    vec2 gates[2];
-    vec2 pivot;              // The place of that,
-    vec2 turn;               // and by how much the map is turned there.
 };
 // The star, or a body that is lit by it, as in src/sky.rs. The planet itself is one as well: behind
 // its voxels, it is a smooth ball.
@@ -202,30 +279,31 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) buffer TilesGas {
 layout(buffer_reference, scalar, buffer_reference_align = 8) buffer Pieces { Block blocks[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Frame {
     vec3 right;              // Scaled so that the image spans -1 to 1.
-    float radius;            // Of the planet at sea level, in voxels as high as there.
-    vec3 up;
     float distance;          // From the planet's centre to the camera, in metres.
-    vec3 forward;
+    vec3 up;
     float pixel;             // Edge of a pixel at distance one, at the image centre.
-    vec3 sun;                // The direction to it, of length one.
-    vec2 image;
-    float range;             // No ray meets terrain further away, in metres,
-    float top;               // or further than this from the planet's centre.
+    vec3 forward;
     float roughness;         // As in `Plane`, for all of the planet's hills.
+    vec3 sun;                // The direction to it, of length one.
     float broadest_waves;    // Of the ground, in full-size voxels.
-    vec3 axes[3];            // Of the cube that the planet's grid comes from.
-    // Only these levels are loaded, up to but without the last one.
-    uint first_level;
-    uint end_level;
-    uint corner_count;       // Of the corners that rays may get close to, closest first.
+    vec3 camera;             // From the planet's centre, in metres,
+    uint column_count;
+    i64vec3 place;           // and exactly, in steps of 1 / `place_scale` metres.
+    Columns columns;
+    KnownColumns known;
+    PlacedPieces placed;
+    GroundBlocks ground_blocks;
+    TilesGround tiles_ground;
+    uint64_t own_column;     // The one that the camera is in or above, or zero.
+    ivec3 own_cell;          // Where in it the camera is.
+    int edge;                // Full-size voxels along each edge of a face.
+    vec2 image;
+    // What lies beside each face: on the lower and the upper side along x, and then along z.
+    uint sides[4 * face_count];
+    Eye eyes[eye_count];
+    float waves[level_count]; // The shortest of the ground that each shows, in full-size voxels.
+    uint known_places;       // Those in `known`, a power of two.
     uint ball_count;
-    Table table;
-    // For places closer than any corner: a power series of how far it is to the closest one.
-    vec2 chart[path_terms];
-    Corner corners[8];
-    float cap;               // How far the caps around corners reach,
-    float cap_angle;         // and that as seen from the planet's centre.
-    vec2 from_corner;        // The way from the closest corner to the camera, but for the cap.
     Ball balls[most_balls];  // Those further back come first.
     DotList dots[dot_lists];
     // The camera's directions along the axes that count for stars: right, down, and forward. The
@@ -240,9 +318,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Fra
     Gas gas_bricks;
     TilesGas tiles_gas;
     Pieces pieces;
-    Level levels[level_count];
     Scale scales[scale_count];
-    Contents groups[level_count * groups * groups * groups];
     OpennessJob jobs[];
 };
 // The length of a list of pixels, and the dispatch that goes through it.
@@ -297,113 +373,150 @@ ivec2 face_axes(int axis)
     return ivec2(axis == 0 ? 1 : 0, axis == 2 ? 1 : 2);
 }
 
-// Safe for any cell: those outside the level wrap around, as they do in `read_sector`.
-Contents read_group(int level, ivec3 cell)
-{
-    ivec3 group = cell >> 10 & groups - 1;
-    return frame.groups[((level * groups + group.z) * groups + group.x) * groups + group.y];
-}
-ivec3 unpack_slot(uint slot)
-{
-    return ivec3(slot >> 8 & 255u, slot & 255u, slot >> 16);
-}
-// Where a cell of a level is on the map, in full-size voxels, apart from multiples of
-// `cell_limit`.
-ivec3 world_voxel(int level, ivec3 cell)
-{
-    ivec3 origin = unpack_slot(frame.levels[level].origin_slot) << 8;
-    return cell + origin << level;
-}
-// The mixed sector that contains a cell. Callers have read the level's `origin_slot` before, and
-// reading it for each cell would cost time.
-Sector read_sector(int level, uint origin_slot, ivec3 cell)
-{
-    ivec3 slot = (cell >> 8) + unpack_slot(origin_slot) & slots - 1;
-    return frame.table.at[((level * slots + slot.z) * slots + slot.x) * slots + slot.y];
-}
-const float table_slab_scale = 128.0;
-vec2 unpacked_slab(uint slab)
-{
-    return low_and_high(slab, 16) / table_slab_scale;
-}
 // Word offset of a mixed child, whose own children are 2^shift cells wide.
 uint child_offset(uvec2 mixed, uint children, uint child, int shift)
 {
     uint index = rank(mixed, child);
     return children + (shift == 0 ? index : index * 4u);
 }
-
-Node node_at(uint64_t sector, uint offset)
+Node node_at(uint64_t tree, uint offset)
 {
-    return Node(sector + uint64_t(offset) * 8ul);
+    return Node(tree + uint64_t(offset) * 8ul);
+}
+// Three numbers of a byte each.
+ivec3 unpacked_cell(uint packed)
+{
+    return ivec3(packed & 255u, packed >> 8 & 255u, packed >> 16 & 255u);
 }
 
-// The smallest stored node around a cell, or the group if it lies in no mixed sector.
+// The kind of a column, which is the same for those of one level on one face.
+uint kind_of(uint face, int level)
+{
+    return face | uint(level) << 3;
+}
+uint kind_face(uint kind)
+{
+    return kind & 7u;
+}
+int kind_level(uint kind)
+{
+    return int(kind >> 3 & 31u);
+}
+// Turns by quarters, which come with the face that they lead to, as src/ground.rs packs them.
+const uint no_face = 0xffffffffu;
+ivec2 turned(uint turn, ivec2 way)
+{
+    ivec4 parts = ivec4(turn & 3u, turn >> 2 & 3u, turn >> 4 & 3u, turn >> 6 & 3u) - 1;
+    return ivec2(parts.x * way.x + parts.y * way.y, parts.z * way.x + parts.w * way.y);
+}
+vec2 turned(uint turn, vec2 way)
+{
+    ivec4 parts = ivec4(turn & 3u, turn >> 2 & 3u, turn >> 4 & 3u, turn >> 6 & 3u) - 1;
+    return vec2(float(parts.x) * way.x + float(parts.y) * way.y,
+        float(parts.z) * way.x + float(parts.w) * way.y);
+}
+// Where a cell beside a face really is, on the one that lies there. Changes nothing for others.
+void go_beside(inout uint face, int level, inout ivec3 cell)
+{
+    int edge = frame.edge >> level;
+    // Across a corner, one side comes after the other.
+    [[unroll]] for (int i = 0; i < 2; ++i) {
+        int axis = cell.x < 0 || cell.x >= edge ? 0 : 2;
+        if (cell[axis] >= 0 && cell[axis] < edge) {
+            return;
+        }
+        int side = cell[axis] < 0 ? axis : axis + 1;
+        cell[axis] += cell[axis] < 0 ? edge : -edge;
+        uint turn = frame.sides[face * 4u + uint(side)];
+        cell.xz = turned(turn, 2 * cell.xz + 1 - edge) + edge - 1 >> 1;
+        face = turn >> 8;
+    }
+}
+
+// The address of a loaded column, or zero. O(1) on average.
+uint64_t column_at(uint face, int level, ivec2 sector)
+{
+    uint kind = kind_of(face, level);
+    uint slot = (kind * 0x9e3779b1u ^ uint(sector.x) * 0x85ebca77u ^ uint(sector.y) * 0xc2b2ae3du);
+    slot ^= slot >> 15;
+    [[dont_unroll]] for (;; ++slot) {
+        Known known = frame.known.at[slot & frame.known_places - 1u];
+        if (known.address == 0ul || known.kind == kind && known.x == sector.x && known.z == sector.y) {
+            return known.address;
+        }
+    }
+}
+// What a column has instead of trees at heights without any.
+const uint air_tree = 0u;
+const uint solid_tree = 1u;
+// Word offset of the tree of a column's sector at a height, or one of these. O(rows).
+uint tree_at(uint64_t column, int height)
+{
+    Words words = Words(column);
+    uint row = words.at[0].x;
+    // The first row is lower than anything.
+    [[dont_unroll]] while (row > 1u && int(words.at[row + 1u].x) > height) {
+        --row;
+    }
+    return words.at[row + 1u].y;
+}
+
+// The smallest stored node around a cell.
 struct Place {
-    uint64_t sector;
+    uint64_t tree;           // Zero if the cell lies in no mixed sector: all of that is as `contents`.
     Contents contents;
     uint children;
     int shift;               // Its children are 2^shift cells wide.
 };
-// O(1).
-Place find_place(int level, uint origin_slot, ivec3 cell)
+// Goes down from a node to the smallest one around a cell. O(1).
+void descend(inout Place place, ivec3 cell)
 {
-    Place place;
-    place.contents = read_group(level, cell);
-    place.shift = 8;
-    uint child = child_index(cell, 8);
-    while (place.shift > 2 && has_bit(place.contents.mixed, child)) {
-        uint offset = 0u;
-        if (place.shift == 8) {
-            place.sector = read_sector(level, origin_slot, cell).tree;
-        } else {
-            offset = child_offset(place.contents.mixed, place.children, child, place.shift - 2);
+    [[dont_unroll]] while (place.shift > 2) {
+        uint child = child_index(cell, place.shift);
+        if (!has_bit(place.contents.mixed, child)) {
+            break;
         }
-        Node node = node_at(place.sector, offset);
+        place.shift -= 2;
+        Node node = node_at(place.tree, child_offset(place.contents.mixed, place.children, child, place.shift));
         place.contents = node.contents;
         place.children = node.children;
-        place.shift -= 2;
-        child = child_index(cell, place.shift);
+    }
+}
+// Around a cell of a column. O(rows).
+Place place_in(uint64_t column, ivec3 cell)
+{
+    uint tree = column == 0ul ? air_tree : tree_at(column, cell.y >> sector_shift);
+    Place place = Place(0ul, Contents(uvec2(tree == solid_tree ? ~0u : 0u), uvec2(0u)), 0u, 6);
+    if (tree > solid_tree) {
+        place.tree = column + uint64_t(tree) * 8ul;
+        Node node = Node(place.tree);
+        place.contents = node.contents;
+        place.children = node.children;
+        descend(place, cell);
     }
     return place;
 }
-// Occupancy of the 4x4x4 cells around a cell that `find_place` was given. O(1).
+// Around a cell of a face or right beside it, which is then put where it really is. What is not
+// loaded counts as air. O(rows).
+Place find_place(uint face, int level, inout ivec3 cell)
+{
+    go_beside(face, level, cell);
+    return place_in(column_at(face, level, cell.xz >> sector_shift), cell);
+}
+// Occupancy of the 4x4x4 cells around a cell that is in the node of a place. O(1).
 uvec2 leaf_at(Place place, ivec3 cell)
 {
     uint child = child_index(cell, place.shift);
     if (!has_bit(place.contents.mixed, child)) {
         return uvec2(has_bit(place.contents.occupied, child) ? ~0u : 0u);
     }
-    return Words(place.sector).at[place.children + rank(place.contents.mixed, child)];
+    return Words(place.tree).at[place.children + rank(place.contents.mixed, child)];
 }
-uvec2 read_leaf(int level, uint origin_slot, ivec3 cell)
+// Whether a cell of a face or right beside it is solid. As `find_place`.
+bool is_solid(uint face, int level, ivec3 cell)
 {
-    return leaf_at(find_place(level, origin_slot, cell), cell);
-}
-// The same where `place` belongs to a cell near by, which often is the place of both.
-uvec2 read_leaf_near(Place place, ivec3 near, int level, uint origin_slot, ivec3 cell)
-{
-    ivec3 changed = (cell ^ near) >> place.shift + 2;
-    bool is_same = (changed.x | changed.y | changed.z) == 0
-        && (place.shift == 2 || !has_bit(place.contents.mixed, child_index(cell, place.shift)));
-    return is_same ? leaf_at(place, cell) : read_leaf(level, origin_slot, cell);
-}
-
-// Whether a position on the map is in solid ground at the finest level that is loaded there.
-// O(levels).
-bool is_solid_at(vec3 position)
-{
-    [[dont_unroll]] for (int index = int(frame.first_level); index < int(frame.end_level); ++index) {
-        if (frame.levels[index].loaded != 0u) {
-            Level level = frame.levels[index];
-            ivec3 cell = level.camera_cell
-                + ivec3(floor(position / level.voxel + level.camera_fraction));
-            if (all(greaterThanEqual(cell, level.minimum)) && all(lessThan(cell, level.maximum))) {
-                return has_bit(read_leaf(index, level.origin_slot, cell), child_index(cell, 0));
-            }
-        }
-    }
-    return false;
+    Place place = find_place(face, level, cell);
+    return has_bit(leaf_at(place, cell), child_index(cell, 0));
 }
 
 // The flat surface whose voxels a leaf holds: points p from the leaf's centre, in

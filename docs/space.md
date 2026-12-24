@@ -105,11 +105,11 @@ its hills, and it looks exactly like a smooth ball. How far its voxels are neede
 
 | Radius of the body | Its voxels are never needed from |
 | --- | --- |
-| 10 km or more | 9.830 km above the ground on |
-| 6 km | 4.915 km |
-| 242 m | 154 km |
+| 10 km or more | 4.915 km above the ground on |
+| 6 km | 2.458 km |
+| 242 m | 77 km |
 
-That holds for windows of any height. For one of 1.440 lines, half of these distances are enough.
+That holds for windows of any height. For one of 1.440 lines, less than half of these distances is enough.
 Any two bodies are further apart than these two distances together. So only one of them ever needs
 voxels, and only that one takes memory. When the camera's position changes over to another body, the
 game drops all that it knew of the old one, which by then is nothing that can be seen. A test checks

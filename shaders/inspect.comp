@@ -2,7 +2,6 @@
 
 // Draws the image in ways that help to judge the normal one.
 
-#include "beams.glsl"
 #include "image.glsl"
 #include "shading.glsl"
 #include "trace.glsl"
@@ -15,25 +14,35 @@ const uint steps_mode = 2u;
 layout(constant_id = 0) const uint mode = reference_mode;
 const int reference_samples = 8;
 
+// What the ray through a place in the image hits. O(pieces listed for the area + children of any size
+// crossed).
+uvec4 traced(vec2 pixel, inout uint steps_left)
+{
+    vec3 ray = ray_through(pixel);
+    bool starts_inside = results.is_camera_inside != 0u;
+    Trail trail = new_trail(endless);
+    look_through(no_tile, block_around(ivec2(pixel)), pixel - 0.5 * frame.image, length(ray), 0.0,
+        starts_inside, trail, steps_left);
+    return packed_hit(trail, ray, starts_inside);
+}
+
 vec3 point_sample(vec2 pixel)
 {
     uint steps_left = ample_steps;
-    vec3 direction = view_ray(pixel);
-    Hit hit = trace(direction, 0.0, frame.range, steps_left);
+    Hit hit = unpacked_hit(traced(pixel, steps_left), pixel);
     if (!hit.is_found) {
-        return colour_beyond(hit, direction);
+        return colour_beyond(hit, view_ray(pixel));
     }
     Plane plane = hit_plane(hit);
     float openness = openness_at(light_position(hit, plane));
     if (plane.roughness > 0.0) {
-        vec3 view = normalize(hit.velocity);
+        vec3 view = normalize(hit.way);
         vec3 normal = dot(plane.normal, view) < 0.0 ? plane.normal
             : slope_in_front(plane.normal, view);
         return base_colour() * mean_grain * relief_light(slope_of(normal),
-            steepness(hit.ground) * plane.roughness, view, towards_faces(hit.ground, frame.sun),
-            openness);
+            hit.steepness * plane.roughness, view, hit.to_sun, openness);
     }
-    float shade = hit.level == 0 ? grain(world_voxel(0, hit.cell)) : mean_grain;
+    float shade = hit.level == 0 ? grain(world_voxel(hit)) : mean_grain;
     return base_colour() * face_light(hit, shade, openness);
 }
 
@@ -52,12 +61,9 @@ void main()
         }
         colour = encoded(light / float(reference_samples * reference_samples));
     } else {
-        vec2 range = tile_range(pixel);
-        if (range.x < range.y) {
-            uint steps_left = ample_steps;
-            Hit hit = trace(view_ray(vec2(pixel) + 0.5), range.x, range.y, steps_left);
-            colour = vec3(ample_steps - steps_left, hit.is_found ? hit.level + 1 : 0, 0.0) / 255.0;
-        }
+        uint steps_left = ample_steps;
+        uvec4 hit = traced(vec2(pixel) + 0.5, steps_left);
+        colour = vec3(ample_steps - steps_left, is_hit(hit) ? hit_level(hit) + 1 : 0, 0.0) / 255.0;
     }
     imageStore(smoothed, pixel, vec4(colour, 1.0));
 }

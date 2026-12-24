@@ -30,8 +30,12 @@ the game that this leads to.
        replaces the flat maps and noise, and so also:
    - [ ] no loading of galaxies, which now appear late and coarse at high speed
    - [ ] nothing left that can repeat
-3. [ ] Levels of the ground that follow the screen: resolution, direction, field of view, and zoom,
-       instead of 14 nested boxes
+3. [ ] Ground under 3,33 ms in every place
+   - [ ] Measure the times of rays and edges again on the reference card. Rays now take 20 to 59 % fewer
+         instructions than when the table in [Performance](docs/performance.md#time-per-frame) was made
+   - [ ] Fewer instructions inside solid ground, and near the corners of the grid
+   - [ ] Zoom from more than 4.915 km up: from there on the planet is a smooth ball, which only looks
+         right without zoom
 4. [ ] As light as possible: go through every part of the game for better algorithms, then make each
        one faster, without any change to be seen
 
@@ -58,8 +62,8 @@ the game that this leads to.
 | Rule | Where |
 | --- | --- |
 | Only real data | Large voxels of gas, and dust in front of stars, are worked out for 4×4 pixels. Rays take samples in gas |
-| 300 frames per second | On the ground, frames take 3,4 to 3,8 ms, and up to 6,8 ms at corners of the grid |
-| No repetition | See above |
+| 300 frames per second | On the ground, frames took 3,4 to 3,8 ms, and up to 6,8 ms at corners of the grid. They have to be measured again |
+| No repetition | See above. The grain of the ground repeats after 16.384 voxels, about a kilometre |
 | 1 MiB | The release binary has 2,99 MiB |
 
 ## Small faults
@@ -68,5 +72,7 @@ the game that this leads to.
 - [ ] Spirals that look very small have no arms
 - [ ] Planets under 43 km show grain that is too coarse
 - [ ] Edits on a planet are forgotten when you leave it
+- [ ] Beside the eight corners of the grid, the light from around is measured again when you cross an
+      edge, which takes up to 56 frames
 - [ ] The old galaxy's stars vanish at once when you change to another
 - [ ] Tests of the traveller take minutes

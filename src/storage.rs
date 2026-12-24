@@ -1,7 +1,7 @@
-//! Storage for built sectors in memory the GPU reads.
+//! Storage for finished columns in memory the GPU reads.
 //!
-//! Workers write finished sectors straight into mapped blocks. A sector's address on
-//! the GPU goes into the table.
+//! Workers write them straight into mapped blocks. Their addresses on the GPU go into the lists
+//! of `ground.rs`.
 
 use crate::tree::NODE_WORDS;
 use std::{

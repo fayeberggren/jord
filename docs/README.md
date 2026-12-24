@@ -7,7 +7,7 @@ These pages describe what Jord is and how it works. Each covers one subject.
 | [World](world.md) | The planet, its voxels, coordinates, terrain, and edits |
 | [Space](space.md) | Where a game starts, stars and the bodies around them, their distances, and how they look from afar |
 | [Galaxies](galaxies.md) | The universe, how far you can see in it, what galaxies are made of, and where their light comes from |
-| [Levels and loading](loading.md) | What is loaded around the camera, in which order, and where it is stored |
+| [Levels and loading](loading.md) | How large voxels are where, what is loaded in which order, and how it is stored |
 | [Rendering](rendering.md) | How a frame is drawn, from the first ray to the finished image |
 | [Light](light.md) | Where the brightness of a pixel comes from |
 | [Movement](movement.md) | Controls, speeds, and smooth motion |
@@ -24,7 +24,7 @@ These pages describe what Jord is and how it works. Each covers one subject.
 | --- | --- |
 | Voxel | A cube of the world, about 1/16 metre wide unless a level is named |
 | Face | One of the six sides of the cube from which the planet's [grid](world.md#the-grid) comes. Elsewhere, one side of a voxel |
-| Map | The grid around the camera, rolled out flat |
+| Map | The grid around the camera or a face, rolled out flat |
 | Body | A solid ball of voxels: a planet, a moon, or an asteroid |
 | Galaxy | Up to a trillion stars that belong together, with their gas and dust |
 | Light-year | How far light gets in a year: 9,5 trillion kilometres |
@@ -35,17 +35,18 @@ These pages describe what Jord is and how it works. Each covers one subject.
 | Seed | A number from which other things follow, such as all terrain of a planet |
 | Edit | A change to a voxel, kept apart from the generated ground |
 | Level | A copy of the world in voxels of one size. Level 0 is full size, and each further level doubles it |
-| Box of a level | The part of a level that is loaded around the camera |
-| Sector | 256³ voxels of one level, the unit that is generated and stored |
+| Sector | 256³ voxels of one level |
 | Chunk | 64³ voxels |
 | Brick | 16³ voxels |
 | Leaf | 4³ voxels, the smallest group with its own storage |
-| Column | All voxels, or all sectors, above and below one place |
+| Column | All voxels, or all sectors, above and below one place. Columns of sectors are the unit that is generated, stored, and shown |
+| Square | A column of sectors, seen from above |
+| Piece | A chunk with a surface, or a part of one, as rays see it |
+| Pose | How a piece lies in space |
 | Slab | Two parallel planes that enclose the ground in a part of the tree |
 | Plane | The smooth surface that the voxels of a leaf round off |
 | Frame | One image of the game, and the work it takes |
 | Ray | The line of sight through one point of the image |
-| Beam | A ray that stands for all rays near it |
 | Edge | A line in the image where one face ends and another begins |
 | Openness | The share of the light from all around that reaches a place |
 | Grain | The small random difference in brightness between voxels |

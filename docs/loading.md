@@ -7,120 +7,113 @@ shimmer. Jord therefore has 14 copies of the world, called levels. Voxels of lev
 size. Those of level 1 are twice as wide, and so on up to level 13 with voxels of 512 metres. Even
 wider ones would show no hills any more.
 
-Each level is loaded as a box around the camera, on the [map](world.md#coordinates) that shows the
-planet's grid flat. The boxes are nested: a ray looks through the box of level 0 first, then
-through the rest of the box of level 1, and so on. The last one ends behind the horizon:
+Every place on the ground shows one level: the coarsest one whose voxels look small enough in the
+image. That depends on how far away the place is, on the window's size, on the field of view, and on
+where you look. There is no distance at which "the real voxels" end, only voxels that get larger
+where nobody can tell.
+
+Each of the six faces of the planet's [grid](world.md#the-grid) is a tree of squares. A square is a
+*column*: 256×256 voxels of its level, and everything above and below them. It has four squares of
+the next finer level below it. Jord starts with whole faces and divides every square whose voxels
+would look too large:
 
 ```text
-side view, not to scale
+one face, seen from above, with you at the x
 
-                                horizon
-┌──────────────────────────────────────┐
-│ level 2, voxels of 1/4 m             │
-│        ┌────────────────────┐        │
-│        │ level 1, 1/8 m     │        │
-│        │    ┌──────────┐    │        │
-│        │    │ level 0  │    │        │
-│        │    │    you   │    │        │
-│        │    └──────────┘    │        │
-│        └────────────────────┘        │
-└──────────────────────────────────────┘
+┌───────────────┬───────────────┐
+│               │               │
+│               │               │
+│               │               │
+├───────┬───────┼───────────────┤
+│       │       │               │
+├───┬───┼───────┤               │
+│ x │   │       │               │
+├───┼───┼───┬───┤               │
+└───┴───┴───┴───┴───────────────┘
 ```
 
-### How wide the boxes are
+### How large voxels may look
 
-A level takes over where its voxels are narrower than 0,45 pixels at the image's centre.
-The width of the boxes follows from this, so it changes with the window's height and the
-field of view:
+A square is divided if any of this holds:
 
-| Lines of the window | Sectors along a box's side, at 85° |
+| Which squares | Its voxels would look |
 | --- | --- |
-| up to 1.055 | 20 |
-| 1.080 | 22 |
-| 1.440 | 28 |
-| 2.160 | 42 |
-| from 3.062 | 60 |
+| All around you, also behind you | wider than 0,45 pixels, seen from the front without zoom |
+| In view | wider than 0,45 pixels, seen from the front with the zoom that you use now |
+| In view | wider than 0,8 pixels in the image. Things look larger towards its sides, so this decides in wide images |
+| Closer than 5,5 sectors of their level | any size, because the [light](light.md#light-from-all-around) needs voxels of every size around you |
 
-These boxes have at least 20 sectors along each side, which keeps the next level away from you, and
-at most 60. In windows of more than 3.170 lines, coarse voxels are slightly larger than 0,45 pixels.
-Boxes do not shrink for a small change: the wider view while you sprint calls for 26 sectors
-instead of 28, and the loaded 28 stay.
+The game works this out for the closest point of a square's ground, and counts its height too: from
+100 kilometres up, no fine square is close. Once a square's own ground has been generated, it goes
+by where that is, and before by where the ground can be.
 
-No box is loaded further than you can see. Such a box ends a tenth behind the horizon, and may have
-as few as 6 sectors along a side.
+The first row holds in all directions, so nothing has to load when you turn around. Zooming in only
+divides the squares that you then see. A larger window has smaller pixels, and squares are divided
+further away from you:
 
-Every box is 52 sectors high, or as high as it is wide if that is more. Only a few of the sectors
-above each other hold ground, and those share most of the work, so the height costs little. In
-return, you can rise and sink by 12 sectors before the box has to follow.
+| Lines of the window | Full-size voxels up to |
+| --- | --- |
+| up to 1.160 | 88 m |
+| 1.440 | 109 m |
+| 2.160 | 164 m |
+| from 3.160 | 240 m, and further only in view |
 
-With 28 sectors, the levels are:
+That is at the usual 85° across the image's height.
 
-| Level | Voxel | Width of the box | Begins |
-| --- | --- | --- | --- |
-| 0 | 1/16 m | 448 m | at the camera |
-| 1 | 1/8 m | 896 m | 224 m away |
-| 2 | 1/4 m | 1,8 km | 448 m away |
-| 3 | 1/2 m | 3,6 km | 896 m away |
-| 4 | 1 m | 7,2 km | 1,8 km away |
-| 5 | 2 m | 14 km | 3,6 km away |
-| 6 | 4 m | 29 km | 7,2 km away |
-| 7 | 8 m | 57 km | 14 km away |
-| 8 | 16 m | 115 km | 29 km away |
-| 9 | 32 m | 229 km | 57 km away |
-| 10 | 64 m | up to 459 km | 115 km away |
-| 11 | 128 m | up to 918 km | 229 km away |
-| 12 | 256 m | up to 1.835 km | 459 km away |
-| 13 | 512 m | 3.670 km | 918 km away |
+Squares stay divided until their voxels would be a fifth smaller than they have to be, and for a
+second longer in case you turn back. A camera that shakes therefore loads nothing.
 
-Coarse voxels are lit as the full-size voxels they stand
-for, with the hills that they are too wide to show, which hides where one level ends.
-[Light](light.md#voxels-smaller-than-a-pixel) explains how.
+A square behind the horizon is not divided at all. The horizon is the line of sight that grazes the
+lowest valley and still meets the highest peak, and a tenth more, so that the ground is there when
+you rise.
+
+Coarse voxels are lit as the full-size voxels they stand for, with the hills that they are too wide
+to show. [Light](light.md#voxels-smaller-than-a-pixel) explains how.
 
 ### Which levels are loaded
 
-The horizon of the ground is the line of sight that grazes the lowest valley and still meets the
-highest peak. The boxes of levels that are so coarse that finer ones already end behind it are
-small, take next to no work, and are ready before you rise and need them. From high up, the finest
-levels are left out, since their boxes would not reach down to the ground:
+The higher you are, the further away everything is, and the coarser its levels can be. For a window
+with 1.440 lines and the usual 85°:
 
-| Height | Horizon | Levels |
-| --- | --- | --- |
-| 2 m | 168 km | 0 to 13 |
-| 1 km | 235 km | 1 to 13 |
-| 10 km | 468 km | 6 to 13 |
-| 100 km | 1.229 km | 9 to 13 |
-| 1.000 km | 3.464 km | 12 and 13 |
-| 2.500 km | 5.009 km | None |
+| Your height | Horizon | Levels shown | Columns shown | Columns loaded | Memory |
+| --- | --- | --- | --- | --- | --- |
+| 2 m | 168 km | 0 to 13 | 6.234 | 8.304 | 867 MB |
+| 1 km | 235 km | 2 to 13 | 4.748 | 6.496 | 689 MB |
+| 10 km | 468 km | 6 to 13 | 3.114 | 4.128 | 446 MB |
+| 100 km | 1.229 km | 9 to 13 | 2.050 | 2.632 | 305 MB |
+| 1.000 km | 3.464 km | 13 | 400 | 400 | 43 MB |
+| 2.500 km | 5.009 km | none | 0 | 0 | 0 |
+
+These columns lie all around you. About a third of them is in view at once. The ones that are loaded
+but not shown hold coarser voxels of the ground close to you, where finer ones are shown. The
+[openness cubes](light.md#light-from-all-around) count them.
 
 Beyond level 13 the planet is drawn as a [smooth ball](space.md#bodies-from-afar), which is what its
-ground looks like from there: from 205 kilometres up it begins to show at the horizon, and from
-2.300 kilometres up it is all there is. Below the highest peaks the ball never shows, not even while
-levels are missing.
+ground looks like from there. Below the highest peaks the ball never shows, not even while levels
+are missing.
 
 ## What happens when you move
 
-Each level has a *window*, the place where its box should be, and the box itself, which is what you
-see. The window follows you all the time, and the box grows into it:
+`Streamer::update` in [streaming.rs](../src/streaming.rs) runs once for each frame. If you have moved
+or anything new is there, it goes through the squares again, at most every 8 milliseconds:
 
-1. `Streamer::update` in [streaming.rs](../src/streaming.rs) compares the camera with each level's
-   window. When the camera is more than one sector from the middle along the ground, or too far
-   above or below it, the window moves on, and drops what it leaves behind.
-2. The sectors that it lacks become jobs, one for each column of them. Background threads take the
-   job that is closest to the camera first, in sectors of its own level, so all levels grow at the
-   same pace around you. Of jobs that are equally close, the coarsest comes first. Whenever a window
-   moves, the jobs of its level that no thread has begun are sorted again.
-3. A thread computes the heights of the column's 256×256 voxel columns once, then builds each sector
-   the ground passes through.
-4. It writes the finished sector straight into graphics memory.
-5. As soon as a whole row of columns beside the box is ready, the box takes it in. This goes on
-   until the box fills the window.
+1. `Cut::choose` in [cut.rs](../src/cut.rs) starts at the six faces and divides squares as described
+   above. That takes about 0,3 milliseconds.
+2. A square without voxels in memory becomes a job. The job that matters most comes first: the one
+   whose place shows voxels that look the most too large. What is in view counts four times as much.
+   All jobs that no thread has begun are chosen anew each time, so nothing old is left waiting.
+3. A background thread computes the heights of the column's 256×256 voxel columns once, then builds
+   each sector the ground passes through.
+4. It writes the finished column straight into graphics memory.
+5. The square is shown from the next choice on, as soon as the three beside it are there as well.
+   Until then, the coarser square that they are part of stays.
 
-The box is therefore never without a sector, and grows and moves by one row at a time, also while
-you fly without a stop. If the camera comes within a sector of a box's side because the threads
-cannot keep up, that level disappears and the next coarser one shows in its place.
+Every place therefore always shows exactly one level: no two squares lie above each other, and there
+is no hole, also while you fly without a stop. If the threads cannot keep up, the ground ahead has
+less detail for a moment, but no edge runs around you where it ends.
 
-At the start, the boxes grow from the camera outwards. The view reaches the horizon early, and gets
-sharper as the finer ones reach further.
+At the start the coarsest squares come first, so the view reaches the horizon early. Then it gets
+sharper everywhere at once.
 
 A level whose sectors you pass faster than 32 in a second gets no new ones until you slow down. You
 would have left them before you could see them, and they would take the threads away from the
@@ -131,11 +124,10 @@ lowered priority. [Terrain](world.md#terrain) says how the heights are computed.
 
 ## What happens after an edit
 
-The sectors that hold the changed voxel are built again, one for each level from 0 to 6. The old
-ones stay visible until the new ones are ready. A sector has only one such job at a time, and
+The columns that hold the changed voxel are built again, one for each level from 0 to 6. The old
+ones stay visible until the new ones are ready. A column has only one such job at a time, and
 further edits to it wait for that job. A voxel that changes all the time therefore never keeps
-more than one thread busy for each level. Changed sectors above each other share a job, and with it
-the heights of their column.
+more than one thread busy for each level.
 
 ## How a sector is stored
 
@@ -168,37 +160,54 @@ moves the plane by at most 1/32.768 of its distance.
 | Node | 32 | Two masks, where its children are, and the slab |
 | Leaf | 16 | 64 voxels of one bit each, and the plane |
 
-A sector with ground in it takes about 60 kilobytes on average. Around the start, the full boxes
-hold some 14.400 of them.
+A sector with ground in it takes about 60 kilobytes on average.
 
-## How a sector is found
+## How a column is stored
 
-Each level has a table with 64×64×64 places. A sector's place is its position modulo 64, so its
-entry stays where it is while the box moves, and only what comes in is written. A box has at
-most 60 sectors along an edge, which leaves room for the sectors of its next position. The
-graphics card writes new entries itself, between two frames, so no frame sees one change.
+A column holds the trees of all its sectors that have a surface, one behind the other. Before them
+stand a list that says which height each tree belongs to, and one *pose* for each chunk with a
+surface. Each height in the first list also stands for all above it up to the next one, so air and
+solid ground take no memory, however high they are.
 
-An entry has 16 bytes: where the tree is, and the slab around the whole sector. Two bits for each
-sector stand apart from the table and tell whether it is not air and whether it has a tree. They
-are grouped by 4×4×4 sectors, so a ray crosses 64 empty sectors in one step.
+The planet's grid is bent, but in a single chunk that can hardly be seen. A pose says where the chunk
+is in space and how its rows of voxels lie there, as if they were straight. The graphics card can
+therefore put the chunk where it belongs with 9 multiplications, and needs no
+[map](world.md#coordinates) of the planet to follow a ray through it. A piece may stray from the bent
+grid by at most 1/500 of a voxel on level 0, and a tenth of a voxel on coarser levels, where voxels
+are smaller than a pixel.
+
+Where the grid bends more than that, the pose also says how, and rays
+[follow the bend](rendering.md#rays-through-pieces). Where even that is not exact enough, the chunk is cut
+into smaller pieces with a pose of their own, down to 4 voxels wide.
+
+| Part | Bytes |
+| --- | --- |
+| Pose | 120 |
+| Bend | 40 |
+
+A whole column takes about 105 kilobytes on average, nearly all of it trees.
+
+## How a column is found
+
+For each frame, the game writes a list of the columns in view and sorts it by how close they are. The
+graphics card goes through [this list](rendering.md#the-steps-of-a-frame). A second list holds all
+loaded columns, for the few questions about what is beside a chunk and for the openness cubes. It is
+a hash table with at least two places for each column, so a look at one or two of them is enough.
 
 ## Memory
 
-Sectors live in blocks of 67 megabytes that the graphics card reads and the processor
+Columns live in blocks of 67 megabytes that the graphics card reads and the processor
 writes. [storage.rs](../src/storage.rs) hands out places in them, each just as large as its
-sector. A sector is freed only once no frame still reads it. Free places next to each other become
-one, and a new sector goes into the smallest that is large enough. After 25 kilometres of flight,
-about an eighth of the blocks is empty. Blocks are given back only when you
+column. A column is freed only once no frame still reads it. Free places next to each other become
+one, and a new column goes into the smallest that is large enough. Blocks are given back only when you
 [change over to another body](space.md#one-body-in-voxels-at-a-time).
 
 Jord takes a new block only while its own use stays below 90 % of what the driver grants it, which
 leaves room for other programs. If the processor can reach only a small part of the graphics
 memory, the remaining blocks lie in main memory, where the graphics card reads them more slowly.
 
-When graphics memory runs out, all windows become narrower by two sectors at a time until the rest
-fits, so far ground loses detail but nothing goes missing. The game tries again after 5 seconds. The
-windows then grow by two sectors at a time until they have their full size or memory runs out again.
-Each time memory runs out, the wait before the next attempt doubles, up to about 5 minutes. It is 5
-seconds again once every box has its full size.
-
-The windows follow you as usual meanwhile, in the memory of what they leave behind.
+When graphics memory runs out, squares may look a tenth larger everywhere, then another tenth, until
+the rest fits. The ground loses detail but nothing goes missing. The game tries again after 5 seconds,
+and takes the same steps back until squares have their full detail or memory runs out again. Each time
+memory runs out, the wait before the next attempt doubles, up to about 5 minutes. It is 5 seconds again
+once everything has its full detail.

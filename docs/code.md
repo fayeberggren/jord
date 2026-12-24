@@ -27,13 +27,14 @@
 | `src/world.rs`, `src/terrain.rs` | Voxels, edits, generated heights |
 | `src/sector.rs` | Sectors built from the world |
 | `src/tree.rs`, `src/surface.rs` | The form in which they are stored, the planes in it |
-| `src/view.rs` | What a camera needs loaded |
-| `src/streaming.rs` | Which boxes to load, in how much memory, and what to build again after edits |
-| `src/level.rs`, `src/torus.rs` | The sectors of one level, its box, and what the shaders know of them |
-| `src/storage.rs` | Where sectors lie in memory |
-| `src/workers.rs` | Building sectors in the background |
+| `src/pose.rs`, `src/column.rs` | Where pieces of ground lie in space, and how whole columns are stored with them |
+| `src/view.rs` | What a camera sees of a planet |
+| `src/cut.rs` | Which columns there should be, in which level, and which of them are shown |
+| `src/streaming.rs` | Loading them, in how much memory, and what to build again after edits |
+| `src/storage.rs` | Where columns lie in memory |
+| `src/workers.rs` | Building columns in the background |
 | `src/bits.rs`, `src/vectorised.rs` | Masks of 64 bits, loops compiled for each kind of processor |
-| `src/frame.rs`, `src/sky.rs` | What the shaders know about a frame, and about the balls in the sky |
+| `src/frame.rs`, `src/ground.rs`, `src/sky.rs` | What the shaders know about a frame, about the ground there is, and about the balls in the sky |
 | `src/starlight.rs`, `src/glow.rs`, `src/textures.rs` | What the shaders read of the dots, of each galaxy, and of the maps |
 | `src/gas.rs` | The memory for voxels of gas, and which galaxies have any |
 | `src/openness.rs` | Which parts of the openness cubes to measure |
@@ -44,8 +45,9 @@
 | `src/glsl.rs` | Comparing the shaders with Rust in tests |
 | `shaders/*.comp` | The [steps of a frame](rendering.md#the-steps-of-a-frame), and `inspect.comp` for the [other modes](building.md#render-without-a-window) |
 | `shaders/world.glsl` | Looking up voxels |
-| `shaders/rays.glsl`, `shaders/search.glsl`, `shaders/trace.glsl` | The way of a ray, searching a line for voxels, following a ray |
-| `shaders/hit.glsl`, `shaders/beams.glsl`, `shaders/lists.glsl`, `shaders/image.glsl` | What the steps of a frame leave for each other |
+| `shaders/rays.glsl`, `shaders/pieces.glsl` | The way of a ray, and between which depths rays may meet a piece of ground |
+| `shaders/search.glsl`, `shaders/trace.glsl` | Searching a piece for voxels, following a ray from piece to piece |
+| `shaders/hit.glsl`, `shaders/lists.glsl`, `shaders/image.glsl` | What the steps of a frame leave for each other |
 | `shaders/borders.glsl` | What lies between the faces behind two neighbouring pixels |
 | `shaders/material.glsl`, `shaders/lighting.glsl`, `shaders/openness.glsl` | Colour of voxels, light on their faces |
 | `shaders/relief.glsl` | Light on ground whose hills are smaller than its voxels |
@@ -60,18 +62,19 @@
 
 ```mermaid
 flowchart LR
-    globe --> terrain --> world --> sector --> workers --> level --> streaming
+    globe --> terrain --> world --> sector --> column --> workers --> streaming
+    globe --> pose --> column --> cut --> streaming
     terrain --> surface --> tree --> sector
     terrain --> frame
-    tree --> storage
     storage --> workers
-    streaming --> frame --> renderer
-    level --> openness --> renderer
+    storage --> cut --> ground --> frame --> renderer
+    streaming --> renderer
+    openness --> ground
     wayland --> protocol --> input --> window --> presentation --> app
     renderer --> presentation
     protocol --> offers --> window
     fences --> window
-    camera --> view --> streaming
+    camera --> view --> cut
     view --> universe --> traveller --> app
     camera --> traveller
     universe --> sky --> frame
@@ -87,7 +90,6 @@ flowchart LR
     globe --> placement --> sector
     globe --> view
     globe --> frame
-    level --> view
 ```
 
 Each arrow leads from a part to one that builds on it. `app` also uses most of them directly.
@@ -98,13 +100,13 @@ Neither the world nor the loading knows about Vulkan: `storage` asks for memory,
 
 | Thread | Work |
 | --- | --- |
-| The main one | Window, input, camera, moving the boxes, and telling the graphics card what to draw |
-| `jord-world-0` and further | Building sectors, with lowered priority |
+| The main one | Window, input, camera, choosing what to load, and telling the graphics card what to draw |
+| `jord-world-0` and further | Building columns, with lowered priority |
 | `jord-stars` | Making lists of stars |
 | `jord-galaxies` | Making lists and maps of galaxies. Large maps and the swirls take up to four more threads for a moment |
 
-The main thread hands out jobs through a queue and gets finished sectors through a channel. It
-never waits for a sector. Before a thread builds one, it takes a snapshot of the edits there, so
+The main thread hands out jobs through a queue and gets finished columns through a channel. It
+never waits for a column. Before a thread builds one, it takes a snapshot of the edits there, so
 edits can go on meanwhile.
 
 ## Tests
@@ -113,10 +115,10 @@ edits can go on meanwhile.
 
 | What is tested | How |
 | --- | --- |
-| The planet's grid | The way to the grid and back. Rows of voxels run on across the edges between faces. Voxels are as large as documented, everywhere on the planet. The map shows what a straight way over the ground leads to, also around corners. The shaders' series against the exact function |
+| The planet's grid | The way to the grid and back. Rows of voxels run on across the edges between faces. Voxels are as large as documented, everywhere on the planet. The map shows what a straight way over the ground leads to, also around corners. Pieces of ground lie where the exact function has them |
 | Terrain | Against a second, plain version of the same function with more exact numbers, on every level, on all faces, and close to corners. The roughness of each level against the slopes that it shows |
 | Sectors | Voxel by voxel against the world, with edits. The planes in the trees must never call air solid or solid air |
-| Loading | A camera flies through the world while every visible box has to be complete and correct. Memory runs out on purpose. Every frame is drawn as late as possible, and still has to find all that it was made for |
+| Loading | A camera flies through the world while every place has to show exactly one level with the right voxels. No voxel may look wider than allowed, whatever the shape of the window. Memory runs out on purpose. Every frame is drawn as late as possible, and still has to find all that it was made for |
 | Stars | As many as in the real sky for each brightness. The same ones wherever a list begins. Flights to near and far ones, and on to their planets |
 | Galaxies | As many of each kind and mass as were counted. Distances, times, and redshifts against published ones. Stars, gas, and light in the map, in the rings, and in the stars themselves have to agree with what the galaxy should have. A flight around the universe ends where it began |
 | Openness cubes | Every block that claims to be measured has to hold the right place |
