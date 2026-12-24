@@ -36,8 +36,10 @@ Graphics memory limits only [how far you see full detail](loading.md#memory).
 `release` does the same as no word at all. `install` puts the game into `~/.local/bin/jord` and
 an entry for your menu into `~/.local/share/applications/jord.desktop`.
 
-The release binary contains no names of functions. For a tool that shows them, such as a profiler,
-build with `CARGO_PROFILE_RELEASE_STRIP=false ./build.sh`.
+The release binary contains no names of functions. For a tool that shows them, such as a profiler or
+a debugger, build with `CARGO_PROFILE_RELEASE_STRIP=false ./build.sh`. If the game ends with a panic,
+it prints the message and the place in the source, but never the functions that led there. A build
+without `--release` does that if `RUST_BACKTRACE=1` is set.
 
 ## Print the times of each second
 
