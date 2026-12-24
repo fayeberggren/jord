@@ -22,7 +22,6 @@ use crate::{
     world::{MAXIMUM_EDIT_LEVEL, SECTOR_EDGE, Voxel, VoxelCoordinate, World},
 };
 use std::{
-    collections::BTreeSet,
     sync::{Arc, RwLock},
     time::{Duration, Instant},
 };
@@ -214,9 +213,12 @@ impl Streamer {
             return place;
         }
         self.scene.write().unwrap().map = self.map;
-        let squares: BTreeSet<_> = (before.tiles().chain(self.map.tiles()))
+        let is_new = |square| before.tile(square).is_none();
+        let new = self.map.tiles().filter(|(square, _)| is_new(*square));
+        let squares: Vec<_> = (before.tiles())
+            .filter(|(square, tile)| self.map.tile(*square) != Some(*tile))
+            .chain(new)
             .map(|(square, _)| square)
-            .filter(|square| before.tile(*square) != self.map.tile(*square))
             .collect();
         for (level, state) in (0..self.terrain.levels()).zip(&mut self.levels) {
             let edge = globe.edge >> level;
@@ -342,7 +344,7 @@ mod tests {
         vector::unit,
         workers::{ColumnJob, Priority, Tree},
     };
-    use std::collections::VecDeque;
+    use std::collections::{BTreeSet, VecDeque};
 
     const SPAN: i64 = 28;
     /// The face that the camera is above, which the map shows as it is. Places in these tests

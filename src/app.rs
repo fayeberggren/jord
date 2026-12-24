@@ -5,6 +5,7 @@ use crate::{
     clock::FrameClock,
     gpu::{Gpu, GpuBlocks, Instance, Result},
     level::Update,
+    order,
     presentation::Presenter,
     renderer::{FRAMES_IN_FLIGHT, Mode, Renderer},
     start::Start,
@@ -84,7 +85,7 @@ impl Timing {
         }
         let frames = self.samples[0].len();
         let [interval, cpu, gpu] = self.samples.each_mut().map(|samples| {
-            samples.sort_by(f64::total_cmp);
+            order::sort_by_key(samples, |time| order::rank(*time));
             let at = |share: f64| samples[((frames - 1) as f64 * share).round() as usize];
             let text = format!("{:.2} / {:.2} / {:.2}", at(0.5), at(0.995), at(1.0));
             samples.clear();

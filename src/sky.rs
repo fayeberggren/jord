@@ -4,6 +4,7 @@
 
 use crate::{
     camera::Camera,
+    order,
     universe::{Ball, MOST_BODIES, Sky},
     vector::{Vector, dot, length},
 };
@@ -103,7 +104,7 @@ pub fn balls(
             Some((tangent, uniform))
         })
         .collect();
-    seen.sort_by(|a, b| b.0.total_cmp(&a.0));
+    order::sort_by_key(&mut seen, |(tangent, _)| order::rank(-tangent));
     let mut balls = [BallUniform::default(); MOST_BODIES];
     for (ball, (_, uniform)) in balls.iter_mut().zip(&seen) {
         *ball = *uniform;

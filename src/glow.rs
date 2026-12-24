@@ -8,6 +8,7 @@ use crate::{
     galaxies::{FAINTEST, SMALLEST, Seen},
     galaxy::Build,
     gas::{ROOTS, Root, Roots, from_corner},
+    order,
     population::{PARSEC, visibility},
     stellar::{Population, brighter, brightness, middle_magnitude},
     universe::Sky,
@@ -155,8 +156,8 @@ impl Glow {
         let host = sky.stars.host.map(|(host, _)| host);
         let is_host = |seen: &&Seen| Some(seen.neighbour.galaxy.seed) == host;
         // The camera is in the host, even where the middle of a small one is closer.
-        let order = |seen: &&Seen| if is_host(seen) { 0.0 } else { seen.distance };
-        seen.sort_by(|a, b| order(a).total_cmp(&order(b)));
+        let distance = |seen: &&Seen| if is_host(seen) { 0.0 } else { seen.distance };
+        order::sort_by_key(&mut seen, |seen| order::rank(distance(seen)));
         let mut galaxies = Box::new([GalaxyUniform::default(); MOST_GALAXIES]);
         let mut roots = [Root::default(); ROOTS];
         let places_of = places.follow(seen.iter().map(|seen| seen.neighbour.galaxy.seed));

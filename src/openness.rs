@@ -8,6 +8,7 @@
 
 use crate::{
     level::{LevelBox, SectorPosition},
+    order,
     world::SECTOR_EDGE,
 };
 
@@ -74,7 +75,7 @@ impl Default for Openness {
     /// O(blocks * log blocks), where blocks are those of one cube.
     fn default() -> Self {
         let mut order: Vec<_> = offsets().collect();
-        order.sort_by_key(|offset| {
+        order::sort_by_key(&mut order, |offset| {
             let from_centre = offset.map(|axis| 2 * axis + 1 - BLOCKS);
             from_centre.iter().map(|axis| axis * axis).sum::<i64>()
         });
@@ -113,7 +114,7 @@ impl Openness {
                 self.is_unfinished |= scale.pick(index, is_outdated, &self.order, &mut jobs);
             }
         }
-        jobs.sort_by_key(|(scale, _)| *scale);
+        order::sort_by_key(&mut jobs, |(scale, _)| *scale as i64);
         jobs
     }
 

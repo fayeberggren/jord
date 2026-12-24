@@ -20,6 +20,7 @@ mod input;
 pub mod level;
 mod offers;
 mod openness;
+mod order;
 mod pace;
 mod pass;
 mod placement;

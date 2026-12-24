@@ -32,7 +32,7 @@
 | `src/level.rs`, `src/torus.rs` | The sectors of one level, its box, and what the shaders know of them |
 | `src/storage.rs` | Where sectors lie in memory |
 | `src/workers.rs` | Building sectors in the background |
-| `src/bits.rs`, `src/vectorised.rs` | Masks of 64 bits, loops compiled for each kind of processor |
+| `src/bits.rs`, `src/order.rs`, `src/vectorised.rs` | Masks of 64 bits, sorting, loops compiled for each kind of processor |
 | `src/frame.rs`, `src/sky.rs` | What the shaders know about a frame, and about the balls in the sky |
 | `src/starlight.rs`, `src/glow.rs`, `src/textures.rs` | What the shaders read of the dots, of each galaxy, and of the maps |
 | `src/gas.rs` | The memory for voxels of gas, and which galaxies have any |

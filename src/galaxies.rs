@@ -10,6 +10,7 @@ use crate::{
     anatomy::{Anatomy, PROFILE, SMALL_MAP_EDGE, Texel, profile},
     dots::{Dot, Dots, Passing},
     galaxy::Build,
+    order,
     population::{Host, PARSEC},
     stellar::{brighter, brightness},
     universe::Location,
@@ -303,7 +304,7 @@ impl Galaxies {
                 self.seen.push(seen);
             }
         }
-        (self.seen).sort_by(|a, b| b.size().total_cmp(&a.size()));
+        order::sort_by_key(&mut self.seen, |seen| order::rank(-seen.size()));
         // The first one may be there twice.
         self.seen.dedup_by_key(|seen| seen.seed());
     }
@@ -317,7 +318,7 @@ impl Galaxies {
             Map::Small(seed, anatomy) => {
                 let mut all = std::mem::take(&mut self.maps.small);
                 all.push((seed, anatomy));
-                all.sort_by(|a, b| self.size_of(b.0).total_cmp(&self.size_of(a.0)));
+                order::sort_by_key(&mut all, |(seed, _)| order::rank(-self.size_of(*seed)));
                 all.truncate(SMALL_MAPS);
                 self.maps.small = all;
             }
@@ -325,7 +326,7 @@ impl Galaxies {
                 let mut all = std::mem::take(&mut self.maps.large);
                 all.push(host);
                 let size = |host: &Host| self.size_of(host.galaxy.seed);
-                all.sort_by(|a, b| size(b).total_cmp(&size(a)));
+                order::sort_by_key(&mut all, |host| order::rank(-size(host)));
                 all.truncate(LARGE_MAPS);
                 self.maps.large = all;
             }

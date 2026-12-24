@@ -4,6 +4,7 @@ use crate::{
     bits::set_bits,
     globe::Map,
     level::{LEVELS, LevelBox},
+    order,
     sector::{ColumnSource, Scene, SectorBuilder, SectorColumn, SectorContent},
     storage::{Allocation, SectorStorage},
     system::lower_priority,
@@ -43,6 +44,11 @@ impl Priority {
             level: Reverse(level),
             square_distance: (offset[0] * offset[0] + offset[1] * offset[1]) as i64,
         }
+    }
+    /// The same order as a number, for columns of one level. All of these are within the torus
+    /// around the camera, so that neither part is close to 32 bits long.
+    fn within_level(&self) -> i64 {
+        self.ring << 32 | self.square_distance
     }
 }
 
@@ -170,7 +176,7 @@ impl QueueState {
 impl Queue {
     /// O(jobs * log jobs).
     fn submit(&self, level: usize, mut jobs: Vec<ColumnJob>) {
-        jobs.sort_by_key(|job| Reverse(job.priority));
+        order::sort_by_key(&mut jobs, |job| -job.priority.within_level());
         let mut state = self.state.lock().unwrap();
         debug_assert!(state.waiting[level].is_empty());
         state.waiting[level] = jobs;
