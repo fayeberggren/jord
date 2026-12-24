@@ -74,16 +74,16 @@ goal.
 | 10 m underground at a corner, looking level | 5,05 | 1,10 | 0,56 | 0,04 | 6,75 |
 | Standing, looking 60° up | 0,37 | 0,91 | 0,15 | 0,04 | 1,47 |
 | In space between planets | 0,18 | 1,20 | 0,07 | 0,04 | 1,49 |
-| Above a galaxy that fills the image | 0,18 | 1,33 | 0,07 | 0,04 | 1,62 |
-| In the disc of a large galaxy, looking at its middle | 0,17 | 2,38 | 0,07 | 0,04 | 2,66 |
 
 *Rays* includes the [beams](rendering.md#following-a-ray), *Sky and shading* the
 [gas and the dots](rendering.md#the-steps-of-a-frame), and *Edges* all three steps that
 [find and smooth them](rendering.md#edges). Measuring openness costs nothing while the camera
-stands still. While you fly or turn in the disc of a large galaxy, new [voxels of
-gas](galaxies.md#voxels-of-gas) add up to 0,4 milliseconds. The table leaves out the processor. For
-each frame it only moves the camera, decides what to load, and tells the graphics card what to do,
-which takes about 0,15 milliseconds.
+stands still. The table leaves out the processor. For each frame it only moves the camera, decides
+what to load, and tells the graphics card what to do, which takes about 0,15 milliseconds.
+
+Views of a galaxy are missing, as nobody has measured the drawing of [gas](galaxies.md#voxels-of-gas) on
+a card yet. By the number of instructions that the driver's compiler makes of it, adding up all gas in
+the densest view takes 0,8 milliseconds of the reference card at 2,8 GHz, if nothing has to wait.
 
 The card only runs as fast as its work calls for: at about 1,5 GHz while the game keeps up with a
 300 Hz screen. When it speeds up to between 3,0 and 3,1 GHz, the same work takes about 54 % of the
@@ -135,14 +135,14 @@ start, with the map of the galaxy there, takes about one second before that. Unp
 
 ## Memory
 
-At the reference settings the game uses about 1,8 gigabytes of graphics memory at the start:
+At the reference settings the game uses about 1,9 gigabytes of graphics memory at the start:
 
 | What | Megabytes | Grows with |
 | --- | --- | --- |
 | Sectors | 872, in blocks of 67 | The area of ground in the boxes |
-| Voxels of gas | 216 | 65.536 bricks, 9³ samples of 4 bytes for each |
+| Voxels of gas | 426 | 65.536 bricks, two times 9³ samples of 4 bytes for each |
 | Maps of galaxies, swirls, and small clouds | 239 | 24 small maps, 3 large ones, and two cubes of 128³ places, with 8 bytes for each place |
-| Images and lists between the steps of a frame | 241 | Pixels, 63 bytes for each |
+| Images and lists between the steps of a frame | 182 | Pixels, 49 bytes for each |
 | Lists of stars and galaxies | 67, in blocks of that size | Stars around you, 16 bytes for each |
 | Up to four images shared with the compositor | 59 | Pixels, 4 bytes for each in each image |
 | Table of sectors | 59 | Levels, 64³ entries of 16 bytes for each |
@@ -153,12 +153,12 @@ memory, each edited chunk takes about 76 kilobytes.
 
 ## Size of the binary
 
-The release binary takes 0,99 megabytes and has to stay below 1 MiB, which is 1,05:
+The release binary takes 1,02 megabytes and has to stay below 1 MiB, which is 1,05:
 
 | What | Kilobytes |
 | --- | --- |
-| Code | 774 |
-| [Packed shaders](code.md#shaders-in-the-binary) | 78 |
+| Code | 776 |
+| [Packed shaders](code.md#shaders-in-the-binary) | 98 |
 | Messages, names of Vulkan functions, and constants | 57 |
 | Which function called which, for debuggers | 53 |
 | Addresses, and what Linux needs to load it | 32 |
@@ -189,9 +189,10 @@ On the graphics card, for each frame:
 | Light on ground with hidden hills, and on the smooth ball | O(16 slopes) | `relief_light` in [relief.glsl](../shaders/relief.glsl) |
 | Openness of a point | O(openness cubes), 14 | `openness_at` in [openness.glsl](../shaders/openness.glsl) |
 | Measuring openness | O(measurements that changed · 64 leaves) | [openness.comp](../shaders/openness.comp) |
-| Stars and small galaxies | O(1) for each listed one in sight, of about 400.000 | [draw_dots.comp](../shaders/draw_dots.comp) |
+| Stars and small galaxies | O(bricks of gas in front of its area) for each listed one in sight, of about 400.000 | [draw_dots.comp](../shaders/draw_dots.comp) |
+| Mixing voxels of gas where two sizes meet | O(sizes that meet) for each of the 9³ samples of a brick, only when that changes | [blend_gas.comp](../shaders/blend_gas.comp) |
 | Finding the voxels of gas in front | O(bricks in front of it) for each area of 32×32 pixels that shows sky | [list_gas.comp](../shaders/list_gas.comp) |
-| Adding up voxels of gas | O(voxels in front) for each square of 4×4 pixels, and for each pixel O(those that look narrower than 4 pixels) | [gather_gas.comp](../shaders/gather_gas.comp), [draw_gas.comp](../shaders/draw_gas.comp) |
+| Adding up voxels of gas | O(voxels in front) for each ray, at most one for each pixel, and O(groups), at most 16, for each pixel | [draw_gas.comp](../shaders/draw_gas.comp) |
 | Choosing which voxels of gas there are | O(places for bricks), 65.536 | [update_gas.comp](../shaders/update_gas.comp) |
 | Making voxels of gas | O(sizes of clouds) for each of the 9³ samples of a new brick | [make_gas.comp](../shaders/make_gas.comp) |
 | Finding edges | O(pixels · 4 neighbours) | [find_edges.comp](../shaders/find_edges.comp) |

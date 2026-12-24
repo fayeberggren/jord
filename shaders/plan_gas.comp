@@ -5,8 +5,9 @@
 #include "gas.glsl"
 layout(local_size_x = 1) in;
 
-// Pieces in front of all tiles and areas of the image together. Drawing takes about as long for each.
-const float most_drawn = 800000.0;
+// How long drawing all bricks may take, as `drawn_count` has it. That is about 0,9 ms on a card that computes 11 trillion
+// numbers in a second.
+const float most_drawn = 3.3e7;
 // What a brick shows may depend a little on what it shows itself. As few as these make no difference to be seen.
 const uint few = 32u;
 
@@ -24,6 +25,14 @@ void main()
     // Where little room is left, or where drawing takes long, more has to be lost before a brick is made, and
     // less again otherwise. The further off, the faster that changes.
     float used = max(1.0 - float(gas.free_count) / float(most_bricks), float(gas.drawn_count) / most_drawn);
+    // The same where no more bricks fit into a list.
+    used = max(used, float(gas.most_found) / float(most_in_area));
+    used = max(used, (float(frame.tiles_gas.taken) + float(frame.tiles_gas.missed)) / float(frame.tiles_gas.there));
+    gas.most_found = 0u;
+    for (uint cell = 0u; cell < cells; ++cell) {
+        used = max(used, float(gas.in_cell[cell]) / float(most_in_cell));
+        gas.in_cell[cell] = 0u;
+    }
     gas.drawn_count = 0u;
     float before = gas.strictness;
     if (abs(used - 0.9) > 0.05) {

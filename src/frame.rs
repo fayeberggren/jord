@@ -125,7 +125,7 @@ pub struct FrameUniform {
     gas_roots: [Root; ROOTS],
     gas_bricks: u64,
     tiles_gas: u64,
-    pieces: u64,
+    listed: u64,
     levels: [LevelUniform; LEVELS],
     scales: [ScaleUniform; SCALES],
 }
@@ -251,7 +251,7 @@ impl FrameUniform {
             gas_roots: glow.roots,
             gas_bricks: gas[0],
             tiles_gas: gas[1],
-            pieces: gas[2],
+            listed: gas[2],
             levels,
             scales,
         }
@@ -355,7 +355,7 @@ mod tests {
             top, roughness, broadest_waves, axes, first_level, end_level, corner_count, ball_count,
             table, chart, corners, cap, cap_angle, from_corner, balls, dots, star_axes,
             wisps, galaxy_count, host, smallest_galaxy, galaxies, gas_roots, gas_bricks, tiles_gas,
-            pieces, levels, scales
+            listed, levels, scales
         );
         for (name, offset) in [("groups", GROUPS_OFFSET), ("jobs", JOBS_OFFSET)] {
             frame.push(Field {

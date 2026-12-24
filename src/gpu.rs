@@ -43,7 +43,7 @@ impl Drop for Instance {
 }
 
 /// Storage images that the compute passes use at once.
-pub const STORAGE_IMAGES: u32 = 26;
+pub const STORAGE_IMAGES: u32 = 24;
 
 /// What showing images in a window takes: sharing them and their fences as files.
 const WINDOW_EXTENSIONS: [&CStr; 5] = [
@@ -63,6 +63,8 @@ pub struct Gpu {
     /// Only the render thread may use it.
     pub queue: vk::Queue,
     pub timestamp_period: f32,
+    /// Invocations in each of the subgroups that share out the work of a shader.
+    pub subgroup_size: u32,
     /// Longest edge of a two-dimensional image.
     pub largest_image: u32,
     /// The compositor draws with this device too.
@@ -119,8 +121,8 @@ impl Gpu {
                     format!(
                         "No graphics card supports Vulkan 1.3 with 64-bit shader integers, scalar \
                          block layout, anisotropic filtering, {STORAGE_IMAGES} storage images, \
-                         compute groups of 512, and, for a window, sharing images with other \
-                         programs"
+                         compute groups of 512 that share 40 KiB, and, for a window, sharing \
+                         images with other programs"
                     )
                 })?;
 
@@ -143,8 +145,10 @@ impl Gpu {
                 .buffer_device_address(true)
                 .scalar_block_layout(true)
                 .timeline_semaphore(true);
-            let mut features13 =
-                vk::PhysicalDeviceVulkan13Features::default().synchronization2(true);
+            let mut features13 = vk::PhysicalDeviceVulkan13Features::default()
+                .compute_full_subgroups(true)
+                .subgroup_size_control(true)
+                .synchronization2(true);
             let mut features = vk::PhysicalDeviceFeatures2::default()
                 .features(
                     vk::PhysicalDeviceFeatures::default()
@@ -164,7 +168,17 @@ impl Gpu {
                     .push_next(&mut features),
                 None,
             )?;
+            let mut properties13 = vk::PhysicalDeviceVulkan13Properties::default();
+            let mut properties2 =
+                vk::PhysicalDeviceProperties2::default().push_next(&mut properties13);
+            (instance.handle).get_physical_device_properties2(physical, &mut properties2);
+            // Few of 32 invocations have nothing to do where a part of a brick is small.
+            let subgroup_size = 32.clamp(
+                properties13.min_subgroup_size,
+                properties13.max_subgroup_size,
+            );
             Ok(Arc::new(Self {
+                subgroup_size,
                 physical,
                 queue_family,
                 queue: device.get_device_queue(queue_family, 0),
@@ -309,6 +323,7 @@ unsafe fn suitable_queue_family(
         let properties = instance.get_physical_device_properties(physical);
         if properties.api_version < vk::API_VERSION_1_3
             || properties.limits.max_compute_work_group_invocations < 512
+            || properties.limits.max_compute_shared_memory_size < 40 << 10
             || properties.limits.max_per_stage_descriptor_storage_images < STORAGE_IMAGES
         {
             return None;

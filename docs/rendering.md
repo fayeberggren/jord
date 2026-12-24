@@ -19,11 +19,11 @@ flowchart LR
 
 | Step | Shader | What it does |
 | --- | --- | --- |
-| Places of gas | [place_gas.comp](../shaders/place_gas.comp), [link_gas.comp](../shaders/link_gas.comp) | Finds out where the voxels of [gas](galaxies.md#voxels-of-gas) are from the camera |
+| Places of gas | [place_gas.comp](../shaders/place_gas.comp), [link_gas.comp](../shaders/link_gas.comp), [blend_gas.comp](../shaders/blend_gas.comp) | Finds out where the voxels of [gas](galaxies.md#voxels-of-gas) are from the camera, and mixes them where two sizes meet |
 | Openness | [openness.comp](../shaders/openness.comp) | Measures how much of the space around the camera is solid, only where that has changed |
 | Beams | [trace_beams.comp](../shaders/trace_beams.comp) | Finds the stretch of each ray on which it could meet anything |
 | Rays | [trace.comp](../shaders/trace.comp) | Finds the voxel face behind each pixel |
-| Gas | [list_gas.comp](../shaders/list_gas.comp), [gather_gas.comp](../shaders/gather_gas.comp), [draw_gas.comp](../shaders/draw_gas.comp) | Adds up the [light of galaxies](galaxies.md#the-light-of-a-galaxy) and their dust for the pixels without a face |
+| Gas | [list_gas.comp](../shaders/list_gas.comp), [draw_gas.comp](../shaders/draw_gas.comp) | Adds up the [light of galaxies](galaxies.md#the-light-of-a-galaxy) and their dust for the pixels without a face |
 | Dots | [draw_dots.comp](../shaders/draw_dots.comp) | Adds up the light of single [stars](space.md#how-stars-look), and of galaxies too small to show more, in the same pixels |
 | New gas | [update_gas.comp](../shaders/update_gas.comp), [plan_gas.comp](../shaders/plan_gas.comp), [make_gas.comp](../shaders/make_gas.comp) | Makes the voxels of gas that the next image needs |
 | Shading | [shade.comp](../shaders/shade.comp) | Turns that face into a colour |

@@ -1,253 +1,398 @@
 #version 460
 
-// Lists the voxels of gas in front of the image where that shows any sky, the closest ones first: small ones for
-// each tile, and large ones for each area of 4x4 tiles.
-//
-// What is still to be gone through in front of an area is on a stack, the closest on top. The topmost ones are taken
-// off together, and bricks that have smaller ones are put back as these, so that none waits for more than what is
-// around it. O(galaxies + bricks in front of the area + pieces * tiles) for each area.
+// Lists the bricks of gas in front of each area of the image that shows any sky: layers of them that rays of one size go
+// through, in groups one behind the other. O(bricks in front of the cell + bricks in front of the area) for each area.
 
 #include "image.glsl"
-#include "glow.glsl"
 #include "hit.glsl"
+#include "bricks.glsl"
 layout(local_size_x = 64) in;
 
 const uint tiles = uint(area / tile * (area / tile));
-// The list of the area comes after those of its tiles.
-const uint kinds = tiles + 1u;
-// Fewer than usual are taken off where there is little room left on the stack. Some of it is kept for the ways
-// down from single bricks.
-const uint most_items = 1536u;
-const uint kept_items = 7u * 80u;
-// An entry may also have these bits: a brick that has smaller ones, and small voxels.
-const uint is_open = 1u << 30;
-const uint is_small = 1u << 29;
+// What is in one group is drawn as if light and dust in it were mixed the same way everywhere. So there are more groups the
+// more light its dust may take away, up to a number that has places in the shared memory.
+const float most_dust = 0.15;
+const uint most_groups = 16u;
+// Every voxel is met by at least that many rays along each axis, or by one for each pixel.
+const float least_rays = 1.4;
 
-shared uint stack[most_items];
-shared uint stack_size;
 shared uint tiles_shown;     // A bit for each tile that shows any sky.
-shared vec3 rays[tiles];
-shared vec3 inverses[tiles];
-// One bit for each invocation, in as many numbers as needed.
-shared uint bits[4][2];
-shared uint open[2];
-shared uint members[kinds][2];
-// The last block of each list and the one after it, and how many pieces there are in it.
-shared uint blocks[kinds][2];
-shared uint listed[kinds];
+shared vec4 bounds[tiles];   // How far aside rays up to one pixel beyond it go, at least and at most.
+shared vec4 all_bounds;
+shared uint found;
+// The bricks, with their level from bit 16 on, and where each begins and ends along the axis of the area, as two numbers of 16
+// bits in thousands of parsecs. Then how much its dust takes away of a ray through it, and the means for all of the area of
+// that and of the light in it. The first two of these have 16 bits as well.
+shared uint bricks[most_in_area];
+shared uint ends_of[most_in_area];
+shared uvec2 met_of[most_in_area];
+shared uint nearest;
+shared uint furthest;
+// The same for all up to some depths, each as many times as deep as the one before.
+shared vec3 met_at[gl_WorkGroupSize.x];
+// The size of the rays between each of these depths and the one before. All bricks beside each other are met by the same rays.
+// If not, the light would jump where one ends and the next one begins, as each would change evenly between other rays.
+shared int size_at[gl_WorkGroupSize.x];
+// How much it matters in what order things are between each of these and the one before, and between the camera and each.
+shared float matters[gl_WorkGroupSize.x];
+shared float matters_up_to[gl_WorkGroupSize.x];
+shared uint group_count;
+shared float group_ends[most_groups];
+shared float group_light[most_groups];
+shared uint group_pieces[most_groups];   // First how many there are, and then the place of the next one.
+shared uint group_sizes[most_groups];
+shared uint cost;            // How long drawing them takes, as `drawn_count` has it.
+shared uint first_place;
 
 uint own = gl_LocalInvocationIndex;
 
-// The bits of the invocations before this one. O(1).
-uvec2 before_own(uvec2 all)
+// Which eighths of a brick are drawn in the closer or the further half of it for a side, as one bit for each half along the two
+// other axes. O(1).
+uint quarters_of(uint parts, uint side, bool is_far)
 {
-    uint below = (1u << (own & 31u)) - 1u;
-    return own < 32u ? uvec2(all.x & below, 0u) : uvec2(all.x, all.y & below);
+    uint axis = side % 3u;
+    uint half_of = uint(is_far != side > 2u);
+    uint quarters = 0u;
+    for (uint i = 0u; i < 4u; ++i) {
+        uint number = half_of << axis | (i & 1u) << (axis + 1u) % 3u | i >> 1 << (axis + 2u) % 3u;
+        quarters |= (parts >> number & 1u) << i;
+    }
+    return quarters;
 }
-int count_of(uvec2 all)
+// How much the dust in a brick takes away of one ray, of those of the area the one that is closest to its middle, and how
+// much light that ray meets. O(layers).
+vec2 met_in(uint index, uint side)
 {
-    ivec2 counts = bitCount(all);
-    return counts.x + counts.y;
-}
-// Which eighths of a brick a cone meets, as bits. The camera is at a place in the brick, and the cone goes
-// from there along `middle`. At distance one, it is so wide. O(1).
-uint eighths_met(vec3 camera, vec3 middle, vec3 inverse, float wide)
-{
-    // The cube around the brick is all closer than that along the cone.
-    float aside = wide * (max(dot(vec3(0.5) - camera, middle), 0.0) + 0.87);
-    vec3 planes[4] = vec3[]((-aside - camera) * inverse, (0.5 + aside - camera) * inverse,
-        (0.5 - aside - camera) * inverse, (1.0 + aside - camera) * inverse);
-    vec3 enter[2] = vec3[](min(planes[0], planes[1]), min(planes[2], planes[3]));
-    vec3 leave[2] = vec3[](max(planes[0], planes[1]), max(planes[2], planes[3]));
-    vec2 enter_z = max(vec2(enter[0].z, enter[1].z), 0.0);
-    vec2 leave_z = vec2(leave[0].z, leave[1].z);
-    vec4 enter_xy = max(vec4(enter[0].x, enter[1].x, enter[0].x, enter[1].x),
-        vec4(enter[0].yy, enter[1].yy));
-    vec4 leave_xy = min(vec4(leave[0].x, leave[1].x, leave[0].x, leave[1].x),
-        vec4(leave[0].yy, leave[1].yy));
-    uvec4 bits = uvec4(1u, 2u, 4u, 8u);
-    uvec4 low = mix(uvec4(0u), bits, lessThan(max(enter_xy, enter_z.x), min(leave_xy, leave_z.x)));
-    uvec4 high = mix(uvec4(0u), bits, lessThan(max(enter_xy, enter_z.y), min(leave_xy, leave_z.y)));
-    return low.x | low.y | low.z | low.w | (high.x | high.y | high.z | high.w) << 4;
-}
-// The same bits, with that of eighth `n ^ near` at `n`. O(1).
-uint from_near(uint bits, uint near)
-{
-    bits = (near & 1u) != 0u ? (bits & 0x55u) << 1 | bits >> 1 & 0x55u : bits;
-    bits = (near & 2u) != 0u ? (bits & 0x33u) << 2 | bits >> 2 & 0x33u : bits;
-    return (near & 4u) != 0u ? (bits & 0x0fu) << 4 | bits >> 4 : bits;
-}
-// Begins the stack with the largest brick of each galaxy that a cone meets. O(galaxies).
-void begin(vec3 middle, float wide)
-{
-    stack_size = 0u;
-    // The closest galaxies are the first ones.
-    for (uint galaxy = frame.galaxy_count; galaxy-- > 0u;) {
-        if (is_near(galaxy, middle, wide)) {
-            stack[stack_size++] = frame.galaxies[galaxy].gas_root + 1u | is_open;
+    uint parts = gas.drawn[index].parts;
+    Bounds bounds = bounds_of(index, side, both_halves);
+    ivec2 layers = ivec2(own_part(parts, side % 3u));
+    layers = side > 2u ? 8 - layers.yx : layers;
+    float middle = max(bounds.front + 0.5 * float(layers.x + layers.y), 0.5);
+    vec2 aside = clamp(0.5 * (bounds.part.xy + bounds.part.zw) / middle, all_bounds.xy, all_bounds.zw);
+    vec3 way = way_in_image(aside, side);
+    vec2 inside = length_in(bounds, aside, layers - ivec2(0, 1));
+    uint near = quarters_of(parts, side, false);
+    uint far = quarters_of(parts, side, true);
+    vec4 sum = vec4(0.0);
+    for (float layer = floor(inside.x); layer < inside.y; layer += 1.0) {
+        vec2 here = clamp(inside, layer, layer + 1.0);
+        float deep = bounds.front + 0.5 * (here.x + here.y);
+        // Smaller bricks are drawn in the other parts of it.
+        uvec2 half_of = uvec2(greaterThan(deep * aside, bounds.part.xy + 4.0));
+        if (((layer < 4.0 ? near : far) >> (half_of.x | half_of.y << 1) & 1u) != 0u) {
+            sum += (here.y - here.x) * samples_at(fma(vec3(deep), way, gas.drawn[index].camera_in_image));
         }
     }
+    return step_length(aside) / whole * vec2(gas.drawn[index].dust * sum.w, dot(gas.drawn[index].colours * sum.xyz, vec3(1.0)));
 }
-// The eighths of a brick that a cone meets, the closest ones first: those of its children that have such ones
-// in turn, and pieces. O(1).
-uint parts_of(uint index, vec3 middle, vec3 inverse, float wide, out uint parts[8])
+// Adds a brick if any ray of the area meets it. O(1).
+void find(uint index, uint side)
 {
-    GasNode node = gas.nodes[index];
-    // The eighth on the camera's side of all three planes between them comes first, and none before one that is
-    // on more of these sides.
-    uint near = eighth_number(uvec3(greaterThan(node.camera, vec3(0.5))));
-    uint left = from_near(eighths_met(node.camera, middle, inverse, wide), near);
-    uint count = 0u;
-    for (; left != 0u; left &= left - 1u) {
-        uint number = uint(findLSB(left)) ^ near;
-        uint part = node.shown[number];
-        if (part != 0u && (part & is_whole) == 0u) {
-            part |= is_open;
-        } else {
-            float voxel = part == 0u ? 0.125 : 0.0625;
-            float distance = length(0.5 * vec3(eighth(number)) + 0.25 - node.camera);
-            part = (part == 0u ? index | number << 17 : part)
-                | (voxel < small * frame.pixel * distance ? is_small : 0u);
-        }
-        parts[count++] = part;
+    uint axis = side % 3u;
+    uvec2 others = uvec2(axis + 1u, axis + 2u) % 3u;
+    vec3 camera = gas.drawn[index].camera;
+    uint parts = gas.drawn[index].parts;
+    vec2 deep = 0.125 * vec2(own_part(parts, axis)) - camera[axis];
+    deep = side > 2u ? -deep.yx : deep;
+    if (deep.y <= 0.0) {
+        return;
     }
-    return count;
+    deep.x = max(deep.x, 0.0);
+    // The share of the area that it is in front of, by how far aside it is in the middle of it.
+    float covered = 1.0;
+    for (uint i = 0u; i < 2u; ++i) {
+        vec2 aside = 0.125 * vec2(own_part(parts, others[i])) - camera[others[i]];
+        float least = all_bounds[i] * (all_bounds[i] < 0.0 ? deep.y : deep.x);
+        float most = all_bounds[i + 2u] * (all_bounds[i + 2u] < 0.0 ? deep.x : deep.y);
+        if (most <= aside.x || least >= aside.y) {
+            return;
+        }
+        vec2 there = 2.0 * aside / (deep.x + deep.y);
+        covered *= clamp((min(there.y, all_bounds[i + 2u]) - max(there.x, all_bounds[i])) / (all_bounds[i + 2u] - all_bounds[i]), 1e-3, 1.0);
+    }
+    uint at = atomicAdd(found, 1u);
+    if (at < most_in_area) {
+        deep *= gas.drawn[index].width;
+        ends_of[at] = packHalf2x16(1e-3 * deep);
+        vec2 met = met_in(index, side);
+        met_of[at] = uvec2(packHalf2x16(vec2(met.x, covered * met.x)), floatBitsToUint(covered * met.y));
+        bricks[at] = index | uint(gas.bricks[index].level) << 16;
+        // Bricks around the camera begin nowhere, so there it counts how far they go.
+        atomicMin(nearest, floatBitsToUint(max(deep.x, 0.25 * deep.y)));
+        atomicMax(furthest, floatBitsToUint(deep.y));
+    }
+}
+// How much light there is up to some depth. O(1).
+float light_before(float depth)
+{
+    float first = uintBitsToFloat(nearest);
+    float last = 1.0001 * uintBitsToFloat(furthest);
+    if (depth <= first) {
+        return met_at[0].z * max(depth, 0.0) / first;
+    }
+    float place = min(log2(depth / first) / log2(last / first), 1.0) * float(gl_WorkGroupSize.x - 1u);
+    uint before = min(uint(place), gl_WorkGroupSize.x - 2u);
+    return mix(met_at[before].z, met_at[before + 1u].z, place - float(before));
+}
+// The first of the depths that `met_at` has things for that is not before some depth. O(1).
+uint number_at(float depth)
+{
+    float first = uintBitsToFloat(nearest);
+    float last = 1.0001 * uintBitsToFloat(furthest);
+    return uint(clamp(ceil(log2(max(depth / first, 1.0)) / log2(last / first) * float(gl_WorkGroupSize.x - 1u)), 0.0, float(gl_WorkGroupSize.x - 1u)));
+}
+float depth_at(uint number)
+{
+    float first = uintBitsToFloat(nearest);
+    float last = 1.0001 * uintBitsToFloat(furthest);
+    return first * exp2(float(number) / float(gl_WorkGroupSize.x - 1u) * log2(last / first));
+}
+// Which rays of one size may meet a part of a brick between two depths, by the image of its corners. O(1).
+ivec4 find_rays(vec4 part, float from, float to, int size, mat3 ways, vec2 middle)
+{
+    // How far aside it is for each step along the axis.
+    from = max(from, 1e-3);
+    to = max(to, from);
+    precise vec2 least = min(part.xy / from, part.xy / to);
+    precise vec2 most = max(part.zw / from, part.zw / to);
+    precise vec2 low = vec2(1e9);
+    precise vec2 high = vec2(-1e9);
+    bool is_behind = false;
+    for (int i = 0; i < 4; ++i) {
+        vec3 way = vec3((i & 1) == 0 ? least.x : most.x, (i & 2) == 0 ? least.y : most.y, 1.0) * ways;
+        vec2 place = way.xy / way.z;
+        low = min(low, place);
+        high = max(high, place);
+        is_behind = is_behind || way.z < 1e-3;
+    }
+    if (is_behind) {
+        low = vec2(-1e9);
+        high = vec2(1e9);
+    }
+    float apart = exp2(-float(size));
+    // All but the smallest go one beyond the area, to where the next one begins.
+    float last = float(size == 0 ? area - 1 : area >> size);
+    return ivec4(clamp(ceil((low + middle) * apart - 1e-2), 0.0, last + 1.0),
+        clamp(floor((high + middle) * apart + 1e-2), -1.0, last));
+}
+// The quarters of a brick as one or two pieces, as `Piece` has halves: four bits for each.
+const uint halves_for[16] = uint[](0x55u, 0x50u, 0x53u, 0x52u, 0x5cu, 0x58u, 0xc3u, 0xc2u, 0x5fu, 0xf0u, 0x5bu, 0xf2u, 0x5eu,
+    0xf8u, 0xcbu, 0x5au);
+const uint no_halves = 5u;
+// Adds some layers of a part of a brick, each to the group that its middle is in. First they are only counted. O(layers).
+void add_pieces(uint index, uint side, uint halves, int first, int after, mat3 ways, vec2 middle, bool is_counted)
+{
+    Bounds bounds = bounds_of(index, side, halves);
+    float voxel = 0.125 * gas.drawn[index].width;
+    // None that is all behind the camera.
+    first = max(first, int(clamp(floor(-bounds.front), 0.0, 8.0)));
+    uint group = 0u;
+    while (first < after) {
+        // Counting and writing have to come to the same.
+        precise float deep = (bounds.front + float(first) + 0.5) * voxel;
+        while (group + 1u < group_count && group_ends[group] < deep) {
+            ++group;
+        }
+        // Up to where the group ends or rays have another size.
+        float end = group + 1u < group_count ? group_ends[group] : 1e30;
+        int size = size_at[number_at(deep)];
+        int last = first + 1;
+        for (; last < after; ++last) {
+            precise float next = deep + float(last - first) * voxel;
+            if (next > end || size_at[number_at(next)] != size) {
+                break;
+            }
+        }
+        ivec4 rays = find_rays(bounds.part, bounds.front + float(first), bounds.front + float(last), size, ways, middle);
+        if (all(lessThanEqual(rays.xy, rays.zw))) {
+            uint place = atomicAdd(group_pieces[group], is_counted ? piece_words : 1u);
+            ivec2 more = rays.zw - rays.xy;
+            if (is_counted) {
+                float before = group == 0u ? 0.0 : light_before(group_ends[group - 1u]);
+                vec2 within = vec2(light_before((bounds.front + float(first)) * voxel),
+                    light_before((bounds.front + float(last)) * voxel));
+                within = (within - before) / max(group_light[group], 1e-12);
+                frame.listed.at[place] = index | uint(first) << 16 | uint(last - 1) << 19 | uint(size) << 22 | halves << 24;
+                frame.listed.at[place + 1u] = uint(rays.x | rays.y << 5 | more.x << 10 | more.y << 15);
+                frame.listed.at[place + 2u] = packUnorm2x16(vec2(0.5 * (within.x + within.y),
+                    dot(within, within.xy + vec2(within.y, 0.0)) / 3.0));
+            } else {
+                uint waves = uint((more.x + 1) * (more.y + 1) + 31) / 32u;
+                atomicAdd(cost, waves * uint(10 + last - first));
+                atomicOr(group_sizes[group], 1u << size);
+            }
+        }
+        first = last;
+    }
+}
+// Adds all of a brick that is drawn. O(layers).
+void add_brick(uint at, uint side, ivec2 corner, bool is_counted)
+{
+    uint index = bricks[at] & 0xffffu;
+    mat3 ways = mat3(turned(frame.star_axes[0], side), turned(frame.star_axes[1], side), turned(frame.star_axes[2], side));
+    vec2 middle = 0.5 * frame.image - 0.5 - vec2(corner);
+    uint parts = gas.drawn[index].parts;
+    uint near = quarters_of(parts, side, false);
+    uint far = quarters_of(parts, side, true);
+    for (uint i = 0u; i < 4u; ++i) {
+        // Where both halves are the same, their layers are in one piece.
+        bool is_far = i > 1u;
+        uint halves = halves_for[is_far ? far : near] >> 4u * (i & 1u) & 15u;
+        if (halves != no_halves && !(is_far && near == far)) {
+            add_pieces(index, side, halves, is_far ? 4 : 0, is_far || near == far ? 8 : 4, ways, middle, is_counted);
+        }
+    }
 }
 
 void main()
 {
     ivec2 corner = ivec2(gl_WorkGroupID.xy) * area;
-    vec3 middle = middle_ray(corner, area);
-    vec3 inverse = inverse_of(middle);
+    ivec2 pixel = corner + tile * ivec2(own % 4u, own / 4u);
+    uint side = side_at(corner);
+    ivec2 cell = corner / cell_size();
+    uint in_cell = uint(cell.y * 8 + cell.x) * most_in_cell;
     if (own == 0u) {
         tiles_shown = 0u;
-        begin(middle, cone_width(area));
+        found = 0u;
+        cost = 0u;
+        nearest = floatBitsToUint(1e30);
+        furthest = 0u;
     }
-    if (own < 4u) {
-        bits[own] = uint[](0u, 0u);
-    }
-    if (own < 2u) {
-        open[own] = 0u;
-    }
-    if (own < kinds) {
-        members[own] = uint[](0u, 0u);
-        listed[own] = 0u;
+    if (own < most_groups) {
+        group_pieces[own] = 0u;
+        group_sizes[own] = 0u;
     }
     barrier();
-    ivec2 pixel = corner + tile * ivec2(own % 4u, own / 4u);
-    uint list = own < tiles ? list_of(pixel) : area_list_of(corner);
     if (own < tiles) {
-        rays[own] = middle_ray(pixel, tile);
-        inverses[own] = inverse_of(rays[own]);
-        // Pixels take light from squares beside theirs.
-        if (is_in_image(pixel)
-            && shows_sky(max(pixel - square, 0), min(pixel + tile + square, ivec2(frame.image)) - 1)) {
+        vec4 aside = vec4(vec2(1e30), vec2(-1e30));
+        for (int i = 0; i < 4; ++i) {
+            vec3 straight = turned(star_ray(vec2(pixel + (tile + 1) * ivec2(i & 1, i >> 1))), side);
+            vec2 way = straight.xy / straight.z;
+            aside = vec4(min(aside.xy, way), max(aside.zw, way));
+        }
+        bounds[own] = aside;
+        // Pixels beside those that show the sky have some of its light on their edges.
+        if (is_in_image(pixel) && shows_sky(max(pixel - 1, 0), min(pixel + tile + 1, ivec2(frame.image)) - 1)) {
             atomicOr(tiles_shown, 1u << own);
         }
     }
     barrier();
-    // All invocations have the same number.
-    uint size = tiles_shown == 0u ? 0u : stack_size;
-    while (size != 0u) {
-        uint taken = min(min(size, gl_WorkGroupSize.x), max((max(most_items - kept_items, size) - size) / 7u, 1u));
-        uint item = own < taken ? stack[size - 1u - own] : 0u;
-        uint parts[8];
-        uint count = 0u;
-        if ((item & is_open) != 0u) {
-            count = parts_of(brick_of(item), middle, inverse, cone_width(area), parts);
-            atomicOr(open[own >> 5], 1u << (own & 31u));
-        } else if (item != 0u) {
-            parts[0] = item;
-            count = 1u;
-        }
-        barrier();
-        // The pieces before the first brick that has smaller ones go to the lists, once there are enough of them.
-        uint ready = open[0] != 0u ? findLSB(open[0]) : open[1] != 0u ? 32u + findLSB(open[1]) : taken;
-        ready = ready == taken || ready >= gl_WorkGroupSize.x / 2u ? ready : 0u;
-        for (int bit = 0; bit < 4; ++bit) {
-            if (own >= ready && (count >> bit & 1u) != 0u) {
-                atomicOr(bits[bit][own >> 5], 1u << (own & 31u));
+    if (own == 0u) {
+        vec4 all = vec4(vec2(1e30), vec2(-1e30));
+        for (uint i = 0u; i < tiles; ++i) {
+            if ((tiles_shown >> i & 1u) != 0u) {
+                all = vec4(min(all.xy, bounds[i].xy), max(all.zw, bounds[i].zw));
             }
         }
-        barrier();
-        // The others go back.
-        uint before = 0u;
-        uint all = 0u;
-        for (int bit = 0; bit < 4; ++bit) {
-            uvec2 have = uvec2(bits[bit][0], bits[bit][1]);
-            before += count_of(before_own(have)) << bit;
-            all += count_of(have) << bit;
-        }
-        size = size - taken + all;
-        for (uint i = 0u; own >= ready && i < count; ++i) {
-            stack[size - 1u - before - i] = parts[i];
-        }
-        barrier();
-        if (own < 4u) {
-            bits[own] = uint[](0u, 0u);
-        }
-        if (own < 2u) {
-            open[own] = 0u;
-        }
-        if (ready == 0u) {
-            barrier();
-            continue;
-        }
-
-        // The lists that a piece belongs to.
-        uint mask = 0u;
-        if (own < ready) {
-            if ((item & is_small) == 0u) {
-                mask = 1u << tiles;
-            } else {
-                item &= ~is_small;
-                vec4 cube = cube_of(item);
-                for (uint i = 0u; i < tiles; ++i) {
-                    float aside = cone_width(tile) * (max(dot(cube.xyz, rays[i]), 0.0) + 1.74 * cube.w);
-                    vec2 ends = ends_in(inverses[i], vec4(cube.xyz, cube.w + aside));
-                    mask |= uint(ends.y > ends.x) << i;
-                }
-                mask &= tiles_shown;
-            }
-            for (uint left = mask; left != 0u; left &= left - 1u) {
-                atomicOr(members[findLSB(left)][own >> 5], 1u << (own & 31u));
-            }
-        }
-        barrier();
-        uint more = own < kinds ? count_of(uvec2(members[own][0], members[own][1])) : 0u;
-        if (more != 0u) {
-            uint place = listed[own] % block_pieces;
-            // One more block is enough. Without any left, the first one is taken again.
-            if (place == 0u || place + more > block_pieces) {
-                uint next = atomicAdd(frame.tiles_gas.block_count, 1u);
-                next = next < frame.tiles_gas.blocks_there ? next : 0u;
-                if (listed[own] == 0u) {
-                    frame.tiles_gas.lists[list].first_block = next;
-                } else {
-                    frame.pieces.blocks[blocks[own][0]].next = next;
-                }
-                blocks[own][place == 0u ? 0 : 1] = next;
-            }
-        }
-        barrier();
-        for (uint left = mask; left != 0u; left &= left - 1u) {
-            uint kind = findLSB(left);
-            uint place = listed[kind] % block_pieces
-                + count_of(before_own(uvec2(members[kind][0], members[kind][1])));
-            frame.pieces.blocks[blocks[kind][place / block_pieces]].pieces[place % block_pieces] = item;
-        }
-        barrier();
-        if (more != 0u) {
-            if (listed[own] % block_pieces + more > block_pieces) {
-                blocks[own][0] = blocks[own][1];
-            }
-            listed[own] += more;
-            members[own] = uint[](0u, 0u);
-        }
-        barrier();
+        all_bounds = all;
     }
-    if (own < tiles ? is_in_image(pixel) : own == tiles) {
-        frame.tiles_gas.lists[list].count = listed[own];
-        atomicAdd(gas.drawn_count, listed[own]);
+    barrier();
+    uint there = tiles_shown == 0u ? 0u : min(gas.in_cell[in_cell / most_in_cell], most_in_cell);
+    for (uint i = own; i < there; i += gl_WorkGroupSize.x) {
+        InCell listed = gas.cell_bricks[in_cell + i];
+        ivec2 first = ivec2(listed.first & 0xffffu, listed.first >> 16);
+        ivec2 last = ivec2(listed.last & 0xffffu, listed.last >> 16);
+        if (all(lessThanEqual(first, corner + area)) && all(greaterThan(last, corner))) {
+            find(listed.brick, side);
+        }
+    }
+    barrier();
+    uint count = min(found, most_in_area);
+    if (count != 0u) {
+        float here = depth_at(own);
+        float before = own == 0u ? 0.0 : depth_at(own - 1u);
+        vec3 met = vec3(0.0);
+        uint least_level = 1000u;
+        for (uint i = 0u; i < count; ++i) {
+            vec2 ends = 1e3 * unpackHalf2x16(ends_of[i]);
+            if (ends.x <= here && ends.y >= before) {
+                least_level = min(least_level, bricks[i] >> 16);
+            }
+            met += vec3(unpackHalf2x16(met_of[i].x), uintBitsToFloat(met_of[i].y))
+                * clamp((here - ends.x) / max(ends.y - ends.x, 1e-3 * ends.y), 0.0, 1.0);
+        }
+        met_at[own] = met;
+        // How many rays apart the voxels of the smallest bricks there are at the end of it.
+        float apart = 0.125 * brick_width(int(least_level)) / (here * frame.pixel * least_rays);
+        size_at[own] = int(clamp(floor(log2(apart)), 0.0, float(sizes - 1)));
+        barrier();
+        // Light and dust in a group are mixed, so what is wrong grows with both of them, and with what is left of that behind
+        // the dust in front of it. The sum is the least if the root of that is the same for all groups.
+        vec3 since = met - (own == 0u ? vec3(0.0) : met_at[own - 1u]);
+        matters[own] = sqrt(max(since.x * since.z, 0.0) * exp(-met_at[max(own, 1u) - 1u].y));
+        barrier();
+        float sum = 0.0;
+        for (uint i = 0u; i <= own; ++i) {
+            sum += matters[i];
+        }
+        matters_up_to[own] = sum;
+        barrier();
+        float all = matters_up_to[gl_WorkGroupSize.x - 1u];
+        uint groups = uint(clamp(ceil(all * all / (most_dust * (met_at[gl_WorkGroupSize.x - 1u].z + darkest))), 1.0, float(most_groups)));
+        if (own < groups) {
+            float before = all * float(own + 1u) / float(groups);
+            float end = 1e30;
+            if (own + 1u < groups) {
+                uint after = 0u;
+                while (after + 1u < gl_WorkGroupSize.x && matters_up_to[after] < before) {
+                    ++after;
+                }
+                end = depth_at(after);
+                if (after > 0u && matters[after] > 0.0) {
+                    end = mix(depth_at(after - 1u), end, clamp((before - matters_up_to[after - 1u]) / matters[after], 0.0, 1.0));
+                }
+            }
+            group_ends[own] = end;
+        }
+        if (own == 0u) {
+            group_count = groups;
+        }
+        barrier();
+        if (own < groups) {
+            group_light[own] = light_before(group_ends[own]) - (own == 0u ? 0.0 : light_before(group_ends[own - 1u]));
+        }
+        barrier();
+        for (uint i = own; i < count; i += gl_WorkGroupSize.x) {
+            add_brick(i, side, corner, false);
+        }
+        barrier();
+        if (own == 0u) {
+            uint filled = 0u;
+            for (uint i = 0u; i < groups; ++i) {
+                filled += group_pieces[i];
+            }
+            uint places = filled == 0u ? 0u : group_words * groups + piece_words * filled;
+            uint first = places == 0u ? 0u : atomicAdd(frame.tiles_gas.taken, places);
+            if (first + places > frame.tiles_gas.there) {
+                atomicAdd(frame.tiles_gas.taken, uint(-int(places)));
+                atomicAdd(frame.tiles_gas.missed, places);
+                places = 0u;
+            }
+            group_count = places == 0u ? 0u : groups;
+            atomicAdd(gas.drawn_count, cost);
+            atomicMax(gas.most_found, found);
+            first_place = first;
+            uint before = 0u;
+            for (uint i = 0u; i < groups; ++i) {
+                uint here = group_pieces[i];
+                group_pieces[i] = first + group_words * groups + piece_words * before;
+                before += here;
+                if (places != 0u) {
+                    frame.listed.at[first + group_words * i] = floatBitsToUint(min(group_ends[i], uintBitsToFloat(furthest)));
+                    frame.listed.at[first + group_words * i + 1u] = before | group_sizes[i] << 28;
+                }
+            }
+        }
+        barrier();
+        if (group_count != 0u) {
+            for (uint i = own; i < count; i += gl_WorkGroupSize.x) {
+                add_brick(i, side, corner, true);
+            }
+        }
+    }
+    barrier();
+    if (own < tiles && is_in_image(pixel)) {
+        frame.tiles_gas.lists[list_of(pixel)].first = first_place;
+        frame.tiles_gas.lists[list_of(pixel)].count = count == 0u ? 0u : group_count;
     }
 }

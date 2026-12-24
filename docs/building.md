@@ -18,8 +18,8 @@
 The graphics card has to support:
 
 - 64-bit integers in shaders, scalar block layout, and anisotropic filtering
-- 26 storage images at once, chosen by index, in formats such as one with 8 bits for each pixel
-- 512 invocations in a compute group
+- 24 storage images at once, chosen by index, in formats such as one with 8 bits for each pixel
+- 512 invocations in a compute group, which share 40 kilobytes
 - images shared as dma-bufs with format modifiers, and fences shared as files
 
 Graphics memory limits only [how far you see full detail](loading.md#memory).

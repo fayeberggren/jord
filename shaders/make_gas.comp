@@ -189,8 +189,6 @@ void main()
         brick.life = root.life;
         brick.version = root.version;
         brick.is_wanted = 1u;
-        gas.drawn[index].within = packed_within(0u, 0u, 1.0);
-        gas.drawn[index].most_around = vec4(0.0);
         gas.bricks[index] = brick;
         if (is_new) {
             gas.bricks[brick.parent].children[eighth_number(uvec3(brick.cell & 1))] = index;

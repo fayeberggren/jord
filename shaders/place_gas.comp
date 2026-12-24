@@ -9,24 +9,39 @@ layout(local_size_x = 64) in;
 void main()
 {
     uint index = gl_GlobalInvocationID.x;
-    if (index == 0u || index >= most_bricks || gas.bricks[index].life == 0u) {
+    if (!is_alive(index)) {
         return;
     }
     Brick brick = gas.bricks[index];
     GasRoot root = frame.gas_roots[brick.galaxy];
-    if (brick.life != root.life) {
-        return;
+    uint place = place_of(brick.galaxy, brick.level, brick.cell);
+    for (uint tries = 0u; tries < most_tries; ++tries) {
+        if (atomicCompSwap(gas.places[(place + tries) % most_places], 0u, index) == 0u) {
+            break;
+        }
     }
-    vec3 camera = camera_in(root.galaxy, brick.cell, brick.level);
-    gas.nodes[index].camera = camera;
+    ivec3 cells_away;
+    vec3 rest;
+    find_camera(root.galaxy, brick.cell, brick.level, cells_away, rest);
+    vec3 camera = vec3(cells_away) + rest;
     gas.drawn[index].camera = camera;
+    // The corners of bricks of one size beside each other are whole numbers apart before `rest` rounds them all alike.
+    vec3 corner = -8.0 * vec3(cells_away) - 8.0 * rest;
+    for (uint axis = 0u; axis < 6u; ++axis) {
+        gas.drawn[index].corner[axis] = corner[axis % 3u];
+    }
     gas.drawn[index].galaxy = root.galaxy;
+    if (index <= most_galaxies) {
+        gas.drawn[index].within = 0u;
+        gas.drawn[index].share = 1.0;
+    }
     for (uint number = 0u; number < 8u; ++number) {
         uint child = brick.children[number];
         float share = child == 0u ? 0.0 : child_share(brick.needs[number], number, camera);
-        gas.nodes[index].shown[number] = share > 0.0 ? child | is_whole : 0u;
-        if (share > 0.0) {
-            gas.drawn[child].within = packed_within(index, number, share);
+        gas.drawn[index].shown[number] = share > 0.0 ? child : 0u;
+        if (child != 0u) {
+            gas.drawn[child].within = index | number << 17;
+            gas.drawn[child].share = share;
         }
     }
 }

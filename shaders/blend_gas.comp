@@ -1,0 +1,240 @@
+#version 460
+
+// Works out which voxels are drawn where bricks of gas of several sizes meet, and which cells of the image each brick may be
+// in front of. O(sizes of bricks that go over into each other * voxels) for each brick in the image for which these change.
+//
+// Every place belongs to the smallest brick there that shows. How much of that shows is less towards bricks beside it that
+// do not, and the rest is what the larger ones around it have there. Both together become voxels of its size.
+
+#include "glow.glsl"
+layout(local_size_x = 64) in;
+
+const int samples = brick_samples * brick_samples * brick_samples;
+// More sizes than that never go over into each other at one place.
+const int most_sizes = 12;
+
+// Which bricks of the group have something of larger ones, as places in it.
+shared uint blended[gl_WorkGroupSize.x];
+shared uint blended_count;
+// What there is at each sample of one, and the most of each.
+shared vec4 held[samples];
+shared uint most[4];
+
+uint own = gl_LocalInvocationIndex;
+
+ivec3 sample_at(int i)
+{
+    return ivec3(i % brick_samples, i / brick_samples % brick_samples, i / (brick_samples * brick_samples));
+}
+// The largest of the bricks from one on up of which not all shows in that, by how many sizes larger it is, or -1.
+// O(sizes of bricks).
+int find_last(uint index)
+{
+    int last = gas.drawn[index].state >> 8 != 0u ? 0 : -1;
+    uint around = gas.drawn[index].within;
+    for (int i = 1; brick_of(around) != 0u && i < most_sizes - 1; ++i) {
+        if ((gas.drawn[brick_of(around)].state >> 8 >> number_of(around) & 1u) != 0u) {
+            last = i;
+        }
+        around = gas.drawn[brick_of(around)].within;
+    }
+    return last;
+}
+// How much of a brick shows at a place in it: as much as in the middle up to half of an eighth from its faces, where it goes
+// over evenly into what shows there. O(1).
+float share_at(uint index, vec3 place)
+{
+    vec3 aside = 4.0 * place;
+    aside = max(aside - 3.0, 0.0) - max(1.0 - aside, 0.0);
+    ivec3 side = ivec3(sign(aside));
+    aside = abs(aside);
+    float rows[4];
+    for (int i = 0; i < 4; ++i) {
+        ivec3 step = side * ivec3(0, i & 1, i >> 1);
+        rows[i] = mix(share_beside(index, step), share_beside(index, ivec3(side.x, step.yz)), aside.x);
+    }
+    return mix(mix(rows[0], rows[1], aside.y), mix(rows[2], rows[3], aside.y), aside.z);
+}
+uint mixed(uint mark, uint word)
+{
+    mark = (mark ^ word) * 0x9e3779b1u;
+    return mark ^ mark >> 15;
+}
+// A number that differs, but for one time in 2^32, for all that `blend` depends on. Never zero. O(sizes).
+uint find_mark(uint index, int last)
+{
+    // Where a brick is tells which ones are around it.
+    uint words[6] = uint[](gas.bricks[index].life, gas.bricks[index].galaxy, uint(gas.bricks[index].level),
+        uint(gas.bricks[index].cell.x), uint(gas.bricks[index].cell.y), uint(gas.bricks[index].cell.z));
+    uint mark = uint(last);
+    for (int i = 0; i < 6; ++i) {
+        mark = mixed(mark, words[i]);
+    }
+    for (int size = 0; size <= last + 1; ++size) {
+        mark = mixed(mark, gas.bricks[index].version);
+        for (int i = 0; i < 7; ++i) {
+            mark = mixed(mark, gas.drawn[index].shares[i]);
+        }
+        index = brick_of(gas.drawn[index].within);
+    }
+    return max(mark, 1u);
+}
+// Writes the voxels that are drawn for a brick. All invocations do that together. O(sizes * voxels).
+void blend(uint index)
+{
+    int last = find_last(index);
+    // The brick and all around it up to the first of which all shows, and where the corner of the first one is in each, in
+    // widths of that.
+    uint path[most_sizes];
+    vec3 corners[most_sizes];
+    path[0] = index;
+    corners[0] = vec3(0.0);
+    for (int i = 0; i <= last; ++i) {
+        uint around = gas.drawn[path[i]].within;
+        path[i + 1] = brick_of(around);
+        corners[i + 1] = 0.5 * (vec3(eighth(number_of(around))) + corners[i]);
+    }
+    if (own < 4u) {
+        most[own] = 0u;
+    }
+    barrier();
+    for (int i = int(own); i < samples; i += int(gl_WorkGroupSize.x)) {
+        vec3 at = 0.125 * vec3(sample_at(i));
+        vec4 sum = vec4(0.0);
+        // What the larger ones leave for the smaller ones in them.
+        float left = 1.0;
+        for (int size = last; size >= 0; --size) {
+            float here = left * share_at(path[size], corners[size] + exp2(-float(size)) * at);
+            if (left > here) {
+                vec3 place = corners[size + 1] + exp2(-float(size + 1)) * at;
+                sum += (left - here) * gas.drawn[path[size + 1]].most * samples_at(place_in_samples(path[size + 1], place));
+            }
+            left = here;
+        }
+        sum += left * gas.drawn[index].most * samples_at(place_in_samples(index, at));
+        held[i] = sum;
+        for (int part = 0; part < 4; ++part) {
+            atomicMax(most[part], floatBitsToUint(sum[part]));
+        }
+    }
+    barrier();
+    vec4 most_held = vec4(uintBitsToFloat(most[0]), uintBitsToFloat(most[1]), uintBitsToFloat(most[2]), uintBitsToFloat(most[3]));
+    ivec3 first = brick_place(index + most_bricks);
+    for (int i = int(own); i < samples; i += int(gl_WorkGroupSize.x)) {
+        vec4 share = held[i] / max(most_held, vec4(1e-30));
+        imageStore(written_bricks, first + sample_at(i), vec4(encoded(share.xyz), share.w));
+    }
+    if (own == 0u) {
+        gas.drawn[index].blended = most_held;
+    }
+    // Another one of the group may prepare the brick.
+    memoryBarrierBuffer();
+    barrier();
+    memoryBarrierBuffer();
+}
+// Lists the brick for each cell of the image that it may be in front of, by where all of it that shows is. Returns whether
+// there is any. O(cells).
+bool list_it(uint index, uint parts)
+{
+    vec3 camera = gas.drawn[index].camera;
+    vec2 first = vec2(1e9);
+    vec2 last = vec2(-1e9);
+    bool is_before = false;
+    bool is_behind = false;
+    for (uint number = 0u; number < 8u; ++number) {
+        vec3 way;
+        for (uint axis = 0u; axis < 3u; ++axis) {
+            way[axis] = 0.125 * float(own_part(parts, axis)[number >> axis & 1u]) - camera[axis];
+        }
+        float depth = dot(way, frame.star_axes[2]);
+        vec2 place = 0.5 * frame.image + vec2(dot(way, frame.star_axes[0]), dot(way, frame.star_axes[1])) / max(depth, 1e-9);
+        first = min(first, place);
+        last = max(last, place);
+        is_before = is_before || depth > 1e-6;
+        is_behind = is_behind || depth <= 1e-6;
+    }
+    if (!is_before) {
+        return false;
+    }
+    if (is_behind) {
+        first = vec2(0.0);
+        last = vec2(1e9);
+    }
+    // Areas have rays up to one pixel beyond them, and the last ones may end beyond the image.
+    ivec2 whole = 8 * cell_size();
+    if (any(greaterThan(first, vec2(whole))) || any(lessThanEqual(last, vec2(0.0)))) {
+        return false;
+    }
+    InCell listed;
+    listed.brick = index;
+    uvec2 low = uvec2(max(floor(first), 0.0));
+    uvec2 high = uvec2(min(ceil(last), vec2(whole + 1)));
+    listed.first = low.x | low.y << 16;
+    listed.last = high.x | high.y << 16;
+    uvec2 begin = (max(low, 1u) - 1u) / uvec2(cell_size());
+    uvec2 end = min((high - 1u) / uvec2(cell_size()), 7u);
+    for (uint y = begin.y; y <= end.y; ++y) {
+        for (uint x = begin.x; x <= end.x; ++x) {
+            uint cell = y * 8u + x;
+            uint at = atomicAdd(gas.in_cell[cell], 1u);
+            if (at < most_in_cell) {
+                gas.cell_bricks[cell * most_in_cell + at] = listed;
+            }
+        }
+    }
+    return true;
+}
+
+// Has what rays need of a brick at hand, for all areas of the image. O(1).
+void prepare(uint index)
+{
+    bool is_other = (gas.drawn[index].parts & is_blended) != 0u;
+    vec4 most_held = is_other ? gas.drawn[index].blended : gas.drawn[index].most;
+    uint galaxy = gas.drawn[index].galaxy;
+    float voxel = 0.125 * gas.drawn[index].width;
+    mat3 colours = colours_of(galaxy);
+    for (int kind = 0; kind < 3; ++kind) {
+        gas.drawn[index].colours[kind] = whole * min(voxel * most_held[kind] * colours[kind], most_in_voxel);
+    }
+    gas.drawn[index].dust = whole * min(voxel * most_held.w * frame.galaxies[galaxy].share, most_in_voxel);
+    gas.drawn[index].drawn = drawn_share(galaxy, voxel);
+    gas.drawn[index].camera_in_image = place_in_samples(is_other ? index + most_bricks : index, gas.drawn[index].camera);
+}
+
+void main()
+{
+    uint index = gl_GlobalInvocationID.x;
+    bool is_listed = false;
+    if (own == 0u) {
+        blended_count = 0u;
+    }
+    barrier();
+    if (index != 0u && index < most_bricks && (gas.drawn[index].state & is_there) != 0u) {
+        // The eighths of which no smaller brick shows.
+        uint parts = 0u;
+        for (uint number = 0u; number < 8u; ++number) {
+            parts |= uint(gas.drawn[index].shown[number] == 0u) << number;
+        }
+        is_listed = parts != 0u && list_it(index, parts);
+        if (is_listed) {
+            int last = find_last(index);
+            if (last >= 0) {
+                parts |= is_blended;
+                // They are still there from the last image if nothing has changed.
+                uint mark = find_mark(index, last);
+                if (gas.drawn[index].mark != mark) {
+                    gas.drawn[index].mark = mark;
+                    blended[atomicAdd(blended_count, 1u)] = own;
+                }
+            }
+        }
+        gas.drawn[index].parts = parts;
+    }
+    barrier();
+    for (uint i = 0u; i < blended_count; ++i) {
+        blend(gl_WorkGroupID.x * gl_WorkGroupSize.x + blended[i] % gl_WorkGroupSize.x);
+    }
+    if (is_listed) {
+        prepare(index);
+    }
+}

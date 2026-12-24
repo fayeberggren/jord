@@ -1,35 +1,82 @@
 #version 460
 
-// Tells bricks of gas about each other, once each knows where it is: which ones have children that show, so that
-// what is in front of each tile is found without going to the others, the most there is around each, and what
-// their children need. O(1) for each brick that there is room for.
+// Tells bricks of gas about each other, once each knows where it is: which ones are beside each, how much of each shows
+// there, and what their children need. O(sizes of bricks) for each brick that there is room for.
 
 #include "gas.glsl"
 layout(local_size_x = 64) in;
 
+// No galaxy has that many sizes of bricks.
+const int most_levels = 128;
+
+// The eighths of a brick that touch a cell around it, as bits. O(1).
+uint eighths_beside(ivec3 step)
+{
+    uint along_x = step.x == 0 ? 0xffu : step.x < 0 ? 0x55u : 0xaau;
+    uint along_y = step.y == 0 ? 0xffu : step.y < 0 ? 0x33u : 0xccu;
+    uint along_z = step.z == 0 ? 0xffu : step.z < 0 ? 0x0fu : 0xf0u;
+    return along_x & along_y & along_z;
+}
+// Has the brick around one stay for as long as any children of this one are needed. O(1).
+void ask_for_around(uint index)
+{
+    vec3 camera = gas.drawn[index].camera;
+    float most = 0.0;
+    for (uint number = 0u; number < 8u; ++number) {
+        most = max(most, child_need(gas.bricks[index].needs[number], number, camera));
+    }
+    if (most > 0.8) {
+        float more = min(most * most, 10.0);
+        atomicMax(gas.bricks[gas.bricks[index].parent].needed_within[eighth_number(uvec3(gas.bricks[index].cell & 1))],
+            floatBitsToUint(blending * more * more));
+    }
+}
+
 void main()
 {
     uint index = gl_GlobalInvocationID.x;
-    if (index <= most_galaxies || index >= most_bricks || gas.bricks[index].life == 0u) {
+    if (index == 0u || index >= most_bricks) {
         return;
     }
-    uint around = gas.bricks[index].parent;
-    uint eighth_around = eighth_number(uvec3(gas.bricks[index].cell & 1));
-    gas.drawn[index].most_around = gas.drawn[around].most;
-    vec3 camera = gas.nodes[index].camera;
-    uint any = 0u;
-    float most = 0.0;
-    for (uint number = 0u; number < 8u; ++number) {
-        any |= gas.nodes[index].shown[number];
-        most = max(most, child_need(gas.bricks[index].needs[number], number, camera));
+    gas.drawn[index].state = 0u;
+    gas.drawn[index].parts = 0u;
+    if (!is_alive(index)) {
+        return;
     }
-    if (any != 0u) {
-        atomicAnd(gas.nodes[around].shown[eighth_around], ~is_whole);
+    bool is_largest = index <= most_galaxies;
+    if (!is_largest) {
+        ask_for_around(index);
     }
-    // A child shows only where the brick around it shows completely, so that no more than two are mixed. That comes
-    // and goes quickly, but not at once.
-    if (most > 0.8) {
-        float more = min(most * most, 10.0);
-        atomicMax(gas.bricks[around].needed_within[eighth_around], floatBitsToUint(blending * more * more));
+    bool shows = true;
+    uint at = index;
+    for (int size = 0; size < most_levels && at != 0u && shows; ++size) {
+        shows = gas.drawn[at].share > 0.0;
+        at = brick_of(gas.drawn[at].within);
     }
+    if (!shows) {
+        return;
+    }
+    ivec3 cell = gas.bricks[index].cell;
+    int level = gas.bricks[index].level;
+    uint galaxy = gas.bricks[index].galaxy;
+    float shares[cells_around];
+    uint mixed = 0u;
+    for (int i = 0; i < cells_around; ++i) {
+        ivec3 step = step_to(i);
+        uint beside = step == ivec3(0) ? index : is_largest ? 0u : brick_at(galaxy, level, cell + step);
+        shares[i] = beside == 0u ? float(is_largest) : gas.drawn[beside].share;
+        mixed |= shares[i] < 1.0 ? eighths_beside(step) : 0u;
+    }
+    gas.drawn[index].state = is_there | mixed << 8;
+    uint packed[7] = uint[](0u, 0u, 0u, 0u, 0u, 0u, 0u);
+    for (int i = 0; i < cells_around; ++i) {
+        // Of the bricks that meet there.
+        ivec3 step = step_to(i);
+        float least = 1.0;
+        for (int number = 0; number < 8; ++number) {
+            least = min(least, shares[cell_number(step * ivec3(eighth(uint(number))))]);
+        }
+        packed[i / 4] |= uint(round(255.0 * least)) << 8 * (i % 4);
+    }
+    gas.drawn[index].shares = packed;
 }

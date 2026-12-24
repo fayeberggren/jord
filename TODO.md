@@ -5,16 +5,12 @@ the game that this leads to; detailed open problems are in [PROBLEMS.md](PROBLEM
 
 ## Now: gas drawn from its voxels alone
 
-- [ ] Draw every voxel of gas for every pixel. Large ones are now drawn once for 4×4 pixels, with the
-      pixels between filled in, which shows as faint lines and breaks rule 2.
-  - [x] Find the cause of the lines
-  - [ ] Go through all cubes for each pixel, in at most 1,2 ms (first tries: 13, then 4,5 ms)
-  - [ ] Go exactly from voxel to voxel, instead of taking 2 to 4 samples for each cube
-  - [ ] Dim each star by the dust on its own way. That also comes from the 4×4 squares now
-  - [ ] Research: exact algorithms, what the graphics card does best, new ideas
-- [ ] No visible borders between cubes of different sizes (works, not finished: blending, smoother
-      layers, and more detail where cubes look large)
-- [ ] Compare with an image that is exact, and not with one that has the same squares
+- [x] Draw every layer of voxels that is in front, without 4×4 squares
+- [x] No visible borders between voxels of different sizes
+- [x] Dim each star by the dust on its own way
+- [x] Compare every image with one that has a ray of its own for every voxel and pixel
+- [ ] Try it on a graphics card. So far it has only run on a renderer that uses the processor
+- [ ] Decide whether voxels that look wider than 3 pixels may share rays, see [below](#rules-not-kept-yet)
 
 ## Next
 
@@ -53,7 +49,7 @@ the game that this leads to; detailed open problems are in [PROBLEMS.md](PROBLEM
 
 | Rule | Where |
 | --- | --- |
-| Only real data | Large voxels of gas, and dust in front of stars, are worked out for 4×4 pixels. Rays take samples in gas |
+| Only real data | Voxels of gas that look wider than 3 pixels are met by 1,4 to 2,8 rays along each axis, and pixels between these take what is between them. A ray for every pixel gives the same image to within 1 of 255 steps for nearly all pixels, and 3 for the others, but takes four times as long |
 | 300 frames per second | On the ground, frames take 3,4 to 3,8 ms, and up to 6,8 ms at corners of the grid |
 | No repetition | See above |
 

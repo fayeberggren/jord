@@ -141,7 +141,6 @@ struct Galaxy {
     // Where the camera is from a corner of its largest brick, along the axes that count for stars: numbers
     // of 128 bits that count steps of 2^-32 metres.
     uvec4 corner[3];
-    uint gas_root;           // Which of the frame's has that brick.
     float share;             // How much of its light it gives. The rest is that of a dot.
     // How much light a pixel shows for each parsec that is as full of old stars, of young ones, and
     // of shining hydrogen as the space around the sun, and from how many parsecs away half of that of
@@ -180,26 +179,21 @@ struct GasRoot {
     vec3 brightness;
     float exposure;
 };
-// Which small voxels are in front of each tile of the image, and which large ones in front of each area, the closest
-// ones first, with the brick and the eighth of it that each piece is, as in gas.glsl. Each list takes as many blocks as it needs.
-const uint block_pieces = 64u;
-struct Block {
-    uint pieces[block_pieces];
-    uint next;               // The one with the pieces after these.
-};
+// What gas is in front of each tile of the image.
 struct TileGas {
-    uint count;
-    uint first_block;
+    uint first;              // Where `Listed` has the bricks, as bricks.glsl reads them,
+    uint count;              // and how many there are.
     // How much light gets to the camera from there in the mean, or less than zero where the ground hides all of
-    // it. Only for tiles.
+    // it.
     float light;
 };
 layout(buffer_reference, scalar, buffer_reference_align = 8) buffer TilesGas {
-    uint block_count;        // Those that are taken,
-    uint blocks_there;       // and those that there are.
-    TileGas lists[];         // One for each tile, and then one for each area.
+    uint taken;              // Places of `Listed` that lists have,
+    uint there;              // those that there are,
+    uint missed;             // and those that more lists would have needed, which are empty instead.
+    TileGas lists[];         // One for each tile.
 };
-layout(buffer_reference, scalar, buffer_reference_align = 8) buffer Pieces { Block blocks[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer Listed { uint at[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Frame {
     vec3 right;              // Scaled so that the image spans -1 to 1.
     float radius;            // Of the planet at sea level, in voxels as high as there.
@@ -239,7 +233,7 @@ layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Fra
     GasRoot gas_roots[most_galaxies];
     Gas gas_bricks;
     TilesGas tiles_gas;
-    Pieces pieces;
+    Listed listed;
     Level levels[level_count];
     Scale scales[scale_count];
     Contents groups[level_count * groups * groups * groups];

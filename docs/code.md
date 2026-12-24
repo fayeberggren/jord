@@ -53,7 +53,7 @@
 | `shaders/shading.glsl` | What a pixel sees of them |
 | `shaders/sky.glsl` | What a pixel sees beyond all voxels |
 | `shaders/galaxy.glsl`, `shaders/contents.glsl` | What there is at a place in a galaxy, and in a voxel of gas |
-| `shaders/gas.glsl`, `shaders/glow.glsl` | The voxels of gas, and the light and dust of all of them along a line |
+| `shaders/gas.glsl`, `shaders/glow.glsl`, `shaders/bricks.glsl` | The voxels of gas, how much light and dust get through to the camera, and the way of rays through the voxels |
 | `examples/headless.rs` | Images and benchmarks without a window |
 | `examples/headless/*.rs` | Its mode that [counts the work of a frame](building.md#count-the-work-of-a-frame): `count.rs` stands between the renderer and Vulkan, `counted.rs` adds counters to a shader, `spirv.rs` reads it, `varying.rs` finds what differs within a group, and `work.rs` has the costs |
 | `build.rs`, `build.sh` | Compiling and [packing the shaders](#shaders-in-the-binary), [commands](building.md#commands) |

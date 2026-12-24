@@ -147,6 +147,13 @@ pub struct Pipeline {
 impl Pipeline {
     /// `constant` is the value of the shader's specialisation constant 0, if it has one.
     pub fn compute(bindings: &Bindings, code: &[u32], constant: u32) -> Result<Self> {
+        Self::create(bindings, code, constant, false)
+    }
+    /// The same for a shader that shares out its work between subgroups, which are all full.
+    pub fn in_subgroups(bindings: &Bindings, code: &[u32], constant: u32) -> Result<Self> {
+        Self::create(bindings, code, constant, true)
+    }
+    fn create(bindings: &Bindings, code: &[u32], constant: u32, is_full: bool) -> Result<Self> {
         let gpu = &bindings.gpu;
         let entries = [vk::SpecializationMapEntry::default().size(size_of::<u32>())];
         let data = constant.to_ne_bytes();
@@ -158,11 +165,18 @@ impl Pipeline {
         unsafe {
             let info = vk::ShaderModuleCreateInfo::default().code(code);
             let module = gpu.device.create_shader_module(&info, None)?;
-            let stage = vk::PipelineShaderStageCreateInfo::default()
+            let mut size = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+                .required_subgroup_size(gpu.subgroup_size);
+            let mut stage = vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::COMPUTE)
                 .module(module)
                 .name(c"main")
                 .specialization_info(&constants);
+            if is_full {
+                stage = stage
+                    .flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS)
+                    .push_next(&mut size);
+            }
             let info = vk::ComputePipelineCreateInfo::default()
                 .stage(stage)
                 .layout(bindings.layout);

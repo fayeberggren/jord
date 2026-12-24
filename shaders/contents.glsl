@@ -4,7 +4,7 @@
 #define CONTENTS_GLSL
 #include "galaxy.glsl"
 
-layout(set = 0, binding = 15) uniform sampler3D wisps;
+layout(set = 0, binding = 13) uniform sampler3D wisps;
 // The cube is so wide for the largest clouds. For the smallest ones of a cube, there is one that is
 // `wisps_split` times smaller.
 const float wisps_width = 1600.0;

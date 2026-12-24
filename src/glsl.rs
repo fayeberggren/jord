@@ -16,6 +16,7 @@ const SOURCES: &[&str] = &[
     include_str!("../shaders/contents.glsl"),
     include_str!("../shaders/gas.glsl"),
     include_str!("../shaders/glow.glsl"),
+    include_str!("../shaders/bricks.glsl"),
     include_str!("../shaders/inspect.comp"),
 ];
 
@@ -120,6 +121,8 @@ fn measured(name: &str) -> (Vec<Field>, usize, usize) {
             .map(str::trim)
             .filter(|code| !code.is_empty())
         {
+            // What a shader may do with a field does not change where it is.
+            let declaration = declaration.trim_start_matches("drawn_access ");
             let (kind, field) = declaration.split_once(' ').expect("a type and a name");
             let (width, align, element) = size_alignment_and_element(kind);
             let (field, count) = match field.split_once('[') {
@@ -153,7 +156,8 @@ fn size_alignment_and_element(kind: &str) -> (usize, usize, &'static str) {
         "vec3" => (12, 4, "f32"),
         "vec4" => (16, 4, "f32"),
         "uvec4" => (16, 4, "u32"),
-        "uint64_t" | "Frame" | "Results" | "Table" | "Dots" | "Gas" | "TilesGas" | "Pieces" => {
+        "mat3" => (36, 4, "f32"),
+        "uint64_t" | "Frame" | "Results" | "Table" | "Dots" | "Gas" | "TilesGas" | "Listed" => {
             (8, 8, "u64")
         }
         name => {

@@ -11,13 +11,21 @@ use crate::{
 use ash::vk;
 use std::sync::Arc;
 
-/// Bricks that there is room for, and how many of them lie next to each other in their image. Each has so
-/// many samples along an edge.
+/// Bricks that there is room for, and how many of them lie next to each other in their image, which has two for each. Each
+/// has so many samples along an edge.
 pub const BRICKS: u32 = 1 << 16;
-const ACROSS: [u32; 3] = [64, 32, 32];
+const ACROSS: [u32; 3] = [64, 32, 64];
 const SAMPLES: u32 = 9;
+/// Entries of the table in which bricks are found by where they are.
+const PLACES: usize = 2 * BRICKS as usize;
 /// Bricks that a frame makes at most, and again as many that have changed.
 const REQUESTS: usize = 2048;
+/// Cells of the image that each have a list of the bricks in front of them, and places in each of these lists.
+const CELLS: usize = 64;
+const IN_CELL: usize = 1 << 14;
+/// How many times as much as usual has to be lost before there is a brick, in the first frame. Dense places end there, so no
+/// frame at the start draws much more than it has time for.
+const STRICTNESS: f32 = 10.0;
 /// Binary logarithm of steps along the smallest bricks. Those of level n are 2^n times as wide.
 const SMALLEST: u32 = 31;
 /// Galaxies that have voxels at once.
@@ -30,11 +38,11 @@ struct Brick([u32; 65]);
 /// What drawing its voxels takes.
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Drawn([u32; 16]);
-/// What finding the bricks on a ray takes.
+struct Drawn([u32; 54]);
+/// One of these places.
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Node([u32; 11]);
+struct InCell([u32; 3]);
 /// What comes before the bricks in their buffer.
 #[repr(C)]
 struct State {
@@ -50,6 +58,8 @@ struct State {
     shown_count: u32,
     shown_light: u32,
     mean_light: f32,
+    most_found: u32,
+    in_cell: [u32; CELLS],
     requests: [u32; REQUESTS],
     stale: [u32; REQUESTS],
     free: [u32; BRICKS as usize],
@@ -143,8 +153,11 @@ impl Gas {
             depth,
         };
         let (image, read) = Image::read_decoded(gpu, extent)?;
-        let each = size_of::<Brick>() + size_of::<Drawn>() + size_of::<Node>();
-        let bytes = size_of::<State>() + BRICKS as usize * each;
+        let each = size_of::<Brick>() + size_of::<Drawn>();
+        let bytes = size_of::<State>()
+            + BRICKS as usize * each
+            + PLACES * size_of::<u32>()
+            + CELLS * IN_CELL * size_of::<InCell>();
         let buffer = Buffer::zeroed(gpu, bytes as u64)?;
         // Brick zero stands for none, and the largest ones have places of their own.
         let free: Vec<_> = (1 + ROOTS as u32..BRICKS).collect();
@@ -152,7 +165,7 @@ impl Gas {
         unsafe {
             let count = std::mem::offset_of!(State, free_count);
             buffer.write(count, &[free.len() as u32]);
-            buffer.write(std::mem::offset_of!(State, strictness), &[1f32]);
+            buffer.write(std::mem::offset_of!(State, strictness), &[STRICTNESS]);
             buffer.write(std::mem::offset_of!(State, free), &free);
         }
         Ok(Self {
@@ -190,8 +203,10 @@ mod tests {
             ("most_bricks", BRICKS.into()),
             ("smallest_brick", SMALLEST.into()),
             ("most_requests", REQUESTS as f64),
+            ("cells", CELLS as f64),
+            ("most_in_cell", IN_CELL as f64),
         ]);
-        assert_eq!(BRICKS, ACROSS.iter().product());
+        assert_eq!(2 * BRICKS, ACROSS.iter().product());
         let mut state = glsl::layout("Gas").0;
         // The bricks follow in the same buffer.
         let rest = state.split_off(
@@ -203,12 +218,12 @@ mod tests {
         assert_eq!(rest[0].offset, size_of::<State>());
         let expected = fields!(
             State: groups, new_count, free_count, request_count, stale_count, strictness, drawn_count,
-            changed_count, is_unfinished, shown_count, shown_light, mean_light, requests, stale, free
+            changed_count, is_unfinished, shown_count, shown_light, mean_light, most_found, in_cell, requests, stale, free
         );
         assert_eq!(state, expected);
         assert_eq!(glsl::layout("Brick").1, size_of::<Brick>());
         assert_eq!(glsl::layout("Drawn").1, size_of::<Drawn>());
-        assert_eq!(glsl::layout("GasNode").1, size_of::<Node>());
+        assert_eq!(glsl::layout("InCell").1, size_of::<InCell>());
         let (fields, size) = glsl::layout("GasRoot");
         let root = fields!(Root: galaxy, life, version, level, brightness, exposure);
         assert_eq!((fields, size), (root, size_of::<Root>()));

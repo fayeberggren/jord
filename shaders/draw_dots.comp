@@ -1,9 +1,9 @@
 #version 460
 
-// Adds the light of the dots of one list to the pixels that show the sky. O(1) for each dot, and
+// Adds the light of the dots of one list to the pixels that show the sky. O(gas in front of it) for each dot, and
 // O(pixels that it has passed since the last image), at most `most_steps`.
 
-#include "glow.glsl"
+#include "bricks.glsl"
 #include "hit.glsl"
 #include "image.glsl"
 #include "sky.glsl"
@@ -101,7 +101,7 @@ void main()
             return;
         }
     }
-    vec3 left = exp(-dust_before(clamp(place, vec2(0.0), frame.image), distance * list.unit) * dimming);
+    vec3 left = left_behind(dust_up_to(clamp(place, vec2(0.5), frame.image - 0.5), distance * list.unit));
     vec3 colour = colour_of(seen, is_star) * left / left.r;
     light = (light + 1.0) * left.g - 1.0;
     if (light <= 0.0) {

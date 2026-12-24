@@ -78,7 +78,10 @@ void set_free(uint index)
 void main()
 {
     uint index = gl_GlobalInvocationID.x;
-    if (index == 0u || index >= most_bricks) {
+    // Those of the next frame are found again.
+    gas.places[2u * index] = 0u;
+    gas.places[2u * index + 1u] = 0u;
+    if (index == 0u) {
         return;
     }
     Brick brick = gas.bricks[index];
@@ -104,7 +107,7 @@ void main()
         ask_again(index);
     }
     gas.bricks[index].needed_within = uint[8](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
-    vec3 camera = gas.nodes[index].camera;
+    vec3 camera = gas.drawn[index].camera;
     float width = brick_width(brick.level);
     float change = 0.0;
     for (uint number = 0u; number < 8u; ++number) {

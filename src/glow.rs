@@ -32,7 +32,6 @@ pub struct GalaxyUniform {
     camera: [f32; 3],
     /// The camera's way from the corner of its largest brick, and which of the roots that brick is.
     corner: [[u32; 4]; 3],
-    gas_root: u32,
     /// How much of its light it gives here, and not as a dot.
     share: f32,
     /// How much light a pixel shows for each parsec that is as full of old stars, of young ones, and of
@@ -175,7 +174,6 @@ impl Glow {
             let share = size.clamp(0.0, 1.0);
             *uniform = GalaxyUniform {
                 share: (share * share * (3.0 - 2.0 * share)) as f32,
-                gas_root: place as u32,
                 ..GalaxyUniform::new(seen, sky, exposure, maps)
             };
         }
@@ -231,7 +229,6 @@ impl GalaxyUniform {
             bounds: neighbour.build.bounds() as f32,
             camera: single(neighbour.place(sky.place)),
             corner: from_corner(sky.place, neighbour.galaxy.middle, build.bounds()),
-            gas_root: 0,
             share: 1.0,
             light,
             resolved: single(resolved),
@@ -268,7 +265,7 @@ mod tests {
     #[test]
     fn the_uniform_matches_the_shaders() {
         let galaxy = fields!(
-            GalaxyUniform: axes, bounds, camera, corner, gas_root, share, light, resolved, reach, disc_length,
+            GalaxyUniform: axes, bounds, camera, corner, share, light, resolved, reach, disc_length,
             thickness, warp, bulge_density, bulge_size, bulge_cusp, bulge_bend, bulge_power,
             bar_density, bar_size, bar_end, bar_turn, halo_density, halo_size, small_map, large_map,
             profile

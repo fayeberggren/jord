@@ -176,25 +176,36 @@ much, so voxels there are larger but already there when you turn.
 There is room for 65.536 bricks. If they do not suffice, or if drawing them would take too long, the
 game asks for more loss before it makes one.
 
-A brick fades in and out with how much it is needed, so none appears all at once. Between the
-middles of two voxels, the amounts change evenly, so you see no cubes.
-
 An image takes these steps:
 
 1. [place_gas.comp](../shaders/place_gas.comp) and [link_gas.comp](../shaders/link_gas.comp) find
-   out where each brick is from the camera, how much of it shows, and which ones have smaller ones.
-2. [list_gas.comp](../shaders/list_gas.comp) goes through the bricks in front of each area of 32×32
-   pixels, the closest ones first. It lists voxels that look narrower than 4 pixels for each tile of
-   8×8 pixels, and larger ones for the whole area.
-3. [gather_gas.comp](../shaders/gather_gas.comp) adds up the larger ones for squares of 4×4 pixels.
-   It keeps the sums up to 16 distances.
-4. [draw_gas.comp](../shaders/draw_gas.comp) adds up the smaller ones for each pixel, and puts them
-   where they are between those 16 distances. Where large voxels end beside small ones, a pixel
-   only takes the squares that see the same as it does.
+   out where each brick is from the camera, how much of it shows, and which ones are beside it.
+2. [blend_gas.comp](../shaders/blend_gas.comp) gives every place to one brick, the smallest one that
+   shows there. A brick fades in and out with how much it is needed, and towards larger ones beside
+   it. Where only a part of it shows, its voxels are mixed with what the larger bricks around it have
+   in the same place. So nothing appears all at once, and you see no border between two sizes. The
+   mixed voxels stay until something about them changes.
+3. [list_gas.comp](../shaders/list_gas.comp) lists the bricks that the rays of each area of 32×32
+   pixels go through, in up to 16 groups one behind the other. The more light and dust lie together,
+   the shorter the groups are there.
+4. [draw_gas.comp](../shaders/draw_gas.comp) sends the rays through these bricks. In the middle of
+   every layer of voxels on its way, a ray takes what the voxels around it hold there, times the
+   distance that it goes through the layer. It leaves out no layer.
+   The dust of each group dims all groups behind it. Within a group, dust dims the light as if both
+   were spread evenly over the stretches of the ray on which they are.
 
-Finding the voxels costs O(bricks in front) for each area, and adding them up O(voxels in front) for
-each square or pixel. How many there are at most follows from the limit above, whatever is in the
-galaxy.
+Between the middles of two voxels, the amounts change evenly, so you see no cubes.
+
+Where the smallest voxels look narrower than 3 pixels, every pixel has a ray of its own. Rays
+through larger ones are 2, 4, or 8 pixels apart, and 1,4 to 2,8 of them meet each voxel along each
+axis. What they see changes as evenly from one to the next as the voxels do, and the pixels between
+them show that. All bricks beside each other are met by the same rays, so there is no line between
+them. An image in which every pixel has a ray of its own differs from that by one of 255 steps of
+brightness in some pixels, and by up to three in a few of a million.
+
+Finding the voxels costs O(bricks in front) for each area. Adding them up costs O(voxels on its way)
+for each ray, and O(groups) for each pixel. How many there are at most follows from the limit above,
+whatever is in the galaxy.
 
 ### Detail down to a pixel
 
