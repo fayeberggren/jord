@@ -139,12 +139,20 @@ vec3 layers_between(vec3 heights, float from, float to)
     vec3 above = sign(to) * heights * (1.0 - exp(-abs(to) / heights));
     return (above - below) / (to - from);
 }
+// The same where a voxel reaches so far up and down from a place. Voxels beside each other share the layers evenly, so
+// that a slanted grid of them has no pattern of its own. O(1).
+vec3 layers_in(vec3 heights, float place, float rise)
+{
+    float aside = 2.0 / 3.0 * rise;
+    return 0.5 * (layers_between(heights, place - aside - rise, place - aside + rise)
+        + layers_between(heights, place + aside - rise, place + aside + rise));
+}
 // How much light dust takes away for each parsec between the same distances, of which there is so much
 // above and below. O(1).
-float dust_between(float column, float from, float to)
+float dust_in(float column, float place, float rise)
 {
     float denser = column / dense_dust;
     float height = mix(dust_heights.y, dust_heights.x, 1.0 / (1.0 + denser * denser));
-    return dust * column * dust_heights.x / height * layers_between(vec3(height), from, to).x;
+    return dust * column * dust_heights.x / height * layers_in(vec3(height), place, rise).x;
 }
 #endif
