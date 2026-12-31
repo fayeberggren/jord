@@ -115,11 +115,14 @@ impl Gpu {
                     };
                     (is_compositors(numbers(*physical, extensions)), speed)
                 })
-                .ok_or(
-                    "No graphics card supports Vulkan 1.3 with 64-bit shader integers, scalar \
-                     block layout, anisotropic filtering, 24 storage images, compute \
-                     groups of 512, and, for a window, sharing images with other programs",
-                )?;
+                .ok_or_else(|| {
+                    format!(
+                        "No graphics card supports Vulkan 1.3 with 64-bit shader integers, scalar \
+                         block layout, anisotropic filtering, {STORAGE_IMAGES} storage images, \
+                         compute groups of 512, and, for a window, sharing images with other \
+                         programs"
+                    )
+                })?;
 
             let numbers = numbers(physical, &extensions);
 
