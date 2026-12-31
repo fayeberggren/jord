@@ -1,0 +1,352 @@
+#version 460
+// Standalone GPU compute shader matching the exact Round-6b causal mass-conserving gas generator.
+// Compiled offline via glslangValidator + RADV nullgpu sandbox (AMDGPU_GPU_ID=gfx1201, NO /dev/dri,
+// NO graphics chip execution) to measure real RX 9070 XT RDNA4 ISA instructions, VGPRs, SGPRs, and scratch.
+// Complexity: O(1) per sample independent of octree depth (parent-to-child frozen 5^3 grid + bounded carry list).
+
+layout(local_size_x = 64) in;
+
+const int BRICK_SAMPLES = 9;
+const int SAMPLE_COUNT = 729;
+const int MAX_EVENTS = 24;
+const float PI = 3.14159265359;
+const float TAU = 6.28318530718;
+
+struct CausalEventGPU {
+    vec4 center_rad;      // xyz = center, w = radius
+    vec4 params0;         // x = r_in_frac, y = strength, z = sharpness, w = shear_s
+    vec4 params1;         // x = lum, y = shock_v, z = young_stars, w = blowout
+    vec4 params2;         // x = bend_a, y = bend_b, z = aspect, w = ripple_amp
+    vec4 tri_temp;        // xyz = det=1 triaxial scale (sx, sy, sz), w = temp_k
+    vec4 axis_x_flags;    // xyz = axis_x, w = uintBitsToFloat(kind | num_features<<4 | sub_flags<<8)
+    vec4 axis_y_pad;      // xyz = axis_y, w = 0
+    vec4 axis_z_id;       // xyz = axis_z, w = uintBitsToFloat(id)
+    vec4 feat[6];         // xyz = feat_dir * feat_amp, w = feat_width
+};
+
+struct FrozenNodeGPU {
+    vec4 q_lnJ;           // xyz = pulled-back q, w = ln_J
+    float in_cav;
+    vec3 pad;
+};
+
+layout(std430, binding = 0) readonly buffer GalaxyBuf {
+    vec4 disc;            // x=disc_length, y=break_r, z=break_rate, w=bounds
+    vec4 heights;         // x=h_cold, y=h_wnm, z=h_wim, w=h_old_thin
+    vec4 gas_base;        // x=gas_hi_mid, y=gas_h2_mid, z=gas_hi_len, w=gas_h2_len
+    vec4 arm0;            // x=arm_count, y=pitch_cot, z=arm_phase0, w=arm_beta
+    vec4 arm1;            // x=arm_skew, y=arm_inner, z=arm_outer, w=spur_beta
+    vec4 arm2;            // x=arm2_count, y=arm2_pitch_cot, z=arm2_phase0, w=arm2_beta
+    vec4 rot;             // x=v_flat, y=r_rise, z=omega_p, w=time_myr
+    vec4 misc;            // x=old_disc_mid, y=metals, z=sfr_scale, w=uintBitsToFloat(seed)
+    vec4 brick_box;       // xyz=origin, w=width
+    vec4 frozen_meta;     // xyz=frozen_flow_dir, w=frozen_young_wave
+    uint active_count;
+    uint use_frozen;
+    uint pad0, pad1;
+    CausalEventGPU events[MAX_EVENTS];
+    FrozenNodeGPU frozen[125];
+} u;
+
+layout(std430, binding = 1) writeonly buffer OutBrick {
+    vec4 samples_emit_dust[SAMPLE_COUNT]; // rgb = emit, a = dust
+    vec4 samples_stars_n[SAMPLE_COUNT];   // x = old, y = young, z = n_gas, w = 0
+} out_brick;
+
+shared CausalEventGPU sh_events[MAX_EVENTS];
+
+uint hash_u32(uint x) {
+    x ^= x >> 16; x *= 0x7feb352du;
+    x ^= x >> 15; x *= 0x846ca68bu;
+    x ^= x >> 16; return x;
+}
+uint hash4(uint a, uint b, uint c, uint d) {
+    uint h = hash_u32(a ^ 0x9e3779b9u);
+    h = hash_u32(h ^ (b * 0x85ebca6bu));
+    h = hash_u32(h ^ (c * 0xc2b2ae35u));
+    return hash_u32(h ^ (d * 0x27d4eb2fu));
+}
+
+float grad_noise3(vec3 p, uint seed) {
+    ivec3 i = ivec3(floor(p));
+    vec3 f = p - vec3(i);
+    vec3 w = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    float c[8];
+    for (int k = 0; k < 8; ++k) {
+        ivec3 o = ivec3(k & 1, (k >> 1) & 1, k >> 2);
+        uint g = hash4(uint(i.x + o.x), uint(i.y + o.y), uint(i.z + o.z), seed) & 15u;
+        vec3 d = f - vec3(o);
+        float a = g < 8u ? d.x : d.y;
+        float b = g < 4u ? d.y : ((g == 12u || g == 14u) ? d.x : d.z);
+        c[k] = ((g & 1u) != 0u ? -a : a) + ((g & 2u) != 0u ? -b : b);
+    }
+    float x00 = mix(c[0], c[1], w.x), x10 = mix(c[2], c[3], w.x);
+    float x01 = mix(c[4], c[5], w.x), x11 = mix(c[6], c[7], w.x);
+    return mix(mix(x00, x10, w.y), mix(x01, x11, w.y), w.z);
+}
+
+vec2 poisson_skew_map(float ang, float beta, float skew) {
+    float uw = ang - TAU * round(ang / TAU);
+    float v = uw + skew * (cos(uw) - 1.0);
+    float dv = 1.0 - skew * sin(uw);
+    float sv = sin(v), cv = cos(v);
+    float u_old = v + 2.0 * atan(beta * sv, 1.0 - beta * cv);
+    float dp = (1.0 - beta * beta) / max(1.0 - 2.0 * beta * cv + beta * beta, 1e-5);
+    return vec2(u_old, dp * dv);
+}
+
+vec2 shell_volume_map(float V, float V_in, float eps_hot, float steep, float dV) {
+    V = clamp(V, 0.0, 1.0);
+    V_in = clamp(V_in, 0.04, 0.94);
+    dV = clamp(dV, 0.004, min(V_in * 0.45, (1.0 - V_in) * 0.45));
+    float Va = V_in - dV, Vb = V_in + dV, span = 1.0 - Vb;
+    float rhs = 1.0 - eps_hot * V_in - span * (1.0 - 1.0 / steep);
+    float Jp = max(rhs / max(dV + span / steep, 1e-5), eps_hot + 0.05);
+    if (V <= Va) return vec2(eps_hot * V, eps_hot);
+    if (V <= Vb) {
+        float t = (V - Va) / (2.0 * dV);
+        return vec2(eps_hot * Va + (V - Va) * (eps_hot + 0.5 * (Jp - eps_hot) * t), eps_hot + (Jp - eps_hot) * t);
+    }
+    float s = (V - Vb) / span;
+    float oms = max(1.0 - s, 0.0);
+    float pm1 = pow(oms, steep - 1.0);
+    float V0_Vb = eps_hot * V_in + dV * Jp;
+    return vec2(clamp(V0_Vb + span * (s + (Jp - 1.0) * (1.0 - pm1 * oms) / steep), 0.0, 1.0), 1.0 + (Jp - 1.0) * pm1);
+}
+
+vec2 filament_area_map(float A, float c, float alpha) {
+    A = clamp(A, 0.0, 1.0);
+    float inv_1pc = 1.0 / (1.0 + c);
+    float lam2 = 3.0 * (c * log(1.0 + 1.0 / c) - c * inv_1pc);
+    float asafe = min(alpha, 0.90 / max(lam2 * 0.72, 0.012));
+    float oma = 1.0 - A;
+    float J = 1.0 + asafe * (c / (A + c) - c * inv_1pc - lam2 * oma * oma);
+    float A0 = A + asafe * (c * log(1.0 + A / c) - c * inv_1pc * A - (lam2 / 3.0) * (1.0 - oma * oma * oma));
+    return vec2(clamp(A0, 0.0, 1.0), max(J, 0.04));
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint n_ev = min(u.active_count, uint(MAX_EVENTS));
+    if (lid < n_ev) {
+        sh_events[lid] = u.events[lid];
+    }
+    barrier();
+
+    float B = u.brick_box.w;
+    float w = B * 0.125;
+    uint seed = floatBitsToUint(u.misc.w);
+
+    for (uint idx = lid; idx < uint(SAMPLE_COUNT); idx += 64u) {
+        ivec3 g = ivec3(idx % 9u, (idx / 9u) % 9u, idx / 81u);
+        vec3 p_world = u.brick_box.xyz + vec3(g) * w;
+        vec3 p = p_world;
+        float J = 1.0;
+        vec3 emit_hii = vec3(0.0), emit_snr = vec3(0.0), emit_refl = vec3(0.0);
+        float in_cav = 0.0, young_add = 0.0, shock_heat = 0.0;
+        vec3 mag_dir = vec3(0.0);
+        float mag_w = 0.0;
+
+        for (uint ei = 0u; ei < n_ev; ++ei) {
+            CausalEventGPU e = sh_events[ei];
+            vec3 d = p - e.center_rad.xyz;
+            float R = e.center_rad.w;
+            float r2 = dot(d, d);
+            float max_tri = max(e.tri_temp.x, max(e.tri_temp.y, e.tri_temp.z));
+            float Rb = R * max(max_tri, e.params2.z) * (1.38 + e.params1.w + 0.45 * min(e.params0.w, 1.8));
+            if (r2 >= Rb * Rb) continue;
+
+            uint packed = floatBitsToUint(e.axis_x_flags.w);
+            uint kind = packed & 15u;
+            float res_fade = (kind == 1u || kind == 2u)
+                ? smoothstep(1.35 * w, 3.20 * w, R)
+                : smoothstep(1.08 * w, 2.50 * w, R);
+            if (res_fade <= 1e-4) continue;
+
+            uint nfeat = (packed >> 4) & 15u;
+            vec3 ax = e.axis_x_flags.xyz, ay = e.axis_y_pad.xyz, az = e.axis_z_id.xyz;
+            uint eid = floatBitsToUint(e.axis_z_id.w);
+
+            vec3 loc = vec3(dot(d, ax), dot(d, ay), dot(d, az));
+            if (kind <= 2u) {
+                loc.y -= e.params0.w * loc.x;
+                loc /= e.tri_temp.xyz;
+                float r = length(loc);
+                if (r < 1e-5) { J *= mix(1.0, max(1.0 - e.params0.y, 0.008), res_fade); in_cav = max(in_cav, res_fade); continue; }
+                vec3 dir = loc / r;
+                float mod_out = 1.0 + e.params1.w * (0.65 * max(dir.z, 0.0) * max(dir.z, 0.0) - 0.18 * max(-dir.z, 0.0));
+                float dent = 0.0, psh = 0.0, pboost = 0.0;
+                for (uint f = 0u; f < nfeat; ++f) {
+                    vec3 fd = e.feat[f].xyz;
+                    float amp = length(fd);
+                    float cs = dot(dir, fd / max(amp, 1e-5));
+                    float bump = exp(-max(1.0 - cs, 0.0) / (e.feat[f].w * e.feat[f].w));
+                    if (kind == 1u) { dent += amp * bump; psh = max(psh, bump); }
+                    else { mod_out += amp * bump; pboost = max(pboost, amp * bump); }
+                }
+                float rip = 0.0, crest = 0.5;
+                if (e.params2.w > 1e-3) {
+                    float freq = 2.8, a = 0.48;
+                    vec3 rq = dir;
+                    for (int o = 0; o < 10; ++o) {
+                        float wb = smoothstep(1.5 * w, 3.8 * w, TAU * R / freq);
+                        if (wb <= 1e-4) break;
+                        float nv = grad_noise3(rq * freq + vec3(float(o) * 7.3), eid ^ uint(o * 131 + 17));
+                        rq += vec3(nv * 0.11, -nv * 0.09, nv * 0.07);
+                        float rg = 1.0 - abs(nv * 1.45); rg *= rg;
+                        rip += a * wb * (0.60 * nv + 0.40 * (rg - 0.5));
+                        crest += a * wb * rg;
+                        freq *= 2.08; a *= 0.60;
+                    }
+                    mod_out += e.params2.w * clamp(rip, -0.92, 0.92);
+                }
+                float R_out = R * clamp(mod_out, 0.48, 2.25);
+                if (r >= R_out) continue;
+                float r_in_f = clamp(e.params0.x * (1.0 - min(dent, 0.62)) + 0.05 * rip, 0.20, 0.94);
+                float rn = r / R_out;
+                float steep_eff = e.params0.z + (kind == 1u ? 6.5 * psh : 0.0);
+                vec2 vm = shell_volume_map(rn * rn * rn, r_in_f * r_in_f * r_in_f,
+                                           mix(1.0, max(1.0 - e.params0.y, 0.008), res_fade),
+                                           steep_eff, max(0.004, min(1.35 * w / R_out, 0.22)));
+                J *= vm.y;
+                vec3 loc0 = dir * (pow(vm.x, 1.0 / 3.0) * R_out);
+                loc0 *= e.tri_temp.xyz;
+                loc0.y += e.params0.w * loc0.x;
+                p = e.center_rad.xyz + ax * loc0.x + ay * loc0.y + az * loc0.z;
+                if (rn < r_in_f) in_cav = max(in_cav, res_fade * e.params0.y);
+                if (kind == 1u && e.params1.x > 0.0) {
+                    float depth = r - r_in_f * R_out;
+                    float open_b = 1.0 - smoothstep(-0.05, 0.52, dir.z);
+                    float ccont = smoothstep(-0.28, 0.45, rip + 0.38 * crest - 0.12);
+                    float phys_s = min(0.0085 * R_out, 0.022);
+                    float sw = length(vec2(phys_s, 0.55 * w));
+                    float g_ha = exp(-0.5 * pow((depth - 0.18 * sw) / (0.95 * sw), 2.0));
+                    float g_o3 = exp(-0.5 * pow((depth + 0.35 * sw) / (0.75 * sw), 2.0));
+                    float shad = 1.0 - 0.995 * smoothstep(0.45 * sw, 1.35 * sw, depth) * (0.45 + 0.55 * psh);
+                    emit_hii += (vec3(0.04, 0.88, 0.66) * g_o3 + vec3(1.0, 0.21, 0.33) * g_ha)
+                              * (e.params1.x * res_fade * 0.32 * (0.0085 * R_out / sw) * open_b * (0.10 + 1.35 * ccont) * (1.0 + 3.4 * psh) * shad);
+                } else if (kind == 2u && e.params1.x > 0.0) {
+                    float d_sh = r - mix(r_in_f * R_out, R_out, 0.65);
+                    float phys_s = min(0.0028 * R_out, 0.007);
+                    float sw = length(vec2(phys_s, 0.55 * w));
+                    float g1 = exp(-0.5 * pow((d_sh - 0.55 * sw) / (0.60 * sw), 2.0));
+                    float g2 = exp(-0.5 * pow((d_sh + 0.70 * sw) / (0.80 * sw), 2.0));
+                    float enc = grad_noise3(dir * 2.2 + vec3(1.7, -2.3, 0.9), eid ^ 0x1357u);
+                    float gap = 1.0 - 0.95 * smoothstep(0.15, 0.70, dir.z);
+                    float chit = smoothstep(0.02, 0.42, enc + 0.28 * pboost + 0.18 * rip);
+                    emit_snr += (vec3(0.04, 0.88, 0.66) * g1 * 1.65 + vec3(1.0, 0.14, 0.18) * g2 * 1.10)
+                              * (e.params1.x * res_fade * 0.42 * (0.0028 * R_out / sw) * gap * chit * (0.12 + 2.4 * crest * crest));
+                }
+            } else if (kind == 3u) {
+                float u_ax = loc.z / (R * e.params2.z);
+                if (abs(u_ax) >= 1.0) continue;
+                float bx = e.params2.x * R * (u_ax * u_ax - 0.33) + 0.5 * e.params2.y * R * sin(PI * u_ax);
+                float by = e.params2.y * R * (u_ax * u_ax - 0.33) - 0.5 * e.params2.x * R * sin(PI * u_ax);
+                vec2 txy = loc.xy - vec2(bx, by);
+                float A = dot(txy, txy) / (R * R);
+                if (A >= 1.0) continue;
+                float axial = (1.0 - u_ax * u_ax); axial *= axial;
+                float rf = length(vec2(e.params0.z * R, 0.55 * w));
+                vec2 fm = filament_area_map(A, clamp((rf * rf) / (R * R), 0.0012, 0.35), e.params0.y * axial * res_fade);
+                float sc = A > 1e-10 ? sqrt(fm.x / A) : sqrt(fm.y);
+                vec2 nxy = txy * sc + vec2(bx, by);
+                p = e.center_rad.xyz + ax * nxy.x + ay * nxy.y + az * loc.z;
+                J *= fm.y;
+                mag_dir += az * axial; mag_w += axial;
+            }
+        }
+
+        // Frozen parent 5^3 lookup OR exact macro pull-back (2D radial kink + 2-mode spiral + spurs)
+        vec3 q = p;
+        float J_m = 1.0;
+        vec3 flow_dir = u.frozen_meta.xyz;
+        float young_wave = u.frozen_meta.w;
+        if (u.use_frozen != 0u) {
+            vec3 fu = clamp((p - (u.brick_box.xyz - vec3(0.35 * B))) / (1.7 * B), 0.0, 1.0) * 4.0;
+            ivec3 fi = min(ivec3(fu), ivec3(3));
+            vec3 ft = fu - vec3(fi);
+            vec4 n000 = u.frozen[(fi.z * 5 + fi.y) * 5 + fi.x].q_lnJ;
+            vec4 n100 = u.frozen[(fi.z * 5 + fi.y) * 5 + fi.x + 1].q_lnJ;
+            vec4 n010 = u.frozen[(fi.z * 5 + fi.y + 1) * 5 + fi.x].q_lnJ;
+            vec4 n110 = u.frozen[(fi.z * 5 + fi.y + 1) * 5 + fi.x + 1].q_lnJ;
+            vec4 n001 = u.frozen[((fi.z + 1) * 5 + fi.y) * 5 + fi.x].q_lnJ;
+            vec4 n101 = u.frozen[((fi.z + 1) * 5 + fi.y) * 5 + fi.x + 1].q_lnJ;
+            vec4 n011 = u.frozen[((fi.z + 1) * 5 + fi.y + 1) * 5 + fi.x].q_lnJ;
+            vec4 n111 = u.frozen[((fi.z + 1) * 5 + fi.y + 1) * 5 + fi.x + 1].q_lnJ;
+            vec4 res = mix(mix(mix(n000, n100, ft.x), mix(n010, n110, ft.x), ft.y),
+                           mix(mix(n001, n101, ft.x), mix(n011, n111, ft.x), ft.y), ft.z);
+            q = res.xyz;
+            J_m = exp(clamp(res.w, -8.0, 8.0));
+        } else {
+            float Rg = length(p.xy);
+            float phi = atan(-p.y, p.x);
+            float R_cap = u.arm1.z * 1.35;
+            if (Rg < R_cap) {
+                float A = (Rg * Rg) / (R_cap * R_cap);
+                float ke = smoothstep(u.arm1.y * 0.6, u.arm1.y * 1.8, Rg) * (1.0 - smoothstep(u.arm1.z * 0.75, R_cap, Rg));
+                float q1 = TAU * 3.0 * A + 2.0 * phi, q2 = TAU * 5.0 * A - 3.0 * phi;
+                float dA = (0.22 * ke / (TAU * 3.0)) * sin(q1) + (0.18 * ke / (TAU * 5.0)) * sin(q2);
+                J_m *= (1.0 + 0.22 * ke * cos(q1) + 0.18 * ke * cos(q2));
+                Rg = sqrt(clamp(A + dA, 1e-5, 0.9999)) * R_cap;
+            }
+            float phi_arm = u.arm0.z + u.rot.z * u.rot.w - u.arm0.y * log(max(Rg, 40.0) / u.disc.x);
+            float env = smoothstep(u.arm1.y * 0.65, u.arm1.y * 1.35, Rg)
+                      * (1.0 - smoothstep(u.arm1.z * 0.72, u.arm1.z * 1.25, Rg));
+            vec2 ps = poisson_skew_map(u.arm0.x * (phi - phi_arm), u.arm0.w * env, u.arm1.x * env);
+            phi += (ps.x - (u.arm0.x * (phi - phi_arm) - TAU * round(u.arm0.x * (phi - phi_arm) / TAU))) / max(u.arm0.x, 1.0);
+            J_m *= ps.y;
+            float phi2 = u.arm2.z + u.rot.z * u.rot.w - u.arm2.y * log(max(Rg, 40.0) / u.disc.x);
+            vec2 ps2 = poisson_skew_map(u.arm2.x * (phi - phi2), u.arm2.w * env, 0.30 * env);
+            phi += (ps2.x - (u.arm2.x * (phi - phi2) - TAU * round(u.arm2.x * (phi - phi2) / TAU))) / max(u.arm2.x, 1.0);
+            J_m *= ps2.y;
+            q = vec3(Rg * cos(phi), -Rg * sin(phi), p.z);
+            flow_dir = normalize(vec3(-p.y, p.x, 0.0));
+            young_wave = 1.0;
+        }
+        J *= J_m;
+
+        // Undisturbed baseline + lever-arm-free 3-tap symmetric LIC magnetic striations (3 octaves!)
+        float Rq = length(q.xy);
+        float n_base = u.gas_base.y * exp(-Rq / u.gas_base.w - 0.5 * (q.z * q.z) / (u.heights.x * u.heights.x))
+                     + u.gas_base.x * exp(-Rq / u.gas_base.z - abs(q.z) / u.heights.y);
+        float n_neut = n_base * J;
+        float stria = 1.0;
+        if (n_neut > 1e-4 && w < 650.0) {
+            vec3 b = normalize(mag_w > 0.1 ? mag_dir : flow_dir);
+            vec3 ref = abs(b.z) < 0.85 ? vec3(0, 0, 1) : vec3(1, 0, 0);
+            vec3 sdir = normalize(mix(b, normalize(cross(b, ref)), smoothstep(45.0, 220.0, n_neut)));
+            float lam = exp2(floor(log2(max(2.6 * w, 1e-4))));
+            float ssum = 0.0, lnorm = 0.0;
+            float m_r = 0.55 + 0.22 * shock_heat;
+            float vmix = (1.0 - m_r) * (1.0 - m_r) + m_r * m_r;
+            for (int o = 0; o < 3; ++o) {
+                float wo = smoothstep(2.0 * w, 4.5 * w, lam) * (1.0 - smoothstep(18.0 * w, 36.0 * w, lam));
+                if (wo > 1e-4) {
+                    vec3 q0 = p_world / lam;
+                    uint os = seed ^ uint(o * 997 + 13);
+                    float lic = 0.40 * grad_noise3(q0, os)
+                              + 0.30 * (grad_noise3(q0 + sdir * 0.92, os) + grad_noise3(q0 - sdir * 0.92, os));
+                    float nu = lic * 4.85;
+                    float ru = (0.798 - abs(nu)) * 1.66;
+                    float amp = mix(0.76, 0.96, shock_heat) * 0.40 * wo;
+                    ssum += amp * ((1.0 - m_r) * nu + m_r * ru);
+                    float a2 = amp * amp * vmix;
+                    float a3 = pow(amp * m_r, 3.0);
+                    lnorm += 0.43 * a2 - 0.14 * a3;
+                }
+                lam *= 2.0;
+            }
+            stria = exp(clamp(ssum - lnorm, -2.5, 2.5));
+        }
+        float n_gas = n_neut * stria;
+        float dust = n_gas * 0.001506 * u.misc.y * (1.0 - 0.55 * in_cav) * (1.0 + 5.5 * smoothstep(12.0, 95.0, n_gas));
+        float n2 = n_gas * n_gas;
+        float ghii = (n2 / (n2 + 5.0)) * pow(clamp(n_gas / 12.0, 0.12, 8.0), 0.42);
+        float gsnr = (n2 / (n2 + 1.2)) * pow(clamp(n_gas / 8.0, 0.15, 8.0), 0.36);
+        vec3 emit = emit_hii * (ghii * 0.42) + emit_snr * (gsnr * 0.62)
+                  + emit_refl * ((n2 / (n2 + 120.0)) * exp(-dust * 1.4) * 0.55);
+
+        out_brick.samples_emit_dust[idx] = vec4(max(emit, vec3(0.0)), max(dust, 0.0));
+        out_brick.samples_stars_n[idx] = vec4(u.misc.x * exp(-Rq / u.disc.x - abs(q.z) / u.heights.w), young_add, n_gas, 0.0);
+    }
+}

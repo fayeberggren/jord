@@ -1,0 +1,6 @@
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+#include "h.glsl"
+void main(){ uint i=gl_GlobalInvocationID.x; vec4 P=b.p[i]; vec3 d=P.xyz-u.g[0].xyz; float u2=dot(d,d)*u.g[0].w,len=sqrt(u2)+1e-6,il=1./len; 
+ float lob=sin(dot(d,u.g[1].xyz)*il+u.g[1].w)+.6*sin(dot(d,u.g[2].xyz)*il+u.g[2].w); float gap=SAT(.55+.8*(sin(dot(d,u.g[3].xyz)*il+u.g[3].w)+.7*sin(dot(d,u.g[4].xyz)*il+u.g[4].w)));
+ float amp=u.g[5].x*SAT(u.g[5].y/P.w-1.); float v=len*(1.46+.28*lob),e=amp*gap*gap*(3.-2.*gap),wall=min(u.g[5].z,1.-P.w*u.g[5].w),iw=1./(1.-wall); float T=SAT((v-wall)*iw); float o=1.-T,q3=1.-e*o*o,qb=cb(q3); float open=T>0.?qb+v*.6667*e*o*qb/q3*iw:1.; if(u2>=1.){ qb=1.;open=1.; } b.p[i]=vec4(P.xyz+d*(qb-1.),P.w*max(open,1.)); }

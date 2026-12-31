@@ -1,0 +1,14 @@
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+#include "h.glsl"
+void main(){ uint i=gl_GlobalInvocationID.x; vec4 P=b.p[i]; Lat L=u.lat; float amp=L.amp*SAT(L.sf/P.w-1.);
+ vec3 t=L.frac0+(P.xyz*L.m)/L.s, c=floor(t), f=t-c; uvec4 h=pcg(uvec4(uvec3(ivec3(c)+L.cell),L.key));
+ float rho=.34+.16*hi(h.w),k=1.-2.*rho; vec3 d=f-rho-k*vec3(hi(h.x),hi(h.y),hi(h.z)); float ir=1./(rho*rho),u2=dot(d,d)*ir; float w=max(1.-u2,0.);
+ float r0=lo(h.x),r1=lo(h.y),r2=lo(h.z),r3=lo(h.w); float len=sqrt(u2)+1e-6,il=1./(len*rho); vec3 g=vec3(hi(h.x^h.z),hi(h.y^h.w),hi(h.x^h.y))-.5;
+ float lob=sin(5.2*dot(d,g)*il+6.2831853*r3)+.6*sin(8.4*dot(d,vec3(g.y,-g.z,g.x))*il+6.2831853*r1);
+ float gap=sin(6.1*dot(d,vec3(g.z,g.x,-g.y))*il+6.2831853*r2)+.7*sin(11.*dot(d,vec3(g.x,-g.z,g.y))*il+44.*r0); gap=SAT(.55+.8*gap);
+ float v=len*(1.46+.28*lob),e=(.35+.63*r1)*amp*gap*gap*(3.-2.*gap),fat=P.w*1.6/(L.s*rho),wall=min(.62+.32*r2,1.-fat); float T=SAT((v-wall)/(1.-wall)); float q3=1.-e*(1.-T)*(1.-T),qb=cb(q3); float open=T>0.?qb+v*.6667*e*(1.-T)*qb/(q3*(1.-wall)):1.;
+ float nz=2.*r1-1.,nq=sqrt(1.-nz*nz); vec3 n=vec3(nq*cos(6.2831853*r2),nq*sin(6.2831853*r2),nz); float tt=dot(d,n),tb=max(.05+.12*lo(h.x^h.y),fat); float D=tt*tt*ir+tb*tb,rs=inversesqrt(D),A=.6*amp*(.35+.65*r3)*w*w; float sp=tt*A*rs,sq=1.+A*tb*tb*rs*rs*rs;
+ float an=(r3-.5)*5.*w*w*amp,sa=sin(an),ca=cos(an); vec3 cr=cross(n,d);
+ vec3 mv=r0<L.pb?d*(qb-1.):r0<L.pq?n*sp:d*(ca-1.)+cr*sa+n*tt*(1.-ca); float wi=r0<L.pb?open:r0<L.pq?sq:1.; if(u2>=1.){ mv=vec3(0); wi=1.; }
+ b.p[i]=vec4(P.xyz+L.s*(L.m*mv),P.w*max(wi,1.)); }

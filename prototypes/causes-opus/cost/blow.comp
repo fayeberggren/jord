@@ -1,0 +1,10 @@
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+#include "h.glsl"
+float knot(vec3 w,float F,uint key,vec3 s,float share,float ie){ vec3 k=w*F+s,j=floor(k); uvec4 h=pcg(uvec4(uvec3(ivec3(j)),key)); float rho=.2+.3*hi(h.w),q=1.-2.*rho; vec3 a=k-j-rho-q*vec3(hi(h.x),hi(h.y),hi(h.z)); float w_=SAT((1.-dot(a,a)/(rho*rho))*ie); return lo(h.x)<share?w_*w_*(3.-2.*w_)*(.3+.7*lo(h.w)):0.; }
+void main(){ uint i=gl_GlobalInvocationID.x; Ev e=u.ev; vec3 d=b.p[i].xyz-e.c; float r2=dot(d,d),r=sqrt(r2)+1e-9; vec3 w=d/r; float il=1./(r2+u.g[0].x); float co=dot(w,e.m[2]),lw=e.size*co+e.pole*(co*co-.33);
+ for(int k=0;k<6;k++) lw+=e.Ka[k]*sin(dot(u.ev.K[k].xyz,w)+u.ev.K[k].w); vec3 z=w; float bb=lw*4.; const float am[5]={.16,.10,.06,.03,.02}; for(int k=0;k<5;k++){ float v=sin(dot(u.ev.W[k].xyz,w)+u.ev.W[k].w+bb); lw+=u.g[2+k].w*v; bb=bb*.6+1.9*v; z+=am[k]*v*u.g[2+k].xyz; }
+ for(int k=0;k<6;k++){ float v=max(dot(u.ev.way[k].xyz,w),0.); v*=v;v*=v;v*=v; lw-=u.ev.way[k].w*v*v*v; }
+ float far=exp(lw),f2=far*far,held=1./(1.+f2*f2*f2*.6),rg=e.fing*(.25+.9*held),de=e.dent*(.4+.7*held); float dn=(1.-de*knot(z,2.3,e.seed,u.g[1].xyz,.35,2.857))*(1.-de*knot(z,3.9,e.seed+1,u.g[1].yzx,.3,2.857))*(1.-rg*knot(z,3.1,e.seed+2,u.g[1].zxy,.9,1.))*(1.-rg*.7*knot(z,6.7,e.seed+3,u.g[1].xzy,.9,1.));
+ float R=e.R*far*dn,v=r/R; bool in_=r2<e.reach*e.reach&&v<1.; float ho=in_&&v<e.a?1.:0.; float t=SAT((v-e.a)*u.g[0].y),C=1.-2.*(1.-e.e)*t+(1.-2.*e.e)*t*t; float q=in_?cb(1.-e.h*C)-1.:0.; float xx=max((e.a-v)*R*u.g[0].z,0.),lit=held*ho*il;
+ vec4 o=b.l0[i]; o.z+=lit*e.lum*exp(-xx); o.w+=lit*e.oxy*exp(-xx*.22); b.l0[i]=o; vec4 s=b.l1[i]; float ov=max(v-1.,0.); s.x+=e.ion*(ho+(v>=1.?e.leak*(1.-held)*exp(-ov*2.2)*max(1.-r2*u.g[0].w,0.):0.))*il; s.y*=ho>0.?u.g[7].x:1.; float be=(1.-v)*R*u.g[0].z,b1=be-1.6,b2=be-1.1; if(in_){ s.z+=e.shock*exp(-b1*b1*.9); s.w+=e.shock_o*exp(-b2*b2*1.6); } b.l1[i]=s; b.p[i].xyz+=d*q; }

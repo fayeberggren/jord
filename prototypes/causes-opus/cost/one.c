@@ -1,0 +1,12 @@
+// one <file.spv>...: makes a compute pipeline of each file, so that the driver prints its machine code. Runs nothing.
+#include <vulkan/vulkan.h>
+#include <stdio.h>
+#include <stdlib.h>
+#define OK(x) do{ VkResult r_=x; if(r_){ fprintf(stderr,"%s: %d\n",#x,r_); return 1; } }while(0)
+int main(int c,char**v){ VkInstance I; VkApplicationInfo a={VK_STRUCTURE_TYPE_APPLICATION_INFO,.apiVersion=VK_API_VERSION_1_3}; OK(vkCreateInstance(&(VkInstanceCreateInfo){VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,.pApplicationInfo=&a},0,&I));
+  uint32_t n=1; VkPhysicalDevice P; VkResult e=vkEnumeratePhysicalDevices(I,&n,&P); if(!n||(e&&e!=VK_INCOMPLETE)){ fprintf(stderr,"no device\n"); return 1; } VkPhysicalDeviceProperties pr; vkGetPhysicalDeviceProperties(P,&pr); fprintf(stderr,"device %s\n",pr.deviceName);
+  float q=1; VkDevice D; VkPhysicalDeviceVulkan13Features f13={VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,.subgroupSizeControl=1,.computeFullSubgroups=1,.maintenance4=1}; VkPhysicalDeviceFeatures F={.shaderInt64=1}; OK(vkCreateDevice(P,&(VkDeviceCreateInfo){VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,&f13,.queueCreateInfoCount=1,.pQueueCreateInfos=&(VkDeviceQueueCreateInfo){VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,.queueCount=1,.pQueuePriorities=&q},.pEnabledFeatures=&F},0,&D));
+  VkDescriptorSetLayoutBinding b[2]={{0,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT},{1,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT}}; VkDescriptorSetLayout S; OK(vkCreateDescriptorSetLayout(D,&(VkDescriptorSetLayoutCreateInfo){VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,.bindingCount=2,.pBindings=b},0,&S)); VkPipelineLayout L; OK(vkCreatePipelineLayout(D,&(VkPipelineLayoutCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,.setLayoutCount=1,.pSetLayouts=&S},0,&L));
+  for(int i=1;i<c;i++){ FILE*f=fopen(v[i],"rb"); static uint32_t code[1<<18]; size_t z=fread(code,1,sizeof code,f); fclose(f); VkShaderModule M; OK(vkCreateShaderModule(D,&(VkShaderModuleCreateInfo){VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,.codeSize=z,.pCode=code},0,&M)); VkPipeline p; fprintf(stderr,"@@ %s\n",v[i]);
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo sz={VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,.requiredSubgroupSize=32};
+    OK(vkCreateComputePipelines(D,0,1,&(VkComputePipelineCreateInfo){VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,.stage={VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,&sz,0,VK_SHADER_STAGE_COMPUTE_BIT,M,"main"},.layout=L},0,&p)); } return 0; }

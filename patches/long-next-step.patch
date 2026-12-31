@@ -1,0 +1,248 @@
+diff -ru lo_shaders_snap2/gas.glsl lo/shaders/gas.glsl
+--- lo_shaders_snap2/gas.glsl	2026-12-24 11:15:41.873399565 -0800
++++ lo/shaders/gas.glsl	2026-12-24 11:15:41.898532474 -0800
+@@ -4,11 +4,11 @@
+ // Nobody can see how deep a thing goes, only how wide it is. So voxels of gas that are too far away to be told apart are
+ // joined in the direction away from the camera first: each is `longer` times as long as wide, and points at the camera.
+ //
+-// They are in grids that lead almost in that direction as well. Each grid is for the directions that are close to one of the
+-// three axes and lean aside from it by about as much as the grid does. In a grid, a long box holds the galaxy. It is cut into
+-// eight, each of these into eight, and so on. Each of all these boxes is a brick of 8x8 voxels in `slabs` layers, which are
+-// twice as wide and as long as those of the next smaller ones. Bricks are there only where their voxels can be told from those
+-// of the larger ones.
++// They are in grids that lead almost in that direction as well. Each grid is for rays that go one of the two ways along one of
++// the three axes, and lean aside from it by about as much as the grid does. In a grid, a long box holds the galaxy. It is cut
++// into eight, each of these into eight, and so on. Each of all these boxes is a brick of 8x8 voxels in `slabs` layers, which
++// are twice as wide and as long as those of the next smaller ones. Bricks are there only where their voxels can be told from
++// those of the larger ones.
+ //
+ // Everything here is along the edges of a brick: the two across it first, which are along two of the axes, and then the long
+ // one, which leans. Lengths are in widths of the brick, along the axis for the long edge, and places in it are from 0 to 1
+@@ -194,15 +194,12 @@
+     uint high = word > 2 ? uint(int(number.w) >> 31) : number[min(word + 1, 3)];
+     return low >> bit | high << 32 - bit;
+ }
+-// Grids are numbered by how much they lean along the first and then the second axis across them, and then by their axis. So
+-// many each lean by other amounts, evenly from less than minus one to one step aside for each along the axis.
++// Grids are numbered by how much they lean along the first and then the second axis across them, then by their axis, and then
++// by which way they lead along that. So many each lean by other amounts, evenly from less than minus one to one step aside for
++// each ahead.
+ const uint leans = 4u;
+-const uint most_grids = 3u * leans * leans;
++const uint most_grids = 6u * leans * leans;
+ // O(1).
+-uint axis_of(uint grid)
+-{
+-    return grid / (leans * leans);
+-}
+ vec2 lean_of(uint grid)
+ {
+     return (vec2(grid % leans, grid / leans % leans) + 0.5) * (2.0 / float(leans)) - 1.0;
+@@ -210,8 +207,19 @@
+ // A way along the axes that count for stars as one along those of a grid: the two across it, and then its own.
+ vec3 turned(vec3 way, uint grid)
+ {
+-    uint axis = axis_of(grid);
+-    return axis == 0u ? way.yzx : axis == 1u ? way.zxy : way;
++    uint axis = grid / (leans * leans);
++    vec3 along = axis % 3u == 0u ? way.yzx : axis % 3u == 1u ? way.zxy : way;
++    return axis < 3u ? along : -along;
++}
++// The grid that is closest to a ray. O(1).
++uint grid_towards(vec3 ray)
++{
++    vec3 size = abs(ray);
++    uint axis = size.x >= max(size.y, size.z) ? 0u : size.y >= size.z ? 1u : 2u;
++    uint first = (ray[axis] < 0.0 ? axis + 3u : axis) * (leans * leans);
++    vec3 along = turned(ray, first);
++    uvec2 lean = min(uvec2((along.xy / along.z + 1.0) * (0.5 * float(leans))), leans - 1u);
++    return first + lean.y * leans + lean.x;
+ }
+ // The same along the edges of its bricks, and the way back to the axes of the grid. O(1).
+ vec3 leaning(vec3 way, uint grid)
+@@ -249,13 +257,13 @@
+ }
+ // Where the voxels of a brick should point, from its corner in its widths. That is not quite the camera but the closest of
+ // some places near it, so that they do not have to be made again for each step of the camera. These places are at most an
+-// eighth as far apart as the brick is away. So where a voxel begins and ends, it is at most a quarter of its width beside
++// eighth as far apart as the brick is away, or as its voxels are wide. So where a voxel begins and ends, it is at most a quarter of its width beside
+ // the ray through its middle. All bricks beside each other point at the same place. O(1).
+ vec3 eye_of(uint root, ivec3 cell, int level)
+ {
+     float away = float(longer) * abs(camera_in(root, cell, level).z - 0.5);
+     // In widths of its voxels.
+-    uint apart = 1u << int(clamp(floor(log2(max(away, 1.0))), 1.0, 24.0));
++    uint apart = 1u << int(clamp(floor(log2(max(away, 1.0))), 0.0, 24.0));
+     vec3 eye;
+     for (int edge = 0; edge < 3; ++edge) {
+         uint camera = bits_from(frame.gas_roots[root].corner[edge], smallest_brick + level - 3);
+@@ -264,13 +272,18 @@
+     }
+     return eye;
+ }
++// How deep in a brick, in its widths, a slab has the plane that its voxels are in the grid of: where the part of it that is in
++// front of the camera has its middle. Only that part counts. O(1).
++vec2 part_of_slab(int slab, float eye)
++{
++    vec2 ends = float(longer) / float(slabs) * vec2(slab, slab + 1);
++    return vec2(eye < ends.y ? max(eye, ends.x) : ends.x, ends.y);
++}
+ // How far a voxel through some place goes aside for each step along the brick, both in its widths. No ray goes as far aside
+ // as the most of that. O(1).
+ vec2 slope_at(vec3 eye, vec3 place)
+ {
+-    float deep = place.z - eye.z;
+-    deep = deep < 0.0 ? min(deep, -1e-6) : max(deep, 1e-6);
+-    return clamp((place.xy - eye.xy) / deep, -1.0, 1.0);
++    return clamp((place.xy - eye.xy) / max(place.z - eye.z, 1e-6), -1.0, 1.0);
+ }
+ // How far aside rays go at most in a grid for each step along it. All rays in an area of the image are in the grid that the
+ // one in the middle of it is closest to, and those in its corners are 24 pixels from that. O(1).
+@@ -281,11 +294,12 @@
+ }
+ // How much further aside there are bricks, so that all are there that any ray meets, and those beside these.
+ const float beyond = 0.0625;
+-// How far aside for each step along the grid a box is from the camera, in the direction in which that is the least. O(1).
++// How far aside for each step along the grid a box is from the camera, in the direction in which that is the least. What is
++// behind the camera is as far aside as nothing else. O(1).
+ float aside_of(vec3 low, vec3 high)
+ {
+     vec2 aside = max(max(low.xy, -high.xy), 0.0);
+-    return max(aside.x, aside.y) / max(max(abs(low.z), abs(high.z)), 1e-6);
++    return high.z <= 0.0 ? 1e30 : max(aside.x, aside.y) / high.z;
+ }
+ // Whether there is a brick at a place, and its galaxy is still the one that it was made for. O(1).
+ bool is_alive(uint index)
+@@ -347,7 +361,8 @@
+ {
+     int slab = clamp(int(place.z * float(slabs)), 0, slabs - 1);
+     vec3 at = brick_shape * place;
+-    float further = float(longer) * (float(slab) + 0.5) / float(slabs) - at.z;
++    vec2 part = part_of_slab(slab, eye.z);
++    float further = 0.5 * (part.x + part.y) - at.z;
+     return samples_at(first_in_layers(index), clamp(8.0 * (at.xy + slope_at(eye, at) * further), 0.0, 8.0), slab);
+ }
+ 
+diff -ru lo_shaders_snap2/glow.glsl lo/shaders/glow.glsl
+--- lo_shaders_snap2/glow.glsl	2026-12-24 11:15:41.873501508 -0800
++++ lo/shaders/glow.glsl	2026-12-24 11:15:41.898582710 -0800
+@@ -97,33 +97,32 @@
+     mat3 ways = mat3(across(frame.star_axes[0], grid), across(frame.star_axes[1], grid), across(frame.star_axes[2], grid));
+     first = vec2(1e9);
+     last = vec2(-1e9);
+-    // What is ahead of the camera along the grid, and what is behind it.
+-    for (int i = 0; i < 2; ++i) {
+-        vec2 deep = i == 0 ? vec2(low.z, high.z) : -vec2(high.z, low.z);
+-        if (deep.y <= 0.0) {
+-            continue;
+-        }
+-        deep.x = max(deep.x, 1e-6 * deep.y);
+-        vec2 least = max(min(low.xy / deep.x, low.xy / deep.y), -steepest());
+-        vec2 most = min(max(high.xy / deep.x, high.xy / deep.y), steepest());
+-        if (any(greaterThan(least, most))) {
+-            continue;
+-        }
+-        int before = 0;
+-        for (int corner = 0; corner < 4; ++corner) {
+-            vec3 way = vec3((corner & 1) == 0 ? least.x : most.x, (corner & 2) == 0 ? least.y : most.y, i == 0 ? 1.0 : -1.0) * ways;
+-            if (way.z > 1e-3) {
+-                ++before;
+-                vec2 place = 0.5 * frame.image + way.xy / way.z;
+-                first = min(first, place);
+-                last = max(last, place);
+-            }
+-        }
+-        if (before != 0 && before != 4) {
+-            first = vec2(-1e9);
+-            last = vec2(1e9);
++    if (high.z <= 0.0) {
++        return false;
++    }
++    float near = max(low.z, 1e-6 * high.z);
++    vec2 least = max(min(low.xy / near, low.xy / high.z), -steepest());
++    vec2 most = min(max(high.xy / near, high.xy / high.z), steepest());
++    if (any(greaterThan(least, most))) {
++        return false;
++    }
++    int before = 0;
++    for (int corner = 0; corner < 4; ++corner) {
++        vec3 way = vec3((corner & 1) == 0 ? least.x : most.x, (corner & 2) == 0 ? least.y : most.y, 1.0) * ways;
++        if (way.z > 1e-3) {
++            ++before;
++            vec2 place = 0.5 * frame.image + way.xy / way.z;
++            first = min(first, place);
++            last = max(last, place);
+         }
+     }
++    if (before == 0) {
++        return false;
++    }
++    if (before != 4) {
++        first = vec2(-1e9);
++        last = vec2(1e9);
++    }
+     return all(lessThan(first, frame.image + 1.0)) && all(greaterThan(last, vec2(-1.0)));
+ }
+ // The direction of a view ray along the axes that count for stars, of length one. O(1).
+diff -ru lo_shaders_snap2/make_gas.comp lo/shaders/make_gas.comp
+--- lo_shaders_snap2/make_gas.comp	2026-12-24 11:15:41.873907386 -0800
++++ lo/shaders/make_gas.comp	2026-12-24 11:15:41.898730620 -0800
+@@ -47,17 +47,16 @@
+     return step.z == half_of && all(greaterThanEqual(step.xy, uvec2(greaterThan(at.xy, ivec2(4)))))
+         && all(lessThanEqual(step.xy, uvec2(greaterThanEqual(at.xy, ivec2(4)))));
+ }
+-// Whether the camera is in a slab, or may get into it before the brick is made again. Then rays need what is in a part of its
+-// voxels. O(1).
++// Whether the camera is in a slab, or may get into it before the brick is made again. O(1).
+ bool is_around(int slab, vec3 eye)
+ {
+-    return abs(float(slab) + 0.5 - float(slabs) / float(longer) * eye.z) < 0.65;
++    return abs(float(slab) + 0.5 - float(slabs) / float(longer) * eye.z) < 0.6;
+ }
+ // Whether rays may meet the voxel through a place, or one beside it, also in other images that are not very small. O(1).
+ bool is_met(vec3 eye, vec3 place)
+ {
+     float aside = max(steepest() + beyond, 2.0 / float(leans));
+-    return all(lessThan(abs(place.xy - eye.xy), vec2(fma(aside, abs(place.z - eye.z), 0.25))));
++    return place.z > eye.z - 0.125 && all(lessThan(abs(place.xy - eye.xy), vec2(fma(aside, max(place.z - eye.z, 0.0), 0.25))));
+ }
+ 
+ // What voxels that are smaller show of the disc in a brick, but its own do not: a lone bright cloud in one that has
+@@ -152,12 +151,14 @@
+     for (int i = first; i < samples; i += int(gl_WorkGroupSize.x)) {
+         ivec3 number = sample_at(i);
+         // The middle of the voxel, and how far it goes to where the next slab begins.
+-        vec3 at = brick_shape * (vec3(number) + vec3(0.0, 0.0, 0.5)) / vec3(8.0, 8.0, float(slabs));
+-        vec3 through = vec3(slope_at(brick.eye, at), 1.0) * float(longer) / float(slabs);
++        vec2 part = part_of_slab(number.z, brick.eye.z);
++        vec3 at = vec3(vec2(number.xy) / 8.0, 0.5 * (part.x + part.y));
++        vec3 through = vec3(slope_at(brick.eye, at), 1.0) * (part.y - part.x);
+         vec4 sum = vec4(0.0);
+         vec4 least = vec4(1e30);
+         vec4 greatest = vec4(0.0);
+-        for (int step = 0; step < longer; ++step) {
++        // Nothing behind the camera is ever seen.
++        for (int step = 0; step < longer && part.y > brick.eye.z - 0.125; ++step) {
+             vec3 way = (corner + width * (at + through * ((float(step) + 0.5) / float(longer) - 0.5))) * axes;
+             vec4 here = max(contents_at(root.galaxy, middle + way, way, voxel, voxel, hidden), vec4(0.0));
+             sum += here;
+@@ -189,7 +190,8 @@
+         vec4 here = held[i];
+         vec4 share = here / max(most_held, vec4(1e-30));
+         imageStore(written_bricks, place + at, vec4(encoded(share.xyz), share.w));
+-        if (!is_met(brick.eye, brick_shape * (vec3(at) + vec3(0.0, 0.0, 0.5)) / vec3(8.0, 8.0, float(slabs)))) {
++        vec2 part = part_of_slab(at.z, brick.eye.z);
++        if (!is_met(brick.eye, vec3(vec2(at.xy) / 8.0, 0.5 * (part.x + part.y)))) {
+             continue;
+         }
+         // What one more voxel in a row between it and the next one would differ by from the line between both.
+@@ -235,8 +237,7 @@
+         }
+         vec4 nearby = vec4(0.0);
+         for (int kind = 0; kind < 4; ++kind) {
+-            nearby[kind] = finer * voxel * float(longer)
+-                * max(uintBitsToFloat(near_most[kind][number]) - uintBitsToFloat(near_least[kind][number]), 0.0);
++            nearby[kind] = voxel * max(uintBitsToFloat(near_most[kind][number]) - uintBitsToFloat(near_least[kind][number]), 0.0);
+         }
+         brick.light_lost[number] = max(uintBitsToFloat(losses[0][number]), dot(nearby.xyz, root.brightness));
+         brick.dust_lost[number] = max(uintBitsToFloat(losses[1][number]), nearby.w);

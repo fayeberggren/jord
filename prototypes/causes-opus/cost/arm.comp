@@ -1,0 +1,5 @@
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+#include "h.glsl"
+void main(){ uint i=gl_GlobalInvocationID.x; vec2 P=b.p[i].xy+u.g[0].xy; float R=length(P)+1e-6,phi=atan(P.y,P.x); float v=((log(R+.05)*u.g[0].z+u.g[0].w*(sin(R*u.g[1].x+u.g[1].y)+.6*sin(R*u.g[1].z+u.g[1].w)))-phi)*u.g[2].x,f=floor(v),p=v-f,arm=f-u.g[2].y*floor(f*u.g[2].z);
+ float str=u.g[2].w*sm(-1.,.7,sin(R*u.g[3].x+arm*2.4+u.g[3].y)+.6*sin(R*u.g[3].z+arm*4.1+u.g[3].w))*SAT(R*u.g[4].x-.6)*SAT(4.2-R*u.g[4].y); float p0=(1.-str*u.g[4].z)*p+str*u.g[4].w*(1.-exp(-p*u.g[5].x)); float v2=(log(R+.05)*.75-phi+.05*sin(R*2.44+u.g[6].x))*6.5254,f2=floor(v2),p2=v2-f2,some=.5+.5*sin(f2*2.4+f*1.7+R*.588+u.g[6].y),S2=u.g[6].z*some*some*sm(.01,.08,p)*(1.-sm(.25,.75,p))*SAT(R*u.g[4].x-1.)*SAT(4.2-R*u.g[4].y),late=(p2-((1.-S2*.0999955)*p2+S2*.1*(1.-exp(-p2*10.))))*.153248; float D=(p-p0)*u.g[5].y,o=exp(D*u.g[5].z),an=D*u.g[5].w+late; float c=cos(an)*o,s=sin(an)*o; b.p[i].xy=vec2(P.x*c-P.y*s,P.x*s+P.y*c)-u.g[0].xy; b.ph[i]=p; }

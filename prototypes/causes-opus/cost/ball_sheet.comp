@@ -1,0 +1,4 @@
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+#include "h.glsl"
+void main(){ uint i=gl_GlobalInvocationID.x; vec4 P=b.p[i]; vec3 d=P.xyz-u.g[0].xyz; float w=max(1.-dot(d,d)*u.g[0].w,0.); vec3 n=u.g[1].xyz; float amp=u.g[5].x*SAT(u.g[5].y/P.w-1.),tt=dot(d,n),tb=max(u.g[1].w,P.w*u.g[5].w); float rs=inversesqrt(tt*tt*u.g[0].w+tb*tb),A=amp*w*w; b.p[i]=vec4(P.xyz+n*tt*A*rs,P.w*(1.+A*tb*tb*rs*rs*rs)); }

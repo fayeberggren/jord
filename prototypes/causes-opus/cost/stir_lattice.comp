@@ -1,0 +1,7 @@
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+#include "h.glsl"
+void main(){ uint i=gl_GlobalInvocationID.x; vec4 P=b.p[i]; Lat L=u.lat; vec3 t=L.frac0+(P.xyz*L.m)/L.s, c=floor(t), f=t-c; uvec4 h=pcg(uvec4(uvec3(ivec3(c)+L.cell),L.key));
+ float rho=.34+.16*hi(h.w),k=1.-2.*rho; vec3 d=f-rho-k*vec3(hi(h.x),hi(h.y),hi(h.z)); float w=max(1.-dot(d,d)/(rho*rho),0.); float r1=lo(h.y),r2=lo(h.z),r3=lo(h.w);
+ float nz=2.*r1-1.,nq=sqrt(1.-nz*nz); vec3 n=vec3(nq*cos(6.2831853*r2),nq*sin(6.2831853*r2),nz); float an=(r3-.5)*5.*w*w*L.amp,sa=sin(an),ca=cos(an);
+ vec3 mv=d*(ca-1.)+cross(n,d)*sa+n*dot(n,d)*(1.-ca); b.p[i]=vec4(P.xyz+L.s*(L.m*mv),P.w); }

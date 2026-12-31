@@ -1,0 +1,4 @@
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+#include "h.glsl"
+void main(){ uint i=gl_GlobalInvocationID.x; vec4 P=b.p[i]; vec3 x=P.xyz; Quad q=u.q; vec3 o=q.o+q.J*x+q.H[0]*x.x*x.x+q.H[1]*x.y*x.y+q.H[2]*x.z*x.z+q.H[3]*x.x*x.y+q.H[4]*x.x*x.z+q.H[5]*x.y*x.z; b.p[i]=vec4(o,P.w*max(1.,exp(q.sq.x+dot(q.sq.yzw,x)))); }
