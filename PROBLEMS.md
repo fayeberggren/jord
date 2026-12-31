@@ -15,9 +15,9 @@ Open development problems and known faults for Jord (see also [TODO.md](TODO.md)
 ### #341 — Jord: gas near a galaxy never comes to rest while the camera stands still
 - **Severity:** 2/10 (Low — hard to see: up to 5 of 255 in brightness)
 - **Where:** probably `need` and `settling` in `shaders/update_gas.comp` (cause not looked into)
-- **Problem:** in two views near the galaxy of `seed=4`, about 165 to 2.000 of 3.686.400 pixels change with every frame, still after 55 frames. At 1280×720 the image goes round in a cycle of 5 frames. `docs/rendering.md` promises a still image for a still camera. On the branch `gas` (121074e) the same view came to rest at 640×360, so merging it may already fix this.
-- **Fix:** suggested: only let a brick of gas change its size when the need leaves a range, not at one limit.
-- **Check:** with a software Vulkan renderer (lavapipe) and the branch `count`: `headless count seed=4 latitude=9.322745 longitude=94.399145 above=7.176569e20 yaw=-19.0912 pitch=-75.2897 width=640 height=360` ("pixels change by themselves" = still true; 11 on 24/12/2026)
+- **Problem:** in two views near the galaxy of `seed=4`, about 165 to 2.000 of 3.686.400 pixels change with every frame, still after 55 frames. At 1280×720 the image goes round in a cycle of 5 frames. `docs/rendering.md` promises a still image for a still camera. The gas rewrite on branch `long` replaces this path and may already resolve it.
+- **Fix:** suggested: only let a brick of gas change its size when the need leaves a range, not at one limit, or verify whether branch `long` settles cleanly.
+- **Check:** with a software Vulkan renderer (lavapipe): `cargo run --release --example headless -- count seed=4 latitude=9.322745 longitude=94.399145 above=7.176569e20 yaw=-19.0912 pitch=-75.2897 width=640 height=360` ("pixels change by themselves" = still true; 11 on 24/12/2026)
 - **Found:** 24/12/2026
 
 ### #324 — Jord: the release binary contains paths of the home folder
